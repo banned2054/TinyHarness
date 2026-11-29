@@ -3,10 +3,12 @@ using System.Text.Json;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Runtime;
+using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Tests;
@@ -215,7 +217,8 @@ public class ResourceAccessPolicyTests
         using var configDir    = new TestTempDir();
         configDir.WriteFile("user-config.json", "{}");
         var link = Path.Combine(workspaceDir.Root, "cfglink");
-        if (!TryCreateJunction(link, configDir.Root)) return;
+        if (!TryCreateJunction(link, configDir.Root))
+            Assert.Ignore("无法创建 junction，跳过链接改向用例（环境原因）。Cannot create the junction (environmental cause).");
 
         var policy = new ResourceAccessPolicy(workspaceDir.Root, permissionSystemRoots : [configDir.Root]);
 
@@ -230,7 +233,8 @@ public class ResourceAccessPolicyTests
         using var outsideDir   = new TestTempDir();
         outsideDir.WriteFile("notes.txt", "x");
         var link = Path.Combine(workspaceDir.Root, "outlink");
-        if (!TryCreateJunction(link, outsideDir.Root)) return;
+        if (!TryCreateJunction(link, outsideDir.Root))
+            Assert.Ignore("无法创建 junction，跳过链接改向用例（环境原因）。Cannot create the junction (environmental cause).");
 
         var policy = new ResourceAccessPolicy(workspaceDir.Root);
 
@@ -245,7 +249,8 @@ public class ResourceAccessPolicyTests
         using var configDir    = new TestTempDir();
         configDir.WriteFile("user-config.json", "{}");
         var link = Path.Combine(workspaceDir.Root, "cfglink");
-        if (!TryCreateJunction(link, configDir.Root)) return;
+        if (!TryCreateJunction(link, configDir.Root))
+            Assert.Ignore("无法创建 junction，跳过链接改向用例（环境原因）。Cannot create the junction (environmental cause).");
 
         var policy = new ResourceAccessPolicy(workspaceDir.Root, permissionSystemRoots : [configDir.Root]);
 
@@ -367,6 +372,161 @@ public class ResourceAccessPolicyTests
         var preparation = tool.Prepare(Call("apply_patch", new { patch }));
 
         Assert.That(preparation.ResourceClassification, Is.Null);
+    }
+
+    [Test]
+    public void ReadFileAndApplyPatch_PrepareRejectRuntimeTempSlotLeaseMetadata()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var workspaceDir = new TestTempDir();
+        using var homeDir      = new TestTempDir();
+        // 模拟 CLI/Desktop 应用层 C1：home 位于工作区之外，仅 runtime-tmp-v2 容器进入保护集。
+        var container = Path.Combine(homeDir.Root, WindowsSandboxComponents.RuntimeTempSlotContainerDirectoryName);
+        var lease     = SandboxRuntimeTempSlotLayout.LeasePath(homeDir.Root, 0);
+        var policy    = new ResourceAccessPolicy(workspaceDir.Root, permissionSystemRoots : [container]);
+        var workspace = new Workspace(workspaceDir.Root, true);
+        var readTool  = new ReadFileTool(workspace, resourcePolicy : policy);
+        var patchTool = new ApplyPatchTool(workspace, policy);
+        var listTool  = new ListFilesTool(workspace, resourcePolicy : policy);
+
+        // 容器尚未创建：词法路径即按保护类硬拒，Prepare 先于文件存在性检查拒绝。
+        var readError = TestAssert.Throws<InvalidDataException>(() =>
+            readTool.Prepare(Call("read_file", new { path = lease })));
+        Assert.That(readError.Message, Does.Contain("permission system"));
+
+        var listError = TestAssert.Throws<InvalidDataException>(() =>
+            listTool.Prepare(Call("list_files", new { path = Path.GetDirectoryName(lease)! })));
+        Assert.That(listError.Message, Does.Contain("permission system"));
+
+        // 物化容器、元数据与租约记录后，补丁写入同样在 Prepare 阶段被硬拒。
+        Directory.CreateDirectory(Path.GetDirectoryName(lease)!);
+        File.WriteAllText(lease, "{}");
+        var patchPath = Path.GetRelativePath(workspaceDir.Root, lease).Replace('\\', '/');
+        var patch     = $"--- a/{patchPath}\n+++ b/{patchPath}\n@@ -1,1 +1,2 @@\n {{}}\n+x\n";
+        var patchError = TestAssert.Throws<InvalidDataException>(() =>
+            patchTool.Prepare(Call("apply_patch", new { patch })));
+
+        Assert.That(patchError.Message, Does.Contain("permission system"));
+    }
+
+    [Test]
+    public void ReadFileAndApplyPatch_PrepareRejectRuntimeTempSlotLeaseThroughJunctionAlias()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var workspaceDir = new TestTempDir();
+        using var homeDir      = new TestTempDir();
+        var container = Path.Combine(homeDir.Root, WindowsSandboxComponents.RuntimeTempSlotContainerDirectoryName);
+        var lease     = SandboxRuntimeTempSlotLayout.LeasePath(homeDir.Root, 0);
+        Directory.CreateDirectory(Path.GetDirectoryName(lease)!);
+        File.WriteAllText(lease, "{}");
+        var alias = Path.Combine(workspaceDir.Root, "container-link");
+        if (!TryCreateJunction(alias, container))
+            Assert.Ignore("无法创建 junction，跳过链接改向用例（环境原因）。Cannot create the junction (environmental cause).");
+
+        var policy    = new ResourceAccessPolicy(workspaceDir.Root, permissionSystemRoots : [container]);
+        var workspace = new Workspace(workspaceDir.Root);
+        var readTool  = new ReadFileTool(workspace, resourcePolicy : policy);
+        var patchTool = new ApplyPatchTool(workspace, policy);
+        var aliasLease = Path.Combine(alias, SandboxRuntimeTempSlotLayout.MetadataDirectoryName,
+                                      Path.GetFileName(lease));
+
+        // 词法路径在工作区内，最终落点进入受保护容器：读与补丁写都必须硬拒。
+        var readError = TestAssert.Throws<InvalidDataException>(() =>
+            readTool.Prepare(Call("read_file", new { path = aliasLease })));
+        Assert.That(readError.Message, Does.Contain("permission system"));
+
+        var patchPath = Path.GetRelativePath(workspaceDir.Root, aliasLease).Replace('\\', '/');
+        var patch     = $"--- a/{patchPath}\n+++ b/{patchPath}\n@@ -1,1 +1,2 @@\n {{}}\n+x\n";
+        var patchError = TestAssert.Throws<InvalidDataException>(() =>
+            patchTool.Prepare(Call("apply_patch", new { patch })));
+
+        Assert.That(patchError.Message, Does.Contain("permission system"));
+    }
+
+    // ---------------------------------------------------------------- 构造期缺失的根
+
+    [Test]
+    public void Classify_RuntimeTempSlotContainer_PhysicalLeaseAfterJunctionHomeMaterializedLater()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var workspaceDir = new TestTempDir();
+        using var homeDir      = new TestTempDir();
+        using var outsideDir   = new TestTempDir();
+        var       realHome     = homeDir.Root;
+        var       linkHome     = Path.Combine(workspaceDir.Root, "home-link");
+        if (!TryCreateJunction(linkHome, realHome))
+            Assert.Ignore("无法创建 junction，跳过链接改向用例（环境原因）。Cannot create the junction (environmental cause).");
+
+        var containerName = WindowsSandboxComponents.RuntimeTempSlotContainerDirectoryName;
+        var protectedRoot = Path.Combine(linkHome, containerName);
+        var physicalLease = SandboxRuntimeTempSlotLayout.LeasePath(realHome, 0);
+        var junctionLease = SandboxRuntimeTempSlotLayout.LeasePath(linkHome, 0);
+        var outsideFile   = outsideDir.WriteFile("notes.txt", "x");
+
+        // 构造期容器尚不存在：保护根只有 junction 别名形态，最终根集合必须经缺失尾部段展开物理落点。
+        Assert.That(Directory.Exists(Path.Combine(realHome, containerName)), Is.False);
+        var policy = new ResourceAccessPolicy(workspaceDir.Root, permissionSystemRoots : [protectedRoot]);
+
+        // 目标侧同样缺失（容器、元数据与租约都未创建）：物理路径仍须按最终落点命中保护根。
+        Assert.That(policy.Classify(physicalLease).Class, Is.EqualTo(ResourceClass.PermissionSystemProtected),
+                    "尚未创建的物理租约路径必须命中构造期保护根");
+
+        Directory.CreateDirectory(SandboxRuntimeTempSlotLayout.MetadataDirectory(realHome));
+        File.WriteAllText(physicalLease, "{}");
+
+        var interfacePolicy  = (IResourceAccessPolicy)policy;
+        var physicalClass    = policy.Classify(physicalLease);
+        var junctionClass    = policy.Classify(junctionLease);
+        var capabilityClass  = interfacePolicy.Classify("file.read", physicalLease);
+        var overlapsPhysical = interfacePolicy.OverlapsPermissionSystemRoots(physicalLease);
+        var overlapsJunction = interfacePolicy.OverlapsPermissionSystemRoots(junctionLease);
+        var overlapsOutside  = interfacePolicy.OverlapsPermissionSystemRoots(outsideFile);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(physicalClass.Class, Is.EqualTo(ResourceClass.PermissionSystemProtected),
+                        "物理租约路径必须命中保护根");
+            Assert.That(junctionClass.Class, Is.EqualTo(ResourceClass.PermissionSystemProtected),
+                        "junction 别名租约路径必须命中保护根");
+            TestAssert.Throws<InvalidDataException>(() => policy.Evaluate(physicalLease, "path"));
+            TestAssert.Throws<InvalidDataException>(() =>
+                policy.EnsureNotPermissionProtected(physicalLease, "File"));
+            Assert.That(capabilityClass is { Class: ResourceClass.PermissionSystemProtected }, Is.True,
+                        "接口分类不得抛出且必须返回保护类");
+            Assert.That(overlapsPhysical, Is.True, "物理租约路径必须与保护根重叠");
+            Assert.That(overlapsJunction, Is.True, "junction 别名租约路径必须与保护根重叠");
+            Assert.That(overlapsOutside, Is.False, "无关外部路径不得与保护根重叠");
+        });
+    }
+
+    [Test]
+    public void Classify_SandboxRuntimeRoot_PhysicalPathAfterJunctionHomeMaterializedLater()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var workspaceDir = new TestTempDir();
+        using var homeDir      = new TestTempDir();
+        var       realHome     = homeDir.Root;
+        var       linkHome     = Path.Combine(workspaceDir.Root, "home-link");
+        if (!TryCreateJunction(linkHome, realHome))
+            Assert.Ignore("无法创建 junction，跳过链接改向用例（环境原因）。Cannot create the junction (environmental cause).");
+
+        var physicalRoot   = Path.Combine(realHome, "nuget-scratch");
+        var configuredRoot = Path.Combine(linkHome, "nuget-scratch");
+
+        // 构造期派生运行时写根尚不存在：最终根集合同样经缺失尾部段展开，物理访问才不会被判为越界。
+        Assert.That(Directory.Exists(physicalRoot), Is.False);
+        var policy = new ResourceAccessPolicy(workspaceDir.Root, sandboxRuntimeRoots : [configuredRoot]);
+
+        Directory.CreateDirectory(physicalRoot);
+        var physicalFile = Path.Combine(physicalRoot, "packages.json");
+        File.WriteAllText(physicalFile, "{}");
+
+        Assert.That(policy.Classify(physicalFile).Class, Is.EqualTo(ResourceClass.SandboxRuntimeRoot),
+                    "物理路径必须命中构造期缺失的派生运行时写根");
     }
 
     // ---------------------------------------------------------------- 注记传播

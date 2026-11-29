@@ -633,14 +633,14 @@ public class AuthorizedReadCoordinatorTests
         var policy = new SandboxIsolationPolicy
         {
             Kind                = SandboxPolicyKind.WorkspaceWrite,
-            WorkspaceRoot       = home.Components.SandboxHome,
+            WorkspaceRoot       = home.WorkspaceRoot,
             SpawnProfile        = new SandboxPermissionProfile
             {
                 FileSystem = new SandboxFileSystemRestriction { Entries = [] },
                 Network    = "restricted"
             },
             EffectiveReadRoots  = [],
-            EffectiveWriteRoots = [home.Components.SandboxHome],
+            EffectiveWriteRoots = [home.WorkspaceRoot],
             DenyWritePaths      = [],
             TempWriteRoots      = [],
             DenyReadPaths       = [DenyReadPath(home)]
@@ -1564,8 +1564,10 @@ public class AuthorizedReadCoordinatorTests
             }
         };
 
-        var targetEnv = new Dictionary<string, string> { ["TEMP"] = junctionHome };
-        var basePolicy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, junctionHome, targetEnv);
+        // 工作区与 TEMP 独立于沙箱 home：home 覆盖受保护的 runtime-tmp-v2 容器，不能作为写根；命令 cwd 仍停在工作区内。
+        var workspace = Directory.CreateDirectory(Path.Combine(root.Root, "workspace")).FullName;
+        var targetEnv = new Dictionary<string, string> { ["TEMP"] = workspace };
+        var basePolicy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, workspace, targetEnv);
         var denyPath   = Path.Combine(junctionHome, "sensitive");
         var policy = basePolicy with
         {
@@ -1574,8 +1576,10 @@ public class AuthorizedReadCoordinatorTests
         };
         var backend = new WindowsSandboxBackend(
             aliasComp, policy, targetEnv,
+            knownSecrets: null,
             setupInvoker: backendCallbackSetup,
             credentialSource: new FakeCredentialSource(),
+            capabilitySidStore: null,
             desktopFactory: new FakeDesktopFactory(),
             runnerLauncher: runnerLauncher,
             limits: new WindowsSandboxBackendLimits
@@ -1591,7 +1595,12 @@ public class AuthorizedReadCoordinatorTests
             allowNullDeviceAccess: _ => { },
             validateWriteAcls: (_, _) => Task.CompletedTask,
             validateReadRootReadiness: (_, _) => Task.CompletedTask,
-            denyReadRefreshGate: backendGate);
+            standingNetworkAccessEnabled: false,
+            proxyEnvironment: null,
+            denyReadRefreshGate: backendGate,
+            inspectOnlineAccount: null,
+            slotPoolFactory: SandboxSlotTestWiring.CreatePool,
+            resolveSlotPrincipals: SandboxSlotTestWiring.ResolveSyntheticPrincipals);
 
         var coordinator = new AuthorizedReadCoordinator(
             backend, aliasComp, policy,
@@ -1603,7 +1612,7 @@ public class AuthorizedReadCoordinatorTests
             denyReadRefreshGate: restoreGate);
 
         var (stdout, stderr) = Captures();
-        var result = await coordinator.ExecuteAsync(AuthorizedPlanForHome(junctionHome), stdout, stderr,
+        var result = await coordinator.ExecuteAsync(AuthorizedPlanForHome(junctionHome, workspace), stdout, stderr,
                                                     CancellationToken.None);
         var afterClear = await storeAlias.ReadStateAsync(CancellationToken.None);
 
@@ -2139,7 +2148,9 @@ public class AuthorizedReadCoordinatorTests
             {
                 seenCredentialComponents.Add(components);
                 return new FakeCredentialSource();
-            });
+            },
+            slotPoolFactory: SandboxSlotTestWiring.CreatePool,
+            resolveSlotPrincipals: SandboxSlotTestWiring.ResolveSyntheticPrincipals);
 
         var coordinator = new AuthorizedReadCoordinator(
             backend, aliasComp, policy,
@@ -2181,6 +2192,20 @@ public class AuthorizedReadCoordinatorTests
         CreateCoordinatorWithStoreForComponents(
             home.Components, inner, restore, windowLock, store, readSystemBootId);
 
+    /// <summary>
+    ///     <para>
+    ///         手写策略使用的独立工作区根：沙箱 home 覆盖受保护的 runtime-tmp-v2 容器，不能同时作为
+    ///         策略工作区或写根；派生为 home 的兄弟目录（不需要预先创建）。
+    ///     </para>
+    ///     <para>
+    ///         The independent workspace root used by hand-built policies: the sandbox home covers the
+    ///         protected runtime-tmp-v2 container and must never double as the policy workspace or write
+    ///         root, so derive a sibling directory (it need not exist up front).
+    ///     </para>
+    /// </summary>
+    private static string IndependentWorkspaceRoot(WindowsSandboxComponents components) =>
+        components.SandboxHome + "-workspace";
+
     private static AuthorizedReadCoordinator CreateCoordinatorWithStoreForComponents(
         WindowsSandboxComponents     components,
         IProcessExecutionBackend     inner,
@@ -2191,19 +2216,21 @@ public class AuthorizedReadCoordinatorTests
         ISandboxDenyReadRefreshGate? denyReadRefreshGate = null,
         Func<string, (string FinalPath, ulong VolumeSerialNumber, string FileIdHex)?>? captureHomeIdentity = null)
     {
-        var denyReadPath = Path.Combine(components.SandboxHome, "sensitive");
+        var denyReadPath  = Path.Combine(components.SandboxHome, "sensitive");
         if (Directory.Exists(components.SandboxHome)) Directory.CreateDirectory(denyReadPath);
+        // 独立工作区：沙箱 home 覆盖受保护的 runtime-tmp-v2 容器，不能同时作为策略工作区/写根。
+        var workspaceRoot = IndependentWorkspaceRoot(components);
         var policy = new SandboxIsolationPolicy
         {
             Kind                = SandboxPolicyKind.WorkspaceWrite,
-            WorkspaceRoot       = components.SandboxHome,
+            WorkspaceRoot       = workspaceRoot,
             SpawnProfile        = new SandboxPermissionProfile
             {
                 FileSystem = new SandboxFileSystemRestriction { Entries = [] },
                 Network    = "restricted"
             },
             EffectiveReadRoots  = [],
-            EffectiveWriteRoots = [components.SandboxHome],
+            EffectiveWriteRoots = [workspaceRoot],
             DenyWritePaths      = [],
             TempWriteRoots      = [],
             DenyReadPaths       = [denyReadPath]
@@ -2245,8 +2272,9 @@ public class AuthorizedReadCoordinatorTests
         };
     }
 
-    private static PreparedProcessExecution AuthorizedPlanForHome(string sandboxHome) =>
-        new("cmd.exe", [], sandboxHome, 10, false, null)
+    private static PreparedProcessExecution AuthorizedPlanForHome(
+        string sandboxHome, string? workingDirectory = null) =>
+        new("cmd.exe", [], workingDirectory ?? sandboxHome, 10, false, null)
         {
             GrantScope = new SandboxGrantScope
             {
@@ -2478,14 +2506,14 @@ public class AuthorizedReadCoordinatorTests
         var policy = new SandboxIsolationPolicy
         {
             Kind                = SandboxPolicyKind.WorkspaceWrite,
-            WorkspaceRoot       = home.Components.SandboxHome,
+            WorkspaceRoot       = home.WorkspaceRoot,
             SpawnProfile        = new SandboxPermissionProfile
             {
                 FileSystem = new SandboxFileSystemRestriction { Entries = [] },
                 Network    = "restricted"
             },
             EffectiveReadRoots  = [],
-            EffectiveWriteRoots = [home.Components.SandboxHome],
+            EffectiveWriteRoots = [home.WorkspaceRoot],
             DenyWritePaths      = [],
             TempWriteRoots      = [],
             DenyReadPaths       = [DenyReadPath(home)]

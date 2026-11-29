@@ -199,10 +199,10 @@ public class SandboxAuthorizedReadTests
         // C1 实例路径同时是 deny 条目：分流必然把它送进 authorized 集，构造处必须恒拒。
         var protectedPath = workspace.CreateDirectory("protected-session-store");
         var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite,
-                                                   home.Components.SandboxHome,
+                                                   workspace.Root,
                                                    new Dictionary<string, string>
                                                    {
-                                                       ["TEMP"] = home.Components.SandboxHome
+                                                       ["TEMP"] = workspace.Root
                                                    }) with
         {
             DenyReadPaths = [protectedPath]
@@ -267,10 +267,10 @@ public class SandboxAuthorizedReadTests
         using var workspace = new TestTempDir();
         var       plain     = workspace.CreateDirectory("grants/plain");
         var       policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite,
-                                                         home.Components.SandboxHome,
+                                                         workspace.Root,
                                                          new Dictionary<string, string>
                                                          {
-                                                             ["TEMP"] = home.Components.SandboxHome
+                                                             ["TEMP"] = workspace.Root
                                                          });
         var source = new SnapshotSource(new ActiveCapabilitySnapshot([plain], [], []));
         var tool = new ShellTool(new Workspace(workspace.Root), processBackend : new FakeProcessExecutionBackend(),

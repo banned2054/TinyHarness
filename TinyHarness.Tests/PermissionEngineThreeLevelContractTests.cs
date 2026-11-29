@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Runtime;
@@ -310,14 +312,15 @@ public class PermissionEngineThreeLevelContractTests
     // ---- 生产组合形态（修复回归锚点）：home 敏感子路径入 C1 + 派生运行时根注入 ----
 
     [Test]
-    public void ProductionCompositionShape_RuntimeRootsReachLevel1_AndHomeSubpathsStayProtected()
+    public void ProductionCompositionShape_RuntimeRootsReachLevel1_AndRuntimeTempSlotContainerStaysProtected()
     {
         using var workspace = new TestTempDir();
         using var home      = new SandboxTestHome();
+        using var linkDir   = new TestTempDir();
         var settings = new WindowsSandboxSettings { SandboxHome = home.Components.SandboxHome };
         var derivedRoots = WindowsSandboxComposer.DeriveRuntimeWriteRoots(settings);
         // 生产组合形态：C1 携带组件整路径与 home 敏感子路径（凭据目录、deny 簿记、授权映射、
-        // 执行组件目录），不再把整 home 放入——整 home 会遮蔽位于其下的运行时根。
+        // 执行组件目录与运行时临时槽容器），不再把整 home 放入——整 home 会遮蔽位于其下的运行时根。
         var permissionSystemRoots = new List<string>
         {
             home.Components.SetupExecutablePath, home.Components.RunnerExecutablePath
@@ -347,18 +350,97 @@ public class PermissionEngineThreeLevelContractTests
             }
         }
 
-        // 四个 home 敏感子路径仍判 C1 硬拒：分类为保护类，引擎不可授权。
-        foreach (var protectedPath in home.Components.ProtectedHomeSubpaths)
+        // 五个 home 敏感子路径（凭据、deny 簿记、cap_sid、执行组件与 runtime-tmp-v2 容器）仍判
+        // C1 硬拒；容器尚未创建也不影响分类与组合，默认运行时根刻意不在保护集内。
+        var container = Path.Combine(home.Components.SandboxHome,
+                                     WindowsSandboxComponents.RuntimeTempSlotContainerDirectoryName);
+        var leasePath = SandboxRuntimeTempSlotLayout.LeasePath(home.Components.SandboxHome, 0);
+        Assert.Multiple(() =>
         {
-            var probe = Path.Combine(protectedPath, "probe.txt");
-            Assert.That(policy.Classify(probe).Class,
-                        Is.EqualTo(ResourceClass.PermissionSystemProtected), protectedPath);
-            var evaluation = engine.Evaluate(Prep("filesystem.write", [probe]));
-            Assert.Multiple(() =>
+            Assert.That(home.Components.ProtectedHomeSubpaths, Has.Count.EqualTo(5));
+            Assert.That(home.Components.ProtectedHomeSubpaths.Any(path => SamePath(path, container)), Is.True,
+                        "ProtectedHomeSubpaths must carry the runtime-tmp-v2 container.");
+            Assert.That(Directory.Exists(container), Is.False, "precondition: the container is not created yet.");
+            foreach (var root in derivedRoots)
+                Assert.That(home.Components.ProtectedHomeSubpaths.Any(path => SamePath(path, root)), Is.False,
+                            $"The default runtime root '{root}' must stay outside the protected subpaths.");
+        });
+
+        // 容器本体、容器内元数据目录与新租约记录：读写两个方向都按保护类硬拒；容器缺席时按词法
+        // 落点判定（最终路径解析回落词法，不跳过检查）。
+        var protectedTargets = new[]
+        {
+            container,
+            Path.Combine(container, SandboxRuntimeTempSlotLayout.MetadataDirectoryName),
+            leasePath
+        };
+        foreach (var target in protectedTargets)
+        {
+            Assert.That(policy.Classify(target).Class,
+                        Is.EqualTo(ResourceClass.PermissionSystemProtected), target);
+            foreach (var capability in new[] { "filesystem.read", "filesystem.write" })
             {
-                Assert.That(evaluation.Decision, Is.EqualTo(PermissionDecision.Deny), protectedPath);
-                Assert.That(evaluation.Level, Is.EqualTo(PermissionLevel.None), protectedPath);
-            });
+                var preparation = Prep(capability, [target]);
+                var denied      = engine.Evaluate(preparation);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(denied.Decision, Is.EqualTo(PermissionDecision.Deny), $"{capability}: {target}");
+                    Assert.That(denied.Level, Is.EqualTo(PermissionLevel.None), $"{capability}: {target}");
+                });
+
+                // C1 硬拒先于活动授权：即便登记全部授权范围，保护目标仍不可授权。
+                foreach (var scope in Enum.GetValues<GrantScope>())
+                    engine.Grants.Add(scope, preparation);
+                var granted = engine.Evaluate(preparation);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(granted.Decision, Is.EqualTo(PermissionDecision.Deny),
+                                $"all grant scopes: {capability}: {target}");
+                    Assert.That(granted.Level, Is.EqualTo(PermissionLevel.None),
+                                $"all grant scopes: {capability}: {target}");
+                });
+            }
+        }
+
+        // junction/最终落点：容器与租约物化后经容器别名访问，词法路径不落入保护根，但最终落点
+        // 仍必须按保护类拒绝（根侧与目标侧都做最终路径展开）。
+        Directory.CreateDirectory(Path.Combine(container, SandboxRuntimeTempSlotLayout.MetadataDirectoryName));
+        File.WriteAllText(leasePath, "{}");
+        var alias = CreateJunction(linkDir.Root, "container-link", container);
+        try
+        {
+            var aliasPolicy = new ResourceAccessPolicy(workspace.Root,
+                                                       permissionSystemRoots : permissionSystemRoots,
+                                                       sandboxRuntimeRoots   : derivedRoots);
+            var aliasEngine = new PermissionEngine(workspace.Root, resourcePolicy : aliasPolicy);
+            var aliasLease  = Path.Combine(alias, SandboxRuntimeTempSlotLayout.MetadataDirectoryName,
+                                           Path.GetFileName(leasePath));
+            Assert.That(aliasPolicy.Classify(aliasLease).Class,
+                        Is.EqualTo(ResourceClass.PermissionSystemProtected));
+            foreach (var capability in new[] { "filesystem.read", "filesystem.write" })
+            {
+                var preparation = Prep(capability, [aliasLease]);
+                var denied      = aliasEngine.Evaluate(preparation);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(denied.Decision, Is.EqualTo(PermissionDecision.Deny), $"{capability}: {aliasLease}");
+                    Assert.That(denied.Level, Is.EqualTo(PermissionLevel.None), $"{capability}: {aliasLease}");
+                });
+                foreach (var scope in Enum.GetValues<GrantScope>())
+                    aliasEngine.Grants.Add(scope, preparation);
+                var granted = aliasEngine.Evaluate(preparation);
+                Assert.Multiple(() =>
+                {
+                    Assert.That(granted.Decision, Is.EqualTo(PermissionDecision.Deny),
+                                $"all grant scopes: {capability}: {aliasLease}");
+                    Assert.That(granted.Level, Is.EqualTo(PermissionLevel.None),
+                                $"all grant scopes: {capability}: {aliasLease}");
+                });
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(alias)) Directory.Delete(alias, false);
         }
 
         // 反例锚点：home 根下的普通位置不再因整 home 入 C1 而硬拒（回落普通越界档）。
@@ -385,5 +467,34 @@ public class PermissionEngineThreeLevelContractTests
                 Assert.That(engine.Evaluate(preparation).Level, Is.EqualTo(PermissionLevel.None), scope.ToString());
             });
         }
+    }
+
+    private static bool SamePath(string left, string right) =>
+        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    ///     <para>以 cmd 的 mklink /J 建立目录 junction，返回链接路径；失败即断言失败。</para>
+    ///     <para>
+    ///         Creates a directory junction with cmd's mklink /J and returns the link path; failures fail
+    ///         the assertion.
+    ///     </para>
+    /// </summary>
+    private static string CreateJunction(string parentDirectory, string name, string target)
+    {
+        var link = Path.Combine(parentDirectory, name);
+        // 不重定向子进程 stdio：当前验证环境的沙箱禁止命名管道，重定向会让 cmd 启动即失败。
+        var startInfo = new ProcessStartInfo("cmd.exe")
+        {
+            Arguments       = $"/d /c mklink /J \"{link}\" \"{target}\"",
+            UseShellExecute = false,
+            CreateNoWindow  = true
+        };
+
+        using var process = Process.Start(startInfo)
+                            ?? throw new InvalidOperationException("Failed to start cmd.exe to create a junction.");
+        process.WaitForExit();
+        Assert.That(process.ExitCode, Is.EqualTo(0),
+                    $"Failed to create the junction '{link}' -> '{target}' (exit code {process.ExitCode}).");
+        return link;
     }
 }
