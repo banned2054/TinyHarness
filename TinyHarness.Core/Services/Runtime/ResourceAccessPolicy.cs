@@ -194,16 +194,18 @@ public sealed record ResourceClassification(ResourceClass Class, bool KnownSensi
 ///         敏感名单只作用于权限系统资源（硬拒）与工作区外位置——后者命中即归
 ///         <see cref="ResourceClass.SensitiveLocation" /> 读保护档；工作区内部文件
 ///         按基线处理，不自动识别工作区内的秘密。权限系统保护根与运行时写根在构造期
-///         解析最终落点，目标侧的词法与最终两种形态都会与两组形态比对。
-///         常设信任状态（构造期注入）决定附加写根写入是显式持久授权还是逐次审批档。
+///         解析最终落点（容器等尾部段尚未创建时经最近已存在祖先展开），目标侧的词法与最终
+///         两种形态都会与两组形态比对。常设信任状态（构造期注入）决定附加写根写入是显式
+///         持久授权还是逐次审批档。
 ///     </para>
 ///     <para>
 ///         The sensitive list applies only to permission-system resources (hard-denied)
 ///         and out-of-workspace locations — a hit there lands in the
 ///         <see cref="ResourceClass.SensitiveLocation" /> read-protection class; in-workspace
 ///         files stay baseline and secrets inside the workspace are not auto-identified.
-///         Protected and runtime roots resolve their final landing at construction; the
-///         target's lexical and final forms are matched against both form sets. The standing-trust
+///         Protected and runtime roots resolve their final landing at construction, expanding a
+///         not-yet-created container or other missing tail through the nearest existing ancestor;
+///         the target's lexical and final forms are matched against both form sets. The standing-trust
 ///         state (injected at construction) decides whether additional write-root writes run as
 ///         explicit persistent authorization or as the per-call approval tier.
 ///     </para>
@@ -275,13 +277,17 @@ public sealed class ResourceAccessPolicy : IResourceAccessPolicy
                                     .ToList()
             : NormalizeRoots(protectedMetadataRoots);
         _permissionSystemRoots = NormalizeRoots(permissionSystemRoots);
+        // 保护根可能指向尚未创建的容器（sandboxHome 为 junction 时更是如此）：缺失尾部段经最近已存在
+        // 祖先展开，使物理路径访问在容器创建后仍命中保护根，而不是退回词法比较漏判。
         _permissionSystemFinalRoots = _permissionSystemRoots
-                                     .Select(root => SandboxFinalPathResolver.TryGetFinalPath(root))
+                                     .Select(root => SandboxFinalPathResolver.TryGetFinalPath(root) ??
+                                                     SandboxFinalPathResolver.TryGetFinalPathAllowMissing(root))
                                      .OfType<string>()
                                      .ToList();
         _sandboxRuntimeRoots = NormalizeRoots(sandboxRuntimeRoots);
         _sandboxRuntimeFinalRoots = _sandboxRuntimeRoots
-                                   .Select(root => SandboxFinalPathResolver.TryGetFinalPath(root))
+                                   .Select(root => SandboxFinalPathResolver.TryGetFinalPath(root) ??
+                                                   SandboxFinalPathResolver.TryGetFinalPathAllowMissing(root))
                                    .OfType<string>()
                                    .ToList();
         _standingTrust = standingTrust;
@@ -360,25 +366,26 @@ public sealed class ResourceAccessPolicy : IResourceAccessPolicy
             return false;
         }
 
-        var final = SandboxFinalPathResolver.TryGetFinalPath(full) ?? full;
+        var final = ResolveFinalOrLexical(full);
         return OverlapsAnyRoot(_permissionSystemRoots, full, final) ||
                OverlapsAnyRoot(_permissionSystemFinalRoots, full, final);
     }
 
     /// <summary>
     ///     <para>
-    ///         对一个绝对目标分类。词法形态与最终落点（展开链接与 8.3 短名）都参与比对；
-    ///         优先级为权限系统保护、受保护元数据、工作区基线、派生运行时写根、附加写根、
-    ///         附加读根、工作区外（敏感命中归读保护档）。解析失败回落词法路径继续分类，
-    ///         绝不跳过检查。
+    ///         对一个绝对目标分类。词法形态与最终落点（展开链接与 8.3 短名；尾部尚未创建时经
+    ///         最近已存在祖先展开）都参与比对；优先级为权限系统保护、受保护元数据、工作区基线、
+    ///         派生运行时写根、附加写根、附加读根、工作区外（敏感命中归读保护档）。解析失败回落
+    ///         词法路径继续分类，绝不跳过检查。
     ///     </para>
     ///     <para>
-    ///         Classifies one absolute target. Both the lexical form and the final landing
-    ///         (links and 8.3 short names expanded) participate; priority is
-    ///         permission-system protected, protected metadata, workspace baseline, derived
-    ///         runtime write root, additional write root, additional read root, and outside
-    ///         workspace (sensitive hits land in the read-protection class). Resolution
-    ///         failures fall back to the lexical path and never skip the check.
+    ///         Classifies one absolute target. Both the lexical form and the final landing (links and
+    ///         8.3 short names expanded, with a not-yet-created tail expanded through its nearest
+    ///         existing ancestor) participate; priority is permission-system protected, protected
+    ///         metadata, workspace baseline, derived runtime write root, additional write root,
+    ///         additional read root, and outside workspace (sensitive hits land in the
+    ///         read-protection class). Resolution failures fall back to the lexical path and never
+    ///         skip the check.
     ///     </para>
     ///     <para>
     ///         本重载不带能力方向，不执行常设信任降档；附加写根写入的
@@ -405,7 +412,7 @@ public sealed class ResourceAccessPolicy : IResourceAccessPolicy
             throw new InvalidDataException($"Resource target '{target}' is not a valid path.", ex);
         }
 
-        var final = SandboxFinalPathResolver.TryGetFinalPath(full) ?? full;
+        var final = ResolveFinalOrLexical(full);
 
         // 1) 权限系统保护：目标任一形态落入保护根（词法或最终）即硬拒类。
         if (IsInsideAny(_permissionSystemRoots, full)  || IsInsideAny(_permissionSystemFinalRoots, full) ||
@@ -464,14 +471,15 @@ public sealed class ResourceAccessPolicy : IResourceAccessPolicy
 
     /// <summary>
     ///     <para>
-    ///         Execute 期的复核：目标的最终落点（新文件则最近存在祖先的最终落点）不得落入
-    ///         权限系统保护路径；命中即抛出，防止 Prepare 与 Execute 之间新增的链接改向。
+    ///         Execute 期的复核：目标的最终落点（叶子尚未创建时经最近已存在祖先展开缺失尾部段，
+    ///         并再复核最近已存在祖先的最终落点）不得落入权限系统保护路径；命中即抛出，防止
+    ///         Prepare 与 Execute 之间新增的链接改向。
     ///     </para>
     ///     <para>
-    ///         The Execute-side re-check: the target's final landing (or, for a not-yet-existing
-    ///         file, the final landing of its nearest existing ancestor) must not fall inside a
-    ///         permission-system protected path; a hit throws, guarding against links created
-    ///         between Prepare and Execute.
+    ///         The Execute-side re-check: the target's final landing (for a leaf that does not exist yet,
+    ///         the missing tail segments are expanded through the nearest existing ancestor, whose final
+    ///         landing is re-checked as well) must not fall inside a permission-system protected path;
+    ///         a hit throws, guarding against links created between Prepare and Execute.
     ///     </para>
     /// </summary>
     public void EnsureNotPermissionProtected(string target, string what)
@@ -490,7 +498,7 @@ public sealed class ResourceAccessPolicy : IResourceAccessPolicy
 
         if (ancestor is null) return;
 
-        var ancestorFinal = SandboxFinalPathResolver.TryGetFinalPath(ancestor) ?? ancestor;
+        var ancestorFinal = ResolveFinalOrLexical(ancestor);
         if (IsInsideAny(_permissionSystemRoots, ancestorFinal) ||
             IsInsideAny(_permissionSystemFinalRoots, ancestorFinal))
             throw new InvalidDataException($"{what} '{target}' would be created inside a permission-system protected " +
@@ -566,6 +574,31 @@ public sealed class ResourceAccessPolicy : IResourceAccessPolicy
                 return true;
 
         return false;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         解析目标的最终形态：优先真实最终落点，其次允许缺失尾部段的规范落点，都不可用时回落
+    ///         词法路径；路径异常（无效、不支持或超长）同样回落词法路径，绝不向外抛出。
+    ///     </para>
+    ///     <para>
+    ///         Resolves a target's final form: the real final landing first, then the canonical landing
+    ///         with missing tail segments allowed, and finally the lexical path; path errors (invalid,
+    ///         unsupported, or too long) also fall back to the lexical path, so nothing escapes.
+    ///     </para>
+    /// </summary>
+    private static string ResolveFinalOrLexical(string full)
+    {
+        try
+        {
+            return SandboxFinalPathResolver.TryGetFinalPath(full) ??
+                   SandboxFinalPathResolver.TryGetFinalPathAllowMissing(full) ??
+                   full;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return full;
+        }
     }
 
     /// <summary>

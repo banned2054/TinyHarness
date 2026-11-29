@@ -318,7 +318,7 @@ public sealed class GlobalDenyReadRefreshGate(string? provisionLeaseDirectory = 
         // 首次 provisioning 允许 home 尚不存在：向已存在祖先展开最终落点并拼回缺失尾部段，
         // 使目录创建前后得出完全一致的规范路径与哈希键。
         var finalPath = allowMissingHome
-            ? ResolveCanonicalHomePathAllowMissing(sandboxHome)
+            ? SandboxFinalPathResolver.TryGetFinalPathAllowMissing(sandboxHome)
             : SandboxFinalPathResolver.TryGetFinalPath(sandboxHome);
         if (finalPath is null)
             throw new
@@ -343,61 +343,20 @@ public sealed class GlobalDenyReadRefreshGate(string? provisionLeaseDirectory = 
     internal static string MutexNameForHomeAllowMissing(string sandboxHome) =>
         MutexNamePrefix + HomeKeyForHome(sandboxHome, allowMissingHome : true);
 
+    /// <summary>
+    ///     <para>
+    ///         解析允许缺失尾部段的规范最终路径，供尚未物化的 home 的写根重叠校验与组件登记使用；
+    ///         语义与 <see cref="SandboxFinalPathResolver.TryGetFinalPathAllowMissing" /> 一致，解析失败返回 null。
+    ///     </para>
+    ///     <para>
+    ///         Resolves the canonical final path with missing tail segments allowed, for write-root overlap
+    ///         checks and component registration against a not-yet-materialized home; the semantics match
+    ///         <see cref="SandboxFinalPathResolver.TryGetFinalPathAllowMissing" />, and null is returned when
+    ///         resolution fails.
+    ///     </para>
+    /// </summary>
     internal static string? TryResolveCanonicalPathAllowMissing(string path) =>
-        ResolveCanonicalHomePathAllowMissing(path);
-
-    private static string? ResolveCanonicalHomePathAllowMissing(string sandboxHome)
-    {
-        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(sandboxHome) ||
-            !Path.IsPathFullyQualified(sandboxHome))
-            return null;
-
-        var fullPath        = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sandboxHome));
-        var missingSegments = new Stack<string>();
-        var current         = fullPath;
-
-        while (!string.IsNullOrEmpty(current))
-        {
-            var resolved = SandboxFinalPathResolver.TryGetFinalDirectoryPath(current, out var win32Error);
-            if (resolved is not null)
-            {
-                var combined = resolved;
-                while (missingSegments.Count > 0)
-                    combined = Path.Combine(combined, missingSegments.Pop());
-                return combined;
-            }
-
-            if (!SandboxFinalPathResolver.IsPathMissingError(win32Error))
-                return null;
-
-            // 悬空重解析点（链接本身存在但目标缺失）：禁止越过它回退到父目录。
-            try
-            {
-                _ = File.GetAttributes(current);
-                return null;
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-            {
-                // 确认当前段确实不存在，继续向上查找最近已存在祖先目录。
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return null;
-            }
-
-            var parent = Path.GetDirectoryName(current);
-            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
-                return null;
-
-            var leaf = Path.GetFileName(current);
-            if (string.IsNullOrEmpty(leaf)) return null;
-
-            missingSegments.Push(leaf);
-            current = Path.TrimEndingDirectorySeparator(parent);
-        }
-
-        return null;
-    }
+        SandboxFinalPathResolver.TryGetFinalPathAllowMissing(path);
 
     private sealed class Worker(
         TaskCompletionSource<ISandboxDenyReadRefreshGateHandle?> completion,

@@ -257,8 +257,16 @@ public sealed partial class ProcessWorkspaceAclGrant(
     }
 
     /// <summary>
-    ///     <para>只读检查授权范围及程序位置；不启动子进程、不修改 ACL。</para>
-    ///     <para>Checks grant scope and executable placement without starting a child or changing ACLs.</para>
+    ///     <para>
+    ///         只读检查授权范围及程序位置：目标与写根不得覆盖 home 或运行时临时槽容器（等于/落入容器同样拒绝），
+    ///         也不得暴露提权租约目录、C2 禁用状态与受保护路径；不启动子进程、不修改 ACL。
+    ///     </para>
+    ///     <para>
+    ///         Checks the grant scope and executable placement read-only: the target and write roots must not
+    ///         cover the home or the runtime temp slot container (equaling or falling inside it is refused
+    ///         too), and must not expose the provisioning lease directory, C2 disable state, or protected
+    ///         paths; no child process starts and no ACL changes.
+    ///     </para>
     /// </summary>
     public void ValidatePreparationScope(WorkspaceDirectoryIdentity identity)
     {
@@ -275,6 +283,12 @@ public sealed partial class ProcessWorkspaceAclGrant(
         {
             var resolved = WindowsSandboxComponentResolver.RequireValidPaths(settings, appBaseDirectory);
             var home     = WindowsSandboxComponents.ResolveSandboxHome(settings.SandboxHome, settings.AllowTcpLoopback);
+            // 运行时临时槽容器承载槽位租约与元数据：待授权目标或任一写根覆盖 home/容器、等于容器或落入
+            // 容器都在修改 ACL 之前拒绝；不依赖共享清单，也不要求容器已创建。
+            WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer([identity.Path], home,
+                                                                                     "workspace ACL preparation write root");
+            WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(writeRoots, home,
+                                                                                     "workspace ACL preparation write root");
             paths.Add(resolved.Setup.CandidatePath!);
             paths.Add(resolved.Runner.CandidatePath!);
             paths.Add(home);
@@ -304,8 +318,11 @@ public sealed partial class ProcessWorkspaceAclGrant(
     }
 
     /// <summary>
-    ///     <para>执行固定授权请求，校验原进程身份及目录身份；不解析其他命令。</para>
-    ///     <para>Executes a fixed grant request after verifying caller and directory identities; parses no other commands.</para>
+    ///     <para>执行固定授权请求，校验原进程身份及目录身份，并独立复核沙箱 home 与槽位容器边界；不解析其他命令。</para>
+    ///     <para>
+    ///         Executes a fixed grant request after verifying caller and directory identities and independently
+    ///         re-checking the sandbox home and slot-container boundary; parses no other commands.
+    ///     </para>
     /// </summary>
     /// <remarks>
     ///     <para>
@@ -359,6 +376,10 @@ public sealed partial class ProcessWorkspaceAclGrant(
                                          .ConfigureAwait(false);
             if (request.Sandbox is { } sandbox)
             {
+                // 提权 helper 不信任请求里的旧快照：在 GrantSandboxWritePermissions/ReapplyInheritance 之前
+                // 独立复核 sandbox home 与待授权目标，任何越界都在修改 ACL 之前失败返回。
+                stage = "sandbox-home-scope";
+                ValidateSandboxHomeAndGrantTarget(request.Directory, sandbox);
                 stage = "sandbox-identity";
                 ValidateProtectedPaths(request.Directory, [sandbox.SandboxHome]);
                 // 提权 helper 侧读表不取跨进程门（调用无门重载）：跨完整性级别互斥体访问权限未经
@@ -420,6 +441,38 @@ public sealed partial class ProcessWorkspaceAclGrant(
         foreach (var path in paths)
             if (Workspace.IsInside(identity.Path, path))
                 throw new InvalidDataException($"Directory authorization would expose protected path '{path}'.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         提权 helper 侧的独立范围复核：沙箱 home 必须存在、可捕获目录身份且不是链接，授权目标与
+    ///         home 下的运行时临时槽容器双向互斥（覆盖 home 或容器、等于容器、落入容器都拒绝）。只信任
+    ///         helper 在当前文件系统上重新读取的状态，不信任请求里的旧路径快照。
+    ///     </para>
+    ///     <para>
+    ///         The elevated helper's independent scope re-check: the sandbox home must exist, expose a
+    ///         capturable directory identity, and not be a link, and the authorization target must stay
+    ///         bidirectionally clear of the runtime temp slot container under that home (covering the home
+    ///         or container, equaling it, or falling inside it is refused). Only the filesystem state the
+    ///         helper re-reads now is trusted, never the request's stale path snapshot.
+    ///     </para>
+    /// </summary>
+    internal static void ValidateSandboxHomeAndGrantTarget(WorkspaceDirectoryIdentity target,
+                                                           WorkspaceSandboxAclContext    sandbox)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(sandbox);
+        if (!Directory.Exists(sandbox.SandboxHome))
+            throw new InvalidDataException(
+                $"The sandbox home '{sandbox.SandboxHome}' does not exist; refusing the workspace ACL grant.");
+        // 先拒绝链接 home 再捕获身份：链接 home 的语义消息必须稳定，不能被 Capture 对 reparse point 的
+        // 实现细节异常取代。
+        if (new DirectoryInfo(sandbox.SandboxHome).LinkTarget is not null)
+            throw new InvalidDataException($"The sandbox home '{sandbox.SandboxHome}' may not be a link.");
+        WorkspaceDirectoryIdentity.Capture(sandbox.SandboxHome);
+
+        WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(
+            [target.Path], sandbox.SandboxHome, "workspace authorization target");
     }
 
     internal static WorkspaceGrantOutcome ClassifyFailedExchange(bool exitConfirmed) => exitConfirmed
