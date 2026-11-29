@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Runtime;
@@ -151,6 +152,181 @@ public sealed partial class WindowsSandboxComponentLocatorTests
         _ = provisioner.BuildPlan(new WindowsSandboxSettings { SandboxHome = freshHome },
                                   workspace.Root, "TestUser", packageDir.Root);
         Assert.That(Directory.Exists(freshHome), Is.False);
+    }
+
+    [Test]
+    public void Provisioner_BuildPlanRejectsWriteRootsOverlappingRuntimeTempSlotContainerBidirectionally()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var packageDir  = new TestTempDir();
+        using var workspace   = new TestTempDir();
+        using var freshParent = new TestTempDir();
+        using var linkHolder  = new TestTempDir();
+        WriteBundledComponents(packageDir.Root, includeSetup : true, includeRunner : true, includeProbe : false);
+
+        // 全新 home：home、容器与共享保护清单都不存在。写根覆盖容器（home 或更上层祖先）、
+        // 等于容器或落入容器都必须在 BuildPlan 阶段拒绝。
+        var freshHome = Path.Combine(freshParent.Root, "fresh-home");
+        var settings  = new WindowsSandboxSettings { SandboxHome = freshHome };
+        var container = Path.Combine(freshHome, WindowsSandboxComponents.RuntimeTempSlotContainerDirectoryName);
+        var provisioner = new WindowsSandboxProvisioner(new StubElevator());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Directory.Exists(freshHome), Is.False, "precondition: the home is not created yet.");
+            Assert.That(Directory.Exists(container), Is.False, "precondition: the container is not created yet.");
+            Assert.That(File.Exists(SandboxProtectedPathsStore.ResolvePathForHome(freshHome)), Is.False,
+                        "precondition: no shared protected-path manifest.");
+        });
+
+        // 覆盖方向：home 的父目录、home 本身。
+        foreach (var ancestorWorkspace in new[] { freshParent.Root, freshHome })
+        {
+            var ancestorError = TestAssert.Throws<InvalidOperationException>(() =>
+                provisioner.BuildPlan(settings, ancestorWorkspace, "TestUser", packageDir.Root));
+            AssertContainerOverlapError(ancestorError, ancestorWorkspace);
+        }
+
+        // 等于容器或落入容器（容器根、元数据目录与槽位目录）。
+        foreach (var containerWorkspace in new[]
+                 {
+                     container,
+                     Path.Combine(container, SandboxRuntimeTempSlotLayout.MetadataDirectoryName),
+                     Path.Combine(container, SandboxRuntimeTempSlotLayout.SlotsDirectoryName,
+                                  SandboxRuntimeTempSlotLayout.SlotName(0))
+                 })
+        {
+            var containerError = TestAssert.Throws<InvalidOperationException>(() =>
+                provisioner.BuildPlan(settings, containerWorkspace, "TestUser", packageDir.Root));
+            AssertContainerOverlapError(containerError, containerWorkspace);
+        }
+
+        // 额外写根方向同样按最终落点拒绝（工作区本身合法，不依赖工作区覆盖）。
+        var descendantRoot = Path.Combine(container, SandboxRuntimeTempSlotLayout.SlotsDirectoryName,
+                                          SandboxRuntimeTempSlotLayout.SlotName(1));
+        var additionalRootError = TestAssert.Throws<InvalidOperationException>(() =>
+            provisioner.BuildPlan(settings with { AdditionalWriteRoots = [descendantRoot] },
+                                  workspace.Root, "TestUser", packageDir.Root));
+        AssertContainerOverlapError(additionalRootError, descendantRoot);
+
+        // junction 别名：home 的父目录经 junction 别名作为工作区，最终落点展开后仍识别覆盖方向。
+        var parentAlias = CreateJunction(linkHolder.Root, "home-parent-link", freshParent.Root);
+        try
+        {
+            var aliasError = TestAssert.Throws<InvalidOperationException>(() =>
+                provisioner.BuildPlan(settings, parentAlias, "TestUser", packageDir.Root));
+            AssertContainerOverlapError(aliasError, parentAlias);
+        }
+        finally
+        {
+            if (Directory.Exists(parentAlias)) Directory.Delete(parentAlias, false);
+        }
+
+        // 邻接/兄弟写根仍能成功构造计划：容器旁目录与 home 外的兄弟目录都不与新规则冲突。
+        var adjacentRoot = Path.Combine(freshHome, "runtime-tmp-v2-adjacent");
+        var siblingRoot  = Path.Combine(freshParent.Root, "sibling-workspace");
+        var plan = provisioner.BuildPlan(settings with { AdditionalWriteRoots = [adjacentRoot, siblingRoot] },
+                                         workspace.Root, "TestUser", packageDir.Root);
+        Assert.Multiple(() =>
+        {
+            Assert.That(plan.Payload.WriteRoots, Does.Contain(adjacentRoot));
+            Assert.That(plan.Payload.WriteRoots, Does.Contain(siblingRoot));
+            Assert.That(Directory.Exists(freshHome), Is.False, "BuildPlan must stay side-effect free.");
+            Assert.That(Directory.Exists(container), Is.False, "BuildPlan must not create the container.");
+        });
+    }
+
+    [Test]
+    public async Task Provisioner_PreElevationRecheckRejectsTamperedWriteRootsOverlappingRuntimeTempSlotContainer()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var packageDir  = new TestTempDir();
+        using var workspace   = new TestTempDir();
+        using var freshParent = new TestTempDir();
+        WriteBundledComponents(packageDir.Root, includeSetup : true, includeRunner : true, includeProbe : false);
+
+        // 全新 home：共享保护清单与容器均不存在，payload 写根复核仍须在发起 UAC 之前拦截。
+        var freshHome = Path.Combine(freshParent.Root, "fresh-home");
+        var container = Path.Combine(freshHome, WindowsSandboxComponents.RuntimeTempSlotContainerDirectoryName);
+        var elevator  = new StubElevator();
+        var provisioner = new WindowsSandboxProvisioner(elevator, new GlobalDenyReadRefreshGate(),
+                                                        TimeSpan.FromSeconds(5));
+        var plan = provisioner.BuildPlan(new WindowsSandboxSettings { SandboxHome = freshHome },
+                                         workspace.Root, "TestUser", packageDir.Root);
+
+        var tamperedRoots = new[]
+        {
+            freshParent.Root,
+            freshHome,
+            container,
+            Path.Combine(container, SandboxRuntimeTempSlotLayout.MetadataDirectoryName)
+        };
+        foreach (var tamperedRoot in tamperedRoots)
+        {
+            // 快照一致性校验要求计划字段与 PayloadJson 完全一致：危险载荷必须整体重建（载荷对象、字节、
+            // base64 与哈希同步），否则 ProvisionAsync 会在容器重叠校验之前以"计划与快照不一致"拒绝。
+            var tamperedPayload = plan.Payload with { WriteRoots = [tamperedRoot] };
+            var tamperedJson    = JsonSerializer.SerializeToUtf8Bytes(
+                tamperedPayload, WindowsSandboxJsonContext.Default.SandboxSetupPayload);
+            var tamperedPlan = plan with
+            {
+                Payload       = tamperedPayload,
+                PayloadJson   = tamperedJson,
+                Base64Payload = Convert.ToBase64String(tamperedJson),
+                PayloadSha256 = Convert.ToHexString(SHA256.HashData(tamperedJson))
+            };
+            var error = await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                provisioner.ProvisionAsync(tamperedPlan, CancellationToken.None));
+
+            AssertContainerOverlapError(error, tamperedRoot);
+            Assert.That(elevator.Requests, Is.Empty,
+                        $"No elevation may be attempted for the tampered write root '{tamperedRoot}'.");
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Directory.Exists(freshHome), Is.False, "Rejected provisioning must not create the home.");
+            Assert.That(Directory.Exists(container), Is.False, "Rejected provisioning must not create the container.");
+        });
+    }
+
+    private static void AssertContainerOverlapError(Exception error, string offendingRoot)
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(error.Message, Does.Contain("runtime temp slot container"), offendingRoot);
+            Assert.That(error.Message, Does.Contain("bidirectionally"), offendingRoot);
+            Assert.That(error.Message, Does.Contain(offendingRoot), offendingRoot);
+            Assert.That(error.Message, Does.Contain("refusing the operation"), offendingRoot);
+        });
+    }
+
+    /// <summary>
+    ///     <para>以 cmd 的 mklink /J 建立目录 junction，返回链接路径；失败即断言失败。</para>
+    ///     <para>
+    ///         Creates a directory junction with cmd's mklink /J and returns the link path; failures fail
+    ///         the assertion.
+    ///     </para>
+    /// </summary>
+    private static string CreateJunction(string parentDirectory, string name, string target)
+    {
+        var link = Path.Combine(parentDirectory, name);
+        // 不重定向子进程 stdio：当前验证环境的沙箱禁止命名管道，重定向会让 cmd 启动即失败。
+        var startInfo = new ProcessStartInfo("cmd.exe")
+        {
+            Arguments       = $"/d /c mklink /J \"{link}\" \"{target}\"",
+            UseShellExecute = false,
+            CreateNoWindow  = true
+        };
+
+        using var process = Process.Start(startInfo)
+                            ?? throw new InvalidOperationException("Failed to start cmd.exe to create a junction.");
+        process.WaitForExit();
+        Assert.That(process.ExitCode, Is.EqualTo(0),
+                    $"Failed to create the junction '{link}' -> '{target}' (exit code {process.ExitCode}).");
+        return link;
     }
 
     [Test]

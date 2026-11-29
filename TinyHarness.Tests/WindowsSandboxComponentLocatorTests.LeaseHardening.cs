@@ -337,7 +337,16 @@ public sealed partial class WindowsSandboxComponentLocatorTests
             var aclGrant = new Core.Services.Runtime.ProcessWorkspaceAclGrant([], [danglingLink], baseSettings,
                                                                               packageDir.Root);
             var workspaceIdentity = WorkspaceDirectoryIdentity.Capture(workspace.Root);
-            TestAssert.Throws<InvalidDataException>(() => aclGrant.ValidatePreparationScope(workspaceIdentity));
+            // 悬空 junction 无法确认最终落点：新的双向容器校验先 fail-closed 拒绝，错误类型为
+            // InvalidOperationException；其它入口仍各自断言各自的异常类型。
+            var aclError = TestAssert.Throws<InvalidOperationException>(() =>
+                aclGrant.ValidatePreparationScope(workspaceIdentity));
+            Assert.Multiple(() =>
+            {
+                Assert.That(aclError.Message, Does.Contain("runtime temp slot container"));
+                Assert.That(aclError.Message, Does.Contain("bidirectionally"));
+                Assert.That(aclError.Message, Does.Contain("refusing the operation"));
+            });
         }
         finally
         {

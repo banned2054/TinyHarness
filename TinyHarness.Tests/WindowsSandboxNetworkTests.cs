@@ -52,7 +52,7 @@ public class WindowsSandboxNetworkTests
                                                                    credentials);
         using var homeScope = home;
 
-        var result = await backend.ExecuteAsync(PlainPlan(home.Components.SandboxHome),
+        var result = await backend.ExecuteAsync(PlainPlan(home.WorkspaceRoot),
                                                 new RecordingOutputCapture(), new RecordingOutputCapture(),
                                                 CancellationToken.None);
         Assert.That(result.ExitCode, Is.EqualTo(0));
@@ -98,7 +98,7 @@ public class WindowsSandboxNetworkTests
         using var homeScope = home;
 
         // 常设信任受限但单次执行计划显式要求网络：本次执行按在线处理，身份串仍保持 restricted。
-        var plan = PlainPlan(home.Components.SandboxHome) with { NetworkAccessEnabled = true };
+        var plan = PlainPlan(home.WorkspaceRoot) with { NetworkAccessEnabled = true };
         await backend.ExecuteAsync(plan, new RecordingOutputCapture(), new RecordingOutputCapture(),
                                    CancellationToken.None);
 
@@ -127,7 +127,7 @@ public class WindowsSandboxNetworkTests
                                                             credentials);
         using var homeScope = home;
 
-        var result = await backend.ExecuteAsync(PlainPlan(home.Components.SandboxHome),
+        var result = await backend.ExecuteAsync(PlainPlan(home.WorkspaceRoot),
                                                 new RecordingOutputCapture(), new RecordingOutputCapture(),
                                                 CancellationToken.None);
         Assert.That(result.ExitCode, Is.EqualTo(0));
@@ -170,7 +170,7 @@ public class WindowsSandboxNetworkTests
                                                      proxyEnvironment);
         using var homeScope = home;
 
-        await backend.ExecuteAsync(PlainPlan(home.Components.SandboxHome), new RecordingOutputCapture(),
+        await backend.ExecuteAsync(PlainPlan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                    new RecordingOutputCapture(), CancellationToken.None);
 
         var request = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -230,7 +230,7 @@ public class WindowsSandboxNetworkTests
         using var homeScope = home;
 
         await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
-                                                                      PlainPlan(home.Components.SandboxHome),
+                                                                      PlainPlan(home.WorkspaceRoot),
                                                                       new RecordingOutputCapture(),
                                                                       new RecordingOutputCapture(),
                                                                       CancellationToken.None));
@@ -274,7 +274,7 @@ public class WindowsSandboxNetworkTests
                           });
         using (offlineHome)
         {
-            await offlineBackend.ExecuteAsync(PlainPlan(offlineHome.Components.SandboxHome),
+            await offlineBackend.ExecuteAsync(PlainPlan(offlineHome.WorkspaceRoot),
                                               new RecordingOutputCapture(), new RecordingOutputCapture(),
                                               CancellationToken.None);
         }
@@ -290,7 +290,7 @@ public class WindowsSandboxNetworkTests
                                                                  });
         using (onlineHome)
         {
-            await onlineBackend.ExecuteAsync(PlainPlan(onlineHome.Components.SandboxHome) with
+            await onlineBackend.ExecuteAsync(PlainPlan(onlineHome.WorkspaceRoot) with
             {
                 NetworkAccessEnabled = true
             }, new RecordingOutputCapture(), new RecordingOutputCapture(), CancellationToken.None);
@@ -310,7 +310,7 @@ public class WindowsSandboxNetworkTests
         using (blockedHome)
         {
             var exception = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() =>
-                blockedBackend.ExecuteAsync(PlainPlan(blockedHome.Components.SandboxHome) with
+                blockedBackend.ExecuteAsync(PlainPlan(blockedHome.WorkspaceRoot) with
                 {
                     NetworkAccessEnabled = true
                 }, new RecordingOutputCapture(), new RecordingOutputCapture(), CancellationToken.None));
@@ -347,7 +347,7 @@ public class WindowsSandboxNetworkTests
 
         // 获批读执行必须以专用授权账户启动：其授权组 deny 面 = 全量 deny − 获批路径；
         // 普通沙箱账户的全量 deny 会压制获批读，绝不回退。
-        await backend.ExecuteAsync(AuthorizedPlan(home.Components.SandboxHome, approved.Root),
+        await backend.ExecuteAsync(AuthorizedPlan(home.WorkspaceRoot, approved.Root),
                                    new RecordingOutputCapture(), new RecordingOutputCapture(),
                                    CancellationToken.None);
 
@@ -379,7 +379,7 @@ public class WindowsSandboxNetworkTests
                                                             });
         using var homeScope = home;
 
-        await backend.ExecuteAsync(AuthorizedPlan(home.Components.SandboxHome, approved.Root),
+        await backend.ExecuteAsync(AuthorizedPlan(home.WorkspaceRoot, approved.Root),
                                    new RecordingOutputCapture(), new RecordingOutputCapture(),
                                    CancellationToken.None);
 
@@ -415,7 +415,7 @@ public class WindowsSandboxNetworkTests
         using var homeScope = home;
 
         await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
-                                                                      AuthorizedPlan(home.Components.SandboxHome,
+                                                                      AuthorizedPlan(home.WorkspaceRoot,
                                                                           approved.Root),
                                                                       new RecordingOutputCapture(),
                                                                       new RecordingOutputCapture(),
@@ -447,7 +447,7 @@ public class WindowsSandboxNetworkTests
         using var homeScope = home;
 
         // 普通 grant（只含写根）不触发授权账户：专用账户只在获批读执行上接管。
-        var plan = PlainPlan(home.Components.SandboxHome) with
+        var plan = PlainPlan(home.WorkspaceRoot) with
         {
             GrantScope = new SandboxGrantScope
             {
@@ -510,11 +510,19 @@ public class WindowsSandboxNetworkTests
     };
 
     /// <summary>
-    ///     构造使用内存管道的沙箱后端；workspaceRoot 取 sandbox home。standing 与 proxyEnvironment
-    ///     按组合器的调用形态传入，分别表达常设网络信任与已冻结的代理环境。
-    ///     Builds a sandbox backend over in-memory pipes; the workspace root is the
-    ///     sandbox home. standing and proxyEnvironment mirror the composer's call
-    ///     shape, expressing standing network trust and the frozen proxy environment.
+    ///     <para>
+    ///         构造使用内存管道的沙箱后端；策略工作区与 TEMP 取独立于沙箱 home 的
+    ///         <see cref="SandboxTestHome.WorkspaceRoot" />（home 内的 runtime-tmp-v2 容器受保护，覆盖它的
+    ///         写根会被拒绝）。standing 与 proxyEnvironment 按组合器的调用形态传入，分别表达常设网络信任
+    ///         与已冻结的代理环境。
+    ///     </para>
+    ///     <para>
+    ///         Builds a sandbox backend over in-memory pipes; the policy workspace and TEMP use the
+    ///         <see cref="SandboxTestHome.WorkspaceRoot" /> independent of the sandbox home (the
+    ///         runtime-tmp-v2 container under the home is protected, so write roots covering it are
+    ///         refused). standing and proxyEnvironment mirror the composer's call shape, expressing
+    ///         standing network trust and the frozen proxy environment.
+    ///     </para>
     /// </summary>
     private static (WindowsSandboxBackend Backend, FakeSetupInvoker Setup, FakeDesktopFactory Desktops,
         FakeSandboxRunnerLauncher Launcher, SandboxTestHome Home) CreateBackend(
@@ -525,13 +533,16 @@ public class WindowsSandboxNetworkTests
             Func<SandboxIsolationPolicy, SandboxIsolationPolicy>? policyOverride       = null,
             Func<CancellationToken, Task<WindowsSandboxStatus>>?  inspectOnlineAccount = null)
     {
+        // 槽位接线是 Windows-only 的测试替身：本方法在非 Windows 上直接拒绝，避免给调用点增加 CA1416 要求。
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend tests are available on Windows only.");
         var home = new SandboxTestHome();
         var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["TEMP"] = home.Components.SandboxHome
+            ["TEMP"] = home.WorkspaceRoot
         };
         var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite,
-                                                   home.Components.SandboxHome, environment,
+                                                   home.WorkspaceRoot, environment,
                                                    network : network);
         // 测试注入的策略改写（如 deny 集构造授权分流）在解析后立即生效。
         if (policyOverride is not null) policy = policyOverride(policy);
@@ -551,7 +562,11 @@ public class WindowsSandboxNetworkTests
                                                 proxyEnvironment,
                                                 inspectOnlineAccount ??
                                                 (_ => Task.FromResult(WindowsSandboxStatus.Ok())),
-                                                null);
+                                                null,
+                                                null,
+                                                SandboxSlotTestWiring.CreatePool,
+                                                null,
+                                                SandboxSlotTestWiring.ResolveSyntheticPrincipals);
         return (backend, setup, desktops, launcher, home);
     }
 

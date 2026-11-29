@@ -217,22 +217,30 @@ public class WindowsSandboxTcpLoopbackTests
         await WriteUsersAsync(components);
         var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["TEMP"] = home.Components.SandboxHome
+            ["TEMP"] = home.WorkspaceRoot
         };
         var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite,
-                                                   home.Components.SandboxHome, environment,
+                                                   home.WorkspaceRoot, environment,
                                                    allowTcpLoopback : true);
         var launcher = new FakeSandboxRunnerLauncher
         {
             RunnerBody = (_, _, _) => throw new InvalidOperationException("The guard must fail closed before launch.")
         };
         var backend = new WindowsSandboxBackend(components, policy, environment, null, new FakeSetupInvoker(),
-                                                new FakeCredentialSource(), desktopFactory : new FakeDesktopFactory(),
+                                                new FakeCredentialSource(),
+                                                capabilitySidStore : null,
+                                                desktopFactory : new FakeDesktopFactory(),
                                                 runnerLauncher : launcher, limits : BackendTestLimits(),
                                                 allowNullDeviceAccess : _ => { },
                                                 validateWriteAcls : (_, _) => Task.CompletedTask,
-                                                validateReadRootReadiness : (_, _) => Task.CompletedTask);
-        var plan = new PreparedProcessExecution("cmd.exe", ["/c", "whoami"], home.Components.SandboxHome, 30, false, null)
+                                                validateReadRootReadiness : (_, _) => Task.CompletedTask,
+                                                standingNetworkAccessEnabled : false,
+                                                proxyEnvironment : null,
+                                                denyReadRefreshGate : null,
+                                                inspectOnlineAccount : null,
+                                                slotPoolFactory : SandboxSlotTestWiring.CreatePool,
+                                                resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
+        var plan = new PreparedProcessExecution("cmd.exe", ["/c", "whoami"], home.WorkspaceRoot, 30, false, null)
         {
             NetworkAccessEnabled = true
         };
@@ -249,6 +257,7 @@ public class WindowsSandboxTcpLoopbackTests
         var offlinePlan = plan with { NetworkAccessEnabled = false };
         var backendOffline = new WindowsSandboxBackend(components, policy, environment, null, new FakeSetupInvoker(),
                                                        new FakeCredentialSource(),
+                                                       capabilitySidStore : null,
                                                        desktopFactory : new FakeDesktopFactory(),
                                                        runnerLauncher : new FakeSandboxRunnerLauncher
                                                        {
@@ -257,7 +266,13 @@ public class WindowsSandboxTcpLoopbackTests
                                                        limits : BackendTestLimits(),
                                                        allowNullDeviceAccess : _ => { },
                                                        validateWriteAcls : (_, _) => Task.CompletedTask,
-                                                       validateReadRootReadiness : (_, _) => Task.CompletedTask);
+                                                       validateReadRootReadiness : (_, _) => Task.CompletedTask,
+                                                       standingNetworkAccessEnabled : false,
+                                                       proxyEnvironment : null,
+                                                       denyReadRefreshGate : null,
+                                                       inspectOnlineAccount : null,
+                                                       slotPoolFactory : SandboxSlotTestWiring.CreatePool,
+                                                       resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
         var result = await backendOffline.ExecuteAsync(offlinePlan, new RecordingOutputCapture(),
                                                        new RecordingOutputCapture(), CancellationToken.None);
         Assert.That(result.ExitCode, Is.EqualTo(0));

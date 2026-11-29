@@ -50,8 +50,12 @@ public class WindowsSandboxBackendTests
         Func<WindowsSandboxComponents, SandboxIsolationPolicy, SandboxIsolationPolicy>? policyOverride = null,
         ISandboxDenyReadRefreshGate?                        denyReadRefreshGate     = null)
     {
+        // 槽位接线是 Windows-only 的测试替身：本方法在非 Windows 上直接拒绝，避免给调用点增加 CA1416 要求。
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend tests are available on Windows only.");
         var home              = new SandboxTestHome();
-        var workspace         = workspaceRoot ?? home.Components.SandboxHome; // 策略范围内的测试根。
+        // 策略工作区与 TEMP 使用独立于沙箱 home 的目录：home 内的 runtime-tmp-v2 容器受保护，覆盖它的写根会被拒绝。
+        var workspace         = workspaceRoot ?? home.WorkspaceRoot;
         var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = workspace };
         var policy            = SandboxPolicyResolver.Resolve(kind, workspace, targetEnvironment);
         if (policyOverride is not null) policy = policyOverride(home.Components, policy);
@@ -62,6 +66,7 @@ public class WindowsSandboxBackendTests
                                                 components ?? home.Components, policy, targetEnvironment,
                                                 knownSecrets,
                                                 setup, new FakeCredentialSource(),
+                                                capabilitySidStore : null,
                                                 desktopFactory : desktops, runnerLauncher : launcher,
                                                 limits : limits ?? TestLimits, allowNullDeviceAccess : _ => { },
                                                 validateWriteAcls : validateWriteAcls ??
@@ -70,7 +75,12 @@ public class WindowsSandboxBackendTests
                                                 // 就绪门行为由 SandboxReadRootReadinessTests 单独覆盖。
                                                 validateReadRootReadiness : validateReadRootReadiness ??
                                                                             ((_, _) => Task.CompletedTask),
-                                                denyReadRefreshGate : denyReadRefreshGate);
+                                                standingNetworkAccessEnabled : false,
+                                                proxyEnvironment : null,
+                                                denyReadRefreshGate : denyReadRefreshGate,
+                                                inspectOnlineAccount : null,
+                                                slotPoolFactory : SandboxSlotTestWiring.CreatePool,
+                                                resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
         return (backend, setup, desktops, launcher, home);
     }
 
@@ -92,7 +102,7 @@ public class WindowsSandboxBackendTests
         using (home)
         {
             var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
-             Plan(home.Components.SandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+             Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
              CancellationToken.None));
             Assert.That(validations, Is.EqualTo(1));
             Assert.That(error.Message, Does.Contain("src/PriceLab/obj"));
@@ -119,7 +129,7 @@ public class WindowsSandboxBackendTests
             using (home)
             {
                 var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
-                 Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+                 Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                  new RecordingOutputCapture(), CancellationToken.None));
                 Assert.That(error.Message, Does.Contain(arbitraryHelperText),
                             "The product exception message must stay unchanged.");
@@ -162,7 +172,7 @@ public class WindowsSandboxBackendTests
         using (home)
         {
             var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
-             Plan(home.Components.SandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+             Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
              CancellationToken.None));
             Assert.That(error.InnerException, Is.TypeOf<WorkspaceAclPreparationException>());
             Assert.That(((WorkspaceAclPreparationException)error.InnerException!).Problem, Is.SameAs(problem));
@@ -182,7 +192,7 @@ public class WindowsSandboxBackendTests
         var       stdout    = new RecordingOutputCapture();
         var       stderr    = new RecordingOutputCapture();
 
-        var result = await backend.ExecuteAsync(Plan(home.Components.SandboxHome), stdout, stderr,
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout, stderr,
                                                 CancellationToken.None);
 
         Assert.That(result.ExitCode, Is.EqualTo(0));
@@ -228,10 +238,10 @@ public class WindowsSandboxBackendTests
                                                                        { ExitCode = 192, TimedOut = false }));
         using var naturalScope = naturalHome;
 
-        var timedOutResult = await timedOutBackend.ExecuteAsync(Plan(timedOutHome.Components.SandboxHome),
+        var timedOutResult = await timedOutBackend.ExecuteAsync(Plan(timedOutHome.WorkspaceRoot),
                                                                 new RecordingOutputCapture(),
                                                                 new RecordingOutputCapture(), CancellationToken.None);
-        var naturalResult = await naturalBackend.ExecuteAsync(Plan(naturalHome.Components.SandboxHome),
+        var naturalResult = await naturalBackend.ExecuteAsync(Plan(naturalHome.WorkspaceRoot),
                                                               new RecordingOutputCapture(),
                                                               new RecordingOutputCapture(), CancellationToken.None);
 
@@ -282,7 +292,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var stdout = new RecordingOutputCapture();
-        await backend.ExecuteAsync(Plan(home.Components.SandboxHome), stdout, new RecordingOutputCapture(),
+        await backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout, new RecordingOutputCapture(),
                                    CancellationToken.None);
         Assert.That(stdout.Content, Is.EqualTo("世界"));
     }
@@ -314,7 +324,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var stdout = new RecordingOutputCapture();
-        await backend.ExecuteAsync(Plan(home.Components.SandboxHome), stdout, new RecordingOutputCapture(),
+        await backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout, new RecordingOutputCapture(),
                                    CancellationToken.None);
         Assert.That(stdout.Content.Length, Is.EqualTo(frameCount * frameSize + frameCount));
     }
@@ -342,7 +352,7 @@ public class WindowsSandboxBackendTests
         var exception =
             await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() =>
             {
-                return backend.ExecuteAsync(Plan(home.Components.SandboxHome), stdout,
+                return backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout,
                                             new RecordingOutputCapture(), CancellationToken.None);
             });
         Assert.That(exception.Message, Does.Contain("spawn_child"));
@@ -372,7 +382,7 @@ public class WindowsSandboxBackendTests
 
         // Rust runner 先启动子进程再回写 spawn_ready：write_spawn_ready 失败时子进程可能已产生副作用。
         var exception = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(
-            () => backend.ExecuteAsync(Plan(home.Components.SandboxHome), stdout,
+            () => backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout,
                                        new RecordingOutputCapture(), CancellationToken.None));
 
         Assert.Multiple(() =>
@@ -398,7 +408,7 @@ public class WindowsSandboxBackendTests
 
         var exception = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
         {
-            return backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            return backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                         new RecordingOutputCapture(), CancellationToken.None);
         });
         Assert.That(exception.Message, Does.Contain("command execution state is unknown"));
@@ -426,7 +436,7 @@ public class WindowsSandboxBackendTests
         var       stdout    = new RecordingOutputCapture();
 
         var exception = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), stdout,
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout,
                                  new RecordingOutputCapture(), CancellationToken.None));
 
         Assert.That(exception.Message, Does.Contain("closed before the exit frame"));
@@ -453,7 +463,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var exception = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), CancellationToken.None));
         Assert.That(exception.Message, Does.Contain("protocol failure"));
     }
@@ -480,7 +490,7 @@ public class WindowsSandboxBackendTests
         var exception =
             await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
             {
-                return backend.ExecuteAsync(Plan(home.Components.SandboxHome), stdout,
+                return backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout,
                                             new RecordingOutputCapture(), CancellationToken.None);
             });
 
@@ -508,7 +518,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var exception = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), CancellationToken.None));
 
         Assert.That(exception.Message, Does.Contain("protocol failure"));
@@ -551,7 +561,7 @@ public class WindowsSandboxBackendTests
 
         await Assert.CatchAsync<OperationCanceledException>(() =>
         {
-            return backend.ExecuteAsync(Plan(home.Components.SandboxHome, 60), stdout,
+            return backend.ExecuteAsync(Plan(home.WorkspaceRoot, 60), stdout,
                                         new RecordingOutputCapture(), cancellation.Token);
         });
 
@@ -575,7 +585,7 @@ public class WindowsSandboxBackendTests
         var       stdout    = new RecordingOutputCapture();
 
         // 命令超时 1 秒并经过 300 毫秒宽限后，仍无退出帧；后端须回收 runner 并返回。
-        var result = await backend.ExecuteAsync(Plan(home.Components.SandboxHome, 1), stdout,
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot, 1), stdout,
                                                 new RecordingOutputCapture(), CancellationToken.None);
 
         Assert.That(result.TimedOut, Is.True);
@@ -615,7 +625,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
         var       stdout    = new RecordingOutputCapture();
 
-        var execution = backend.ExecuteAsync(Plan(home.Components.SandboxHome, 1), stdout,
+        var execution = backend.ExecuteAsync(Plan(home.WorkspaceRoot, 1), stdout,
                                              new RecordingOutputCapture(), CancellationToken.None);
         Assert.That(await silentReached.Task.WaitAsync(TimeSpan.FromSeconds(3)), Is.True);
         var result = await execution.WaitAsync(TimeSpan.FromSeconds(5));
@@ -648,7 +658,7 @@ public class WindowsSandboxBackendTests
         });
         using var homeScope = home;
 
-        var result = await backend.ExecuteAsync(Plan(home.Components.SandboxHome, 1),
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot, 1),
                                                 new RecordingOutputCapture(), new RecordingOutputCapture(),
                                                 CancellationToken.None);
         Assert.That(result.TimedOut, Is.True);
@@ -668,7 +678,7 @@ public class WindowsSandboxBackendTests
         var exception =
             await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() =>
             {
-                return backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+                return backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                             new RecordingOutputCapture(), CancellationToken.None);
             });
 
@@ -687,7 +697,7 @@ public class WindowsSandboxBackendTests
 
         await Assert.CatchAsync<OperationCanceledException>(() =>
         {
-            return backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            return backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                         new RecordingOutputCapture(), CancellationToken.None);
         });
     }
@@ -722,27 +732,26 @@ public class WindowsSandboxBackendTests
         Environment.SetEnvironmentVariable("TEST_SECRET", "secret-value");
         try
         {
-            var result = await backend.ExecuteAsync(Plan(home.Components.SandboxHome, 45),
+            var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot, 45),
                                                     new RecordingOutputCapture(), new RecordingOutputCapture(),
                                                     CancellationToken.None);
             Assert.That(result.ExitCode, Is.EqualTo(0));
 
             var request = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.That(request.Command, Is.EqualTo(["cmd.exe", "/c", "whoami"]));
-            Assert.That(request.WorkingDirectory, Is.EqualTo(home.Components.SandboxHome));
+            Assert.That(request.WorkingDirectory, Is.EqualTo(home.WorkspaceRoot));
             Assert.That(request.TimeoutMilliseconds, Is.EqualTo(45_000uL));
             Assert.That(request.Tty, Is.False);
             Assert.That(request.StdinOpen, Is.False);
             Assert.That(request.PrivateDesktopName, Is.EqualTo(FakeDesktopFactory.DesktopName));
-            Assert.That(request.WorkingDirectory, Is.EqualTo(home.Components.SandboxHome));
-            Assert.That(request.WorkspaceRoots, Is.EqualTo([home.Components.SandboxHome]));
+            Assert.That(request.WorkspaceRoots, Is.EqualTo([home.WorkspaceRoot]));
             Assert.That(request.SandboxDirectory, Is.EqualTo(Path.Combine(home.Components.SandboxHome, ".sandbox")));
             Assert.That(request.RealSandboxHome, Is.EqualTo(home.Components.SandboxHome));
             Assert.That(request.PermissionProfile.Network, Is.EqualTo("restricted"));
             Assert.That(request.Environment.ContainsKey("TEST_SECRET"), Is.False);
             // 启动环境必须仅含组装时冻结的 TEMP；不得继承额外宿主变量。
             TestAssert.Single(request.Environment);
-            Assert.That(request.Environment["TEMP"], Is.EqualTo(home.Components.SandboxHome));
+            Assert.That(request.Environment["TEMP"], Is.EqualTo(home.WorkspaceRoot));
             Assert.That(request.CapabilitySids, Is.Not.Empty);
             TestAssert.All(request.CapabilitySids, sid => Assert.That(sid, Does.Match(@"^S-1-5-21-\d+-\d+-\d+-\d+$")));
 
@@ -757,7 +766,7 @@ public class WindowsSandboxBackendTests
             var refresh = TestAssert.Single(setup.RefreshPayloads);
             Assert.That(refresh.RefreshOnly, Is.True);
             Assert.That(refresh.SandboxHome, Is.EqualTo(home.Components.SandboxHome));
-            Assert.That(refresh.WriteRoots, Does.Contain(home.Components.SandboxHome));
+            Assert.That(refresh.WriteRoots, Does.Contain(home.WorkspaceRoot));
         }
         finally
         {
@@ -798,7 +807,7 @@ public class WindowsSandboxBackendTests
         var exception =
             await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() =>
             {
-                return backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+                return backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                             new RecordingOutputCapture(), CancellationToken.None);
             });
         Assert.That(exception.Message, Does.Contain("not ready"));
@@ -818,7 +827,7 @@ public class WindowsSandboxBackendTests
         var exception =
             await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() =>
             {
-                return backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+                return backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                             new RecordingOutputCapture(), CancellationToken.None);
             });
         Assert.That(exception.Message, Does.Contain("ACL refresh failed"));
@@ -845,7 +854,7 @@ public class WindowsSandboxBackendTests
         var exception =
             await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
             {
-                return backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+                return backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                             new RecordingOutputCapture(), CancellationToken.None);
             });
         Assert.That(exception.Message, Does.Contain("spawn_ready"));
@@ -879,16 +888,16 @@ public class WindowsSandboxBackendTests
         var grantRoot = Directory.CreateDirectory(Path.Combine(home.Components.SandboxHome,
                                                                "grant-root")).FullName;
         var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite,
-                                                   home.Components.SandboxHome,
+                                                   home.WorkspaceRoot,
                                                    new Dictionary<string, string>
                                                    {
-                                                       ["TEMP"] = home.Components.SandboxHome
+                                                       ["TEMP"] = home.WorkspaceRoot
                                                    });
         var scope = WindowsSandboxComposer.ResolveGrantScope(policy, home.Components,
                                                              null, [grantRoot], null);
         Assert.That(scope.WriteRoots, Does.Contain(grantRoot));
 
-        var grantedPlan = Plan(home.Components.SandboxHome) with { GrantScope = scope };
+        var grantedPlan = Plan(home.WorkspaceRoot) with { GrantScope = scope };
         var result = await backend.ExecuteAsync(grantedPlan, new RecordingOutputCapture(),
                                                 new RecordingOutputCapture(), CancellationToken.None);
         Assert.That(result.ExitCode, Is.EqualTo(0));
@@ -896,11 +905,26 @@ public class WindowsSandboxBackendTests
         // payload 合并：refresh 的 write_roots 必须含 grant 根（deny 基线不变）。
         var refresh = TestAssert.Single(setup.RefreshPayloads);
         Assert.That(refresh.WriteRoots, Does.Contain(grantRoot));
-        Assert.That(refresh.WriteRoots, Does.Contain(home.Components.SandboxHome));
+        Assert.That(refresh.WriteRoots, Does.Contain(home.WorkspaceRoot));
 
-        // capability SID：grant 根获得独立 SID（基线 + grant 根各一个）。
-        var request = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.That(request.CapabilitySids, Has.Count.EqualTo(2));
+        // capability SID：基线写根 + grant 根各一个，末尾追加本槽位 capability SID（阶段 2 的可写执行契约）。
+        // 前三者的内容与顺序必须与 cap_sid 表一致，证明基线 payload 与既有 SID 未被槽位接线破坏。
+        var request     = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var table       = ReadCapabilitySidTable(home.Components.SandboxHome);
+        var baselineSid = table.WorkspaceByCwd[SandboxCapabilitySidStore.CanonicalRootKey(home.WorkspaceRoot)];
+        var grantSid    = table.WritableRootByPath[SandboxCapabilitySidStore.CanonicalRootKey(grantRoot)];
+        var slotSid     = SandboxRuntimeTempSlotTestSupport.SlotCapabilitySid;
+        Assert.Multiple(() =>
+        {
+            // 既有映射未被破坏：前两个 SID 仍与 cap_sid 表逐项一致（顺序也不变）。
+            Assert.That(request.CapabilitySids[0], Is.EqualTo(baselineSid));
+            Assert.That(request.CapabilitySids[1], Is.EqualTo(grantSid));
+            // 新增契约：可写执行在末尾追加恰好一个槽位 capability SID（基线 + grant 根 + 槽位）。
+            Assert.That(request.CapabilitySids, Has.Count.EqualTo(3));
+            Assert.That(request.CapabilitySids[^1], Is.EqualTo(slotSid));
+            Assert.That(request.CapabilitySids.Count(sid => sid == slotSid), Is.EqualTo(1));
+            Assert.That(request.CapabilitySids.Distinct(StringComparer.OrdinalIgnoreCase).Count(), Is.EqualTo(3));
+        });
     }
 
     [Test]
@@ -927,15 +951,28 @@ public class WindowsSandboxBackendTests
                           });
         using var homeScope = home;
 
-        // 空 GrantScope（null）与基线执行完全一致：payload 无 grant 根、SID 只含基线根。
-        var result = await backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+        // 空 GrantScope（null）与基线执行完全一致：payload 无 grant 根，cap_sids = 基线根 + 槽位 capability SID。
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                                 new RecordingOutputCapture(), CancellationToken.None);
         Assert.That(result.ExitCode, Is.EqualTo(0));
 
         var refresh = TestAssert.Single(setup.RefreshPayloads);
         Assert.That(refresh.WriteRoots, Does.Not.Contain(Path.Combine(home.Components.SandboxHome, "grant-root")));
-        var request = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.That(request.CapabilitySids, Has.Count.EqualTo(1));
+        var request     = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var table       = ReadCapabilitySidTable(home.Components.SandboxHome);
+        var baselineSid = table.WorkspaceByCwd[SandboxCapabilitySidStore.CanonicalRootKey(home.WorkspaceRoot)];
+        var slotSid     = SandboxRuntimeTempSlotTestSupport.SlotCapabilitySid;
+        Assert.Multiple(() =>
+        {
+            // 基线 SID 未被破坏：仍由 cap_sid 表里该写根的映射给出，且只出现一次。
+            Assert.That(request.CapabilitySids[0], Is.EqualTo(baselineSid));
+            Assert.That(request.CapabilitySids.Count(sid => sid == baselineSid), Is.EqualTo(1));
+            // 新增契约：空 grant 只在末尾追加恰好一个槽位 capability SID（基线 + 槽位）。
+            Assert.That(request.CapabilitySids, Has.Count.EqualTo(2));
+            Assert.That(request.CapabilitySids[^1], Is.EqualTo(slotSid));
+            Assert.That(request.CapabilitySids.Count(sid => sid == slotSid), Is.EqualTo(1));
+            Assert.That(request.CapabilitySids.Distinct(StringComparer.OrdinalIgnoreCase).Count(), Is.EqualTo(2));
+        });
     }
 
     // ---------------------------------------------------------------- 拒读簿记并集与后刷新校验
@@ -966,12 +1003,13 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
         var       sandboxHome = home.Components.SandboxHome;
         var       semantic    = Path.Combine(sandboxHome, ".ssh");
-        var       pairable    = Path.Combine(sandboxHome, "legacy-scan-hit");
+        var       pairable    = Path.Combine(home.WorkspaceRoot, "legacy-scan-hit");
         var       unpaired    = Path.Combine(outside.Root, "unrelated-hit");
+        // 可配对簿记条目必须落在读根覆盖内（当前读根含策略工作区）；等于读根本身的条目用于验证过滤。
         WriteDenyBookkeeping(sandboxHome,
-                             DenyBookkeepingJson(("S-1-5-21-9001", [pairable, sandboxHome, unpaired])));
+                             DenyBookkeepingJson(("S-1-5-21-9001", [pairable, home.WorkspaceRoot, unpaired])));
 
-        await backend.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+        await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                    CancellationToken.None);
 
         // refresh payload 的 deny_read_paths = 冻结语义集 ∪ 可配对簿记条目（只增不减）：
@@ -981,9 +1019,9 @@ public class WindowsSandboxBackendTests
         {
             Assert.That(refresh.DenyReadPaths, Does.Contain(semantic));
             Assert.That(refresh.DenyReadPaths, Does.Contain(pairable));
-            Assert.That(refresh.DenyReadPaths, Does.Not.Contain(sandboxHome));
+            Assert.That(refresh.DenyReadPaths, Does.Not.Contain(home.WorkspaceRoot));
             Assert.That(refresh.DenyReadPaths, Does.Not.Contain(unpaired));
-            Assert.That(refresh.ReadRoots, Does.Contain(sandboxHome));
+            Assert.That(refresh.ReadRoots, Does.Contain(home.WorkspaceRoot));
         });
     }
 
@@ -1001,17 +1039,17 @@ public class WindowsSandboxBackendTests
         using var homeScope  = home;
         var       sandboxHome = home.Components.SandboxHome;
         var       semantic    = Path.Combine(sandboxHome, ".ssh");
-        var       lateEntry   = Path.Combine(sandboxHome, "late-scan-hit");
+        var       lateEntry   = Path.Combine(home.WorkspaceRoot, "late-scan-hit");
 
         // 第一条命令：会话冻结的语义集为唯一来源，无簿记文件=空集贡献。
-        await backend.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+        await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                    CancellationToken.None);
         Assert.That(TestAssert.Single(setup.RefreshPayloads).DenyReadPaths, Is.EqualTo([semantic]));
 
         // 会话冻结期间另一端（共享主体与 home 的 CLI）写入簿记：第二条命令 refresh 前并入，
         // 语义集永不收缩——只增不减正是交替 refresh 不撤另一端 deny 的收口点。
         WriteDenyBookkeeping(sandboxHome, DenyBookkeepingJson(("S-1-5-21-9001", [lateEntry])));
-        await backend.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+        await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                    CancellationToken.None);
 
         Assert.That(setup.RefreshPayloads, Has.Count.EqualTo(2));
@@ -1045,7 +1083,7 @@ public class WindowsSandboxBackendTests
         });
         using var homeScope = home;
 
-        await backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+        await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                    new RecordingOutputCapture(), CancellationToken.None);
 
         // 共享后刷新校验的固定顺序：refresh 成功 → 写 ACL 继承校验 → 组读根就绪门 → 启动。
@@ -1070,7 +1108,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
-            Plan(home.Components.SandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+            Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
             CancellationToken.None));
 
         // 就绪门失败为启动期异常原样上抛（不叠加 refresh 前缀），命令保持未启动。
@@ -1101,33 +1139,43 @@ public class WindowsSandboxBackendTests
                        .ToArray();
     }
 
-    private static SandboxIsolationPolicy ResolveSharedHomePolicy(WindowsSandboxComponents components,
-                                                                  params string[]          semanticDenyPaths)
+    private static SandboxIsolationPolicy ResolveSharedHomePolicy(SandboxTestHome home,
+                                                                  params string[] semanticDenyPaths)
     {
-        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = components.SandboxHome };
-        return SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, components.SandboxHome,
+        // 工作区与 TEMP 独立于沙箱 home：home 内的 runtime-tmp-v2 容器受保护，不能作为写根。
+        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = home.WorkspaceRoot };
+        return SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, home.WorkspaceRoot,
                                              targetEnvironment)
                    with { DenyReadPaths = semanticDenyPaths };
     }
 
     private static (WindowsSandboxBackend Backend, FakeSandboxRunnerLauncher Launcher) CreateSharedHomeBackend(
-        WindowsSandboxComponents     components,
+        SandboxTestHome              home,
         SandboxIsolationPolicy       policy,
         ISandboxSetupInvoker         setup,
         WindowsSandboxBackendLimits? limits     = null,
         Func<Stream, Stream, CancellationToken, Task>? runnerBody = null,
         ISandboxDenyReadRefreshGate? denyReadRefreshGate = null)
     {
-        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = components.SandboxHome };
+        // 槽位接线是 Windows-only 的测试替身：本方法在非 Windows 上直接拒绝，避免给调用点增加 CA1416 要求。
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend tests are available on Windows only.");
+        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = home.WorkspaceRoot };
         var launcher          = new FakeSandboxRunnerLauncher { RunnerBody = runnerBody ?? NormalRunner };
         var backend           = new WindowsSandboxBackend(
-                                                components, policy, targetEnvironment, null, setup,
+                                                home.Components, policy, targetEnvironment, null, setup,
                                                 new FakeCredentialSource(),
+                                                capabilitySidStore : null,
                                                 desktopFactory : new FakeDesktopFactory(), runnerLauncher : launcher,
                                                 limits : limits ?? TestLimits, allowNullDeviceAccess : _ => { },
                                                 validateWriteAcls : (_, _) => Task.CompletedTask,
                                                 validateReadRootReadiness : (_, _) => Task.CompletedTask,
-                                                denyReadRefreshGate : denyReadRefreshGate);
+                                                standingNetworkAccessEnabled : false,
+                                                proxyEnvironment : null,
+                                                denyReadRefreshGate : denyReadRefreshGate,
+                                                inspectOnlineAccount : null,
+                                                slotPoolFactory : SandboxSlotTestWiring.CreatePool,
+                                                resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
         return (backend, launcher);
     }
 
@@ -1194,9 +1242,9 @@ public class WindowsSandboxBackendTests
 
         using var home        = new SandboxTestHome();
         var       sandboxHome = home.Components.SandboxHome;
-        var       oldEntry    = Path.Combine(sandboxHome, "shared-scan-hit");
-        var       entryA      = Path.Combine(sandboxHome, "desktop-store");
-        var       entryB      = Path.Combine(sandboxHome, "cli-d");
+        var       oldEntry    = Path.Combine(home.WorkspaceRoot, "shared-scan-hit");
+        var       entryA      = Path.Combine(home.WorkspaceRoot, "desktop-store");
+        var       entryB      = Path.Combine(home.WorkspaceRoot, "cli-d");
         var       denyState   = new SimulatedDenyState(oldEntry);
         WriteDenyBookkeeping(sandboxHome, DenyBookkeepingJson((BookkeepingSid, [oldEntry])));
 
@@ -1207,19 +1255,19 @@ public class WindowsSandboxBackendTests
                                                     onCompleted : () => aCompleted.TrySetResult(true));
         var invokerB   = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, denyState,
                                                     beforeApply : () => aCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10)));
-        var (backendA, _) = CreateSharedHomeBackend(home.Components,
-                                                    ResolveSharedHomePolicy(home.Components, oldEntry, entryA),
+        var (backendA, _) = CreateSharedHomeBackend(home,
+                                                    ResolveSharedHomePolicy(home, oldEntry, entryA),
                                                     invokerA);
-        var (backendB, _) = CreateSharedHomeBackend(home.Components,
-                                                    ResolveSharedHomePolicy(home.Components, oldEntry, entryB),
+        var (backendB, _) = CreateSharedHomeBackend(home,
+                                                    ResolveSharedHomePolicy(home, oldEntry, entryB),
                                                     invokerB);
 
         // 确定性交错：A 先进入 invoker（已持门），B 随后启动并被门挡住；B 的 invoker 再阻塞到
         // A 的 invoker 完成。无门时 B 会在 A 持久化前读簿记，其旧 payload 将撤销 A 的条目。
-        var taskA = backendA.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+        var taskA = backendA.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                           CancellationToken.None);
         await aEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        var taskB = backendB.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+        var taskB = backendB.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                           CancellationToken.None);
         await Task.WhenAll(taskA, taskB);
 
@@ -1251,22 +1299,22 @@ public class WindowsSandboxBackendTests
         {
             using var home        = new SandboxTestHome();
             var       sandboxHome = home.Components.SandboxHome;
-            var       entryA      = Path.Combine(sandboxHome, "desktop-store");
-            var       entryB      = Path.Combine(sandboxHome, "cli-d");
+            var       entryA      = Path.Combine(home.WorkspaceRoot, "desktop-store");
+            var       entryB      = Path.Combine(home.WorkspaceRoot, "cli-d");
             var       denyState   = new SimulatedDenyState();
             var       invokerA    = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, denyState);
             var       invokerB    = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, denyState);
-            var (backendA, _) = CreateSharedHomeBackend(home.Components,
-                                                        ResolveSharedHomePolicy(home.Components, entryA),
+            var (backendA, _) = CreateSharedHomeBackend(home,
+                                                        ResolveSharedHomePolicy(home, entryA),
                                                         invokerA);
-            var (backendB, _) = CreateSharedHomeBackend(home.Components,
-                                                        ResolveSharedHomePolicy(home.Components, entryB),
+            var (backendB, _) = CreateSharedHomeBackend(home,
+                                                        ResolveSharedHomePolicy(home, entryB),
                                                         invokerB);
 
             var results = await Task.WhenAll(
-                backendA.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+                backendA.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                       CancellationToken.None),
-                backendB.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+                backendB.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                       CancellationToken.None));
 
             var finalBookkeeping = ReadDenyBookkeepingPaths(sandboxHome, BookkeepingSid);
@@ -1296,19 +1344,19 @@ public class WindowsSandboxBackendTests
         var spawnB = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         var invokerA = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, new SimulatedDenyState());
         var invokerB = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, new SimulatedDenyState());
-        var (backendA, launcherA) = CreateSharedHomeBackend(home.Components,
-                                                            ResolveSharedHomePolicy(home.Components), invokerA,
+        var (backendA, launcherA) = CreateSharedHomeBackend(home,
+                                                            ResolveSharedHomePolicy(home), invokerA,
                                                             runnerBody : SpawnCapturingRunner(spawnA));
-        var (backendB, launcherB) = CreateSharedHomeBackend(home.Components,
-                                                            ResolveSharedHomePolicy(home.Components), invokerB,
+        var (backendB, launcherB) = CreateSharedHomeBackend(home,
+                                                            ResolveSharedHomePolicy(home), invokerB,
                                                             runnerBody : SpawnCapturingRunner(spawnB));
 
         // 同根并发首次解析：两端 policy 与 cwd 完全一致，修复前各自 miss → 随机 SID → 整表写回，
         // 出现共享冲突或丢更新；修复后门内串行，后到者读到先到者写入的同一映射。
         var results = await Task.WhenAll(
-            backendA.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+            backendA.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                   CancellationToken.None),
-            backendB.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+            backendB.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                   CancellationToken.None));
 
         var sidA   = (await spawnA.Task.WaitAsync(TimeSpan.FromSeconds(10))).CapabilitySids[0];
@@ -1322,7 +1370,7 @@ public class WindowsSandboxBackendTests
             Assert.That(launcherB.LastRequest, Is.Not.Null);
             // 同根收敛到同一 SID；表内该键与两侧 token 携带一致；预置映射保留。
             Assert.That(sidB, Is.EqualTo(sidA));
-            Assert.That(table.WorkspaceByCwd[SandboxCapabilitySidStore.CanonicalRootKey(sandboxHome)],
+            Assert.That(table.WorkspaceByCwd[SandboxCapabilitySidStore.CanonicalRootKey(home.WorkspaceRoot)],
                         Is.EqualTo(sidA));
             Assert.That(table.WritableRootByPath["c:/outside/pre-existing"], Is.EqualTo("S-1-5-21-33-33-33-33"));
         });
@@ -1336,24 +1384,25 @@ public class WindowsSandboxBackendTests
         using var home        = new SandboxTestHome();
         var       sandboxHome = home.Components.SandboxHome;
         SeedCapabilitySidTable(sandboxHome);
+        // B 从工作区的子目录运行：工作区写根 ≠ cwd，走 writable_root_by_path 表。
+        var cliCwd = Directory.CreateDirectory(Path.Combine(home.WorkspaceRoot, "cli-d")).FullName;
 
         var spawnA = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         var spawnB = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         var invokerA = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, new SimulatedDenyState());
         var invokerB = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, new SimulatedDenyState());
-        var (backendA, _) = CreateSharedHomeBackend(home.Components,
-                                                    ResolveSharedHomePolicy(home.Components), invokerA,
+        var (backendA, _) = CreateSharedHomeBackend(home,
+                                                    ResolveSharedHomePolicy(home), invokerA,
                                                     runnerBody : SpawnCapturingRunner(spawnA));
-        // B 从 home 的子目录运行：工作区写根 ≠ cwd，走 writable_root_by_path 表——两键异表，
-        // 修复前整表写回互相覆盖或共享冲突；修复后门内串行，两个映射并存。
-        var (backendB, _) = CreateSharedHomeBackend(home.Components,
-                                                    ResolveSharedHomePolicy(home.Components), invokerB,
+        // 工作区写根 ≠ cwd：两键异表，修复前整表写回互相覆盖或共享冲突；修复后门内串行，两个映射并存。
+        var (backendB, _) = CreateSharedHomeBackend(home,
+                                                    ResolveSharedHomePolicy(home), invokerB,
                                                     runnerBody : SpawnCapturingRunner(spawnB));
 
         var results = await Task.WhenAll(
-            backendA.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+            backendA.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                   CancellationToken.None),
-            backendB.ExecuteAsync(Plan(Path.Combine(sandboxHome, "cli-d")), new RecordingOutputCapture(),
+            backendB.ExecuteAsync(Plan(cliCwd), new RecordingOutputCapture(),
                                   new RecordingOutputCapture(), CancellationToken.None));
 
         var sidA  = (await spawnA.Task.WaitAsync(TimeSpan.FromSeconds(10))).CapabilitySids[0];
@@ -1365,9 +1414,9 @@ public class WindowsSandboxBackendTests
             Assert.That(results[1].ExitCode, Is.EqualTo(0));
             // 异根两端各得独立随机 SID（不同键），两侧映射都保留在各自表中；预置映射保留。
             Assert.That(sidB, Is.Not.EqualTo(sidA));
-            Assert.That(table.WorkspaceByCwd[SandboxCapabilitySidStore.CanonicalRootKey(sandboxHome)],
+            Assert.That(table.WorkspaceByCwd[SandboxCapabilitySidStore.CanonicalRootKey(home.WorkspaceRoot)],
                         Is.EqualTo(sidA));
-            Assert.That(table.WritableRootByPath[SandboxCapabilitySidStore.CanonicalRootKey(sandboxHome)],
+            Assert.That(table.WritableRootByPath[SandboxCapabilitySidStore.CanonicalRootKey(home.WorkspaceRoot)],
                         Is.EqualTo(sidB));
             Assert.That(table.WritableRootByPath["c:/outside/pre-existing"], Is.EqualTo("S-1-5-21-33-33-33-33"));
         });
@@ -1387,16 +1436,22 @@ public class WindowsSandboxBackendTests
                                                  onCompleted : () => trace.Add("refresh-completed"));
         var launcher = new TracingRunnerLauncher(new FakeSandboxRunnerLauncher { RunnerBody = NormalRunner }, trace);
         var backend  = new WindowsSandboxBackend(
-                                                home.Components, ResolveSharedHomePolicy(home.Components),
-                                                new Dictionary<string, string> { ["TEMP"] = sandboxHome }, null,
+                                                home.Components, ResolveSharedHomePolicy(home),
+                                                new Dictionary<string, string> { ["TEMP"] = home.WorkspaceRoot }, null,
                                                 invoker, new FakeCredentialSource(),
+                                                capabilitySidStore : null,
                                                 desktopFactory : new FakeDesktopFactory(), runnerLauncher : launcher,
                                                 limits : TestLimits, allowNullDeviceAccess : _ => trace.Add("resolve-sids"),
                                                 validateWriteAcls         : (_, _) => Task.CompletedTask,
                                                 validateReadRootReadiness : (_, _) => Task.CompletedTask,
-                                                denyReadRefreshGate       : gate);
+                                                standingNetworkAccessEnabled : false,
+                                                proxyEnvironment          : null,
+                                                denyReadRefreshGate       : gate,
+                                                inspectOnlineAccount      : null,
+                                                slotPoolFactory : SandboxSlotTestWiring.CreatePool,
+                                                resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
 
-        var result = await backend.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(),
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                                 new RecordingOutputCapture(), CancellationToken.None);
 
         // 门序证明：refresh 在第一次持门窗口内；SID 解析（以 NUL ACE 回调为观测点）严格落在
@@ -1428,7 +1483,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() =>
-            backend.ExecuteAsync(Plan(homeScope.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(homeScope.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), CancellationToken.None));
 
         // preflight refresh 已完成（第一次获取成功），门在解析阶段限时失败：消息含门名与 home，
@@ -1457,9 +1512,12 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(homeScope.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(homeScope.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), CancellationToken.None));
 
+        // 本用例只负责"launcher 的不确定性原样上抛"；同一场景下槽位必须 Retain(false)（不得回收复用）的断言
+        // 放在 WindowsSandboxBackendSlotWiringTests.Execute_LaunchThrowsUncertain_RetainsTheSlotWithoutReclaiming，
+        // 该类已类级标注 [SupportedOSPlatform("windows")]，避免在此未标注 helper/lambda 上下文暴露 Windows-only 类型。
         TestAssert.Contains("whole-tree exit", error!.Message, StringComparison.Ordinal);
     }
 
@@ -1481,7 +1539,7 @@ public class WindowsSandboxBackendTests
             });
 
         var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), CancellationToken.None));
 
         Assert.Multiple(() =>
@@ -1510,7 +1568,7 @@ public class WindowsSandboxBackendTests
 
         // LaunchAsync 返回前取消令牌已触发：TrySendFrameAsync 失败后仍必须先回收 runner，不可跳过回收直接抛取消。
         var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), cts.Token));
 
         Assert.Multiple(() =>
@@ -1538,7 +1596,7 @@ public class WindowsSandboxBackendTests
             });
 
         var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), CancellationToken.None));
 
         Assert.Multiple(() =>
@@ -1568,7 +1626,7 @@ public class WindowsSandboxBackendTests
             });
 
         var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), CancellationToken.None));
 
         Assert.Multiple(() =>
@@ -1600,7 +1658,7 @@ public class WindowsSandboxBackendTests
             });
         var oversizedPlan = new PreparedProcessExecution(
             "cmd.exe", [new string('a', RunnerFrameCodec.MaxFrameLength)],
-            home.Components.SandboxHome, 30, false, null);
+            home.WorkspaceRoot, 30, false, null);
         var stdout = new RecordingOutputCapture();
 
         var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(
@@ -1632,7 +1690,7 @@ public class WindowsSandboxBackendTests
             });
         var oversizedPlan = new PreparedProcessExecution(
             "cmd.exe", [new string('a', RunnerFrameCodec.MaxFrameLength)],
-            home.Components.SandboxHome, 30, false, null);
+            home.WorkspaceRoot, 30, false, null);
         var stdout = new RecordingOutputCapture();
 
         var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(
@@ -1682,7 +1740,7 @@ public class WindowsSandboxBackendTests
             });
 
         await Assert.CatchAsync<OperationCanceledException>(() =>
-            backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+            backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                  new RecordingOutputCapture(), cts.Token));
 
         Assert.Multiple(() =>
@@ -1697,11 +1755,15 @@ public class WindowsSandboxBackendTests
     private static WindowsSandboxBackend CreateBackendWithCustomLauncher(
         SandboxTestHome home, ISandboxRunnerLauncher launcher, WindowsSandboxBackendLimits limits)
     {
-        var sandboxHome       = home.Components.SandboxHome;
-        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = sandboxHome };
-        var policy            = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, sandboxHome,
+        // 槽位接线是 Windows-only 的测试替身：本方法在非 Windows 上直接拒绝，避免给调用点增加 CA1416 要求。
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend tests are available on Windows only.");
+        var workspace         = home.WorkspaceRoot;
+        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = workspace };
+        var policy            = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, workspace,
                                                               targetEnvironment);
         return new WindowsSandboxBackend(home.Components, policy, targetEnvironment,
+                                         knownSecrets : null,
                                          setupInvoker : new FakeSetupInvoker(),
                                          credentialSource : new FakeCredentialSource(),
                                          capabilitySidStore : new SandboxCapabilitySidStore(home.Components),
@@ -1711,7 +1773,12 @@ public class WindowsSandboxBackendTests
                                          allowNullDeviceAccess : _ => { },
                                          validateWriteAcls : (_, _) => Task.CompletedTask,
                                          validateReadRootReadiness : (_, _) => Task.CompletedTask,
-                                         denyReadRefreshGate : new ScriptedDenyReadGate());
+                                         standingNetworkAccessEnabled : false,
+                                         proxyEnvironment : null,
+                                         denyReadRefreshGate : new ScriptedDenyReadGate(),
+                                         inspectOnlineAccount : null,
+                                         slotPoolFactory : SandboxSlotTestWiring.CreatePool,
+                                         resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
     }
 
     private sealed class SingleConnectionLauncher(
@@ -1870,11 +1937,11 @@ public class WindowsSandboxBackendTests
                                                   onEntered : () => enteredA.TrySetResult(true),
                                                   beforeApply : () => releaseA.Task.WaitAsync(TimeSpan.FromSeconds(10)));
         var invokerB = new SimulatedHelperInvoker(sandboxHome, BookkeepingSid, denyState);
-        var (backendA, launcherA) = CreateSharedHomeBackend(home.Components,
-                                                            ResolveSharedHomePolicy(home.Components, entryA),
+        var (backendA, launcherA) = CreateSharedHomeBackend(home,
+                                                            ResolveSharedHomePolicy(home, entryA),
                                                             invokerA);
-        var (backendB, launcherB) = CreateSharedHomeBackend(home.Components,
-                                                            ResolveSharedHomePolicy(home.Components, entryB),
+        var (backendB, launcherB) = CreateSharedHomeBackend(home,
+                                                            ResolveSharedHomePolicy(home, entryB),
                                                             invokerB,
                                                             limits : TestLimits with
                                                             {
@@ -1882,11 +1949,11 @@ public class WindowsSandboxBackendTests
                                                             });
 
         // A 持门阻塞在 refresh 中；B 注入短门期限并发执行 → 门等待超时 fail-closed。
-        var taskA = backendA.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+        var taskA = backendA.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                           CancellationToken.None);
         await enteredA.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() =>
-            backendB.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+            backendB.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
                                   CancellationToken.None));
 
         Assert.Multiple(() =>
@@ -1925,8 +1992,8 @@ public class WindowsSandboxBackendTests
         TestAssert.NotNull(heldA);
         var setup     = new FakeSetupInvoker();
         var gateProbe = new GateEntrySignalingDenyReadRefreshGate(gate);
-        var (backendB, launcherB) = CreateSharedHomeBackend(home.Components,
-                                                            ResolveSharedHomePolicy(home.Components), setup,
+        var (backendB, launcherB) = CreateSharedHomeBackend(home,
+                                                            ResolveSharedHomePolicy(home), setup,
                                                             denyReadRefreshGate : gateProbe);
         Task<ProcessExecutionResult>? taskB   = null;
         string?                       failure = null;
@@ -1934,7 +2001,7 @@ public class WindowsSandboxBackendTests
         try
         {
             File.WriteAllText(capSidPath, tornTable);
-            taskB = backendB.ExecuteAsync(Plan(sandboxHome), new RecordingOutputCapture(),
+            taskB = backendB.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                           new RecordingOutputCapture(), CancellationToken.None);
             // 确定性信号：等到 B 实际进入门等待（撞上 A 持有的门）后才做短负等待；修复前 B 在门外
             // 立即读到撕裂表，进入门等待之前就以 "The Windows sandbox is not ready" 失败结束。
@@ -1990,7 +2057,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
-            Plan(home.Components.SandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+            Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
             CancellationToken.None));
 
         // 退出未知：超时语义经通用失败路径包装，命令未启动；门经确认释放被调而非立即归还
@@ -2009,7 +2076,7 @@ public class WindowsSandboxBackendTests
         // 模拟确认完成后（确认任务完成 true），下一条命令可正常走门并完成。
         setup.ThrowOnRefresh = null;
         pending.TrySetResult(true);
-        var result = await backend.ExecuteAsync(Plan(home.Components.SandboxHome), new RecordingOutputCapture(),
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
                                                 new RecordingOutputCapture(), CancellationToken.None);
         Assert.Multiple(() =>
         {
@@ -2043,7 +2110,7 @@ public class WindowsSandboxBackendTests
         using var homeScope = home;
 
         var error = await Assert.CatchAsync<OperationCanceledException>(() => backend.ExecuteAsync(
-            Plan(home.Components.SandboxHome), new RecordingOutputCapture(), new RecordingOutputCapture(),
+            Plan(home.WorkspaceRoot), new RecordingOutputCapture(), new RecordingOutputCapture(),
             CancellationToken.None));
 
         // 上层仍按取消处理（不确定取消子类原样上抛，不包装为启动失败）；门经确认释放被调，

@@ -604,6 +604,110 @@ public sealed class SandboxManagementTests
     }
 
     [Test]
+    public async Task Provisioner_ElevatesAndAuditsTheSamePayloadSnapshot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home        = new SandboxTestHome();
+        using var workspace   = new TestTempDir();
+        var       elevator    = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var       provisioner = new WindowsSandboxProvisioner(elevator);
+        var       plan        = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+
+        var result = await provisioner.ProvisionAsync(plan, CancellationToken.None);
+
+        // 提权器收到的 base64、审计行的 payloadSha256 与计划载荷字节必须是同一份快照。
+        var request      = TestAssert.Single(elevator.Requests);
+        var snapshotHash = Convert.ToHexString(SHA256.HashData(Convert.FromBase64String(request.Base64Payload)));
+        var audit        = await ParseSingleAuditRecordAsync(plan.AuditPath);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Outcome, Is.EqualTo(SandboxProvisionOutcome.Completed));
+            Assert.That(snapshotHash, Is.EqualTo(Convert.ToHexString(SHA256.HashData(plan.PayloadJson))));
+            Assert.That(audit["payloadSha256"]!.GetValue<string>(), Is.EqualTo(snapshotHash));
+            Assert.That(audit["mode"]!.GetValue<string>(), Is.EqualTo("full"));
+            Assert.That(audit["refreshOnly"]!.GetValue<bool>(), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Provisioner_RejectsBase64PayloadNotMatchingSnapshotWithoutElevationOrAudit()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home        = new SandboxTestHome();
+        using var workspace   = new TestTempDir();
+        var       elevator    = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var       provisioner = new WindowsSandboxProvisioner(elevator);
+        var       plan        = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+
+        // 只篡改计划侧 base64（载荷对象与快照字节不变）：必须在任何 UAC 调用之前拒绝。
+        var tampered = plan with { Base64Payload = plan.Base64Payload + "AA==" };
+        var error    = await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+            provisioner.ProvisionAsync(tampered, CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            TestAssert.Contains("base64 payload", error!.Message, StringComparison.Ordinal);
+            TestAssert.Contains("snapshot", error.Message, StringComparison.Ordinal);
+            Assert.That(elevator.Requests, Is.Empty);
+            Assert.That(File.Exists(plan.AuditPath), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Provisioner_RejectsPayloadHashNotMatchingSnapshotWithoutElevationOrAudit()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home        = new SandboxTestHome();
+        using var workspace   = new TestTempDir();
+        var       elevator    = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var       provisioner = new WindowsSandboxProvisioner(elevator);
+        var       plan        = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+
+        var tampered = plan with { PayloadSha256 = new string('0', 64) };
+        var error    = await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+            provisioner.ProvisionAsync(tampered, CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            TestAssert.Contains("payload hash", error!.Message, StringComparison.Ordinal);
+            TestAssert.Contains("snapshot", error.Message, StringComparison.Ordinal);
+            Assert.That(elevator.Requests, Is.Empty);
+            Assert.That(File.Exists(plan.AuditPath), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task Provisioner_RejectsPayloadObjectNotMatchingSnapshotWithoutElevationOrAudit()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home        = new SandboxTestHome();
+        using var workspace   = new TestTempDir();
+        var       elevator    = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var       provisioner = new WindowsSandboxProvisioner(elevator);
+        var       plan        = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+
+        // 只篡改对象侧（base64/哈希/快照字节不变）：重新序列化必然与快照不一致，同样在提权前拒绝。
+        var tampered = plan with
+        {
+            Payload = plan.Payload with { WriteRoots = [Path.Combine(home.Components.SandboxHome, "tampered")] }
+        };
+        var error = await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+            provisioner.ProvisionAsync(tampered, CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            TestAssert.Contains("payload object", error!.Message, StringComparison.Ordinal);
+            TestAssert.Contains("snapshot", error.Message, StringComparison.Ordinal);
+            Assert.That(elevator.Requests, Is.Empty);
+            Assert.That(File.Exists(plan.AuditPath), Is.False);
+        });
+    }
+
+    [Test]
     public async Task Provisioner_CancelledWaitStillWritesNotFinishedAudit()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -663,8 +767,8 @@ public sealed class SandboxManagementTests
         {
             RunnerBody = (_, _, _) => Task.CompletedTask
         };
-        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = home.Components.SandboxHome };
-        var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, home.Components.SandboxHome,
+        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = home.WorkspaceRoot };
+        var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, home.WorkspaceRoot,
                                                    targetEnvironment);
         var backend = new WindowsSandboxBackend(home.Components, policy, targetEnvironment,
                                                 setupInvoker : invoker, credentialSource : new FakeCredentialSource(),
@@ -675,7 +779,7 @@ public sealed class SandboxManagementTests
         var exception = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => backend.ExecuteAsync(
                       new PreparedProcessExecution(
                                                    "cmd.exe", ["/c", "whoami"],
-                                                   home.Components.SandboxHome, 30,
+                                                   home.WorkspaceRoot, 30,
                                                    false, null),
                       new RecordingOutputCapture(),
                       new RecordingOutputCapture(),
