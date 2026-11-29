@@ -22,6 +22,7 @@ internal static class SandboxRuntimeTempSlotTestSupport
 {
     internal const string SandboxAccountSid       = "S-1-5-21-1-2-3-1000";
     internal const string SandboxSharedSid        = "S-1-5-21-1-2-3-1001";
+    internal const string AuthorizedSharedSid     = "S-1-5-21-1-2-3-1002";
     internal const string SlotCapabilitySid       = "S-1-5-21-1-2-3-2001";
     internal const string SecondSlotCapabilitySid = "S-1-5-21-1-2-3-2002";
     internal const string ForeignCapabilitySid    = "S-1-5-21-1-2-3-2003";

@@ -69,6 +69,23 @@ internal sealed class SandboxRuntimeTempContainerAclSpec
 
         return new SandboxRuntimeTempContainerAclSpec(hostOwner, [.. managementSids], [.. sandboxSharedSids]);
     }
+
+    /// <summary>
+    ///     <para>
+    ///         派生 legacy 单组容器模板：只保留第一个共享沙箱组。共享组少于两个时返回 null，表示不存在可迁移的
+    ///         历史单组布局。该模板只用于校验既有目录的 legacy 迁移来源，绝不用于新建目录。
+    ///     </para>
+    ///     <para>
+    ///         Derives the legacy single-group container template that keeps only the first shared sandbox group; it
+    ///         returns null when fewer than two groups exist, meaning no historical single-group layout can exist. The
+    ///         template only validates the legacy migration source of existing directories and is never used to
+    ///         create one.
+    ///     </para>
+    /// </summary>
+    internal SandboxRuntimeTempContainerAclSpec? ToLegacySingleGroupSpec() =>
+        SandboxSharedSids.Count < 2
+            ? null
+            : new SandboxRuntimeTempContainerAclSpec(HostOwner, ManagementSids, [SandboxSharedSids[0]]);
 }
 
 /// <summary>
@@ -203,6 +220,25 @@ internal sealed class SandboxRuntimeTempSlotAclSpec
     /// </summary>
     internal SandboxRuntimeTempContainerAclSpec ToContainerSpec() =>
         SandboxRuntimeTempContainerAclSpec.Create(HostOwner, ManagementSids, SandboxSharedSids);
+
+    /// <summary>
+    ///     <para>
+    ///         派生 legacy 单组槽位模板：共享沙箱组只保留第一个，管理主体、沙箱账户 SID 与本槽位 capability SID
+    ///         保持不变。共享组少于两个时返回 null，表示不存在可迁移的历史单组布局。该模板只用于校验既有槽位的
+    ///         legacy 迁移来源，绝不用于新建槽位。
+    ///     </para>
+    ///     <para>
+    ///         Derives the legacy single-group slot template that keeps only the first shared sandbox group while the
+    ///         management principals, sandbox account SIDs, and this slot's capability SID stay unchanged. It returns
+    ///         null when fewer than two groups exist, meaning no historical single-group layout can exist, and it only
+    ///         validates the legacy migration source of existing slots, never creates one.
+    ///     </para>
+    /// </summary>
+    internal SandboxRuntimeTempSlotAclSpec? ToLegacySingleGroupSpec() =>
+        SandboxSharedSids.Count < 2
+            ? null
+            : new SandboxRuntimeTempSlotAclSpec(HostOwner, ManagementSids, [SandboxSharedSids[0]],
+                                                SandboxAccountSids, SlotCapabilitySid);
 
     /// <summary>
     ///     <para>是否为不应出现在模板主体集合中的宽泛或特殊主体（Everyone、OWNER RIGHTS、CREATOR OWNER 等）。</para>

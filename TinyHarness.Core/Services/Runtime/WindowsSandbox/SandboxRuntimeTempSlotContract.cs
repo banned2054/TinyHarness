@@ -107,16 +107,15 @@ internal static class SandboxRuntimeTempSlotContract
 
     /// <summary>
     ///     <para>
-    ///         打开并校验完整槽位（两层结构）：先核对不可写槽位根（<c>slot-XX</c>）的 128 位目录身份与
-    ///         不可写受保护 DACL（防删除与原地重解析点），再从该已校验句柄相对打开沙箱可写子目录
-    ///         （<c>slot-XX\work</c>），核对其 128 位目录身份、写权限上下限与跨槽写隔离。返回时句柄已释放。
+    ///         打开并校验完整槽位（两层结构）：先按槽位根路径打开 root 句柄，再从该句柄相对打开沙箱可写子目录
+    ///         （<c>slot-XX\work</c>），最后委托 <see cref="ValidateSlotHandles" /> 在同一对已打开句柄上完成
+    ///         身份、容器 DACL 与可写目录契约校验。返回时两个句柄均已释放。
     ///     </para>
     ///     <para>
-    ///         Opens and validates the complete two-tier slot: first checks the immutable slot root
-    ///         (<c>slot-XX</c>) for its 128-bit identity and non-writable protected DACL (blocking deletion and
-    ///         in-place reparse points), then opens the sandbox-writable child (<c>slot-XX\work</c>) relative to
-    ///         that validated handle and checks its 128-bit identity, write permission lower/upper bounds, and
-    ///         cross-slot write isolation. Handles are released before returning.
+    ///         Opens and validates the complete two-tier slot: opens the root handle by the slot path, opens the
+    ///         sandbox-writable child (<c>slot-XX\work</c>) relative to it, and delegates to
+    ///         <see cref="ValidateSlotHandles" /> so identity, container DACL, and writable-directory checks run on
+    ///         that same opened handle pair. Both handles are released before returning.
     ///     </para>
     /// </summary>
     internal static void ValidateSlot(
@@ -132,25 +131,6 @@ internal static class SandboxRuntimeTempSlotContract
             SandboxRuntimeTempSlotNative.FileTraverse       | SandboxRuntimeTempSlotNative.Synchronize,
             SandboxRuntimeTempSlotNative.FileShareReadWrite, "runtime temp slot root");
 
-        SandboxRuntimeTempSlotIdentity actualRootIdentity;
-        try
-        {
-            SandboxRuntimeTempSlotNative.RequireDirectory(rootHandle, slot.Directory, out _);
-            actualRootIdentity = SandboxRuntimeTempSlotIdentity.Capture(rootHandle, slot.Directory);
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidDataException)
-        {
-            throw new SandboxRuntimeTempSlotException(slot.Directory, [$"identity: {ex.Message}"], ex);
-        }
-
-        if (!slot.Identity.Matches(actualRootIdentity))
-            throw new SandboxRuntimeTempSlotException(
-                slot.Directory,
-                ["identity: the slot root directory was replaced " +
-                 $"(expected {slot.Identity.FormatForDiagnostics()}, actual {actualRootIdentity.FormatForDiagnostics()})"]);
-
-        ValidateContainerHandle(rootHandle, slot.Directory, slot.AclSpec.ToContainerSpec());
-
         using var workHandle = SandboxRuntimeTempSlotNative.OpenChild(
             rootHandle, SandboxRuntimeTempSlotLayout.WritableDirectoryName,
             SandboxRuntimeTempSlotNative.ReadControl | SandboxRuntimeTempSlotNative.FileReadAttributes |
@@ -161,7 +141,77 @@ internal static class SandboxRuntimeTempSlotContract
                 slot.WritableDirectory,
                 [$"writable directory: cannot open '{SandboxRuntimeTempSlotLayout.WritableDirectoryName}' under slot root (Win32 error {openWorkError})"]);
 
-        ValidateWritableHandle(workHandle, slot.WritableIdentity, slot.AclSpec, foreignCapabilitySids);
+        ValidateSlotHandles(rootHandle, workHandle, slot, slot.AclSpec, foreignCapabilitySids);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在调用方已打开的同一对 root/work 句柄上执行完整槽位契约校验：先核对槽位根的 128 位目录身份，
+    ///         再校验不可写容器 DACL，最后校验可写目录的 128 位身份、写权限上下限与跨槽写隔离。句柄归调用方
+    ///         所有，本方法既不关闭它们，也不写入任何 DACL。
+    ///     </para>
+    ///     <para>
+    ///         Runs the complete slot contract check on the caller-opened root/work handle pair: first the slot
+    ///         root's 128-bit directory identity, then the non-writable container DACL, and finally the writable
+    ///         directory's 128-bit identity, write lower/upper bounds, and cross-slot write isolation. The handles
+    ///         stay owned by the caller; they are neither closed here nor used to write a DACL.
+    ///     </para>
+    /// </summary>
+    /// <param name="rootHandle">
+    ///     <para>已打开且指向 <c>slot-XX</c> 根目录的句柄，必须带 <c>READ_CONTROL</c> 与读属性权限。</para>
+    ///     <para>The opened handle to the <c>slot-XX</c> root, which must carry <c>READ_CONTROL</c> and read-attribute access.</para>
+    /// </param>
+    /// <param name="workHandle">
+    ///     <para>已打开且指向同一槽位 <c>work</c> 子目录的句柄，必须带 <c>READ_CONTROL</c> 与读属性权限。</para>
+    ///     <para>The opened handle to the same slot's <c>work</c> child, which must carry <c>READ_CONTROL</c> and read-attribute access.</para>
+    /// </param>
+    /// <param name="slot">
+    ///     <para>提供期望身份与可写目录路径的槽位定义；<see cref="SandboxRuntimeTempSlot.AclSpec" /> 不参与本次校验。</para>
+    ///     <para>The slot definition supplying the expected identities and writable path; <see cref="SandboxRuntimeTempSlot.AclSpec" /> is not used by this check.</para>
+    /// </param>
+    /// <param name="spec">
+    ///     <para>本次校验使用的槽位 DACL 模板；容器级 DACL 由它派生。</para>
+    ///     <para>The slot DACL template used by this check; the container-level DACL is derived from it.</para>
+    /// </param>
+    /// <param name="foreignCapabilitySids">
+    ///     <para>其它槽位的 capability SID，参与跨槽写隔离校验；null 表示不检查跨槽写。</para>
+    ///     <para>Other slots' capability SIDs used by the cross-slot write isolation check; null skips that check.</para>
+    /// </param>
+    /// <exception cref="SandboxRuntimeTempSlotException">
+    ///     <para>任一身份、DACL 或访问校验失败，或检查本身出错。</para>
+    ///     <para>Any identity, DACL, or access check fails, or the inspection itself fails.</para>
+    /// </exception>
+    internal static void ValidateSlotHandles(
+        SafeFileHandle                     rootHandle,
+        SafeFileHandle                     workHandle,
+        SandboxRuntimeTempSlot             slot,
+        SandboxRuntimeTempSlotAclSpec      spec,
+        IReadOnlyList<SecurityIdentifier>? foreignCapabilitySids = null)
+    {
+        SandboxRuntimeTempSlotNative.EnsureWindows();
+        ArgumentNullException.ThrowIfNull(rootHandle);
+        ArgumentNullException.ThrowIfNull(workHandle);
+        ArgumentNullException.ThrowIfNull(slot);
+        ArgumentNullException.ThrowIfNull(spec);
+
+        SandboxRuntimeTempSlotIdentity actualRootIdentity = CaptureDirectoryIdentity(rootHandle, slot.Directory);
+        if (!slot.Identity.Matches(actualRootIdentity))
+            throw new SandboxRuntimeTempSlotException(
+                slot.Directory,
+                ["identity: the slot root directory was replaced " +
+                 $"(expected {slot.Identity.FormatForDiagnostics()}, actual {actualRootIdentity.FormatForDiagnostics()})"]);
+
+        ValidateContainerHandle(rootHandle, slot.Directory, spec.ToContainerSpec());
+
+        // work 身份先在此比对，使身份失败先于 DACL 检查暴露；ValidateWritableHandle 仍会按自身句柄契约复核。
+        var actualWritableIdentity = CaptureDirectoryIdentity(workHandle, slot.WritableIdentity.Path);
+        if (!slot.WritableIdentity.Matches(actualWritableIdentity))
+            throw new SandboxRuntimeTempSlotException(
+                slot.WritableIdentity.Path,
+                ["identity: the slot directory was replaced " +
+                 $"(expected {slot.WritableIdentity.FormatForDiagnostics()}, actual {actualWritableIdentity.FormatForDiagnostics()})"]);
+
+        ValidateWritableHandle(workHandle, slot.WritableIdentity, spec, foreignCapabilitySids);
     }
 
     /// <summary>
@@ -214,17 +264,7 @@ internal static class SandboxRuntimeTempSlotContract
         ArgumentNullException.ThrowIfNull(spec);
 
         var problems = new List<string>();
-        SandboxRuntimeTempSlotIdentity actualIdentity;
-        try
-        {
-            SandboxRuntimeTempSlotNative.RequireDirectory(handle, expectedIdentity.Path, out _);
-            actualIdentity = SandboxRuntimeTempSlotIdentity.Capture(handle, expectedIdentity.Path);
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidDataException)
-        {
-            throw new SandboxRuntimeTempSlotException(expectedIdentity.Path, [$"identity: {ex.Message}"], ex);
-        }
-
+        var actualIdentity = CaptureDirectoryIdentity(handle, expectedIdentity.Path);
         if (!expectedIdentity.Matches(actualIdentity))
             problems.Add("identity: the slot directory was replaced " +
                          $"(expected {expectedIdentity.FormatForDiagnostics()}, " +
@@ -493,6 +533,19 @@ internal static class SandboxRuntimeTempSlotContract
         if ((mask & 0x2000_0000) != 0) expanded |= 0x0012_00A0; // GENERIC_EXECUTE
         if ((mask & 0x1000_0000) != 0) expanded |= 0x001F_01FF; // GENERIC_ALL
         return expanded;
+    }
+
+    private static SandboxRuntimeTempSlotIdentity CaptureDirectoryIdentity(SafeFileHandle handle, string path)
+    {
+        try
+        {
+            SandboxRuntimeTempSlotNative.RequireDirectory(handle, path, out _);
+            return SandboxRuntimeTempSlotIdentity.Capture(handle, path);
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidDataException)
+        {
+            throw new SandboxRuntimeTempSlotException(path, [$"identity: {ex.Message}"], ex);
+        }
     }
 
     private static void CheckSlotSecurity(

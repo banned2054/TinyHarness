@@ -2,6 +2,7 @@ using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.Versioning;
+using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
@@ -23,11 +24,13 @@ namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 /// </remarks>
 internal static class SandboxRuntimeTempSlotLayout
 {
-    internal const string ContainerDirectoryName = "runtime-tmp-v2";
+    internal const string ContainerDirectoryName = WindowsSandboxComponents.RuntimeTempSlotContainerDirectoryName;
     internal const string SlotsDirectoryName     = "slots";
+    internal const string MetadataDirectoryName  = "metadata";
     internal const string SlotNamePrefix         = "slot-";
     internal const string WritableDirectoryName  = "work";
-    internal const int    SingleSlotIndex        = 0;
+    internal const string LeaseFileNameSuffix    = ".lease.json";
+    internal const string LockFileNameSuffix     = ".lock";
     internal const int    MaximumSlotCount       = 100;
 
     /// <summary>
@@ -84,6 +87,37 @@ internal static class SandboxRuntimeTempSlotLayout
     /// </summary>
     internal static string WritableDirectory(string sandboxHome, int slotIndex) =>
         Path.Combine(SlotDirectory(sandboxHome, slotIndex), WritableDirectoryName);
+
+    /// <summary>
+    ///     <para>
+    ///         返回槽位元数据目录（容器下 <c>metadata</c>）的绝对路径；槽位租约记录与跨进程独占锁都只存放在
+    ///         这里，该目录沿用父容器的受保护 DACL，因此沙箱内命令无法写入或删除租约。
+    ///     </para>
+    ///     <para>
+    ///         Returns the absolute path of the slot metadata directory (<c>metadata</c> under the container); slot
+    ///         lease records and cross-process exclusive locks live only there, and the directory keeps the parent
+    ///         container's protected DACL so sandboxed commands cannot write or delete leases.
+    ///     </para>
+    /// </summary>
+    internal static string MetadataDirectory(string sandboxHome) =>
+        Path.Combine(ContainerDirectory(sandboxHome), MetadataDirectoryName);
+
+    /// <summary>
+    ///     <para>按索引返回槽位租约记录（<c>slot-XX.lease.json</c>）的绝对路径。</para>
+    ///     <para>Returns the absolute path of the slot lease record (<c>slot-XX.lease.json</c>) for an index.</para>
+    /// </summary>
+    internal static string LeasePath(string sandboxHome, int slotIndex) =>
+        Path.Combine(MetadataDirectory(sandboxHome), SlotName(slotIndex) + LeaseFileNameSuffix);
+
+    /// <summary>
+    ///     <para>按索引返回槽位跨进程独占锁（<c>slot-XX.lock</c>）的绝对路径。</para>
+    ///     <para>
+    ///         Returns the absolute path of the slot's cross-process exclusive lock (<c>slot-XX.lock</c>) for an
+    ///         index.
+    ///     </para>
+    /// </summary>
+    internal static string LockPath(string sandboxHome, int slotIndex) =>
+        Path.Combine(MetadataDirectory(sandboxHome), SlotName(slotIndex) + LockFileNameSuffix);
 
     /// <summary>
     ///     <para>解析槽位名；非法名称返回 false 而不抛异常，供池枚举与诊断使用。</para>

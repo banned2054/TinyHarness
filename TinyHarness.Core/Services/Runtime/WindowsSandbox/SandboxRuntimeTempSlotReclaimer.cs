@@ -140,8 +140,12 @@ internal static class SandboxRuntimeTempSlotReclaimer
         SandboxRuntimeTempSlot                slot,
         bool                                  wholeTreeExitConfirmed,
         SandboxRuntimeTempSlotReclaimOptions? options,
-        CancellationToken                     cancellationToken) =>
-        ReclaimAsync(slot, wholeTreeExitConfirmed, options, cancellationToken, isPathMissing: null);
+        CancellationToken                     cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(slot);
+        return ReclaimAsync(slot.Directory, slot.Identity, wholeTreeExitConfirmed, options, cancellationToken,
+                            isPathMissing: null);
+    }
 
     internal static Task<SandboxRuntimeTempSlotReclaimResult> ReclaimAsync(
         SandboxRuntimeTempSlot                slot,
@@ -150,51 +154,110 @@ internal static class SandboxRuntimeTempSlotReclaimer
         CancellationToken                     cancellationToken,
         Func<string, bool>?                   isPathMissing)
     {
-        SandboxRuntimeTempSlotNative.EnsureWindows();
         ArgumentNullException.ThrowIfNull(slot);
+        return ReclaimAsync(slot.Directory, slot.Identity, wholeTreeExitConfirmed, options, cancellationToken,
+                            isPathMissing);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按目录与已证明的 128 位身份回收退役槽位；供持有租约记录而非
+    ///         <see cref="SandboxRuntimeTempSlot" /> 实例的接续进程使用。整树退出未确认、选项非法或目录为空时同步
+    ///         抛出，身份不匹配与清理残留的处理与槽位重载完全一致。
+    ///     </para>
+    ///     <para>
+    ///         Reclaims a retired slot from its directory and proven 128-bit identity, for continuation processes that
+    ///         only hold a lease record instead of a <see cref="SandboxRuntimeTempSlot" /> instance. An unconfirmed tree
+    ///         exit, invalid options, or a blank directory throw synchronously, and identity mismatches plus cleanup
+    ///         leftovers behave exactly like the slot overload.
+    ///     </para>
+    /// </summary>
+    /// <param name="directory">
+    ///     <para>退役槽位根目录的绝对路径。</para>
+    ///     <para>The absolute path of the retired slot root directory.</para>
+    /// </param>
+    /// <param name="identity">
+    ///     <para>租约记录已证明的槽位根目录身份；重捕获身份必须与之一致。</para>
+    ///     <para>
+    ///         The slot root identity proven by the lease record; the re-captured identity must match it.
+    ///     </para>
+    /// </param>
+    /// <param name="wholeTreeExitConfirmed">
+    ///     <para>外层 Job 已确认 <c>ActiveProcesses == 0</c> 的证据；false 时拒绝回收。</para>
+    ///     <para>Evidence that the outer job reported <c>ActiveProcesses == 0</c>; false refuses reclamation.</para>
+    /// </param>
+    /// <param name="options">
+    ///     <para>上界选项；null 使用 <see cref="SandboxRuntimeTempSlotReclaimOptions.Default" />。</para>
+    ///     <para>Bound options; null uses <see cref="SandboxRuntimeTempSlotReclaimOptions.Default" />.</para>
+    /// </param>
+    /// <param name="cancellationToken">
+    ///     <para>取消令牌；在条目间、枚举中与重试等待中生效。</para>
+    ///     <para>Cancellation token honored between entries, during enumeration, and during retry delays.</para>
+    /// </param>
+    internal static Task<SandboxRuntimeTempSlotReclaimResult> ReclaimAsync(
+        string                                directory,
+        SandboxRuntimeTempSlotIdentity        identity,
+        bool                                  wholeTreeExitConfirmed,
+        SandboxRuntimeTempSlotReclaimOptions? options,
+        CancellationToken                     cancellationToken) =>
+        ReclaimAsync(directory, identity, wholeTreeExitConfirmed, options, cancellationToken, isPathMissing: null);
+
+    internal static Task<SandboxRuntimeTempSlotReclaimResult> ReclaimAsync(
+        string                                directory,
+        SandboxRuntimeTempSlotIdentity        identity,
+        bool                                  wholeTreeExitConfirmed,
+        SandboxRuntimeTempSlotReclaimOptions? options,
+        CancellationToken                     cancellationToken,
+        Func<string, bool>?                   isPathMissing)
+    {
+        SandboxRuntimeTempSlotNative.EnsureWindows();
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        ArgumentNullException.ThrowIfNull(identity);
         if (!wholeTreeExitConfirmed)
             throw new InvalidOperationException(
-                $"Refusing to reclaim the runtime temp slot '{slot.Directory}': the whole process tree exit is not " +
+                $"Refusing to reclaim the runtime temp slot '{directory}': the whole process tree exit is not " +
                 "confirmed. The slot stays reserved so a surviving descendant cannot write into a reclaimed or " +
                 "re-provisioned directory.");
 
         var effectiveOptions = options ?? SandboxRuntimeTempSlotReclaimOptions.Default;
         effectiveOptions.Validate();
-        return Task.Run(() => Reclaim(slot, effectiveOptions, cancellationToken, isPathMissing), cancellationToken);
+        return Task.Run(() => Reclaim(directory, identity, effectiveOptions, cancellationToken, isPathMissing),
+                        cancellationToken);
     }
 
     private static SandboxRuntimeTempSlotReclaimResult Reclaim(
-        SandboxRuntimeTempSlot               slot,
-        SandboxRuntimeTempSlotReclaimOptions options,
-        CancellationToken                    cancellationToken,
-        Func<string, bool>?                  isPathMissing)
+        string                                directory,
+        SandboxRuntimeTempSlotIdentity        expectedIdentity,
+        SandboxRuntimeTempSlotReclaimOptions  options,
+        CancellationToken                     cancellationToken,
+        Func<string, bool>?                   isPathMissing)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var walk    = new Walk(options, cancellationToken);
         var deleted = false;
         // 不共享删除：持有期间槽位目录既不能被替换也不能被别处删除。
         using (var handle = SandboxRuntimeTempSlotNative.OpenDirectory(
-                   slot.Directory,
+                   directory,
                    SandboxRuntimeTempSlotNative.ReadControl       | SandboxRuntimeTempSlotNative.FileReadAttributes |
                    SandboxRuntimeTempSlotNative.Synchronize       | SandboxRuntimeTempSlotNative.FileListDirectory  |
                    SandboxRuntimeTempSlotNative.DeleteAccess,
                    SandboxRuntimeTempSlotNative.FileShareReadWrite, "retired runtime temp slot"))
         {
-            SandboxRuntimeTempSlotNative.RequireDirectory(handle, slot.Directory, out _);
-            var identity = SandboxRuntimeTempSlotIdentity.Capture(handle, slot.Directory);
-            if (!slot.Identity.Matches(identity))
+            SandboxRuntimeTempSlotNative.RequireDirectory(handle, directory, out _);
+            var identity = SandboxRuntimeTempSlotIdentity.Capture(handle, directory);
+            if (!expectedIdentity.Matches(identity))
                 throw new SandboxRuntimeTempSlotException(
-                    slot.Directory,
+                    directory,
                     ["identity: the retired slot directory was replaced " +
-                     $"(expected {slot.Identity.FormatForDiagnostics()}, " +
+                     $"(expected {expectedIdentity.FormatForDiagnostics()}, " +
                      $"actual {identity.FormatForDiagnostics()})"]);
 
-            walk.CleanDirectory(handle, slot.Directory, 0);
+            walk.CleanDirectory(handle, directory, 0);
             if (walk.Issues.Count > 0)
-                walk.AddIssue(slot.Directory,
+                walk.AddIssue(directory,
                               "the slot directory was retained because conservative cleanup left entries behind");
             else
-                deleted = walk.TryDelete(handle, slot.Directory, isDirectory: true);
+                deleted = walk.TryDelete(handle, directory, isDirectory: true);
         }
 
         var missing = false;
@@ -203,20 +266,20 @@ internal static class SandboxRuntimeTempSlotReclaimer
             try
             {
                 missing = isPathMissing is null
-                    ? SandboxRuntimeTempSlotNative.IsPathMissing(slot.Directory)
-                    : isPathMissing(slot.Directory);
+                    ? SandboxRuntimeTempSlotNative.IsPathMissing(directory)
+                    : isPathMissing(directory);
                 if (!missing)
-                    walk.AddIssue(slot.Directory, "the slot directory still exists after delete-on-close");
+                    walk.AddIssue(directory, "the slot directory still exists after delete-on-close");
             }
             catch (Win32Exception ex)
             {
                 // 删除确认遇 Win32 错误（例如 delete-pending 的 ERROR_ACCESS_DENIED）记入残留诊断而非抛出，保持槽位保留态。
-                walk.AddIssue(slot.Directory,
+                walk.AddIssue(directory,
                               $"removal verification failed after delete-on-close (Win32 error {ex.NativeErrorCode}; possible delete-pending)");
             }
         }
 
-        return new SandboxRuntimeTempSlotReclaimResult(slot.Directory, missing, walk.DeletedEntries,
+        return new SandboxRuntimeTempSlotReclaimResult(directory, missing, walk.DeletedEntries,
                                                        walk.DeletedDirectories, walk.Issues.ToArray());
     }
 
