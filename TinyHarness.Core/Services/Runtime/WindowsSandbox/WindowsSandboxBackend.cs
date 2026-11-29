@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -79,6 +80,9 @@ public sealed record WindowsSandboxBackendLimits
 ///         客户端凭据；offline 不加载 profile。
 ///         退出码仅来自 exit 帧，超时标志独立保留；缺失终态不补造退出码。
 ///         运行期协议失败或回收无法确认时保留执行不确定性，停止后续工具。
+///         命令启动前在拒读刷新门外解析槽位主体并获取有界池租约，可写执行把槽位 capability SID 追加到
+///         <c>cap_sids</c> 末尾（ReadOnly 绝不追加），spawn 前统一校验槽位契约；每个租约按普通/严格进程树策略
+///         恰好终结一次，证据不足一律保留该槽位。
 ///     </para>
 ///     <para>
 ///         Before launch, the backend checks readiness inside the home-keyed deny-read refresh gate
@@ -96,6 +100,11 @@ public sealed record WindowsSandboxBackendLimits
 ///         Exit codes come only from exit frames;
 ///         timeout flags remain independent and missing verdicts never fabricate exit codes.
 ///         Runtime protocol failures or unconfirmed reclamation preserve execution uncertainty and stop subsequent tools.
+///         Before launch the backend resolves the slot principals outside the deny-read refresh gate and acquires a
+///         bounded-pool lease; writable executions append the slot capability SID to the end of <c>cap_sids</c>
+///         (ReadOnly never appends), the slot contract is validated once before spawn, and every lease is finalized
+///         exactly once under the ordinary or strict process-tree policy, retaining the slot whenever evidence is
+///         missing.
 ///     </para>
 /// </remarks>
 public sealed class WindowsSandboxBackend : IProcessExecutionBackend
@@ -115,11 +124,32 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
     private readonly WindowsSandboxBackendLimits                         _limits;
     private readonly SandboxIsolationPolicy                              _policy;
     private readonly IReadOnlyDictionary<string, string>                 _proxyEnvironment;
+    private readonly Func<SandboxProcessTreeJob, int>                    _readActiveProcessCount;
     private readonly ISandboxRunnerLauncher                              _runnerLauncher;
     private readonly ISandboxSetupInvoker                                _setupInvoker;
+    private readonly Func<string, ISandboxRuntimeTempSlotPool>           _slotPoolFactory;
     private readonly bool                                                _standingNetworkAccessEnabled;
     private readonly WindowsSandboxStateInspector                        _stateInspector;
     private readonly IReadOnlyDictionary<string, string>                 _targetEnvironment;
+
+    private readonly Func<SandboxProcessTreeJob, CancellationToken, Task> _confirmWholeTreeExit;
+
+    /// <summary>
+    ///     <para>测试注入的握手成功同步钩子；为 null 时不触发。</para>
+    ///     <para>The test-injected handshake-succeeded synchronization hook; null means it is never invoked.</para>
+    /// </summary>
+    private readonly Action? _onHandshakeAccepted;
+
+    /// <summary>
+    ///     <para>测试注入的槽位主体解析器；为 null 时走真实的部署代感知解析路径。</para>
+    ///     <para>
+    ///         The test-injected slot principal resolver; null selects the real deployment-generation-aware resolution
+    ///         path.
+    ///     </para>
+    /// </summary>
+    private readonly Func<SecurityIdentifier, SandboxRuntimeTempSlotPrincipals>? _resolveSlotPrincipals;
+
+    private readonly Action<SandboxRuntimeTempSlot, IReadOnlyList<SecurityIdentifier>> _validateSlot;
 
     private readonly Func<SandboxSetupPayload, CancellationToken, Task> _validateWriteAcls;
 
@@ -153,6 +183,13 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
     ///     <para>创建沙箱后端，并允许测试替换在线账户就绪检查。</para>
     ///     <para>Creates the sandbox backend and allows tests to replace the online-account readiness check.</para>
     /// </summary>
+    /// <param name="onHandshakeAccepted">
+    ///     <para>握手成功且无 runner 错误、即将进入会话主体读循环时触发的测试同步钩子；生产调用方不传。</para>
+    ///     <para>
+    ///         A test synchronization hook invoked when the handshake succeeded without a runner error and the session
+    ///         body read loop is about to start; production callers do not pass it.
+    ///     </para>
+    /// </param>
     internal WindowsSandboxBackend(
         WindowsSandboxComponents                             components,
         SandboxIsolationPolicy                               policy,
@@ -171,7 +208,13 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         IReadOnlyDictionary<string, string>?                 proxyEnvironment,
         Func<CancellationToken, Task<WindowsSandboxStatus>>? inspectOnlineAccount,
         ISandboxDenyReadRefreshGate?                         denyReadRefreshGate,
-        Func<WindowsSandboxComponents, ISandboxCredentialSource>? credentialSourceFactory = null)
+        Func<WindowsSandboxComponents, ISandboxCredentialSource>? credentialSourceFactory = null,
+        Func<string, ISandboxRuntimeTempSlotPool>?               slotPoolFactory          = null,
+        Action<SandboxRuntimeTempSlot, IReadOnlyList<SecurityIdentifier>>? validateSlot  = null,
+        Func<SecurityIdentifier, SandboxRuntimeTempSlotPrincipals>? resolveSlotPrincipals = null,
+        Func<SandboxProcessTreeJob, int>?                          readActiveProcessCount = null,
+        Func<SandboxProcessTreeJob, CancellationToken, Task>?      confirmWholeTreeExit   = null,
+        Action?                                                    onHandshakeAccepted    = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
@@ -201,6 +244,70 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         _validateWriteAcls = validateWriteAcls ?? WorkspaceAclInheritance.ValidateAsync;
         // 读根就绪门与写校验同形注入：生产默认走真实 DACL 就绪判定，测试可整体替换。
         _validateReadRootReadiness = validateReadRootReadiness ?? SandboxReadRootReadiness.ValidateAsync;
+        // 槽位池与 spawn 前槽位契约校验按 home 与槽位形态注入：生产默认有界池 + 真实契约校验。
+        _slotPoolFactory = slotPoolFactory ?? CreateDefaultSlotPool;
+        _validateSlot    = validateSlot    ?? ValidateSlotContract;
+        // 槽位主体解析与进程树证据读取/整树确认同形注入：解析器未注入时走按生效组件与执行形态判定的真实解析。
+        _resolveSlotPrincipals  = resolveSlotPrincipals;
+        _readActiveProcessCount = readActiveProcessCount ?? (static job => job.ActiveProcesses);
+        _confirmWholeTreeExit   = confirmWholeTreeExit   ?? ConfirmWholeTreeExitDefault;
+        _onHandshakeAccepted    = onHandshakeAccepted;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         默认槽位主体解析：按生效组件（C2 窗口 home 时为窗口内组件）与是否 C2 授权执行转发真实解析器，
+    ///         非 Windows 平台直接拒绝。
+    ///     </para>
+    ///     <para>
+    ///         The default slot principal resolution: forwards the effective components (the in-window ones for a C2
+    ///         window home) and the authorized-read flag to the real resolver, and refuses non-Windows platforms.
+    ///     </para>
+    /// </summary>
+    private static SandboxRuntimeTempSlotPrincipals ResolveSlotPrincipalsDefault(
+        SecurityIdentifier sandboxAccountSid, WindowsSandboxComponents components, bool authorizedReadRequired)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
+        return SandboxRuntimeTempSlotPrincipalsResolver.Resolve(sandboxAccountSid, components, authorizedReadRequired);
+    }
+
+    /// <summary>
+    ///     <para>默认整树退出确认：以既有有界期限（5s 排空 + 5s 终止宽限）调用真实的 <see cref="SandboxProcessTreeExit" />。</para>
+    ///     <para>
+    ///         The default whole-tree exit confirmation: calls the real <see cref="SandboxProcessTreeExit" /> with the
+    ///         existing bounded deadlines (5s drain plus 5s termination grace).
+    ///     </para>
+    /// </summary>
+    private static Task ConfirmWholeTreeExitDefault(SandboxProcessTreeJob tree, CancellationToken cancellationToken) =>
+        SandboxProcessTreeExit.ConfirmWholeTreeExitAsync(tree, SandboxProcessTreeExit.DefaultDrainTimeout,
+                                                         SandboxProcessTreeExit.DefaultTerminationGrace,
+                                                         cancellationToken);
+
+    /// <summary>
+    ///     <para>默认槽位池工厂：按 home 建有界池；非 Windows 平台直接拒绝。</para>
+    ///     <para>The default slot pool factory: builds the bounded pool for a home and refuses non-Windows platforms.</para>
+    /// </summary>
+    private static ISandboxRuntimeTempSlotPool CreateDefaultSlotPool(string sandboxHome)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
+        return new SandboxRuntimeTempSlotPool(sandboxHome);
+    }
+
+    /// <summary>
+    ///     <para>默认 spawn 前槽位契约校验：转发真实的槽位契约校验器；非 Windows 平台直接拒绝。</para>
+    ///     <para>
+    ///         The default pre-spawn slot contract validation: forwards to the real slot contract validator and refuses
+    ///         non-Windows platforms.
+    ///     </para>
+    /// </summary>
+    private static void ValidateSlotContract(
+        SandboxRuntimeTempSlot slot, IReadOnlyList<SecurityIdentifier> foreignCapabilitySids)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
+        SandboxRuntimeTempSlotContract.ValidateSlot(slot, foreignCapabilitySids);
     }
 
     public async Task<ProcessExecutionResult> ExecuteAsync(
@@ -212,6 +319,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         ArgumentNullException.ThrowIfNull(execution);
         ArgumentNullException.ThrowIfNull(stdoutCapture);
         ArgumentNullException.ThrowIfNull(stderrCapture);
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
         cancellationToken.ThrowIfCancellationRequested();
 
         // 生效网络 = 常设在线策略（构造传入或冻结策略携带）或该命令的逐次审批授予；
@@ -272,38 +381,181 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         var account = await LoadAccount(networkAccessEnabled, authorizedReads.HasAuthorizedReads,
                                         windowHome, effectiveComponents, cancellationToken)
                          .ConfigureAwait(false);
-        var       capabilitySids = await ResolveCapabilitySids(execution, windowHome, effectiveComponents, cancellationToken)
-                                      .ConfigureAwait(false);
-        using var desktop        = CreateDesktop(account);
+        // 槽位主体解析与获取都在拒读刷新门外（门只在 preflight 与 capability SID 解析期间持有）：
+        // 池等待可达 60s，绝不占用门；解析失败与池耗尽都按命令未启动 fail-closed。
+        var slotPrincipals = ResolveSlotPrincipals(account, effectiveComponents, authorizedReads.HasAuthorizedReads);
+        var slotPool       = CreateSlotPool(effectiveComponents);
+        var slotLease      = await AcquireSlotLeaseAsync(slotPool, slotPrincipals, cancellationToken)
+                                .ConfigureAwait(false);
 
-        var request = BuildSpawnRequest(execution, effectiveComponents, capabilitySids, desktop.Name,
-                                        networkAccessEnabled);
-        SandboxRunnerConnection connection;
+        // 租约从此刻起必须恰好终结一次：ExecuteWithSlotAsync 的 try/catch/finally 覆盖其后全部退出路径。
+        return await ExecuteWithSlotAsync(execution, stdoutCapture, stderrCapture, cancellationToken, windowHome,
+                                          effectiveComponents, account, networkAccessEnabled,
+                                          new SlotLeaseGuard(slotLease))
+           .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在已取得的槽位租约下完成一次执行：解析 capability SID 并追加槽位 SID、spawn 前统一校验、启动 runner、
+    ///         运行会话，并按普通/严格两种进程树策略终结租约。无论成功、取消还是失败，租约都恰好终结一次。
+    ///     </para>
+    ///     <para>
+    ///         Completes one execution under the acquired slot lease: resolves capability SIDs and appends the slot SID,
+    ///         validates the slot once before spawn, launches the runner, runs the session, and finalizes the lease
+    ///         under the ordinary or strict process-tree policy. The lease is finalized exactly once on success,
+    ///         cancellation, and failure alike.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private async Task<ProcessExecutionResult> ExecuteWithSlotAsync(
+        PreparedProcessExecution  execution,
+        IProcessOutputCapture     stdoutCapture,
+        IProcessOutputCapture     stderrCapture,
+        CancellationToken         cancellationToken,
+        AuthorizedReadWindowHome? windowHome,
+        WindowsSandboxComponents  effectiveComponents,
+        WindowsSandboxAccount     account,
+        bool                      networkAccessEnabled,
+        SlotLeaseGuard            slotGuard)
+    {
+        var                      spawnAttempted    = false;
+        SandboxRunnerConnection? launchedConnection = null;
+        Exception?               runFailure        = null;
         try
         {
-            // 生效在线时加载在线账户 profile：登录会话借此获得 schannel 客户端凭据
-            // （否则沙箱内 TLS 全部 SEC_E_NO_CREDENTIALS）；账户 profile 目录成为该
-            // 独立账户的可写面属有意权衡。offline 保持不加载。
-            connection = await _runnerLauncher
-                              .LaunchAsync(new RunnerLaunchRequest(effectiveComponents.RunnerExecutablePath, account,
-                                                                   execution.WorkingDirectory, networkAccessEnabled),
-                                           cancellationToken)
-                              .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (ToolExecutionUncertainException)
-        {
-            throw;
+            var capabilitySids = await ResolveCapabilitySids(execution, windowHome, effectiveComponents, cancellationToken)
+                                      .ConfigureAwait(false);
+            // 只按策略种类判定：只读策略在生产里也会携带 nuget/tools 等 additional write roots
+            // （UsesWriteCapabilities 为 true），若用它决定追加，只读令牌就会获得槽位可写目录的写权限。
+            // ReadOnly 一律不追加槽位 capability SID，保持只读边界。
+            if (_policy.Kind == SandboxPolicyKind.WorkspaceWrite)
+            {
+                capabilitySids = [..capabilitySids, slotGuard.CapabilitySid.Value];
+                SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                           $"capability-sid-appended slot={slotGuard.SlotIndex}");
+            }
+            else
+            {
+                SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                           $"capability-sid-not-appended slot={slotGuard.SlotIndex} kind=read-only " +
+                                           $"writeRoots={_policy.EffectiveWriteRoots.Count}");
+            }
+
+            using var desktop = CreateDesktop(account);
+
+            var request = BuildSpawnRequest(execution, effectiveComponents, capabilitySids, desktop.Name,
+                                            networkAccessEnabled);
+            // 统一 spawn 前校验（普通 Shell 与 C2 内层执行同一代码路径）：此刻本租约内绝无沙箱进程进入，
+            // 校验失败即按"证据充分"回收租约后 fail-closed。真实校验器在槽位目录被删或 ACL 拒绝时会抛裸
+            // Win32Exception/PlatformNotSupportedException，因此除取消外一律包装为启动期失败。
+            try
+            {
+                _validateSlot(slotGuard.Slot, slotGuard.ForeignCapabilitySids);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var slotProblem = ex as SandboxRuntimeTempSlotException;
+                var failingPath = slotProblem?.Path ?? slotGuard.Slot.Directory;
+                SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                           $"validation-failed slot={slotGuard.SlotIndex} path='{failingPath}' " +
+                                           $"type={ex.GetType().Name}" +
+                                           (slotProblem is null
+                                               ? string.Empty
+                                               : $" problems=[{string.Join(" | ", slotProblem.Problems)}]"));
+                await slotGuard.RetireAsync(wholeTreeExitConfirmed: true).ConfigureAwait(false);
+                throw new ProcessExecutionStartException(
+                    slotProblem is not null
+                        ? $"The runtime temp slot '{failingPath}' failed its pre-spawn contract validation: {slotProblem.Message}"
+                        : $"The runtime temp slot '{failingPath}' could not be validated before spawn: {ex.Message}",
+                    ex);
+            }
+
+            SandboxRunnerConnection connection;
+            try
+            {
+                // 生效在线时加载在线账户 profile：登录会话借此获得 schannel 客户端凭据
+                // （否则沙箱内 TLS 全部 SEC_E_NO_CREDENTIALS）；账户 profile 目录成为该
+                // 独立账户的可写面属有意权衡。offline 保持不加载。
+                // 普通 Shell 以 Background 保留命令返回后的后台后代，C2 内层执行以 Strict 要求整树退出可确认。
+                connection = await _runnerLauncher
+                                  .LaunchAsync(new RunnerLaunchRequest(effectiveComponents.RunnerExecutablePath, account,
+                                                                       execution.WorkingDirectory, networkAccessEnabled)
+                                               {
+                                                   ProcessTreeMode = windowHome is null
+                                                       ? SandboxProcessTreeMode.Background
+                                                       : SandboxProcessTreeMode.Strict
+                                               },
+                                               cancellationToken)
+                                  .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (ToolExecutionUncertainException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new ProcessExecutionStartException($"Failed to launch the sandbox runner: {ex.Message}", ex);
+            }
+
+            launchedConnection = connection;
+            return await RunLaunchedRunnerAsync(execution, connection, request, stdoutCapture, stderrCapture,
+                                                cancellationToken, () => spawnAttempted = true)
+               .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            throw new ProcessExecutionStartException($"Failed to launch the sandbox runner: {ex.Message}", ex);
+            runFailure = ex;
+            throw;
         }
+        finally
+        {
+            try
+            {
+                try
+                {
+                    await ConcludeSlotAsync(slotGuard, launchedConnection, windowHome is not null, spawnAttempted,
+                                            runFailure)
+                       .ConfigureAwait(false);
+                }
+                finally
+                {
+                    // 安全网：ConcludeSlotAsync 未终结（例如自身抛错或提前返回）时必须留下 Retained，绝不复用槽位。
+                    await slotGuard.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // 连接在此释放；Background 移交后台追踪的外层 Job 已 Detach，连接不再持有其句柄。
+                launchedConnection?.Dispose();
+            }
+        }
+    }
 
-        using (connection)
+    /// <summary>
+    ///     <para>
+    ///         在已启动的 runner 连接上完成既有帧协议会话（spawn_request、握手、输出与终态回收），并回报是否已开始
+    ///         投递 spawn_request，供调用方判定槽位是否可能被沙箱进程占用。
+    ///     </para>
+    ///     <para>
+    ///         Runs the existing frame-protocol session on the launched runner connection (spawn_request, handshake,
+    ///         output, and terminal reclamation) and reports whether delivering spawn_request had begun, so the caller
+    ///         can decide whether sandbox processes may have entered the slot.
+    ///     </para>
+    /// </summary>
+    private async Task<ProcessExecutionResult> RunLaunchedRunnerAsync(
+        PreparedProcessExecution execution,
+        SandboxRunnerConnection  connection,
+        RunnerSpawnRequest       request,
+        IProcessOutputCapture    stdoutCapture,
+        IProcessOutputCapture    stderrCapture,
+        CancellationToken        cancellationToken,
+        Action                   onSpawnAttempted)
+    {
         using (var session = RunnerSession.Start(connection, stdoutCapture, stderrCapture))
         using (var writerGate = new SemaphoreSlim(1, 1))
         {
@@ -343,6 +595,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
                                          stream =>
                                          {
                                              spawnWriteStarted = true;
+                                             // 开始投递 spawn_request 即视为沙箱进程可能进入槽位，供槽位终结判定使用。
+                                             onSpawnAttempted();
                                              return RunnerFrameCodec.WriteEncodedFrameAsync(
                                                  stream, encodedSpawnRequest, spawnWriteLinked.Token);
                                          },
@@ -418,9 +672,13 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
             }
 
             if (handshake.Error is not { } runnerError)
+            {
+                // 握手已返回且无 runner 错误；此后取消只会落入会话主体读循环，不会再回到握手期。
+                _onHandshakeAccepted?.Invoke();
                 return await RunSessionToEndAsync(execution, connection, session, writerGate,
                                                   stdoutCapture, stderrCapture, cancellationToken)
                    .ConfigureAwait(false);
+            }
             await ReclaimRunnerOrThrowUncertainAsync(connection, $"after runner error at stage '{runnerError.Stage}'")
                .ConfigureAwait(false);
             await AwaitReadLoopAsync(session).ConfigureAwait(false);
@@ -438,6 +696,360 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
             throw new ProcessExecutionStartException(
                 $"The sandbox runner failed at stage '{runnerError.Stage}'{windowsCode}: {runnerError.Message}",
                 errorCause);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         解析本次执行的槽位主体（受管沙箱组加沙箱账户 SID）；解析失败按命令未启动 fail-closed，消息带缺失
+    ///         组名与重新 provisioning 指引，绝不静默降级。主体解析器可注入：单元测试注入合成主体，生产与真机
+    ///         验收走真实本地组解析；未注入时按生效组件与 C2 授权形态判定 legacy 单组兼容。
+    ///     </para>
+    ///     <para>
+    ///         Resolves this execution's slot principals (the managed sandbox groups plus the sandbox account SID); a
+    ///         failed resolution fails closed with the command not started, naming the missing group and pointing at
+    ///         re-provisioning instead of degrading silently. The resolver is injectable: unit tests supply synthetic
+    ///         principals while production and real-machine acceptance use the real local-group lookup; when no
+    ///         resolver is injected, the legacy single-group compatibility follows the effective components and the
+    ///         authorized-read shape.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private SandboxRuntimeTempSlotPrincipals ResolveSlotPrincipals(
+        WindowsSandboxAccount account, WindowsSandboxComponents effectiveComponents, bool authorizedReadRequired)
+    {
+        try
+        {
+            return _resolveSlotPrincipals is { } resolver
+                ? resolver(account.AccountSid)
+                : ResolveSlotPrincipalsDefault(account.AccountSid, effectiveComponents, authorizedReadRequired);
+        }
+        catch (Exception ex)
+        {
+            SandboxDiagnosticLog.Event("runtime-tmp-slot", $"principals-failed type={ex.GetType().Name}");
+            throw new ProcessExecutionStartException(
+                "The sandbox runtime temp slot principals could not be resolved before the command started: " +
+                $"{ex.Message} Re-run provisioning from the management entry point so the managed sandbox groups " +
+                "exist, then retry the command.",
+                ex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>按本次生效 home 创建槽位池；构造失败按命令未启动 fail-closed。</para>
+    ///     <para>Creates the slot pool for the effective home; a construction failure fails closed with the command not started.</para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private ISandboxRuntimeTempSlotPool CreateSlotPool(WindowsSandboxComponents effectiveComponents)
+    {
+        try
+        {
+            return _slotPoolFactory(effectiveComponents.SandboxHome);
+        }
+        catch (Exception ex)
+        {
+            throw new ProcessExecutionStartException(
+                $"Failed to create the runtime temp slot pool for sandbox home '{effectiveComponents.SandboxHome}': {ex.Message}",
+                ex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在拒读刷新门外按池期限获取租约；取消原样传播，池耗尽包装为启动期异常并保留容量、在用数与保留数。
+    ///     </para>
+    ///     <para>
+    ///         Acquires a lease outside the deny-read refresh gate within the pool deadline; cancellation propagates
+    ///         untouched and pool exhaustion is wrapped as a start-up failure that preserves the capacity, in-use, and
+    ///         retained counts.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private static async Task<ISandboxRuntimeTempSlotLease> AcquireSlotLeaseAsync(
+        ISandboxRuntimeTempSlotPool pool, SandboxRuntimeTempSlotPrincipals principals, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await pool.AcquireAsync(principals, SandboxRuntimeTempSlotPool.DefaultAcquireWaitTimeout,
+                                           cancellationToken)
+                             .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (SandboxRuntimeTempSlotPoolExhaustedException ex)
+        {
+            SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                       $"pool-exhausted capacity={ex.Capacity} inUse={ex.InUseCount} " +
+                                       $"retained={ex.RetainedCount}");
+            throw new ProcessExecutionStartException(
+                $"No runtime temp slot for sandbox home '{ex.SandboxHome}' became available within " +
+                $"{(int)SandboxRuntimeTempSlotPool.DefaultAcquireWaitTimeout.TotalSeconds}s " +
+                $"(capacity {ex.Capacity}, in use {ex.InUseCount}, retained {ex.RetainedCount}). Retained slots are " +
+                "never reused because the process-tree exit evidence for their previous occupant is missing; retry " +
+                "after the running commands finish.",
+                ex);
+        }
+        catch (Exception ex)
+        {
+            throw new ProcessExecutionStartException(
+                $"Failed to acquire a runtime temp slot for sandbox home '{pool.SandboxHome}': {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按进程树策略与本次执行结果终结租约：spawn 前失败/取消直接回收；spawn 之后一律先 detach 外层 Job，
+    ///         C2 严格执行必须确认整树退出（确认失败则保留并抛不确定性），普通 Shell 按活跃进程数决定回收或移交
+    ///         后台追踪。终结只发生一次，终结自身失败不覆盖原始异常。
+    ///     </para>
+    ///     <para>
+    ///         Finalizes the lease per the process-tree policy and this execution's outcome: pre-spawn failures and
+    ///         cancellations reclaim directly; after spawn starts the outer job is always detached first, a strict C2
+    ///         execution reclaims only after whole-tree exit is confirmed (retaining the slot and throwing the
+    ///         uncertainty when confirmation fails), and an ordinary shell reclaims or hands off to background tracking
+    ///         based on the active process count. Finalization happens exactly once and its own failures never replace
+    ///         the original exception.
+    ///     </para>
+    /// </summary>
+    /// <exception cref="ToolExecutionUncertainException">
+    ///     <para>严格模式下缺少外层 Job，或整树退出确认失败。</para>
+    ///     <para>The strict mode outer job is missing, or whole-tree exit confirmation failed.</para>
+    /// </exception>
+    [SupportedOSPlatform("windows")]
+    private async Task ConcludeSlotAsync(
+        SlotLeaseGuard          slotGuard,
+        SandboxRunnerConnection? connection,
+        bool                    strictProcessTree,
+        bool                    spawnAttempted,
+        Exception?              runFailure)
+    {
+        // 未开始投递 spawn_request：本租约内没有沙箱进程进入。但"没有进程进入"不等于"已确认整树退出"——
+        // launcher 在 runner 已挂载/已恢复后握手或 PID 校验失败、且终止时整树确认失败会抛
+        // ToolExecutionUncertainException（此时 spawnAttempted 仍为 false）。因此只有非不确定性失败才允许按
+        // 证据充分回收；任何不确定性失败一律保留槽位（DESIGN §3.2：任一处 uncertain → Retain(false)）。
+        if (!spawnAttempted)
+        {
+            await slotGuard.RetireAsync(runFailure is not ToolExecutionUncertainException).ConfigureAwait(false);
+            return;
+        }
+
+        if (strictProcessTree)
+        {
+            await ConcludeStrictAsync(slotGuard, connection, runFailure).ConfigureAwait(false);
+            return;
+        }
+
+        await ConcludeBackgroundAsync(slotGuard, connection).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         Strict（C2）收尾：spawn 之后无论成功、取消还是失败，都必须先 detach 外层 Job 并确认整树退出；
+    ///         确认失败按"执行结果未知"保留槽位并抛出不确定性异常（原始失败不是不确定性异常时作为 inner 保留），
+    ///         确认成功才回收，原始失败由调用方 finally 自然继续上抛。
+    ///     </para>
+    ///     <para>
+    ///         Strict (C2) teardown: after spawn starts, success, cancellation, and failure alike must detach the outer
+    ///         job and confirm whole-tree exit first. A failed confirmation retains the slot as an unknown result and
+    ///         throws the uncertainty exception (wrapping the original failure as inner when the original was not
+    ///         uncertain); a successful confirmation reclaims the slot while the original failure keeps propagating from
+    ///         the caller's finally.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private async Task ConcludeStrictAsync(
+        SlotLeaseGuard slotGuard, SandboxRunnerConnection? connection, Exception? runFailure)
+    {
+        var tree = connection?.DetachProcessTree();
+        if (tree is null)
+        {
+            // 没有外层 Job 就没有整树证据：不可声称已退出，保留槽位并按执行结果未知处理。
+            await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
+            throw CannotConfirmStrictWholeTreeExit(runFailure, "the sandbox runner outer job is unavailable");
+        }
+
+        try
+        {
+            // 有界期限自行兜底：不使用可能已被取消的命令令牌，避免把本可确认的收尾误判为不确定。
+            await _confirmWholeTreeExit(tree, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (ToolExecutionUncertainException confirmFailure)
+        {
+            await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
+            throw CannotConfirmStrictWholeTreeExit(runFailure, confirmFailure.Message);
+        }
+        catch (Exception confirmFailure) when (confirmFailure is Win32Exception or ObjectDisposedException)
+        {
+            await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
+            throw CannotConfirmStrictWholeTreeExit(runFailure, confirmFailure.Message);
+        }
+        finally
+        {
+            tree.Dispose();
+        }
+
+        // 整树退出已确认（自然排空或终止后清空）：可以回收；原始失败（含取消）由 finally 自然继续上抛。
+        await slotGuard.RetireAsync(wholeTreeExitConfirmed: true).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>普通 Shell 收尾：先 detach 外层 Job，再按活跃进程数决定回收或移交后台追踪。</para>
+    ///     <para>
+    ///         Ordinary-shell teardown: detach the outer job first, then reclaim or hand off to background tracking based
+    ///         on the active process count.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private async Task ConcludeBackgroundAsync(SlotLeaseGuard slotGuard, SandboxRunnerConnection? connection)
+    {
+        var tree = connection?.DetachProcessTree();
+        if (tree is null)
+        {
+            // 没有外层 Job 就没有整树证据：不声称已退出，保留槽位。
+            await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
+            return;
+        }
+
+        var handedOff = false;
+        try
+        {
+            int activeProcesses;
+            try
+            {
+                activeProcesses = _readActiveProcessCount(tree);
+            }
+            catch (Exception ex) when (ex is Win32Exception or ObjectDisposedException)
+            {
+                // 查询失败即证据不足，绝不把"查不到"当成 0。
+                SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                           $"background-query-failed slot={slotGuard.SlotIndex} type={ex.GetType().Name}");
+                activeProcesses = -1;
+            }
+
+            if (activeProcesses == 0)
+                await slotGuard.RetireAsync(wholeTreeExitConfirmed: true).ConfigureAwait(false);
+            else if (activeProcesses < 0)
+                await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
+            else
+                handedOff = await slotGuard.HandOffToBackgroundAsync(tree).ConfigureAwait(false);
+        }
+        finally
+        {
+            // 移交成功后 Job 归后台追踪器，backend 不再触碰；未移交才由这里释放句柄。
+            if (!handedOff) tree.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         构造"无法确认 Strict 整树退出"的不确定性异常：原始失败已是不确定性异常时优先原样返回它（保留既有
+    ///         语义），否则把原始失败作为 inner 保留，让 C2 协调器据此持久化"回收未知"禁用。
+    ///     </para>
+    ///     <para>
+    ///         Builds the "strict whole-tree exit unconfirmed" uncertainty exception: an already-uncertain original
+    ///         failure is returned as-is to preserve the existing semantics, otherwise the original failure is kept as
+    ///         the inner exception so the C2 coordinator persists the unknown-reclamation disable state.
+    ///     </para>
+    /// </summary>
+    private static ToolExecutionUncertainException CannotConfirmStrictWholeTreeExit(
+        Exception? runFailure, string detail)
+    {
+        if (runFailure is ToolExecutionUncertainException originalUncertain) return originalUncertain;
+
+        return new ToolExecutionUncertainException(
+            $"The sandbox runner whole process tree exit could not be confirmed after a strict authorized execution " +
+            $"({detail}); the runtime temp slot is retained and authorized execution stays disabled until the process " +
+            "tree exit is proven.",
+            runFailure);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         槽位租约终结守卫：用 <see cref="Interlocked" /> 保证回收、后台移交与安全网 Dispose 竞争下每个租约恰好
+    ///         终结一次；终结自身异常只记诊断并尽力补一次安全网 Dispose，绝不覆盖调用方的原始异常。
+    ///     </para>
+    ///     <para>
+    ///         The slot lease finalization guard: <see cref="Interlocked" /> makes reclamation, background hand-off, and
+    ///         the safety-net Dispose converge on exactly one finalization per lease; a finalization failure only logs
+    ///         diagnostics and best-effort runs the safety-net Dispose, never replacing the caller's original exception.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private sealed class SlotLeaseGuard(ISandboxRuntimeTempSlotLease lease) : IAsyncDisposable
+    {
+        private int _concluded;
+
+        internal int SlotIndex => lease.SlotIndex;
+
+        internal SandboxRuntimeTempSlot Slot => lease.Slot;
+
+        internal SecurityIdentifier CapabilitySid => lease.CapabilitySid;
+
+        internal IReadOnlyList<SecurityIdentifier> ForeignCapabilitySids => lease.ForeignCapabilitySids;
+
+        internal async Task RetireAsync(bool wholeTreeExitConfirmed)
+        {
+            if (Interlocked.Exchange(ref _concluded, 1) != 0) return;
+            await RetireCoreAsync(wholeTreeExitConfirmed).ConfigureAwait(false);
+        }
+
+        internal async Task<bool> HandOffToBackgroundAsync(SandboxProcessTreeJob processTree)
+        {
+            if (Interlocked.Exchange(ref _concluded, 1) != 0) return false;
+            try
+            {
+                await lease.HandOffToBackgroundAsync(processTree, CancellationToken.None).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // 移交未完成：所有权仍在 backend，按证据不足保留槽位（绝不把"可能已移交"当成成功）。
+                SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                           $"handoff-failed slot={lease.SlotIndex} type={ex.GetType().Name}");
+                await RetireCoreAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
+                return false;
+            }
+        }
+
+        /// <summary>
+        ///     <para>
+        ///         安全网：尚未终结时按"证据不足"保留槽位（绝不复用）；已终结或已移交后台追踪时无操作（幂等）。
+        ///     </para>
+        ///     <para>
+        ///         The safety net: retains the slot as evidence-free when it was never finalized (never reusing it), and
+        ///         is a no-op once finalized or handed off to background tracking.
+        ///     </para>
+        /// </summary>
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _concluded, 1) != 0) return;
+            await RetireCoreAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
+        }
+
+        private async Task RetireCoreAsync(bool wholeTreeExitConfirmed)
+        {
+            try
+            {
+                await lease.RetireAsync(wholeTreeExitConfirmed, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // 回收失败已在租约内落 Retained；这里只补一次安全网 Dispose 并记诊断，不上抛以免覆盖原始异常。
+                SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                           $"retire-failed slot={lease.SlotIndex} " +
+                                           $"confirmed={wholeTreeExitConfirmed} type={ex.GetType().Name}");
+                try
+                {
+                    await lease.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception disposeError)
+                {
+                    SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                               $"dispose-failed slot={lease.SlotIndex} type={disposeError.GetType().Name}");
+                }
+            }
         }
     }
 
@@ -544,7 +1156,11 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
                                                      Environment.UserName, true, execution.GrantScope);
                 // 门内复核最终写根（含基线写根、临时写根与 grant 写根）不得覆盖共享 home 下后来登记的另一端组件或 C1 路径：
                 // 本校验与组合期登记共用同一把按 home 键控的跨进程刷新门，消除跨端并发竞态。
+                // 运行时临时槽容器的双向互斥不依赖共享清单，也不要求容器已创建：refresh 前无条件显式校验一次。
                 phase = "protected-paths-check";
+                WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(payload.WriteRoots,
+                                                                                         effectiveHome,
+                                                                                         "sandbox refresh write root");
                 WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths(payload.WriteRoots,
                                                                                          effectiveHome,
                                                                                          "sandbox refresh write root");
