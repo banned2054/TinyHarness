@@ -89,15 +89,18 @@ public static class SandboxProtectedPathsStore
     /// <summary>
     ///     <para>
     ///         组合期 C1 保护路径清单：权限系统实例路径（用户配置、共享信任文件与会话存储目录）
-    ///         加上沙箱完整性路径（home、凭据目录、deny 簿记、cap_sid、执行组件目录与 users 文件），
-    ///         规范化后去重保持顺序。路径全部来自组合期已校验的绝对路径。
+    ///         加上沙箱完整性路径（home、凭据目录、deny 簿记、cap_sid、执行组件目录、users 文件、
+    ///         持久化提权租约目录、共享 C2 禁用状态目录与运行时临时槽容器），规范化后去重保持顺序。
+    ///         路径全部来自组合期已校验的绝对路径。
     ///     </para>
     ///     <para>
     ///         The composition-time C1 protection manifest: the permission-system instance paths (the
     ///         user config, the shared trust file, and the session-store directory) plus the sandbox
     ///         integrity paths (the home, the credentials directory, deny bookkeeping, cap_sid, the
-    ///         component executables, and the users file), canonicalized, deduplicated and
-    ///         order-preserving. Every path is an absolute path already validated at composition.
+    ///         component executables, the users file, the persistent provisioning lease directory, the
+    ///         shared C2 disable state directory, and the runtime temp slot container), canonicalized,
+    ///         deduplicated and order-preserving. Every path is an absolute path already validated at
+    ///         composition.
     ///     </para>
     /// </summary>
     public static IReadOnlyList<string> ComposeManifest(
@@ -111,7 +114,9 @@ public static class SandboxProtectedPathsStore
             components.RunnerExecutablePath,
             components.UsersFilePath,
             SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory(),
-            AuthorizedReadDisableFile.DefaultSharedStateDirectory
+            AuthorizedReadDisableFile.DefaultSharedStateDirectory,
+            // 槽位容器覆盖槽位租约与元数据（runtime-tmp-v2\metadata、slots），与租约/C2 状态目录同级保护。
+            SandboxRuntimeTempSlotLayout.ContainerDirectory(components.SandboxHome)
         };
         paths.AddRange(components.ProtectedHomeSubpaths);
         if (permissionSystemPaths is not null) paths.AddRange(permissionSystemPaths);

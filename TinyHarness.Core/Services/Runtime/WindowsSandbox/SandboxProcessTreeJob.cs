@@ -139,6 +139,39 @@ internal sealed partial class SandboxProcessTreeJob : IDisposable
     }
 
     /// <summary>
+    ///     <para>
+    ///         包装一个由其他进程复制过来的外层 Job 句柄（接续进程的用例），句柄所有权转移给返回的实例；
+    ///         空、已关闭或无效句柄拒绝，绝不返回无法查询的半成品。
+    ///     </para>
+    ///     <para>
+    ///         Wraps an outer job handle duplicated from another process (the continuation-process case); ownership
+    ///         transfers to the returned instance, and a null, closed, or invalid handle is refused instead of
+    ///         returning an unqueryable half-built object.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         句柄必须带有 <c>JOB_OBJECT_QUERY</c>；调用方负责在复制时保留该访问权限，并在返回实例释放前不得
+    ///         自行关闭原句柄。
+    ///     </para>
+    ///     <para>
+    ///         The handle must carry <c>JOB_OBJECT_QUERY</c>: the caller keeps that access right when duplicating and
+    ///         must not close the original handle before the returned instance is disposed.
+    ///     </para>
+    /// </remarks>
+    internal static SandboxProcessTreeJob FromHandle(SafeFileHandle job)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException(
+                "The sandbox runner outer job requires Windows Job Object semantics.");
+        if (job.IsInvalid || job.IsClosed)
+            throw new ArgumentException("The outer job handle is invalid or already closed.", nameof(job));
+
+        return new SandboxProcessTreeJob(job);
+    }
+
+    /// <summary>
     ///     <para>把已存在的进程挂入外层 Job；挂载失败返回 false，错误码由调用方读取。</para>
     ///     <para>
     ///         Assigns an existing process to the outer job; false means the assignment failed and the caller owns

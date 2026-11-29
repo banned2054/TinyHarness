@@ -25,4 +25,6 @@ namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 [JsonSerializable(typeof(RunnerErrorPayload))]
 [JsonSerializable(typeof(SandboxProvisionAuditRecord))]
 [JsonSerializable(typeof(SandboxProvisionLeaseRecord))]
+[JsonSerializable(typeof(SandboxRuntimeTempSlotLeaseRecord))]
+[JsonSerializable(typeof(SandboxRuntimeTempSlotDirectoryIdentity))]
 internal sealed partial class WindowsSandboxJsonContext : JsonSerializerContext;

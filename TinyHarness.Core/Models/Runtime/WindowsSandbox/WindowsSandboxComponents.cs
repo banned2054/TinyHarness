@@ -53,6 +53,19 @@ public sealed record WindowsSandboxComponents
 
     /// <summary>
     ///     <para>
+    ///         运行时临时槽容器目录名（&lt;home&gt;\runtime-tmp-v2）：槽位、槽位租约与元数据所在目录名的
+    ///         唯一事实来源，应用层 C1 分类与 provisioning 写根互斥共用该常量。
+    ///     </para>
+    ///     <para>
+    ///         The runtime temp slot container directory name (&lt;home&gt;\runtime-tmp-v2): the single source of
+    ///         truth for the directory holding slots, slot leases, and metadata, shared by the
+    ///         application-layer C1 classification and the provisioning write-root mutual exclusion.
+    ///     </para>
+    /// </summary>
+    public const string RuntimeTempSlotContainerDirectoryName = "runtime-tmp-v2";
+
+    /// <summary>
+    ///     <para>
     ///         授权执行专用账户的缺省名（helper 协议 v7 provisioning 创建，与 Rust branding 常量同源）。
     ///         账户对只加入授权组、绝不加入沙箱组：授权组承载“全量 deny − 获批读”面，普通沙箱组的
     ///         全量 deny 不会压制获批读；普通执行绝不使用这两个账户。
@@ -172,6 +185,19 @@ public sealed record WindowsSandboxComponents
 
     /// <summary>
     ///     <para>
+    ///         运行时临时槽容器（&lt;home&gt;\runtime-tmp-v2）：槽位、槽位租约与元数据所在，受权限系统
+    ///         保护，不得成为任何沙箱写根。
+    ///     </para>
+    ///     <para>
+    ///         The runtime temp slot container (&lt;home&gt;\runtime-tmp-v2) holding slots, slot leases, and
+    ///         metadata; it is permission-system protected and must never become a sandbox write root.
+    ///     </para>
+    /// </summary>
+    public string RuntimeTempSlotContainerDirectory =>
+        Path.Combine(SandboxHome, RuntimeTempSlotContainerDirectoryName);
+
+    /// <summary>
+    ///     <para>
     ///         凭据目录（&lt;home&gt;\.sandbox-secrets）：DPAPI 凭据与账户映射所在，provisioning
     ///         对沙箱组永久 DENY。
     ///     </para>
@@ -195,25 +221,29 @@ public sealed record WindowsSandboxComponents
 
     /// <summary>
     ///     <para>
-    ///         home 下受权限系统保护的敏感子路径（凭据目录、deny 簿记目录、授权映射表与执行组件
-    ///         目录），供两端组合点构建应用层 C1 分类集。默认 tmp/tools/nuget-cache 运行时根物理
-    ///         位于 home 下但刻意不在其中——整 home 入 C1 会把运行时根恒判保护类。组合期完整性
-    ///         保护分两层：常设写根校验仍以整 home 为准，配置运行时根校验以本子路径集为准（运行
-    ///         时根位于 home 内是预期布局）。
+    ///         home 下受权限系统保护的敏感子路径（凭据目录、deny 簿记目录、授权映射表、执行组件目录
+    ///         与运行时临时槽容器），供两端组合点构建应用层 C1 分类集。默认 tmp/tools/nuget-cache
+    ///         运行时根物理位于 home 下但刻意不在其中——整 home 入 C1 会把运行时根恒判保护类。组合期
+    ///         完整性保护分两层：常设写根校验仍以整 home 为准，配置运行时根校验以本子路径集为准
+    ///         （运行时根位于 home 内是预期布局）。
     ///     </para>
     ///     <para>
     ///         The permission-system-protected sensitive subpaths under the home (the credentials directory,
-    ///         the deny bookkeeping directory, the authorization mapping table, and the execution components
-    ///         directory) for the composition sites to build the application-layer C1 classification set. The
-    ///         default tmp/tools/nuget-cache runtime roots physically sit under the home but are deliberately
-    ///         absent — putting the whole home into C1 would classify every runtime root as protected.
-    ///         Composition-time integrity protection has two layers: the standing write-root check still
-    ///         keys on the whole home, while the configured runtime-root check keys on these subpaths
-    ///         (runtime roots living under the home are the expected layout).
+    ///         the deny bookkeeping directory, the authorization mapping table, the execution components
+    ///         directory, and the runtime temp slot container) for the composition sites to build the
+    ///         application-layer C1 classification set. The default tmp/tools/nuget-cache runtime roots
+    ///         physically sit under the home but are deliberately absent — putting the whole home into C1
+    ///         would classify every runtime root as protected. Composition-time integrity protection has two
+    ///         layers: the standing write-root check still keys on the whole home, while the configured
+    ///         runtime-root check keys on these subpaths (runtime roots living under the home are the
+    ///         expected layout).
     ///     </para>
     /// </summary>
     public IReadOnlyList<string> ProtectedHomeSubpaths =>
-        [CredentialsDirectory, SandboxDirectory, CapabilitySidPath, SandboxBinDirectory];
+    [
+        CredentialsDirectory, SandboxDirectory, CapabilitySidPath, SandboxBinDirectory,
+        RuntimeTempSlotContainerDirectory
+    ];
 
     /// <summary>
     ///     <para>解析 home：空白时使用所选网络模式的独立默认 home；显式值必须为绝对路径，否则拒绝。</para>

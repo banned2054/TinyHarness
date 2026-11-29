@@ -156,14 +156,16 @@ public sealed class WindowsSandboxProvisioner(
     /// <summary>
     ///     <para>
     ///         构造 provisioning 计划：路径校验、root/环境推导、payload 构造与 base64 长度检查。
-    ///         无副作用。设置非法（路径缺失/非绝对、额外写根相对）或 payload base64 超过 UAC 位置
-    ///         参数上限时抛带上下文的异常——UAC 启动（UseShellExecute=true）无法使用环境分块通道。
+    ///         无副作用。设置非法（路径缺失/非绝对、额外写根相对、写根与运行时临时槽容器双向重叠）
+    ///         或 payload base64 超过 UAC 位置参数上限时抛带上下文的异常——UAC 启动
+    ///         （UseShellExecute=true）无法使用环境分块通道。
     ///     </para>
     ///     <para>
     ///         Builds the provisioning plan: path validation, root/environment
     ///         derivation, payload construction, and the base64 length check. No
     ///         side effects. Invalid settings (missing/non-absolute paths, relative
-    ///         additional write roots) or a base64 payload past the UAC positional
+    ///         additional write roots, write roots overlapping the runtime temp slot
+    ///         container bidirectionally) or a base64 payload past the UAC positional
     ///         argument limit throw contextual exceptions — the UAC launch
     ///         (UseShellExecute=true) cannot use the chunked environment channel.
     ///     </para>
@@ -196,6 +198,11 @@ public sealed class WindowsSandboxProvisioner(
             plan.ResolvedComponents.Setup, plan.ResolvedComponents.AppBaseDirectory, effectiveWriteRoots);
         WindowsSandboxComponentResolver.ValidateExecutableForUse(
             plan.ResolvedComponents.Runner, plan.ResolvedComponents.AppBaseDirectory, effectiveWriteRoots);
+        // 运行时临时槽容器承载槽位租约与元数据：写根覆盖容器（含 home 或更上层祖先）、等于容器或
+        // 落入容器（含 junction/8.3 别名）都在提权前拒绝，不依赖共享清单或容器已创建。
+        WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(effectiveWriteRoots,
+                                                                                plan.SandboxHome,
+                                                                                "provisioning write root");
         // 若该 home 已由另一端登记了保护路径（例如另一套安装包组件），provisioning 写根同样不得覆盖它们。
         WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths(effectiveWriteRoots,
                                                                                  plan.SandboxHome,
@@ -346,31 +353,70 @@ public sealed class WindowsSandboxProvisioner(
 
     /// <summary>
     ///     <para>
-    ///         提权执行计划并汇总结果。无论 <c>SandboxHome</c> 是已存在还是首次初始化尚未创建，均在按
-    ///         home 规范键控的拒读刷新门内串行执行最终身份复核、共享保护清单复核与提权写 ACL，使之与
-    ///         另一端的组件登记（<see cref="WindowsSandboxComposer.Compose" />）使用同一同步边界。正常结束
+    ///         提权执行计划并汇总结果。开头顶型 payload 快照，并复核计划里的 base64/哈希/载荷对象与快照一致、
+    ///         快照目标 home 与计划组件一致，任何不一致都在提权前拒绝；随后无论 <c>SandboxHome</c> 是已存在
+    ///         还是首次初始化尚未创建，均在按 home 规范键控的拒读刷新门内串行执行最终身份复核、共享保护
+    ///         清单与槽位容器双向复核、并以该快照下发提权写 ACL，使之与另一端的组件登记
+    ///         （<see cref="WindowsSandboxComposer.Compose" />）使用同一同步边界。正常结束
     ///         （Completed / Failed / Declined）立即清理持久化租约并释放门；NotFinished 不 kill 提权进程，
     ///         通过 <see cref="ISandboxDenyReadRefreshGateHandle.PersistUntilProcessExits" /> 持久化绑定实际
     ///         写入者进程身份，使即便 CLI 进程立即退出、互斥体被内核标记为已放弃，保护仍持续到 OS 确认
-    ///         实际写入者退出。每次调用都追加一行审计，Completed 后重新 InspectAsync。
+    ///         实际写入者退出。每次调用都追加一行审计（内容取自快照），Completed 后重新 InspectAsync。
     ///     </para>
     ///     <para>
-    ///         Runs the plan elevated and summarizes the outcome. Holds the canonical home-keyed deny-read
-    ///         refresh gate across the final identity check, the shared protected-path check, and elevated
-    ///         ACL writes for both existing homes and first-time provisioning (before the home directory
-    ///         exists), sharing the same synchronization boundary with peer component registration
-    ///         (<see cref="WindowsSandboxComposer.Compose" />). Completed / Failed / Declined clear the
-    ///         durable lease and release the gate immediately; NotFinished never kills the elevated process
-    ///         and durably binds protection to the actual writer process through
+    ///         Runs the plan elevated and summarizes the outcome. It freezes a payload snapshot up front and
+    ///         re-checks that the plan's base64 payload, hash, and payload object all match that snapshot,
+    ///         and that the snapshot targets the plan's sandbox home; any mismatch is refused before
+    ///         elevation. Then, for both existing homes and first-time provisioning (before the home
+    ///         directory exists), it holds the canonical home-keyed deny-read refresh gate across the
+    ///         final identity check, the shared protected-path and slot-container bidirectional checks, and
+    ///         the elevated ACL writes delivered from that snapshot, sharing the same synchronization
+    ///         boundary with peer component registration (<see cref="WindowsSandboxComposer.Compose" />).
+    ///         Completed / Failed / Declined clear the durable lease and release the gate immediately;
+    ///         NotFinished never kills the elevated process and durably binds protection to the actual
+    ///         writer process through
     ///         <see cref="ISandboxDenyReadRefreshGateHandle.PersistUntilProcessExits" /> so protection
     ///         survives even after the CLI exits and the mutex becomes abandoned, until the OS confirms the
-    ///         writer has exited. Every call appends one audit line, and Completed re-runs InspectAsync.
+    ///         writer has exited. Every call appends one audit line (taken from the snapshot), and Completed
+    ///         re-runs InspectAsync.
     ///     </para>
     /// </summary>
     public async Task<WindowsSandboxProvisionResult> ProvisionAsync(
         WindowsSandboxProvisionPlan plan, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(plan);
+
+        // 快照必须在拿门与发起 UAC 之前定型：校验、下发与审计只读这份字节，计划侧任何字段与快照
+        // 不一致都按 fail-closed 拒绝，避免"校验 A、下发/审计 B"的错配。
+        var snapshotJson   = plan.PayloadJson.ToArray();
+        var snapshotBase64 = Convert.ToBase64String(snapshotJson);
+        var snapshotSha256 = Convert.ToHexString(SHA256.HashData(snapshotJson));
+        if (!string.Equals(plan.Base64Payload, snapshotBase64, StringComparison.Ordinal))
+            throw new
+                InvalidOperationException($"The provisioning plan base64 payload for sandbox home '{plan.Components.SandboxHome}' " +
+                                          "does not match its payload snapshot; refusing to start provisioning.");
+        if (!string.Equals(plan.PayloadSha256, snapshotSha256, StringComparison.OrdinalIgnoreCase))
+            throw new
+                InvalidOperationException($"The provisioning plan payload hash '{plan.PayloadSha256}' does not match the " +
+                                          $"snapshot hash '{snapshotSha256}' for sandbox home '{plan.Components.SandboxHome}'; " +
+                                          "refusing to start provisioning.");
+        if (!JsonSerializer.SerializeToUtf8Bytes(plan.Payload, WindowsSandboxJsonContext.Default.SandboxSetupPayload)
+                          .AsSpan().SequenceEqual(snapshotJson))
+            throw new
+                InvalidOperationException($"The provisioning plan payload object for sandbox home '{plan.Components.SandboxHome}' " +
+                                          "no longer matches its serialized snapshot; refusing to start provisioning.");
+
+        var snapshotPayload = JsonSerializer.Deserialize(snapshotJson,
+                                                         WindowsSandboxJsonContext.Default.SandboxSetupPayload)
+                              ?? throw new
+                                  InvalidOperationException($"The provisioning payload snapshot for sandbox home " +
+                                                            $"'{plan.Components.SandboxHome}' could not be deserialized; " +
+                                                            "refusing to start provisioning.");
+        if (!string.Equals(snapshotPayload.SandboxHome, plan.Components.SandboxHome, StringComparison.OrdinalIgnoreCase))
+            throw new
+                InvalidOperationException($"The provisioning payload snapshot targets sandbox home '{snapshotPayload.SandboxHome}' " +
+                                          $"but the plan components target '{plan.Components.SandboxHome}'; " +
+                                          "refusing to start provisioning.");
 
         // 首次 provisioning（home 尚未创建）与已有 home 均使用同一规范 home 键获取跨进程刷新门，
         // 避免 helper 创建 home 后、ACL 尚未写完期间另一端并发登记组件。
@@ -391,7 +437,12 @@ public sealed class WindowsSandboxProvisioner(
                 WindowsSandboxComponentResolver.VerifyFileIdentityUnchanged(plan.Components.SetupExecutablePath,
                                                                             plan.SetupIdentity,
                                                                             "Windows sandbox setup executable");
-            WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths(plan.Payload.WriteRoots,
+            // 提权前复核快照实际下发的写根：覆盖容器（home 及以上祖先）、等于容器或落入容器
+            // （含 junction/8.3 别名）都必须在本端发起 UAC 之前拒绝。
+            WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(snapshotPayload.WriteRoots,
+                                                                                     plan.Components.SandboxHome,
+                                                                                     "provisioning write root");
+            WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths(snapshotPayload.WriteRoots,
                                                                                      plan.Components.SandboxHome,
                                                                                      "provisioning write root");
 
@@ -400,7 +451,7 @@ public sealed class WindowsSandboxProvisioner(
             gate.BeginProvisioning(plan.Components.SetupExecutablePath);
 
             elevation = await elevator.ElevateAsync(plan.Components,
-                                                    plan.Base64Payload,
+                                                    snapshotBase64,
                                                     identity => gate.BeginExternalWriter(identity,
                                                         plan.Components.SetupExecutablePath),
                                                     cancellationToken)
@@ -463,7 +514,8 @@ public sealed class WindowsSandboxProvisioner(
                     new InvalidOperationException($"Unhandled sandbox setup elevation outcome '{elevation.Outcome}'.");
         }
 
-        var auditError = await TryAppendAuditAsync(plan, outcome, elevation.ExitCode, errorSummary)
+        var auditError = await TryAppendAuditAsync(plan, snapshotPayload, snapshotSha256, outcome,
+                                                  elevation.ExitCode, errorSummary)
            .ConfigureAwait(false);
         result = result with { AuditWriteError = auditError };
 
@@ -480,25 +532,28 @@ public sealed class WindowsSandboxProvisioner(
 
     /// <summary>
     ///     <para>
-    ///         尽力而为的审计追加：目录不存在则创建；写失败返回说明文本而不抛出、不改写命令结果。
+    ///         尽力而为的审计追加：目录不存在则创建；记录内容取自提权前定型的 payload 快照（mode、refreshOnly
+    ///         与哈希），不读计划里可能被改动的副本；写失败返回说明文本而不抛出、不改写命令结果。
     ///     </para>
     ///     <para>
-    ///         Best-effort audit append: missing directories are created; a write
-    ///         failure returns an explanation instead of throwing and never
+    ///         Best-effort audit append: missing directories are created; the record is taken from the payload
+    ///         snapshot frozen before elevation (mode, refreshOnly, and hash) rather than from the plan's
+    ///         mutable copies; a write failure returns an explanation instead of throwing and never
     ///         rewrites the command result.
     ///     </para>
     /// </summary>
     private static async Task<string?> TryAppendAuditAsync(
-        WindowsSandboxProvisionPlan plan, string outcome, int? exitCode, string? error)
+        WindowsSandboxProvisionPlan plan, SandboxSetupPayload payload, string payloadSha256,
+        string outcome, int? exitCode, string? error)
     {
         var record = new SandboxProvisionAuditRecord
         {
             TimestampUtc  = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
             Outcome       = outcome,
             ExitCode      = exitCode,
-            Mode          = plan.Payload.Mode,
-            RefreshOnly   = plan.Payload.RefreshOnly,
-            PayloadSha256 = plan.PayloadSha256,
+            Mode          = payload.Mode,
+            RefreshOnly   = payload.RefreshOnly,
+            PayloadSha256 = payloadSha256,
             Error         = error is null ? null : Truncate(error)
         };
         try

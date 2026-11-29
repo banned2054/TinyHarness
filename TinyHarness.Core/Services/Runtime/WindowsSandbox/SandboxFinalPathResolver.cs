@@ -79,6 +79,82 @@ internal static partial class SandboxFinalPathResolver
 
     /// <summary>
     ///     <para>
+    ///         解析路径的最终落点，允许尾部段尚未创建：对最近已存在祖先展开 junction/8.3 短名，再拼回
+    ///         缺失的尾部段，使路径物化前后收敛到同一规范形态。非 Windows、空白入参、非完全限定路径、
+    ///         悬空重解析点、无权限或无法上溯到已存在祖先时返回 null，绝不抛出。
+    ///     </para>
+    ///     <para>
+    ///         Resolves a path's final location while allowing tail segments that do not exist yet: the
+    ///         nearest existing ancestor is expanded (junctions and 8.3 short names) and the missing tail
+    ///         segments are re-appended, so the path converges on one canonical form before and after it
+    ///         materializes. Returns null — never throws — on non-Windows platforms, blank input, a
+    ///         non-fully-qualified path, dangling reparse points, access denial, or a walk that never
+    ///         reaches an existing ancestor.
+    ///     </para>
+    /// </summary>
+    internal static string? TryGetFinalPathAllowMissing(string path)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) ||
+            !Path.IsPathFullyQualified(path))
+            return null;
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+
+        var missingSegments = new Stack<string>();
+        var current         = fullPath;
+
+        while (!string.IsNullOrEmpty(current))
+        {
+            var resolved = TryGetFinalDirectoryPath(current, out var win32Error);
+            if (resolved is not null)
+            {
+                var combined = resolved;
+                while (missingSegments.Count > 0)
+                    combined = Path.Combine(combined, missingSegments.Pop());
+                return combined;
+            }
+
+            if (!IsPathMissingError(win32Error)) return null;
+
+            // 悬空重解析点（链接本身存在但目标缺失）：禁止越过它回退到父目录。
+            try
+            {
+                _ = File.GetAttributes(current);
+                return null;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // 确认当前段确实不存在，继续向上查找最近已存在祖先目录。
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var leaf = Path.GetFileName(current);
+            if (string.IsNullOrEmpty(leaf)) return null;
+
+            missingSegments.Push(leaf);
+            current = Path.TrimEndingDirectorySeparator(parent);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     <para>
     ///         严格解析已有普通文件的最终落点与文件身份（拒绝目录）；打开或句柄解析失败返回 null，
     ///         调用方对必须存在的可执行组件不得回落词法路径。
     ///     </para>

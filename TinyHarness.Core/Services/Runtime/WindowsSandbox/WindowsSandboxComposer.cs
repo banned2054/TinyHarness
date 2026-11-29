@@ -266,7 +266,8 @@ public static class WindowsSandboxComposer
                          Path.Combine(plan.SandboxHome, "cap_sid"),
                          Path.Combine(plan.SandboxHome, ".sandbox-bin"),
                          SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory(),
-                         AuthorizedReadDisableFile.DefaultSharedStateDirectory
+                         AuthorizedReadDisableFile.DefaultSharedStateDirectory,
+                         SandboxRuntimeTempSlotLayout.ContainerDirectory(plan.SandboxHome)
                      })
                 if (OverlapsProtection(configuredRoot, integrityPath))
                     throw new
@@ -331,6 +332,11 @@ public static class WindowsSandboxComposer
             AllowTcpLoopback     = settings.AllowTcpLoopback,
             SandboxHome          = plan.SandboxHome
         };
+
+        // 运行时临时槽容器与写根的双向互斥不依赖共享清单，也不要求容器已创建：组合期显式校验一次，
+        // 与执行期 refresh、provisioning 与 grant 范围共用同一实现。
+        ValidateWriteRootsAgainstRuntimeTempSlotContainer(effectiveComponentWriteRoots, plan.SandboxHome,
+                                                          "sandbox write root");
 
         // 与执行期 refresh 共用按 home 键控的跨进程同步边界（GlobalDenyReadRefreshGate）：
         // 在同一临界区内复核已有登记保护路径并合并写入本次 C1 清单，防止另一端并发刷新或刚登记时产生竞态。
@@ -1566,8 +1572,9 @@ public static class WindowsSandboxComposer
     ///         校验并规范化 grant 根范围：全部根必须为绝对路径；任一根与沙箱凭据目录重叠即拒绝
     ///         （词法加最终路径比对，与可信附加根同一套校验）；写根与元数据写路径不得覆盖沙箱组件、
     ///         home、凭据目录或 users 文件，也不得与 C1 权限系统实例路径（用户配置、信任文件、会话
-    ///         存储目录）双向重叠；元数据写路径只允许指向内置受保护元数据子目录。
-    ///         任何违规都 fail closed，绝不静默丢弃部分根。
+    ///         存储目录）、持久化提权租约目录、共享 C2 禁用状态目录或运行时临时槽容器
+    ///         （&lt;home&gt;\runtime-tmp-v2，含槽位租约与元数据）双向重叠；元数据写路径只允许指向
+    ///         内置受保护元数据子目录。任何违规都 fail closed，绝不静默丢弃部分根。
     ///     </para>
     ///     <para>
     ///         Validates and normalizes a grant-root scope: every root must be an absolute path; any
@@ -1575,7 +1582,9 @@ public static class WindowsSandboxComposer
     ///         comparison, the same validation trusted additional roots go through); write roots and
     ///         metadata write paths must not cover sandbox components, the home, the credentials
     ///         directory, or the users file, and must never overlap the C1 permission-system instance
-    ///         paths (the user config, the trust file, the session-store directory) bidirectionally;
+    ///         paths (the user config, the trust file, the session-store directory), the persistent
+    ///         provisioning lease directory, the shared C2 disable state directory, or the runtime temp
+    ///         slot container (&lt;home&gt;\runtime-tmp-v2, holding slot leases and metadata);
     ///         metadata write paths may only address the built-in protected metadata subdirectories.
     ///         Every violation fails closed; roots are never silently dropped.
     ///     </para>
@@ -1626,9 +1635,10 @@ public static class WindowsSandboxComposer
             components.SetupExecutablePath, components.RunnerExecutablePath, components.SandboxHome,
             components.CredentialsDirectory, components.UsersFilePath
         };
-        var registeredPaths         = SandboxProtectedPathsStore.ReadRegisteredPathsForHome(components.SandboxHome);
-        var provisionLeaseDirectory = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
-        var authorizedStateDir      = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
+        var registeredPaths          = SandboxProtectedPathsStore.ReadRegisteredPathsForHome(components.SandboxHome);
+        var provisionLeaseDirectory  = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
+        var authorizedStateDir       = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
+        var runtimeTempSlotContainer = SandboxRuntimeTempSlotLayout.ContainerDirectory(components.SandboxHome);
         foreach (var root in writeRoots.Concat(metadataWrites))
         {
             var label = GrantRootLabel(root, readRoots, writeRoots, metadataWrites);
@@ -1649,6 +1659,12 @@ public static class WindowsSandboxComposer
                     InvalidOperationException($"The {label} '{root}' overlaps the shared authorized-read disable state directory " +
                                               $"'{authorizedStateDir}'; sandboxed commands could tamper with C2 disable state, " +
                                               "refusing the grant scope.");
+
+            if (OverlapsProtection(root, runtimeTempSlotContainer))
+                throw new
+                    InvalidOperationException($"The {label} '{root}' overlaps the sandbox runtime temp slot container " +
+                                              $"'{runtimeTempSlotContainer}'; sandboxed commands could tamper with slot leases " +
+                                              "and metadata, refusing the grant scope.");
 
             ValidateSingleWriteRootAgainstRegisteredProtectedPaths(root, components.SandboxHome, registeredPaths,
                                                                    label);
@@ -2069,10 +2085,31 @@ public static class WindowsSandboxComposer
             "shared protected paths; refusing the operation (fail closed).");
     }
 
+    /// <summary>
+    ///     <para>
+    ///         有效写根与始终受保护路径的重叠校验：持久化提权租约目录与共享 C2 禁用状态目录不依赖共享
+    ///         保护清单，任何写根与它们重叠即拒绝；运行时临时槽容器（&lt;home&gt;\runtime-tmp-v2，含槽位
+    ///         租约与元数据）经 <see cref="ValidateWriteRootsAgainstRuntimeTempSlotContainer" /> 无条件双向
+    ///         拒绝——写根覆盖容器（含 home 或更上层祖先）、等于容器或落入容器都不允许，且不要求容器、
+    ///         home 或共享保护清单已存在。之后并入共享清单已登记的保护路径继续校验。
+    ///     </para>
+    ///     <para>
+    ///         The overlap check between effective write roots and always-protected paths: the persistent
+    ///         provisioning lease directory and the shared C2 disable state directory are protected
+    ///         regardless of the shared manifest, so any write root overlapping them is refused. The
+    ///         runtime temp slot container (&lt;home&gt;\runtime-tmp-v2, holding slot leases and metadata) is
+    ///         refused bidirectionally and unconditionally through
+    ///         <see cref="ValidateWriteRootsAgainstRuntimeTempSlotContainer" /> — a write root covering
+    ///         the container (the home or a higher ancestor included), equaling it, or falling inside it
+    ///         never passes, and neither the container, the home, nor the shared manifest needs to
+    ///         exist. Registered shared-manifest paths are checked afterwards.
+    ///     </para>
+    /// </summary>
     internal static void ValidateWriteRootsAgainstRegisteredProtectedPaths(
         IReadOnlyList<string> writeRoots, string sandboxHome, string rootLabel)
     {
-        // 无论共享清单是否已存在，持久化提权租约目录与共享 C2 禁用状态目录始终属于受保护路径，不得与任何有效写根重叠。
+        // 无论共享清单是否已存在，持久化提权租约目录与共享 C2 禁用状态目录始终属于受保护路径，不得与
+        // 任何有效写根重叠；槽位容器按双向最终落点无条件拒绝（覆盖方向同样在此拦截）。
         var provisionLeaseDirectory = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
         var authorizedStateDir      = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
         foreach (var root in writeRoots)
@@ -2088,11 +2125,42 @@ public static class WindowsSandboxComposer
                     $"'{authorizedStateDir}'; sandboxed commands could tamper with C2 disable state, refusing the operation.");
         }
 
+        ValidateWriteRootsAgainstRuntimeTempSlotContainer(writeRoots, sandboxHome, rootLabel);
+
         var registeredPaths = SandboxProtectedPathsStore.ReadRegisteredPathsForHome(sandboxHome);
         if (registeredPaths.Count == 0) return;
 
         foreach (var root in writeRoots)
             ValidateSingleWriteRootAgainstRegisteredProtectedPaths(root, sandboxHome, registeredPaths, rootLabel);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         写根与运行时临时槽容器（&lt;home&gt;\runtime-tmp-v2）的双向互斥校验：写根覆盖容器（含 home 或
+    ///         更上层祖先）、等于容器或落入容器（含槽位与元数据、junction/8.3 短名别名）都拒绝。本校验
+    ///         不依赖共享保护清单，也不要求容器或 home 已创建（缺失路径按最近已存在祖先展开最终落点）；
+    ///         组合、执行期 refresh、C2 恢复、provisioning 与 ACL 准备/提权 helper 共用本实现。
+    ///     </para>
+    ///     <para>
+    ///         Bidirectional mutual exclusion between write roots and the runtime temp slot container
+    ///         (&lt;home&gt;\runtime-tmp-v2): a write root covering the container (including the home or a higher
+    ///         ancestor), equal to it, or falling inside it (slots and metadata included, with junction and
+    ///         8.3 short-name aliases expanded) is refused. The check depends on neither the shared
+    ///         protected-path manifest nor an already created container or home (a missing path resolves
+    ///         through its nearest existing ancestor), and is shared by composition, the execution-time
+    ///         refresh, C2 restore, provisioning, and ACL preparation/helper validation.
+    ///     </para>
+    /// </summary>
+    internal static void ValidateWriteRootsAgainstRuntimeTempSlotContainer(
+        IReadOnlyList<string> writeRoots, string sandboxHome, string rootLabel)
+    {
+        var runtimeTempSlotContainer = SandboxRuntimeTempSlotLayout.ContainerDirectory(sandboxHome);
+        foreach (var root in writeRoots)
+            if (OverlapsProtection(root, runtimeTempSlotContainer))
+                throw new InvalidOperationException(
+                    $"The {rootLabel} '{root}' overlaps the sandbox runtime temp slot container " +
+                    $"'{runtimeTempSlotContainer}' bidirectionally (covers it, equals it, or falls inside it); " +
+                    "write roots must never expose slot leases and metadata, refusing the operation.");
     }
 
     private static void ValidateSingleWriteRootAgainstRegisteredProtectedPaths(
