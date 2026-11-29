@@ -16,6 +16,17 @@ internal static class DesktopLifecycleDiagnostics
     private static readonly object  Gate = new();
     private static          string? _path;
 
+#if DEBUG
+    /// <summary>
+    ///     <para>仅 Debug 的生命周期记录观察缝；只传递固定阶段、异常对象与终止标记，生产不设置。</para>
+    ///     <para>
+    ///         Debug-only observation seam for lifecycle records; it receives only the fixed phase, the exception object
+    ///         and the termination flag, and production leaves it unset.
+    ///     </para>
+    /// </summary>
+    internal static Action<string, Exception?, bool>? RecordObserver { get; set; }
+#endif
+
     [Conditional("DEBUG")]
     internal static void Initialize()
     {
@@ -54,6 +65,17 @@ internal static class DesktopLifecycleDiagnostics
     [Conditional("DEBUG")]
     internal static void Record(string phase, Exception? exception = null, bool terminating = false)
     {
+#if DEBUG
+        // 观察缝在诊断文件尚未初始化时也可工作；回调失败不能影响退出路径。
+        try
+        {
+            RecordObserver?.Invoke(phase, exception, terminating);
+        }
+        catch (Exception failure)
+        {
+            Trace.WriteLine($"Desktop lifecycle diagnostics observer failed: {failure.GetType().Name}");
+        }
+#endif
         lock (Gate)
         {
             if (_path is null) return;

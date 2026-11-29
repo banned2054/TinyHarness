@@ -10,6 +10,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.Services;
@@ -490,6 +491,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     /// <summary>
     ///     <para>
+    ///         窗口关闭时全局槽位交接收敛点的内部测试注入点；生产不设置时运行共享交接流程，委托返回失败入口数。
+    ///     </para>
+    ///     <para>
+    ///         Internal test seam for the global slot-hand-off convergence point at window shutdown; when production
+    ///         leaves it unset, the shared hand-off flow runs. The delegate returns the number of failed entries.
+    ///     </para>
+    /// </summary>
+    internal Func<CancellationToken, Task<int>>? RuntimeTempSlotShutdownHandoffOverride { get; set; }
+
+    /// <summary>
+    ///     <para>
     ///         停止接收新操作；先取消并等待在途整理整轮退出（不只等某一批），再等待所有会话取消、清理及保存。
     ///     </para>
     ///     <para>
@@ -593,7 +605,51 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             errors.Add(exception);
         }
 
+        // 全部会话释放且页面收尾完成后才交接；内部吞掉并记录异常，不阻断后续汇总抛出或改变退出结果。
+        await HandOffRuntimeTempSlotLeasesAsync();
+
         if (errors.Count > 0) throw new AggregateException("关闭清理发生错误。", errors);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在全部会话释放后把仍在追踪的槽位租约交给接续进程；只在 Windows 执行，异常与交接失败数写入生命周期
+    ///         诊断后吞掉，绝不中止其余关闭步骤或改变应用退出结果。
+    ///     </para>
+    ///     <para>
+    ///         Hands still-tracked slot leases to the continuation process once every session has been disposed; it
+    ///         runs on Windows only, and exceptions and failed-entry counts are recorded in the lifecycle diagnostics and
+    ///         swallowed so they never abort the remaining shutdown steps or change the application exit outcome.
+    ///     </para>
+    /// </summary>
+    private async Task HandOffRuntimeTempSlotLeasesAsync()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            int failed;
+            if (RuntimeTempSlotShutdownHandoffOverride is { } handoff)
+            {
+                failed = await handoff(CancellationToken.None).ConfigureAwait(false);
+            }
+            else
+            {
+                var counts =
+                    await SandboxRuntimeTempSlotShutdownHandoff
+                          .HandOffAllTrackersAsync(SandboxRuntimeTempSlotReaperLaunch.ForCurrentProcess(),
+                                                   CancellationToken.None)
+                          .ConfigureAwait(false);
+                failed = counts.Failed;
+            }
+
+            // 固定阶段名不带数字，避免诊断按失败数分裂；计数只作为取证，不改变关闭结果。
+            if (failed > 0) DesktopLifecycleDiagnostics.Record("runtime-temp-slot-handoff-counts-failed");
+        }
+        catch (Exception exception)
+        {
+            // 交接是退出前的尽力保护：只记录取证，不进入关闭错误聚合。
+            DesktopLifecycleDiagnostics.Record("runtime-temp-slot-handoff-failed", exception);
+        }
     }
 
     /// <summary>

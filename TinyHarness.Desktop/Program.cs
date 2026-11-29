@@ -18,6 +18,10 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // 接续进程入口：在 Avalonia、诊断日志与单实例逻辑之前同步运行生产 reaper，不启动 GUI 消息循环。
+        if (OperatingSystem.IsWindows() && SandboxRuntimeTempSlotReaper.IsCommandLine(args))
+            return SandboxRuntimeTempSlotReaper.RunCommandLineAsync(args, Console.Error).GetAwaiter().GetResult();
+
         if (args.FirstOrDefault() == ProcessWorkspaceAclGrant.HelperArgument)
         {
             if (args.Length != 2) return 2;
