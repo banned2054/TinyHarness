@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net11.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<IsPackable>false</IsPackable>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- 仅承载离线回归用的隐藏测试命令；生产 CLI 不再分派它们。 -->
+		<ProjectReference Include="..\TinyHarness.Core\TinyHarness.Core.csproj" />
+	</ItemGroup>
+
+</Project>

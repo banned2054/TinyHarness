@@ -55,7 +55,10 @@ internal static class Program
         ModelRequestDiagnosticLog.Initialize();
         try
         {
-            return await DispatchAsync(args).ConfigureAwait(false);
+            var exitCode = await DispatchAsync(args).ConfigureAwait(false);
+            // 正常返回（任何退出码）才交接仍在追踪的槽位租约；抛出异常/取消的路径不交接，保持 fail-closed。
+            await HandOffRuntimeTempSlotLeasesAsync().ConfigureAwait(false);
+            return exitCode;
         }
         catch (CliUsageException ex)
         {
@@ -84,8 +87,65 @@ internal static class Program
         }
     }
 
+    /// <summary>
+    ///     <para>
+    ///         宿主正常退出前把所有仍在追踪的槽位租约交给接续进程；交接异常只写 stderr 警告，绝不改变退出码。
+    ///     </para>
+    ///     <para>
+    ///         Hands every still-tracked slot lease to the continuation process before a normal host exit; hand-off
+    ///         failures only write a stderr warning and never change the exit code.
+    ///     </para>
+    /// </summary>
+    private static async Task HandOffRuntimeTempSlotLeasesAsync()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        SandboxRuntimeTempSlotShutdownCounts counts;
+        try
+        {
+            counts = await SandboxRuntimeTempSlotShutdownHandoff.HandOffAllTrackersAsync(
+                                 SandboxRuntimeTempSlotReaperLaunch.ForCurrentProcess(), CancellationToken.None)
+                             .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // 交接是宿主退出前的尽力保护：异常不得覆盖原始退出码，但必须让用户看到它失败过。
+            await TryWriteShutdownWarningAsync(
+                          $"warning: runtime temp slot shutdown hand-off failed: {ex.Message}")
+                      .ConfigureAwait(false);
+            return;
+        }
+
+        if (counts.Failed == 0) return;
+
+        await TryWriteShutdownWarningAsync(
+                      $"warning: {counts.Failed} runtime temp slot lease(s) could not be handed off at shutdown and " +
+                      "stay retained until the process-tree exit evidence is available.")
+                  .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>尽力把退出交接警告写到 stderr；写入失败也不得改变命令退出码。</para>
+    ///     <para>
+    ///         Best-effort shutdown-hand-off warning on stderr; a write failure never changes the command's exit code.
+    ///     </para>
+    /// </summary>
+    private static async Task TryWriteShutdownWarningAsync(string message)
+    {
+        try
+        {
+            await Console.Error.WriteLineAsync(message).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+        }
+    }
+
     private static async Task<int> DispatchAsync(string[] args)
     {
+        if (OperatingSystem.IsWindows() && SandboxRuntimeTempSlotReaper.IsCommandLine(args))
+            return await SandboxRuntimeTempSlotReaper.RunCommandLineAsync(args, Console.Error).ConfigureAwait(false);
+
         if (args is ["sandbox", "verify-network-probe", ..])
         {
             using var probeCancellation = new CancellationTokenSource();
@@ -1111,8 +1171,12 @@ internal static class Program
         var permissionSystemPaths   = new List<string> { trustPath, userConfigPath, provisionLeaseDirectory };
         if (sessionStoreDirectory is not null) permissionSystemPaths.Add(sessionStoreDirectory);
         // OS ACL 保护集保持整 home 不收缩（与组合期完整性保护同层）；应用层 C1 分类集把 home
-        // 收缩为敏感子路径（凭据目录、deny 簿记、授权映射与执行组件目录），默认 tmp/tools/
-        // nuget-cache 运行时根物理位于 home 下，不得被 C1 遮蔽。
+        // 收缩为敏感子路径（凭据目录、deny 簿记、授权映射、执行组件目录与 runtime-tmp-v2 容器），
+        // 默认 tmp/tools/nuget-cache 运行时根物理位于 home 下，不得被 C1 遮蔽。
+        // The OS ACL protection set still keeps the whole home; the application-layer C1 set narrows
+        // it to those sensitive subpaths (the runtime-tmp-v2 container included), while the default
+        // tmp/tools/nuget-cache runtime roots deliberately stay runtime roots and must not be
+        // shadowed by C1.
         var appBaseDirectory      = WindowsSandboxComponentResolver.NormalizeAppBaseDirectory();
         var protectedPaths        = new List<string>(permissionSystemPaths);
         var permissionSystemRoots = new List<string>(permissionSystemPaths);
