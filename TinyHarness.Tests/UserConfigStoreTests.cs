@@ -570,6 +570,41 @@ public class UserConfigStoreTests
         }
     }
 
+    [Test]
+    public async Task SaveAsync_ReplaceSharingViolationRetriesAndHonorsCancellation()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir     = new TestTempDir();
+        var       path    = Path.Combine(dir.Root, "user-config.json");
+        var       initial = ConfigWithModel("initial");
+        await UserConfigStore.SaveAsync(path, initial, CancellationToken.None);
+        var before = await File.ReadAllBytesAsync(path, CancellationToken.None);
+
+        // 不共享 Delete 的读句柄会阻止 File.Replace；确认取消立即生效、原配置不变且无临时文件残留。
+        await using var blocked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var       cts     = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+        await Assert.CatchAsync<OperationCanceledException>(() =>
+            UserConfigStore.SaveAsync(path, ConfigWithModel("updated"), initial, cts.Token)
+                           .WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.That(await File.ReadAllBytesAsync(path, CancellationToken.None), Is.EqualTo(before));
+        Assert.That(Directory.GetFiles(dir.Root, "*.tmp-*"), Is.Empty);
+
+        // 释放占用后，保存经重试完成并落盘新配置。
+        var releaseTask = Task.Run(async () =>
+        {
+            await Task.Delay(80);
+            await blocked.DisposeAsync();
+        });
+        await UserConfigStore.SaveAsync(path, ConfigWithModel("updated"), initial, CancellationToken.None);
+        await releaseTask;
+
+        var loaded = await UserConfigStore.LoadAsync(path, CancellationToken.None);
+        Assert.That(TestAssert.Single(TestAssert.Single(loaded.Profiles).Models).Id, Is.EqualTo("updated"));
+    }
+
     /// <summary>
     ///     <para>构造只有一个供应商、一个模型的最小合法配置。</para>
     ///     <para>Builds a minimal valid config with a single provider holding one model.</para>

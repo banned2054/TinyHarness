@@ -7,6 +7,8 @@ using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Core.Services.ChatCompletions.Configuration;
 
@@ -311,10 +313,7 @@ public static class UserConfigStore
         try
         {
             await File.WriteAllTextAsync(tempPath, content, cancellationToken).ConfigureAwait(false);
-            if (File.Exists(filePath))
-                File.Replace(tempPath, filePath, null);
-            else
-                File.Move(tempPath, filePath);
+            await AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -1053,7 +1052,7 @@ public static class UserConfigStore
             throw new
                 InvalidDataException($"User config field 'settings.windowsSandbox.extraEnvironment' in '{filePath}' must be an object.");
 
-        var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var environment = new List<KeyValuePair<string, string>>(environmentNode.Count);
         foreach (var (name, value) in environmentNode)
         {
             if (string.IsNullOrWhiteSpace(name)     ||
@@ -1062,10 +1061,10 @@ public static class UserConfigStore
                 throw new
                     InvalidDataException($"User config field 'settings.windowsSandbox.extraEnvironment' in '{filePath}' must map non-empty names to string values.");
 
-            environment[name] = envValue.GetValue<string>();
+            environment.Add(new KeyValuePair<string, string>(name, envValue.GetValue<string>()));
         }
 
-        extraEnvironment = environment;
+        extraEnvironment = WindowsSandboxPolicyPlanner.NormalizeExtraEnvironment(environment);
 
 
         return new WindowsSandboxSettings

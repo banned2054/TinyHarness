@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Runtime;
@@ -61,8 +63,22 @@ public static class WindowsSandboxComposer
     ///         authorization channel makes authorized executions always differ from normal ones and
     ///         from each other, which by design expires all v7 identities.
     ///     </para>
+    ///     <para>
+    ///         v9 引入运行时临时槽分配规则与受管 NuGet scratch 映射：默认临时根退出静态写根，单次执行
+    ///         的临时与用户目录来自独占槽位，NUGET_SCRATCH 按生效 NUGET_PACKAGES 规范化路径稳定映射；
+    ///         身份绑定分配规则、显式 temp 根、scratch 映射与槽位模板环境哈希（不绑定具体槽位路径或
+    ///         capability SID），因此旧（v8）身份随之失效，属预期语义成本。
+    ///     </para>
+    ///     <para>
+    ///         v9 introduces the runtime temp slot allocation rule and the managed NuGet scratch mapping: the
+    ///         default temp root leaves the static write roots, per-execution temp and user directories come from
+    ///         the exclusive slot, and NUGET_SCRATCH maps stably from the normalized effective NUGET_PACKAGES path.
+    ///         The identity binds the allocation rule, the explicit temp root, the scratch mapping, and the slot
+    ///         template environment hash (never a concrete slot path or capability SID), which by design expires
+    ///         all v8 identities.
+    ///     </para>
     /// </remarks>
-    internal const int PolicyIdentityVersion = 8;
+    internal const int PolicyIdentityVersion = 9;
 
     /// <summary>环回目标恒不走代理。Loopback destinations never go through the proxy.</summary>
     private const string NoProxyValue = "localhost,127.0.0.1,::1";
@@ -213,24 +229,31 @@ public static class WindowsSandboxComposer
         }
 
         // 根与环境推导与 provisioning 入口（WindowsSandboxPolicyPlanner）共用，防止 refresh ACL 与 provisioning payload 漂移。
+        if (knownSecrets is not null)
+            knownSecrets = new Dictionary<string, string>(knownSecrets, StringComparer.Ordinal);
         var plan = WindowsSandboxPolicyPlanner.Plan(settings, workspaceRoot, knownSecrets, baselineReadProtection,
                                                     appBaseDirectory);
 
-        // 可信组件绝不允许被目标命令写入：拒绝位于工作区、额外写根或实际临时写根（含 extraEnvironment 覆盖的 TEMP/TMP）内的组件。
+        // 可信组件绝不允许被目标命令写入：拒绝位于工作区、额外写根或显式静态临时写根（含 extraEnvironment 覆盖的 TEMP/TMP）内的组件。
         IReadOnlyList<string> writeRoots = [workspaceRoot, .. plan.AdditionalWriteRoots];
-        IReadOnlyList<string> effectiveComponentWriteRoots = SandboxIsolationPolicy.Deduplicate(
+        // 策略实际可写面：用于与受保护资产（容器、共享清单、C1）做互斥校验，因此不含宿主管控的 scratch 容器本身。
+        IReadOnlyList<string> policyWriteRoots = SandboxIsolationPolicy.Deduplicate(
         [
             workspaceRoot,
             .. plan.Policy.EffectiveWriteRoots,
             .. plan.Policy.TempWriteRoots,
-            plan.TempRoot,
-            .. plan.AdditionalWriteRoots
+            .. plan.AdditionalWriteRoots,
+            .. WithOptionalRoot(plan.TempRoot)
         ]);
+        var effectiveComponentWriteRoots =
+            WindowsSandboxComponentResolver.ComponentExclusionRoots(policyWriteRoots, plan.SandboxHome);
         RequireTrustedPathOutsideWriteRoots(plan.SetupExecutablePath, "setup executable", effectiveComponentWriteRoots);
         RequireTrustedPathOutsideWriteRoots(plan.RunnerExecutablePath, "runner executable",
                                             effectiveComponentWriteRoots);
         RequireTrustedPathOutsideWriteRoots(plan.SandboxHome, "sandbox home", writeRoots);
-        RequireTrustedPathOutsideWriteRoots(plan.TempRoot, "sandbox temp root", writeRoots);
+        RequireTrustedPathOutsideWriteRoots(plan.NuGetScratchRoot, "managed NuGet scratch root", writeRoots);
+        if (plan.TempRoot is { } staticTempRoot)
+            RequireTrustedPathOutsideWriteRoots(staticTempRoot, "sandbox temp root", writeRoots);
 
         // 凭据目录与其中的 users 文件同样不得位于任何写根内（写根覆盖凭据目录会把 DPAPI 凭据
         // 暴露给沙箱账户组，写根落入凭据目录下则可篡改账户映射）：拒绝深度更大的写根与
@@ -267,7 +290,9 @@ public static class WindowsSandboxComposer
                          Path.Combine(plan.SandboxHome, ".sandbox-bin"),
                          SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory(),
                          AuthorizedReadDisableFile.DefaultSharedStateDirectory,
-                         SandboxRuntimeTempSlotLayout.ContainerDirectory(plan.SandboxHome)
+                         SandboxRuntimeTempSlotLayout.ContainerDirectory(plan.SandboxHome),
+                         SandboxManagedNuGetScratchLayout.ContainerDirectory(plan.SandboxHome),
+                         SandboxManagedNuGetScratchOwnership.ResolveDirectory()
                      })
                 if (OverlapsProtection(configuredRoot, integrityPath))
                     throw new
@@ -293,7 +318,7 @@ public static class WindowsSandboxComposer
             foreach (var runtimePath in new[]
                      {
                          plan.SandboxHome, credentialsDirectory, plan.SetupExecutablePath,
-                         plan.RunnerExecutablePath
+                         plan.RunnerExecutablePath, plan.NuGetScratchRoot
                      })
                 if (Workspace.IsInside(denyPath, runtimePath))
                     throw new
@@ -333,25 +358,51 @@ public static class WindowsSandboxComposer
             SandboxHome          = plan.SandboxHome
         };
 
-        // 运行时临时槽容器与写根的双向互斥不依赖共享清单，也不要求容器已创建：组合期显式校验一次，
-        // 与执行期 refresh、provisioning 与 grant 范围共用同一实现。
-        ValidateWriteRootsAgainstRuntimeTempSlotContainer(effectiveComponentWriteRoots, plan.SandboxHome,
+        // 运行时临时槽容器与受管 NuGet scratch 容器同属宿主独管资产：其与写根的双向互斥不依赖共享清单，
+        // 也不要求目录已创建；组合期显式校验一次，与执行期 refresh、provisioning 与 grant 范围共用同一实现。
+        // 这里传入策略可写面（policyWriteRoots）而不是含 scratch 容器的组件禁入集合：容器与自身比较会误报。
+        ValidateWriteRootsAgainstRuntimeTempSlotContainer(policyWriteRoots, plan.SandboxHome,
                                                           "sandbox write root");
+        ValidateWriteRootsAgainstManagedScratch(policyWriteRoots, plan.SandboxHome,
+                                                "sandbox write root");
 
         // 与执行期 refresh 共用按 home 键控的跨进程同步边界（GlobalDenyReadRefreshGate）：
         // 在同一临界区内复核已有登记保护路径并合并写入本次 C1 清单，防止另一端并发刷新或刚登记时产生竞态。
+        (string Packages, string Scratch, string? HttpCache) nuGetCacheBinding;
         using (AcquireHomeProtectionGate(plan.SandboxHome))
         {
-            ValidateWriteRootsAgainstRegisteredProtectedPaths(effectiveComponentWriteRoots, plan.SandboxHome,
+            ValidateWriteRootsAgainstRegisteredProtectedPaths(policyWriteRoots, plan.SandboxHome,
                                                               "sandbox write root");
-            SandboxProtectedPathsStore.WriteIfChanged(components,
-                                                      SandboxProtectedPathsStore.ComposeManifest(components,
-                                                          permissionSystemPaths));
-        }
 
-        Directory.CreateDirectory(plan.TempRoot);
-        Directory.CreateDirectory(plan.NuGetCacheRoot);
-        Directory.CreateDirectory(plan.ToolsRoot);
+            // 受管 scratch 的创建与代际记录写入必须与上面的清单写入同处 home 门内：provisioning 刷新只承认
+            // 持门时读到的记录，门外写入会让另一端在记录缺失的窗口里看到不可证明的旧代。缓存根先于 scratch
+            // 创建，保持最终路径解析接缝与规划器同源。
+            // 归属声明必须记录过滤后实际传给沙箱的包缓存与 scratch；HTTP 缓存由规划器从过滤后环境推导，
+            // 显式路径与可信共享 LOCALAPPDATA 默认值共用同一绑定，每槽默认 LOCALAPPDATA 不产生声明。
+            var effectivePackagesRoot = WindowsSandboxPolicyPlanner.RequireEffectiveBindingPath(
+                targetEnvironment, "NUGET_PACKAGES");
+            var effectiveScratchRoot = WindowsSandboxPolicyPlanner.RequireEffectiveBindingPath(
+                targetEnvironment, "NUGET_SCRATCH", plan.NuGetScratchRoot);
+            if (plan.EffectiveHttpCacheRoot is not null && string.IsNullOrWhiteSpace(effectiveScratchRoot))
+                throw new InvalidOperationException(
+                    "A shared NuGet HTTP cache requires an effective fully qualified absolute NUGET_SCRATCH path; " +
+                    "refusing to fall back to a slot TEMP directory.");
+
+            new WindowsSandboxStateInspector(components).RequireProvisionedMarkerAsync(CancellationToken.None)
+                                                        .GetAwaiter().GetResult();
+            SandboxProtectedPathsStore.WriteIfChanged(components,
+                                                       SandboxProtectedPathsStore.ComposeManifest(components,
+                                                           permissionSystemPaths));
+            Directory.CreateDirectory(plan.NuGetCacheRoot);
+            if (plan.TempRoot is { } explicitTempRoot) Directory.CreateDirectory(explicitTempRoot);
+            Directory.CreateDirectory(plan.ToolsRoot);
+            nuGetCacheBinding = (effectivePackagesRoot, effectiveScratchRoot, plan.EffectiveHttpCacheRoot);
+            SandboxManagedNuGetScratchInitializer.EnsureForComposition(
+                plan.SandboxHome, effectivePackagesRoot,
+                ResolveCompositionManagedScratchSpec(plan.SandboxHome, plan.NuGetScratchRoot),
+                effectiveScratchRoot : effectiveScratchRoot,
+                effectiveHttpCacheRoot : plan.EffectiveHttpCacheRoot);
+        }
 
         var executionPolicy = new ProcessExecutionPolicy
         {
@@ -362,38 +413,58 @@ public static class WindowsSandboxComposer
                               : standingNetworkEnabled
                                   ? "network: enabled (online account)"
                                   : "network: restricted (per-command approval may enable)"),
-            PolicyIdentity = BuildPolicyIdentity(plan.Policy, targetEnvironment, proxyEnvironment)
+            PolicyIdentity = BuildPolicyIdentity(plan.Policy, targetEnvironment, proxyEnvironment,
+                                                 plan.TempRoot, plan.NuGetCacheRoot, plan.NuGetScratchRoot,
+                                                 plan.TrustedEnvironmentExtras, knownSecrets, plan.ToolsRoot,
+                                                 plan.HostEnvironment)
         };
 
         // 授权读协调器包裹执行后端：普通执行透传零变化；携带获批 C2 读路径的执行进入三道门与
         // 授权窗口（见 AuthorizedReadCoordinator）。CLI 与 Desktop 共用本组合点，无需分别接线。
+        // 后端与 v9 身份共享规划时捕获的宿主白名单；每次执行只替换槽位目录并按本次网络决策注入代理。
         var backend = new AuthorizedReadCoordinator(
                                                     new WindowsSandboxBackend(components, plan.Policy,
                                                                               targetEnvironment, knownSecrets,
                                                                               standingNetworkAccessEnabled :
                                                                               standingNetworkEnabled,
-                                                                              proxyEnvironment : proxyEnvironment),
+                                                                              proxyEnvironment : proxyEnvironment,
+                                                                              slotEnvironmentExtras :
+                                                                              plan.TrustedEnvironmentExtras,
+                                                                              explicitSandboxTempRoot :
+                                                                              plan.TempRoot,
+                                                                              nugetScratchRoot : plan.NuGetScratchRoot,
+                                                                              toolsRoot : plan.ToolsRoot)
+                                                    {
+                                                        NuGetCacheBinding = nuGetCacheBinding,
+                                                        HostEnvironmentSnapshot = plan.HostEnvironment
+                                                    },
                                                     components, plan.Policy);
         SandboxDiagnosticLog.Event("compose",
                                    $"kind={PolicyKindDisplay(plan.Policy.Kind)} tcpLoopback={settings.AllowTcpLoopback} " +
                                    $"network={(standingNetworkEnabled ? "enabled" : "restricted")} " +
                                    $"proxyVariables={(standingNetworkEnabled ? proxyEnvironment.Count : 0)} " +
                                    $"workspace='{workspaceRoot}' writeRoots=[{string.Join(";", plan.Policy.EffectiveWriteRoots)}] " +
-                                   $"tempRoot='{plan.TempRoot}' setup='{plan.SetupExecutablePath}' runner='{plan.RunnerExecutablePath}' " +
+                                   $"tempRoot='{plan.TempRoot}' nugetScratch='{plan.NuGetScratchRoot}' " +
+                                   $"setup='{plan.SetupExecutablePath}' runner='{plan.RunnerExecutablePath}' " +
                                    $"home='{plan.SandboxHome}'");
         return new WindowsSandboxExecution(components, plan.Policy, targetEnvironment, executionPolicy, backend);
     }
 
     /// <summary>
     ///     <para>
-    ///         派生沙箱基础设施写根（NuGet 缓存根、工具根与临时写根），供组合点注入资源访问策略，
-    ///         使应用层分类与沙箱 OS 侧基线可写范围对齐。
+    ///         派生沙箱基础设施写根（NuGet 缓存根、受管 NuGet scratch 根与工具根），供组合点注入资源访问策略，
+    ///         使应用层分类与沙箱 OS 侧基线可写范围对齐。默认 &lt;sandboxHome&gt;\tmp 已退出运行时写根：临时目录
+    ///         由每次执行的独占槽位承载，旧目录不扫描、不创建、不授权。显式配置的 <c>SandboxTempRoot</c> 是用户
+    ///         真实声明的可写位置，作为附加根追加，使其写入保持 L1 分类；默认根不追加。
     ///     </para>
     ///     <para>
-    ///         Derives the sandbox infrastructure write roots (the NuGet cache root, the tools root,
-    ///         and the temp write root) for composition sites to inject into the resource access
-    ///         policy, aligning the application-layer classification with the sandbox's OS-writable
-    ///         baseline.
+    ///         Derives the sandbox infrastructure write roots (the NuGet cache root, the managed NuGet scratch root,
+    ///         and the tools root) for composition sites to inject into the resource access policy, aligning the
+    ///         application-layer classification with the sandbox's OS-writable baseline. The default
+    ///         &lt;sandboxHome&gt;\tmp has left the runtime write roots: per-execution temp directories come from the
+    ///         exclusive slot, and the legacy directory is neither scanned, created, nor authorized. An explicit
+    ///         <c>SandboxTempRoot</c> is a user-declared writable location and is appended so its writes keep the L1
+    ///         classification; the default root is never appended.
     ///     </para>
     /// </summary>
     /// <remarks>
@@ -414,9 +485,12 @@ public static class WindowsSandboxComposer
         if (settings is null) return [];
 
         var sandboxHome = WindowsSandboxComponents.ResolveSandboxHome(settings.SandboxHome, settings.AllowTcpLoopback);
-        var (nugetCacheRoot, toolsRoot, tempRoot) =
+        var (nugetCacheRoot, nugetScratchRoot, toolsRoot, tempRoot) =
             WindowsSandboxPolicyPlanner.DeriveInfrastructureRoots(settings, sandboxHome);
-        return [nugetCacheRoot, toolsRoot, tempRoot];
+        // 只有显式 SandboxTempRoot 进入派生写根；未配置时不存在静态临时根，<home>\tmp 保持退出。
+        return tempRoot is null
+            ? [nugetCacheRoot, nugetScratchRoot, toolsRoot]
+            : [nugetCacheRoot, nugetScratchRoot, toolsRoot, tempRoot];
     }
 
     /// <summary>
@@ -1497,13 +1571,17 @@ public static class WindowsSandboxComposer
     ///     <para>
     ///         绑定后端、策略语义版本、组件协议版本、有效读写范围、基线广泛读根、deny-read 保护集、
     ///         deny 写保护、常设网络、临时根、元数据保护、目标环境与代理环境哈希的规范化身份串
-    ///         （基线形态，不含 grant 段）。
+    ///         （基线形态，不含 grant 段）。运行时临时槽分配规则（runtimeTemp=slot）、显式 temp 根、
+    ///         受管 NuGet scratch 映射与槽位模板环境哈希同样进入身份；具体槽位路径与 capability SID 不进入。
     ///     </para>
     ///     <para>
     ///         The normalized baseline identity binding the backend, policy semantics version, component
     ///         protocol versions, effective read/write scopes, the baseline broad-read root, the
     ///         deny-read protection set, deny-write paths, standing network, temp roots, metadata
-    ///         protection, and the target and proxy environment hashes (no grant section).
+    ///         protection, and the target and proxy environment hashes (no grant section). The runtime temp slot
+    ///         allocation rule (runtimeTemp=slot), the explicit temp root, the managed NuGet scratch mapping, and
+    ///         the slot template environment hash enter the identity too, while concrete slot paths and capability
+    ///         SIDs never do.
     ///     </para>
     /// </summary>
     /// <remarks>
@@ -1524,7 +1602,14 @@ public static class WindowsSandboxComposer
     internal static string BuildPolicyIdentity(
         SandboxIsolationPolicy              policy,
         IReadOnlyDictionary<string, string> targetEnvironment,
-        IReadOnlyDictionary<string, string> proxyEnvironment)
+        IReadOnlyDictionary<string, string> proxyEnvironment,
+        string?                             explicitSandboxTempRoot = null,
+        string?                             nugetCacheRoot          = null,
+        string?                             nugetScratchRoot        = null,
+        IReadOnlyDictionary<string, string>? trustedExtras          = null,
+        IReadOnlyDictionary<string, string>? knownSecrets           = null,
+        string?                             toolsRoot               = null,
+        IReadOnlyDictionary<string, string>? hostEnvironment        = null)
     {
         var canonical = new StringBuilder();
         canonical.Append("backend=windows-sandbox\n");
@@ -1536,6 +1621,8 @@ public static class WindowsSandboxComposer
         canonical.Append("ipcVersion=").Append(WindowsSandboxComponents.IpcVersion).Append('\n');
         canonical.Append("workspace=").Append(SandboxCapabilitySidStore.CanonicalRootKey(policy.WorkspaceRoot))
                  .Append('\n');
+        // 运行时临时槽分配规则：临时与用户目录来自每次执行的独立槽位，而非静态写根。
+        canonical.Append("runtimeTemp=slot\n");
         AppendRoots(canonical, "writeRoots", policy.EffectiveWriteRoots);
         AppendRoots(canonical, "readRoots", policy.EffectiveReadRoots);
         AppendRoots(canonical, "baselineReadRoots", policy.BaselineReadRoots);
@@ -1554,9 +1641,36 @@ public static class WindowsSandboxComposer
                  .Append(string.Join("|", SandboxIsolationPolicy.ProtectedMetadataSubpaths))
                  .Append('\n');
         canonical.Append("metadataMissing=skip\n");
-        canonical.Append("environment=").Append(ComputeEnvironmentHash(targetEnvironment));
+        canonical.Append("environment=").Append(ComputeEnvironmentHash(targetEnvironment)).Append('\n');
+        canonical.Append("explicitTempRoot=").Append(FormatOptionalRoot(explicitSandboxTempRoot)).Append('\n');
+        canonical.Append("nugetPackages=").Append(FormatOptionalRoot(nugetCacheRoot)).Append('\n');
+        canonical.Append("nugetScratch=").Append(FormatOptionalRoot(nugetScratchRoot)).Append('\n');
+        // 槽位模板环境哈希：固定占位根替代具体槽位路径，受管默认值与可信覆盖都在其中，工具根与真实 spawn 一样
+        // 追加在 PATH 末尾；同一配置跨执行稳定，具体槽位路径与 capability SID 不进入身份。
+        canonical.Append("slotEnvironment=")
+                 .Append(ComputeEnvironmentHash(SandboxTargetEnvironment.BuildSlotTemplate(
+                                                    explicitSandboxTempRoot, nugetScratchRoot, toolsRoot,
+                                                    trustedExtras, knownSecrets, hostEnvironment)))
+                 .Append('\n');
         return canonical.ToString();
     }
+
+    /// <summary>
+    ///     <para>格式化可选绝对路径：null/空白写 "-"，否则写规范化根键，保证身份串行长固定。</para>
+    ///     <para>
+    ///         Formats an optional absolute path as "-" when null or blank, otherwise as its normalized root key so
+    ///         each identity line has a fixed shape.
+    ///     </para>
+    /// </summary>
+    private static string FormatOptionalRoot(string? path) =>
+        string.IsNullOrWhiteSpace(path) ? "-" : SandboxCapabilitySidStore.CanonicalRootKey(path);
+
+    /// <summary>
+    ///     <para>把可选根包装成零或一元列表，供既有的写根集合推导复用。</para>
+    ///     <para>Wraps an optional root as a zero-or-one list so existing write-root derivations can reuse it.</para>
+    /// </summary>
+    private static IReadOnlyList<string> WithOptionalRoot(string? root) =>
+        string.IsNullOrWhiteSpace(root) ? [] : [root];
 
     private static void AppendRoots(StringBuilder canonical, string name, IEnumerable<string> roots)
     {
@@ -1636,9 +1750,23 @@ public static class WindowsSandboxComposer
             components.CredentialsDirectory, components.UsersFilePath
         };
         var registeredPaths          = SandboxProtectedPathsStore.ReadRegisteredPathsForHome(components.SandboxHome);
-        var provisionLeaseDirectory  = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
-        var authorizedStateDir       = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
-        var runtimeTempSlotContainer = SandboxRuntimeTempSlotLayout.ContainerDirectory(components.SandboxHome);
+        var provisionLeaseDirectory   = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
+        var authorizedStateDir        = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
+        var runtimeTempSlotContainer  = SandboxRuntimeTempSlotLayout.ContainerDirectory(components.SandboxHome);
+        var managedScratchContainer   = SandboxManagedNuGetScratchLayout.ContainerDirectory(components.SandboxHome);
+        var scratchOwnershipDirectory = SandboxManagedNuGetScratchOwnership.ResolveDirectory();
+        foreach (var root in readRoots)
+        {
+            if (OverlapsProtection(root, managedScratchContainer))
+                throw new InvalidOperationException(
+                    $"The grant read root '{root}' overlaps the managed NuGet scratch container " +
+                    $"'{managedScratchContainer}'; host-managed scratch paths cannot be exposed as grant reads.");
+            if (OverlapsProtection(root, scratchOwnershipDirectory))
+                throw new InvalidOperationException(
+                    $"The grant read root '{root}' overlaps the managed NuGet scratch ownership declaration directory " +
+                    $"'{scratchOwnershipDirectory}'; host-managed cross-home ownership declarations cannot be exposed as grant reads.");
+        }
+
         foreach (var root in writeRoots.Concat(metadataWrites))
         {
             var label = GrantRootLabel(root, readRoots, writeRoots, metadataWrites);
@@ -1660,11 +1788,23 @@ public static class WindowsSandboxComposer
                                               $"'{authorizedStateDir}'; sandboxed commands could tamper with C2 disable state, " +
                                               "refusing the grant scope.");
 
+            if (OverlapsProtection(root, scratchOwnershipDirectory))
+                throw new InvalidOperationException(
+                    $"The {label} '{root}' overlaps the managed NuGet scratch ownership declaration directory " +
+                    $"'{scratchOwnershipDirectory}'; sandboxed commands could tamper with cross-home scratch ownership, " +
+                    "refusing the grant scope.");
+
             if (OverlapsProtection(root, runtimeTempSlotContainer))
                 throw new
                     InvalidOperationException($"The {label} '{root}' overlaps the sandbox runtime temp slot container " +
                                               $"'{runtimeTempSlotContainer}'; sandboxed commands could tamper with slot leases " +
                                               "and metadata, refusing the grant scope.");
+
+            if (OverlapsProtection(root, managedScratchContainer))
+                throw new
+                    InvalidOperationException($"The {label} '{root}' overlaps the managed NuGet scratch container " +
+                                              $"'{managedScratchContainer}'; sandboxed commands could tamper with the " +
+                                              "host-managed scratch DACL, refusing the grant scope.");
 
             ValidateSingleWriteRootAgainstRegisteredProtectedPaths(root, components.SandboxHome, registeredPaths,
                                                                    label);
@@ -1838,11 +1978,8 @@ public static class WindowsSandboxComposer
                                                                           : "grant read root";
 
     /// <summary>
-    ///     <para>目标环境的稳定哈希：键排序（大小写不敏感）后的 name=value 行整体 SHA-256。</para>
-    ///     <para>
-    ///         A stable hash of the target environment: SHA-256 over the name=value lines
-    ///         sorted by case-insensitive key.
-    ///     </para>
+    ///     <para>目标环境的稳定哈希：对规范化键和值的长度前缀编码计算 SHA-256。</para>
+    ///     <para>Hashes the length-prefixed encoding of normalized keys and values with SHA-256.</para>
     /// </summary>
     /// <remarks>
     ///     <para>策略身份由此绑定环境——附加环境变量或临时根变化都会使旧授权失效。</para>
@@ -1853,10 +1990,9 @@ public static class WindowsSandboxComposer
     /// </remarks>
     private static string ComputeEnvironmentHash(IReadOnlyDictionary<string, string> targetEnvironment)
     {
-        var lines = targetEnvironment.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
-                                     .Select(pair => pair.Key + "=" + pair.Value);
-        var canonical = string.Join("\n", lines);
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+        var canonical = new StringBuilder();
+        SandboxTargetEnvironment.AppendCanonicalEntries(canonical, targetEnvironment);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString())));
     }
 
     /// <summary>
@@ -2097,19 +2233,21 @@ public static class WindowsSandboxComposer
     ///         The overlap check between effective write roots and always-protected paths: the persistent
     ///         provisioning lease directory and the shared C2 disable state directory are protected
     ///         regardless of the shared manifest, so any write root overlapping them is refused. The
-    ///         runtime temp slot container (&lt;home&gt;\runtime-tmp-v2, holding slot leases and metadata) is
+    ///         runtime temp slot container (&lt;home&gt;\runtime-tmp-v2, holding slot leases and metadata) and the
+    ///         managed NuGet scratch container (&lt;home&gt;\nuget-scratch, holding the host-owned scratch DACL) are
     ///         refused bidirectionally and unconditionally through
-    ///         <see cref="ValidateWriteRootsAgainstRuntimeTempSlotContainer" /> — a write root covering
-    ///         the container (the home or a higher ancestor included), equaling it, or falling inside it
-    ///         never passes, and neither the container, the home, nor the shared manifest needs to
-    ///         exist. Registered shared-manifest paths are checked afterwards.
+    ///         <see cref="ValidateWriteRootsAgainstRuntimeTempSlotContainer" /> and
+    ///         <see cref="ValidateWriteRootsAgainstManagedScratch" /> — a write root covering the container (the home
+    ///         or a higher ancestor included), equaling it, or falling inside it never passes, and neither the
+    ///         container, the home, nor the shared manifest needs to exist. Registered shared-manifest paths are
+    ///         checked afterwards.
     ///     </para>
     /// </summary>
     internal static void ValidateWriteRootsAgainstRegisteredProtectedPaths(
         IReadOnlyList<string> writeRoots, string sandboxHome, string rootLabel)
     {
         // 无论共享清单是否已存在，持久化提权租约目录与共享 C2 禁用状态目录始终属于受保护路径，不得与
-        // 任何有效写根重叠；槽位容器按双向最终落点无条件拒绝（覆盖方向同样在此拦截）。
+        // 任何有效写根重叠；槽位容器与受管 scratch 容器按双向最终落点无条件拒绝（覆盖方向同样在此拦截）。
         var provisionLeaseDirectory = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
         var authorizedStateDir      = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
         foreach (var root in writeRoots)
@@ -2126,6 +2264,8 @@ public static class WindowsSandboxComposer
         }
 
         ValidateWriteRootsAgainstRuntimeTempSlotContainer(writeRoots, sandboxHome, rootLabel);
+        ValidateWriteRootsAgainstManagedScratch(writeRoots, sandboxHome, rootLabel);
+        ValidateWriteRootsAgainstManagedScratchOwnershipDirectory(writeRoots, rootLabel);
 
         var registeredPaths = SandboxProtectedPathsStore.ReadRegisteredPathsForHome(sandboxHome);
         if (registeredPaths.Count == 0) return;
@@ -2161,6 +2301,110 @@ public static class WindowsSandboxComposer
                     $"The {rootLabel} '{root}' overlaps the sandbox runtime temp slot container " +
                     $"'{runtimeTempSlotContainer}' bidirectionally (covers it, equals it, or falls inside it); " +
                     "write roots must never expose slot leases and metadata, refusing the operation.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         写根与受管 NuGet scratch 容器（&lt;home&gt;\nuget-scratch，含各 key 目录）的双向互斥校验：写根覆盖
+    ///         容器（含 home 或更上层祖先）、等于容器或落入容器都拒绝。可与容器互斥一并使用，也可单独用于
+    ///         仅关心 scratch 的入口；不依赖共享保护清单，也不要求容器已创建（缺失路径按最近已存在祖先展开
+    ///         最终落点）。组合、执行期 refresh、C2 恢复、provisioning 与 ACL 准备/提权 helper 共用本实现。
+    ///     </para>
+    ///     <para>
+    ///         Bidirectional mutual exclusion between write roots and the managed NuGet scratch container
+    ///         (&lt;home&gt;\nuget-scratch including every key directory): a write root covering the container (the home or
+    ///         a higher ancestor included), equal to it, or falling inside it is refused. Usable alongside the slot
+    ///         container check or alone at entries that only care about the scratch root; it depends on neither the
+    ///         shared manifest nor an already created container (missing paths resolve through the nearest existing
+    ///         ancestor). Composition, the execution-time refresh, C2 restore, provisioning, and ACL
+    ///         preparation/helper validation share this implementation.
+    ///     </para>
+    /// </summary>
+    internal static void ValidateWriteRootsAgainstManagedScratch(
+        IReadOnlyList<string> writeRoots, string sandboxHome, string rootLabel)
+    {
+        var managedScratchContainer = SandboxManagedNuGetScratchLayout.ContainerDirectory(sandboxHome);
+        foreach (var root in writeRoots)
+            if (OverlapsProtection(root, managedScratchContainer))
+                throw new InvalidOperationException(
+                    $"The {rootLabel} '{root}' overlaps the managed NuGet scratch container " +
+                    $"'{managedScratchContainer}' bidirectionally (covers it, equals it, or falls inside it); " +
+                    "write roots must never expose the host-managed scratch DACL, refusing the operation.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         写根与受管 NuGet scratch 跨 home 归属声明目录（%LOCALAPPDATA%\tinyharness\managed-nuget-scratch\coordination）
+    ///         的双向互斥校验：写根覆盖该目录（含父目录）、等于该目录或落入该目录（含子目录及 junction/8.3 别名）都拒绝。
+    ///         路径直接取自 <see cref="SandboxManagedNuGetScratchOwnership.ResolveDirectory" />，不依赖共享保护清单或目录已创建；
+    ///         组合、执行期 refresh、C2 恢复、provisioning 与 ACL 准备共用本实现。
+    ///     </para>
+    ///     <para>
+    ///         Bidirectional mutual exclusion between write roots and the managed NuGet scratch cross-home ownership
+    ///         declaration directory (%LOCALAPPDATA%\tinyharness\managed-nuget-scratch\coordination): a write root
+    ///         covering it (parent directories included), equal to it, or falling inside it (child directories and
+    ///         junction/8.3 aliases included) is refused. The path comes straight from
+    ///         <see cref="SandboxManagedNuGetScratchOwnership.ResolveDirectory" />, depending on neither the shared
+    ///         manifest nor an already created directory; composition, execution-time refresh, C2 restore,
+    ///         provisioning, and ACL preparation share this implementation.
+    ///     </para>
+    /// </summary>
+    internal static void ValidateWriteRootsAgainstManagedScratchOwnershipDirectory(
+        IReadOnlyList<string> writeRoots, string rootLabel)
+    {
+        var ownershipDirectory = SandboxManagedNuGetScratchOwnership.ResolveDirectory();
+        foreach (var root in writeRoots)
+            if (OverlapsProtection(root, ownershipDirectory))
+                throw new InvalidOperationException(
+                    $"The {rootLabel} '{root}' overlaps the managed NuGet scratch ownership declaration directory " +
+                    $"'{ownershipDirectory}' bidirectionally (covers it, equals it, or falls inside it); " +
+                    "write roots must never expose the cross-home scratch ownership declarations, refusing the operation.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         组合期受管 NuGet scratch 模板：解析受管沙箱本地组作为共享写主体，实际沙箱账户 SID 留待执行期补齐
+    ///         （组合期不加载账户凭据）。本地组不可解析时返回 null，由初始化器落宿主专用骨架。
+    ///         key 与 capability SID 直接取自规划得到的 <paramref name="nugetScratchRoot" />，与
+    ///         <see cref="SandboxManagedNuGetScratchInitializer.EnsureForComposition" /> 创建的目录同源，
+    ///         不再按缓存根二次推算。
+    ///     </para>
+    ///     <para>
+    ///         The composition-time managed NuGet scratch template: resolves the managed sandbox local groups as the
+    ///         shared write principals and leaves the actual sandbox account SIDs to the execution-time repair
+    ///         (composition loads no account credentials). Unresolvable groups yield null so the initializer writes
+    ///         the host-only skeleton. The key and capability SID come straight from the planned
+    ///         <paramref name="nugetScratchRoot" />, the same source the initializer creates the directory from, so
+    ///         no second derivation from the cache root can diverge.
+    ///     </para>
+    /// </summary>
+    private static SandboxManagedNuGetScratchAclSpec? ResolveCompositionManagedScratchSpec(
+        string sandboxHome, string nugetScratchRoot)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+
+        try
+        {
+            var sharedGroups = SandboxRuntimeTempSlotPrincipalsResolver.TryResolveSharedGroups();
+            if (sharedGroups is null) return null;
+
+            var (_, capabilitySid) = SandboxManagedNuGetScratchLayout.RequireKeyDirectory(nugetScratchRoot);
+            using var identity = WindowsIdentity.GetCurrent();
+            var hostUser = identity.User ?? throw new InvalidOperationException("The current process has no user SID.");
+            var management = new[]
+            {
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
+            };
+            // 组合期不加载账户凭据，账户 SID 集合留空；执行期以真实账户 SID 补齐并复核 ReadOnly 零写。
+            return SandboxManagedNuGetScratchAclSpec.Create(hostUser, management, sharedGroups, [], capabilitySid);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or PlatformNotSupportedException)
+        {
+            SandboxDiagnosticLog.Event("managed-nuget-scratch",
+                                       $"composition-host-only home='{sandboxHome}' type={ex.GetType().Name}");
+            return null;
+        }
     }
 
     private static void ValidateSingleWriteRootAgainstRegisteredProtectedPaths(
@@ -2202,18 +2446,32 @@ public static class WindowsSandboxComposer
         }
     }
 
-    internal static bool OverlapsProtection(string left, string right)
+    internal static bool OverlapsProtection(string left, string right) =>
+        OverlapsProtection(left, right, null);
+
+    internal static bool OverlapsProtection(string left, string right, Func<string, string?>? resolveFinalPath) =>
+        TryCompareProtectionPaths(left, right, resolveFinalPath) is not false;
+
+    /// <summary>
+    ///     <para>
+    ///         比较词法路径及最终落点。Windows 上无法确认最终落点时返回 null，调用方须拒绝授权。
+    ///         <paramref name="resolveFinalPath" /> 返回 null 时使用真实解析。
+    ///     </para>
+    ///     <para>
+    ///         Compares lexical and final paths. Null means Windows final-path resolution failed and authorization
+    ///         must be refused. A null result from <paramref name="resolveFinalPath" /> falls back to real resolution.
+    ///     </para>
+    /// </summary>
+    internal static bool? TryCompareProtectionPaths(string left, string right, Func<string, string?>? resolveFinalPath = null)
     {
         // 优先展开真实最终落点；路径尚未创建时按最近已存在祖先展开最终落点再拼回缺失尾部段，
         // 防止写根或尚未物化的保护目录通过祖先 junction/8.3 短名绕过重叠校验。
-        // 在 Windows 上若任一侧最终落点无法确认（例如悬空 junction/symlink、无权限或不可解析卷），
-        // 绝不回落词法路径放行，直接 fail-closed 视作重叠拒绝授权。
-        var leftFinal = SandboxFinalPathResolver.TryGetFinalPath(left)
+        var leftFinal = (resolveFinalPath?.Invoke(left) ?? SandboxFinalPathResolver.TryGetFinalPath(left))
                         ?? GlobalDenyReadRefreshGate.TryResolveCanonicalPathAllowMissing(left);
-        var rightFinal = SandboxFinalPathResolver.TryGetFinalPath(right)
+        var rightFinal = (resolveFinalPath?.Invoke(right) ?? SandboxFinalPathResolver.TryGetFinalPath(right))
                          ?? GlobalDenyReadRefreshGate.TryResolveCanonicalPathAllowMissing(right);
         if (OperatingSystem.IsWindows() && (leftFinal is null || rightFinal is null))
-            return true;
+            return null;
 
         var effectiveLeft  = leftFinal  ?? left;
         var effectiveRight = rightFinal ?? right;
