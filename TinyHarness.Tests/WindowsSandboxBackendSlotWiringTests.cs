@@ -1,7 +1,9 @@
+using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text.Json;
+using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Runtime;
@@ -45,6 +47,12 @@ public class WindowsSandboxBackendSlotWiringTests
     };
 
     private static readonly string AccountSid = new FakeCredentialSource().Account.AccountSid.Value;
+
+    private static readonly IReadOnlyList<SecurityIdentifier> ChangedSharedSids =
+    [
+        new SecurityIdentifier("S-1-5-21-1-2-3-1102"),
+        new SecurityIdentifier("S-1-5-21-1-2-3-1103")
+    ];
 
     [SupportedOSPlatform("windows")]
     private sealed class SlotHarness : IDisposable
@@ -103,7 +111,14 @@ public class WindowsSandboxBackendSlotWiringTests
         IReadOnlyList<string>?                         denyReadPaths         = null,
         IReadOnlyList<string>?                         grantReadRoots        = null,
         IProcessOutputCapture?                         stdoutCapture         = null,
-        Action?                                                onHandshakeAccepted = null)
+        Action?                                                onHandshakeAccepted = null,
+        IReadOnlyDictionary<string, string>?           slotEnvironmentExtras = null,
+        string?                                        explicitSandboxTempRoot = null,
+        Func<string, string>?                          resolveNugetScratchRoot = null,
+        Action?                                        duringSlotAcquire = null,
+        Func<SecurityIdentifier, SandboxRuntimeTempSlotPrincipals>? resolveSlotPrincipalsOverride = null,
+        (string Packages, string Scratch, string? HttpCache)? nuGetCacheBinding = null,
+        WindowsSandboxPolicyPlanner.PolicyPlan? environmentPlan = null)
     {
         var home = new SandboxTestHome();
         // 工作区与 TEMP 位于沙箱 home 之外：home 内的 runtime-tmp-v2 容器受保护，覆盖它的写根会被组合期拒绝。
@@ -123,8 +138,12 @@ public class WindowsSandboxBackendSlotWiringTests
             foreignCapabilitySids : [SandboxRuntimeTempSlotTestSupport.SecondSlotCapabilitySid])
         {
             ThrowOnAcquire = acquireError,
-            SlotFactory    = slotHome => SandboxRuntimeTempSlotInitializer.Initialize(
-                slotHome, 0, SandboxRuntimeTempSlotTestSupport.CreateSpec())
+            SlotFactory = slotHome =>
+            {
+                duringSlotAcquire?.Invoke();
+                return SandboxRuntimeTempSlotInitializer.Initialize(
+                    slotHome, 0, SandboxRuntimeTempSlotTestSupport.CreateSpec());
+            }
         };
         var launcher = new ProcessTreeFakeRunnerLauncher
         {
@@ -155,10 +174,20 @@ public class WindowsSandboxBackendSlotWiringTests
                                if (OperatingSystem.IsWindows())
                                    SandboxRuntimeTempSlotContract.ValidateSlot(validatedSlot, foreign);
                            }),
-            resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals,
+            resolveSlotPrincipals : resolveSlotPrincipalsOverride ?? SandboxSlotTestWiring.ResolveSyntheticPrincipals,
             readActiveProcessCount : readActiveProcessCount,
             confirmWholeTreeExit : confirmWholeTreeExit,
-            onHandshakeAccepted : onHandshakeAccepted);
+            onHandshakeAccepted : onHandshakeAccepted,
+            // 构造契约要求显式提供槽位环境覆盖层：本 harness 未指定覆盖项时传空字典。
+            slotEnvironmentExtras : slotEnvironmentExtras ?? environmentPlan?.TrustedEnvironmentExtras ??
+                                    new Dictionary<string, string>(),
+            explicitSandboxTempRoot : explicitSandboxTempRoot ?? environmentPlan?.TempRoot,
+            nugetScratchRoot : resolveNugetScratchRoot?.Invoke(sandboxHome),
+            toolsRoot : environmentPlan?.ToolsRoot)
+        {
+            NuGetCacheBinding = nuGetCacheBinding,
+            HostEnvironmentSnapshot = environmentPlan?.HostEnvironment ?? SandboxTargetEnvironment.CaptureHostEnvironment()
+        };
 
         var plan = new PreparedProcessExecution("cmd.exe", ["/c", "whoami"], workspace, 30, false, null)
         {
@@ -280,6 +309,487 @@ public class WindowsSandboxBackendSlotWiringTests
             Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Free));
         });
     }
+
+    [Test]
+    public async Task Execute_OrdinaryExecution_RechecksStablePrincipalsBeforeSpawnAndSucceeds()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var resolveCalls = 0;
+        var spawnSeen    = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var harness = CreateHarness(SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+                                          resolveSlotPrincipalsOverride : sid =>
+                                          {
+                                              Interlocked.Increment(ref resolveCalls);
+                                              return SandboxSlotTestWiring.ResolveSyntheticPrincipals(sid);
+                                          });
+        var result = await ExecuteAsync(harness);
+        await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            // 门外取槽一次、门内 spawn 前复核一次：稳定主体不得误伤正常路径。
+            Assert.That(resolveCalls, Is.EqualTo(2));
+            Assert.That(harness.Validations, Has.Count.EqualTo(1));
+            Assert.That(harness.Lease.RetireArguments[0].WholeTreeExitConfirmed, Is.True);
+            Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Free));
+        });
+    }
+
+    [Test]
+    public async Task Execute_OrdinaryPrincipalsChangedWhileWaitingForSlot_FailsBeforeSpawnAndReclaims()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var changed      = false;
+        var resolveCalls = 0;
+        using var harness = CreateHarness(
+            SpawnAcknowledgingRunner(), () => SandboxProcessTreeJob.Create(),
+            // 槽位获取发生在等待结束时；此刻切换组 SID，模拟门外等待期间部署代变化。
+            duringSlotAcquire : () => changed = true,
+            resolveSlotPrincipalsOverride : sid =>
+            {
+                Interlocked.Increment(ref resolveCalls);
+                return new(changed ? ChangedSharedSids : SandboxSlotTestWiring.SharedSids, [sid]);
+            });
+
+        var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => ExecuteAsync(harness));
+
+        Assert.Multiple(() =>
+        {
+            TestAssert.Contains("principals changed", error!.Message, StringComparison.Ordinal);
+            Assert.That(resolveCalls, Is.EqualTo(2));
+            Assert.That(harness.Pool.AcquireCalls, Is.EqualTo(1));
+            Assert.That(harness.Launcher.LastRequest, Is.Null, "the command must never start after a principal change");
+            Assert.That(harness.Validations, Is.Empty, "the principal check must precede the slot contract check");
+            Assert.That(harness.Lease.RetireCalls, Is.EqualTo(1));
+            Assert.That(harness.Lease.RetireArguments[0].WholeTreeExitConfirmed, Is.True);
+            Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Free));
+        });
+    }
+
+    [Test]
+    public async Task Execute_AuthorizedWindowPrincipalsChangedWhileWaitingForSlot_FailsBeforeSpawnAndReclaims()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var changed      = false;
+        var resolveCalls = 0;
+        var denyPath     = DenyReadPath();
+        using var harness = CreateHarness(
+            SpawnAcknowledgingRunner(), () => SandboxProcessTreeJob.Create(),
+            denyReadPaths : [denyPath], grantReadRoots : [denyPath],
+            duringSlotAcquire : () => changed = true,
+            resolveSlotPrincipalsOverride : sid =>
+            {
+                Interlocked.Increment(ref resolveCalls);
+                return new(changed ? ChangedSharedSids : SandboxSlotTestWiring.SharedSids, [sid]);
+            });
+        var windowHome = CaptureWindowHome(harness);
+
+        ProcessExecutionStartException? error = null;
+        using (AuthorizedReadWindowContext.Enter(windowHome))
+            error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => ExecuteAsync(harness));
+
+        Assert.Multiple(() =>
+        {
+            TestAssert.Contains("principals changed", error!.Message, StringComparison.Ordinal);
+            Assert.That(resolveCalls, Is.EqualTo(2));
+            Assert.That(harness.Launcher.LastRequest, Is.Null, "a C2 command must not start after a principal change");
+            Assert.That(harness.Validations, Is.Empty);
+            Assert.That(harness.Lease.RetireCalls, Is.EqualTo(1));
+            Assert.That(harness.Lease.RetireArguments[0].WholeTreeExitConfirmed, Is.True);
+            Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Free));
+        });
+    }
+
+    [TestCase(false, "NUGET_PACKAGES")]
+    [TestCase(false, "NUGET_SCRATCH")]
+    [TestCase(false, "NUGET_HTTP_CACHE_PATH")]
+    [TestCase(true, "NUGET_PACKAGES")]
+    [TestCase(true, "NUGET_SCRATCH")]
+    [TestCase(true, "NUGET_HTTP_CACHE_PATH")]
+    public async Task Execute_CacheBindingChangedWhileWaitingForSlot_StopsBeforeSpawn(bool authorized, string variable)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var caches = new TestTempDir();
+        var extras = new Dictionary<string, string>
+        {
+            ["NUGET_PACKAGES"] = caches.CreateDirectory("packages"),
+            ["NUGET_SCRATCH"] = caches.CreateDirectory("scratch"),
+            ["NUGET_HTTP_CACHE_PATH"] = caches.CreateDirectory("http")
+        };
+        var redirected = caches.CreateDirectory("maintenance-target");
+        var denyPath = DenyReadPath();
+        var changedPath = extras[variable];
+        using var harness = CreateHarness(
+            denyReadPaths : authorized ? [denyPath] : null,
+            grantReadRoots : authorized ? [denyPath] : null, slotEnvironmentExtras : extras,
+            nuGetCacheBinding : (extras["NUGET_PACKAGES"], extras["NUGET_SCRATCH"], extras["NUGET_HTTP_CACHE_PATH"]),
+            duringSlotAcquire : () =>
+            {
+                Directory.Delete(changedPath);
+                if (!SandboxRuntimeTempSlotTestSupport.TryCreateJunction(changedPath, redirected))
+                    throw new InvalidOperationException("Could not create the test directory junction.");
+            });
+        try
+        {
+            using var window = authorized ? AuthorizedReadWindowContext.Enter(CaptureWindowHome(harness)) : null;
+            var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => ExecuteAsync(harness));
+            Assert.Multiple(() =>
+            {
+                Assert.That(error!.Message, Does.Contain(variable).And.Contain("Recompose the sandbox"));
+                Assert.That(harness.Launcher.LastRequest, Is.Null);
+                Assert.That(harness.Lease.RetireCalls, Is.EqualTo(1));
+                Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Free));
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(changedPath)) Directory.Delete(changedPath);
+        }
+    }
+
+    [Test]
+    public async Task Execute_AuthorizedWindowStablePrincipals_RechecksBeforeSpawnAndSucceeds()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var resolveCalls = 0;
+        var denyPath     = DenyReadPath();
+        var spawnSeen    = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var harness = CreateHarness(
+            SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+            denyReadPaths : [denyPath], grantReadRoots : [denyPath],
+            resolveSlotPrincipalsOverride : sid =>
+            {
+                Interlocked.Increment(ref resolveCalls);
+                return SandboxSlotTestWiring.ResolveSyntheticPrincipals(sid);
+            });
+        var windowHome = CaptureWindowHome(harness);
+        ProcessExecutionResult result;
+        using (AuthorizedReadWindowContext.Enter(windowHome))
+            result = await ExecuteAsync(harness);
+        await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(resolveCalls, Is.EqualTo(2));
+            Assert.That(harness.Validations, Has.Count.EqualTo(1));
+            Assert.That(harness.Launcher.LastRequest!.ProcessTreeMode, Is.EqualTo(SandboxProcessTreeMode.Strict));
+            Assert.That(harness.Lease.RetireArguments[0].WholeTreeExitConfirmed, Is.True);
+            Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Free));
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    [NonParallelizable]
+    public async Task Execute_BindsSlotsUsingTheHostEnvironmentCapturedForV9(bool trustedOverride)
+    {
+        using var home = new SandboxTestHome();
+        var capturedPath = Path.Combine(home.WorkspaceRoot, "before-compose");
+        var laterPath    = Path.Combine(home.WorkspaceRoot, "after-compose");
+        var trustedPath  = Path.Combine(home.WorkspaceRoot, "configured-path");
+        var trustedTemp  = Path.Combine(home.WorkspaceRoot, "configured-temp");
+        var settings = new WindowsSandboxSettings
+        {
+            Enabled              = true,
+            SetupExecutablePath  = home.Components.SetupExecutablePath,
+            RunnerExecutablePath = home.Components.RunnerExecutablePath,
+            SandboxHome          = home.Components.SandboxHome,
+            ExtraEnvironment     = trustedOverride
+                ? new Dictionary<string, string> { [" path "] = trustedPath, ["temp"] = trustedTemp }
+                : new Dictionary<string, string>()
+        };
+        var previousPath = Environment.GetEnvironmentVariable("PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", capturedPath, EnvironmentVariableTarget.Process);
+            var plan = WindowsSandboxPolicyPlanner.Plan(settings, home.WorkspaceRoot);
+            var composed = WindowsSandboxComposer.Compose(settings, home.WorkspaceRoot);
+            Environment.SetEnvironmentVariable("PATH", laterPath, EnvironmentVariableTarget.Process);
+
+            var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var harness = CreateHarness(SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+                                              environmentPlan : plan);
+            var result = await ExecuteAsync(harness);
+            var spawn  = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var path   = (trustedOverride ? trustedPath : capturedPath) + Path.PathSeparator + plan.ToolsRoot;
+            var identity = WindowsSandboxComposer.BuildPolicyIdentity(
+                plan.Policy, plan.TargetEnvironment, new Dictionary<string, string>(),
+                plan.TempRoot, plan.NuGetCacheRoot, plan.NuGetScratchRoot, plan.TrustedEnvironmentExtras,
+                toolsRoot : plan.ToolsRoot, hostEnvironment : plan.HostEnvironment);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.ExitCode, Is.Zero);
+                Assert.That(identity, Does.Contain("policyVersion=9").And.EqualTo(composed.ExecutionPolicy.PolicyIdentity));
+                Assert.That(composed.TargetEnvironment["PATH"], Is.EqualTo(path));
+                Assert.That(spawn.Environment["PATH"], Is.EqualTo(path));
+                Assert.That(spawn.Environment["TEMP"], Is.EqualTo(trustedOverride ? trustedTemp : harness.Slot.WritableDirectory));
+                Assert.That(spawn.Environment["DOTNET_CLI_HOME"], Is.EqualTo(harness.Slot.WritableDirectory));
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", previousPath, EnvironmentVariableTarget.Process);
+        }
+    }
+
+    [Test]
+    public async Task Execute_RebuildsSevenUserDirectoriesInsideTheAcquiredSlot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var extras = new Dictionary<string, string>
+        {
+            ["NUGET_PACKAGES"]     = @"X:\trusted\nuget",
+            ["NUGET_SCRATCH"]      = @"X:\trusted\scratch",
+            ["GIT_CONFIG_COUNT"]   = "0"
+        };
+        using var harness = CreateHarness(SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+                                          slotEnvironmentExtras : extras);
+        var result = await ExecuteAsync(harness);
+
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var slotWork = harness.Slot.WritableDirectory;
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            // 未显式配置 SandboxTempRoot：TEMP/TMP 指向槽位可写目录，HOME/USERPROFILE/DOTNET_CLI_HOME 同根。
+            Assert.That(spawn.Environment["TEMP"], Is.EqualTo(slotWork));
+            Assert.That(spawn.Environment["TMP"], Is.EqualTo(slotWork));
+            Assert.That(spawn.Environment["USERPROFILE"], Is.EqualTo(slotWork));
+            Assert.That(spawn.Environment["HOME"], Is.EqualTo(slotWork));
+            Assert.That(spawn.Environment["DOTNET_CLI_HOME"], Is.EqualTo(slotWork));
+            Assert.That(spawn.Environment["APPDATA"], Is.EqualTo(Path.Combine(slotWork, "AppData", "Roaming")));
+            Assert.That(spawn.Environment["LOCALAPPDATA"], Is.EqualTo(Path.Combine(slotWork, "AppData", "Local")));
+            // 每槽默认 LOCALAPPDATA 不产生共享 HTTP 缓存绑定。
+            Assert.That(spawn.Environment.ContainsKey("NUGET_HTTP_CACHE_PATH"), Is.False);
+            // 可信覆盖层（组合期规划）保持优先；冻结策略环境里的 TEMP 不再直接进入 spawn。
+            Assert.That(spawn.Environment["NUGET_PACKAGES"], Is.EqualTo(extras["NUGET_PACKAGES"]));
+            Assert.That(spawn.Environment["NUGET_SCRATCH"], Is.EqualTo(extras["NUGET_SCRATCH"]));
+            Assert.That(spawn.Environment["TEMP"], Is.Not.EqualTo(harness.TempRoot));
+        });
+    }
+
+    [Test]
+    public async Task Execute_SharedLocalAppDataAliasesDeliverOneCanonicalHttpCachePath()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home       = new SandboxTestHome();
+        using var workspace  = new TestTempDir();
+        using var parent     = new TestTempDir();
+        using var sharedData = new TestTempDir();
+        var aliasA = Path.Combine(parent.Root, "alias-a");
+        var aliasB = Path.Combine(parent.Root, "alias-b");
+        if (!SandboxRuntimeTempSlotTestSupport.TryCreateJunction(aliasA, sharedData.Root) ||
+            !SandboxRuntimeTempSlotTestSupport.TryCreateJunction(aliasB, sharedData.Root))
+            Assert.Ignore("Directory junctions are unavailable on this machine.");
+
+        var expected = SandboxManagedNuGetScratchLayout.NormalizePath(
+            Path.Combine(sharedData.Root, "NuGet", "v3-cache"),
+            SandboxManagedNuGetScratchLayout.FinalPathResolutionSeam);
+        var delivered = new List<string>();
+        foreach (var alias in new[] { aliasA, aliasB })
+        {
+            var settings = new WindowsSandboxSettings
+            {
+                Enabled              = true,
+                SetupExecutablePath  = home.Components.SetupExecutablePath,
+                RunnerExecutablePath = home.Components.RunnerExecutablePath,
+                SandboxHome          = home.Components.SandboxHome,
+                ExtraEnvironment     = new Dictionary<string, string> { ["LOCALAPPDATA"] = alias }
+            };
+            var plan     = WindowsSandboxPolicyPlanner.Plan(settings, workspace.Root);
+            var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var harness = CreateHarness(SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+                                              slotEnvironmentExtras : plan.TrustedEnvironmentExtras);
+            var result = await ExecuteAsync(harness);
+            var spawn  = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(plan.EffectiveHttpCacheRoot, Is.EqualTo(expected));
+            delivered.Add(spawn.Environment["NUGET_HTTP_CACHE_PATH"]);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(delivered, Has.Count.EqualTo(2));
+            Assert.That(delivered[0], Is.EqualTo(expected));
+            Assert.That(delivered[1], Is.EqualTo(expected));
+        });
+    }
+
+    [Test]
+    public async Task Execute_ExplicitSandboxTempRootKeepsOnlyTempOnTheStaticRoot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var harness = CreateHarness(SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+                                          explicitSandboxTempRoot : Path.Combine(Path.GetTempPath(),
+                                                                                "tinyharness-slot-static-tmp"));
+        var result = await ExecuteAsync(harness);
+        var spawn  = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(spawn.Environment["TEMP"], Is.EqualTo(Path.Combine(Path.GetTempPath(),
+                                                                          "tinyharness-slot-static-tmp")));
+            Assert.That(spawn.Environment["TMP"], Is.EqualTo(spawn.Environment["TEMP"]));
+            // 用户目录仍收敛到本次槽位，而不是静态 temp 根。
+            Assert.That(spawn.Environment["USERPROFILE"], Is.EqualTo(harness.Slot.WritableDirectory));
+            Assert.That(spawn.Environment["DOTNET_CLI_HOME"], Is.EqualTo(harness.Slot.WritableDirectory));
+        });
+    }
+
+    [Test]
+    public async Task Execute_ScratchContractFailureFailsClosedBeforeSpawnAndReclaimsTheSlot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        // 不存在的 key 目录：执行期受管 scratch 确保失败，必须在 spawn 前按启动失败回收槽位。
+        using var harness = CreateHarness(SpawnAcknowledgingRunner(), () => SandboxProcessTreeJob.Create(),
+                                          resolveNugetScratchRoot : home =>
+                                              SandboxManagedNuGetScratchLayout.KeyDirectory(
+                                                  home, Path.Combine(home, "nuget-cache")));
+
+        var error = await TestAssert.ThrowsAsync<ProcessExecutionStartException>(() => ExecuteAsync(harness));
+
+        Assert.Multiple(() =>
+        {
+            TestAssert.Contains("managed NuGet scratch", error!.Message, StringComparison.Ordinal);
+            Assert.That(harness.Launcher.LastRequest, Is.Null, "the command must never start after a failed scratch check");
+            Assert.That(harness.Lease.RetireCalls, Is.EqualTo(1));
+            Assert.That(harness.Lease.RetireArguments[0].WholeTreeExitConfirmed, Is.True);
+            Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Free));
+        });
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         受管 scratch 的 WorkspaceWrite 接线：spawn 的 <c>cap_sids</c> 必须包含本次 scratch 的确定性
+    ///         capability SID（追加在槽位 SID 之后），且该 SID 正是磁盘契约校验第二轮所用的主体——用真实
+    ///         组合期 DACL 与真实校验器验证，而不是只看请求列表。
+    ///     </para>
+    ///     <para>
+    ///         The managed scratch WorkspaceWrite wiring: the spawn <c>cap_sids</c> must carry this scratch's
+    ///         deterministic capability SID (appended after the slot SID), and that SID must be exactly the principal
+    ///         the on-disk contract check evaluates in its second round — verified against a real composition-time
+    ///         DACL and the real validator, not merely the request list.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Execute_WorkspaceWrite_AppendsTheManagedScratchCapabilitySidToSpawnCapabilitySids()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        SandboxManagedNuGetScratch? composed = null;
+        using var harness = CreateHarness(SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+                                          resolveNugetScratchRoot : home => (composed = ComposeScratch(home)).Directory);
+        var scratch = TestAssert.NotNull(composed);
+        var result = await ExecuteAsync(harness);
+        var spawn  = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var keyHandle = ScratchKeyHandle(scratch.Directory);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            // (a) spawn 的 cap_sids 末尾追加了本 scratch 的确定性 capability SID（槽位 SID 在其之前）。
+            Assert.That(spawn.CapabilitySids, Does.Contain(scratch.CapabilitySid.Value));
+            Assert.That(spawn.CapabilitySids[^1], Is.EqualTo(scratch.CapabilitySid.Value));
+            Assert.That(spawn.CapabilitySids[^2], Is.EqualTo(SandboxRuntimeTempSlotTestSupport.SlotCapabilitySid));
+            // (b) 该 SID 就是磁盘契约校验第二轮所用的主体：真实校验器按同一列表判定可写。
+            Assert.DoesNotThrow(() => SandboxManagedNuGetScratchContract.ValidateRootHandle(
+                                          keyHandle, scratch.Directory,
+                                          scratch.AclSpec,
+                                          scratch.Identity,
+                                          spawn.CapabilitySids.Select(value => new SecurityIdentifier(value)).ToArray(),
+                                          requireWritable : true));
+        });
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         受管 scratch 的 ReadOnly 接线：spawn 的 <c>cap_sids</c> 绝不含 scratch capability SID，且按同一列表
+    ///         评估只读语义时 scratch 根零写成立。
+    ///     </para>
+    ///     <para>
+    ///         The managed scratch ReadOnly wiring: the spawn <c>cap_sids</c> never carry the scratch capability SID,
+    ///         and evaluating read-only semantics on that same list yields zero write on the scratch root.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Execute_ReadOnly_NeverAppendsTheManagedScratchCapabilitySid()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        SandboxManagedNuGetScratch? composed = null;
+        using var harness = CreateHarness(SpawnAcknowledgingRunner(spawnSeen), () => SandboxProcessTreeJob.Create(),
+                                          kind : SandboxPolicyKind.ReadOnly,
+                                          resolveNugetScratchRoot : home => (composed = ComposeScratch(home)).Directory);
+        var scratch = TestAssert.NotNull(composed);
+        var result = await ExecuteAsync(harness);
+        var spawn  = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var keyHandle = ScratchKeyHandle(scratch.Directory);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(spawn.CapabilitySids, Does.Not.Contain(scratch.CapabilitySid.Value));
+            Assert.That(spawn.CapabilitySids, Does.Not.Contain(SandboxRuntimeTempSlotTestSupport.SlotCapabilitySid));
+            // 用同一份只读列表评估零写：scratch 根与子项都不授予任何写位。
+            Assert.DoesNotThrow(() => SandboxManagedNuGetScratchContract.ValidateRootHandle(
+                                          keyHandle, scratch.Directory,
+                                          scratch.AclSpec,
+                                          scratch.Identity,
+                                          spawn.CapabilitySids.Select(value => new SecurityIdentifier(value)).ToArray(),
+                                          requireWritable : false));
+        });
+    }
+
+    private static SandboxManagedNuGetScratch ComposeScratch(string home) =>
+        SandboxManagedNuGetScratchInitializer.EnsureForComposition(
+            home, Path.Combine(home, "nuget-cache"), ScratchSpec(home));
+
+    /// <summary>
+    ///     <para>
+    ///         组合期 scratch 模板：共享组与账户 SID 必须与执行期解析出的合成主体完全一致（两个共享组 + 本次账户），
+    ///         否则组合期 DACL 与执行期模拟令牌主体不同，契约会按真实差异 fail-closed。
+    ///     </para>
+    ///     <para>
+    ///         The composition-time scratch template: shared-group and account SIDs must match the synthetic principals
+    ///         the execution resolves (both shared groups plus this account), otherwise the composition DACL and the
+    ///         execution-time simulated token differ and the contract fails closed on the real difference.
+    ///     </para>
+    /// </summary>
+    private static SandboxManagedNuGetScratchAclSpec ScratchSpec(string sandboxHome) =>
+        SandboxManagedNuGetScratchAclSpec.Create(
+            new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.HostUserSid()),
+            // 执行期模板固定使用 SYSTEM + Administrators：组合期必须给出同一管理主体，否则契约按真实差异拒绝。
+            [new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)],
+            SandboxSlotTestWiring.SharedSids,
+            [new SecurityIdentifier(AccountSid)],
+            SandboxManagedNuGetScratchLayout.CapabilitySid(
+                SandboxManagedNuGetScratchLayout.Key(Path.Combine(sandboxHome, "nuget-cache"))));
+
+    private static SafeFileHandle ScratchKeyHandle(string directory) =>
+        SandboxRuntimeTempSlotNative.OpenDirectory(
+            directory,
+            SandboxRuntimeTempSlotNative.ReadControl | SandboxRuntimeTempSlotNative.FileReadAttributes |
+            SandboxRuntimeTempSlotNative.Synchronize,
+            SandboxRuntimeTempSlotNative.FileShareReadWrite, "managed NuGet scratch key directory");
 
     [Test]
     public async Task Execute_ReadOnlyExecutionWithConfiguredWriteRoots_NeverAppendsTheSlotCapabilitySid()

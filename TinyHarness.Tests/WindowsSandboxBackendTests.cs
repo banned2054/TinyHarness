@@ -48,7 +48,10 @@ public class WindowsSandboxBackendTests
         Func<SandboxSetupPayload, CancellationToken, Task>? validateWriteAcls       = null,
         Func<SandboxSetupPayload, CancellationToken, Task>? validateReadRootReadiness = null,
         Func<WindowsSandboxComponents, SandboxIsolationPolicy, SandboxIsolationPolicy>? policyOverride = null,
-        ISandboxDenyReadRefreshGate?                        denyReadRefreshGate     = null)
+        ISandboxDenyReadRefreshGate?                        denyReadRefreshGate     = null,
+        IReadOnlyDictionary<string, string>?                targetEnvironmentExtras = null,
+        IReadOnlyDictionary<string, string>?                slotEnvironmentExtras   = null,
+        string?                                             toolsRoot               = null)
     {
         // 槽位接线是 Windows-only 的测试替身：本方法在非 Windows 上直接拒绝，避免给调用点增加 CA1416 要求。
         if (!OperatingSystem.IsWindows())
@@ -56,7 +59,14 @@ public class WindowsSandboxBackendTests
         var home              = new SandboxTestHome();
         // 策略工作区与 TEMP 使用独立于沙箱 home 的目录：home 内的 runtime-tmp-v2 容器受保护，覆盖它的写根会被拒绝。
         var workspace         = workspaceRoot ?? home.WorkspaceRoot;
-        var targetEnvironment = new Dictionary<string, string> { ["TEMP"] = workspace };
+        var targetEnvironment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["TEMP"] = workspace
+        };
+        // 旧构造形态用例可向冻结目标环境追加 PATH/自定义键，用于验证派生覆盖层语义。
+        if (targetEnvironmentExtras is not null)
+            foreach (var (name, value) in targetEnvironmentExtras)
+                targetEnvironment[name] = value;
         var policy            = SandboxPolicyResolver.Resolve(kind, workspace, targetEnvironment);
         if (policyOverride is not null) policy = policyOverride(home.Components, policy);
         var setup             = new FakeSetupInvoker { ThrowOnRefresh = refreshError };
@@ -80,11 +90,38 @@ public class WindowsSandboxBackendTests
                                                 denyReadRefreshGate : denyReadRefreshGate,
                                                 inspectOnlineAccount : null,
                                                 slotPoolFactory : SandboxSlotTestWiring.CreatePool,
-                                                resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
+                                                resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals,
+                                                slotEnvironmentExtras : slotEnvironmentExtras,
+                                                toolsRoot : toolsRoot);
         return (backend, setup, desktops, launcher, home);
     }
 
     private static string Base64(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
+
+    [Test]
+    public async Task Execute_RejectsOverlappingConfiguredReadRootBeforeRefresh()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var (backend, setup, _, launcher, home) = CreateBackend(NormalRunner,
+            policyOverride: (components, policy) => policy with
+            {
+                EffectiveReadRoots = [SandboxManagedNuGetScratchLayout.ContainerDirectory(components.SandboxHome)],
+                BaselineReadRoots = [components.SandboxHome]
+            });
+        using (home)
+        {
+            var error = await Assert.ThrowsAsync<ProcessExecutionStartException>(() =>
+                backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
+                                     new RecordingOutputCapture(), CancellationToken.None));
+            Assert.Multiple(() =>
+            {
+                Assert.That(error!.Message, Does.Contain("additional read root").And.Contain("managed NuGet scratch"));
+                Assert.That(setup.RefreshPayloads, Is.Empty);
+                Assert.That(launcher.LastRequest, Is.Null);
+            });
+        }
+    }
 
     [Test]
     public async Task Execute_IncompleteChildInheritanceBlocksBeforeCredentialsAndRunner()
@@ -749,9 +786,29 @@ public class WindowsSandboxBackendTests
             Assert.That(request.RealSandboxHome, Is.EqualTo(home.Components.SandboxHome));
             Assert.That(request.PermissionProfile.Network, Is.EqualTo("restricted"));
             Assert.That(request.Environment.ContainsKey("TEST_SECRET"), Is.False);
-            // 启动环境必须仅含组装时冻结的 TEMP；不得继承额外宿主变量。
-            TestAssert.Single(request.Environment);
-            Assert.That(request.Environment["TEMP"], Is.EqualTo(home.WorkspaceRoot));
+            // 每次执行按本次独占槽位重建环境：TEMP/TMP 指向槽位可写目录（本用例未显式配置 SandboxTempRoot），
+            // 七个用户目录全部落在槽位内；策略冻结的 TEMP 不再直接进入 spawn 环境。
+            var slotWritable = Path.Combine(SandboxRuntimeTempSlotLayout.SlotDirectory(home.Components.SandboxHome, 0),
+                                           SandboxRuntimeTempSlotLayout.WritableDirectoryName);
+            Assert.That(request.Environment["TEMP"], Is.EqualTo(slotWritable));
+            Assert.That(request.Environment["TMP"], Is.EqualTo(slotWritable));
+            Assert.That(request.Environment["USERPROFILE"], Is.EqualTo(slotWritable));
+            Assert.That(Workspace.IsInside(home.Components.SandboxHome, request.Environment["APPDATA"]), Is.True);
+            Assert.That(request.Environment["TEMP"], Is.Not.EqualTo(home.WorkspaceRoot));
+            // 未注入可信覆盖层时环境必须精确等于"宿主白名单 + 七个槽位目录"的构造结果：键集合相等（无额外宿主
+            // 变量、无 TEST_SECRET、无策略冻结的 TEMP），且每个键的值也一致。
+            var expectedEnvironment = SandboxTargetEnvironment.BuildForSlot(slotWritable, null);
+            Assert.That(request.Environment.Keys.OrderBy(name => name, StringComparer.OrdinalIgnoreCase),
+                        Is.EqualTo(expectedEnvironment.Keys.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
+                        "the spawn environment must hold exactly the host allowlist plus the seven slot directories");
+            Assert.That(request.Environment, Is.EquivalentTo(expectedEnvironment.ToDictionary(pair => pair.Key,
+                                                                                            pair => pair.Value)),
+                        "every spawn environment value must match the slot-derived expectation");
+            Assert.That(request.Environment.Keys, Does.Not.Contain("TEST_SECRET"));
+            // 旧构造形态（未传覆盖层与工具根）不得追加工具根：PATH 与宿主原值完全一致，冻结的 TEMP 也不回流。
+            if (Environment.GetEnvironmentVariable("PATH") is { Length: > 0 } hostPath)
+                Assert.That(request.Environment["PATH"], Is.EqualTo(hostPath),
+                            "the legacy construction without a tools root must keep the host PATH verbatim");
             Assert.That(request.CapabilitySids, Is.Not.Empty);
             TestAssert.All(request.CapabilitySids, sid => Assert.That(sid, Does.Match(@"^S-1-5-21-\d+-\d+-\d+-\d+$")));
 
@@ -771,6 +828,312 @@ public class WindowsSandboxBackendTests
         finally
         {
             Environment.SetEnvironmentVariable("TEST_SECRET", originalSecret);
+        }
+    }
+
+    [Test]
+    public async Task Execute_ProductionShape_AppendsToolsRootAfterTheHostPath()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var hostPath = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrEmpty(hostPath)) Assert.Ignore("The host PATH is empty; the append semantics cannot be observed.");
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var toolsRoot = Path.Combine(Path.GetTempPath(), "tinyharness-tools-" + Guid.NewGuid().ToString("N"));
+        // 生产形态：覆盖层不含 PATH（Composer 结构如此），工具根作为独立构造参数传入。
+        var extras = new Dictionary<string, string> { ["NUGET_PACKAGES"] = @"X:\trusted\nuget" };
+        var (backend, _, _, _, home) = CreateBackend(SpawnCapturingRunner(spawnSeen),
+                                                     slotEnvironmentExtras : extras, toolsRoot : toolsRoot);
+        using var homeScope = home;
+
+        var stdout = new RecordingOutputCapture();
+        var stderr = new RecordingOutputCapture();
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout, stderr, CancellationToken.None);
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(spawn.Environment["PATH"], Is.EqualTo(hostPath + Path.PathSeparator + toolsRoot),
+                        "the spawn PATH must be the host PATH followed by the tools root");
+            Assert.That(spawn.Environment["PATH"], Does.StartWith(hostPath),
+                        "the host PATH prefix must survive verbatim");
+            Assert.That(spawn.Environment["NUGET_PACKAGES"], Is.EqualTo(extras["NUGET_PACKAGES"]));
+            Assert.That(stderr.Content, Does.Not.Contain("migration notice"),
+                        "production composition's explicit extras must not add output noise");
+        });
+    }
+
+    [Test]
+    public async Task Execute_ExplicitPathOverride_WinsOverHostPathAndGetsToolsAppendedLast()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var hostPath = Environment.GetEnvironmentVariable("PATH");
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var toolsRoot = Path.Combine(Path.GetTempPath(), "tinyharness-tools-" + Guid.NewGuid().ToString("N"));
+        const string overridePath = @"C:\trusted\bin";
+        var extras = new Dictionary<string, string> { ["PATH"] = overridePath };
+        var (backend, _, _, _, home) = CreateBackend(SpawnCapturingRunner(spawnSeen),
+                                                     slotEnvironmentExtras : extras, toolsRoot : toolsRoot);
+        using var homeScope = home;
+
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
+                                                new RecordingOutputCapture(), CancellationToken.None);
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(spawn.Environment["PATH"], Is.EqualTo(overridePath + Path.PathSeparator + toolsRoot),
+                        "an explicit PATH override leads and the tools root stays last");
+            // 覆盖值整键替换宿主 PATH：宿主原值（非空时）不得作为子串出现。
+            if (!string.IsNullOrEmpty(hostPath))
+            {
+                Assert.That(spawn.Environment["PATH"], Is.Not.EqualTo(hostPath));
+                Assert.That(spawn.Environment["PATH"], Does.Not.Contain(hostPath),
+                            "the host PATH value must be fully replaced, not merged");
+            }
+        });
+    }
+
+    [Test]
+    public async Task Execute_LegacyConstructionWithoutExtras_DerivesOverrideLayerFromTheFrozenEnvironment()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frozenPath = @"C:\frozen\bin";
+        var frozenExtra = "frozen-custom-value";
+        // 旧构造形态：不传覆盖层与工具根，冻结目标环境自带 PATH 与自定义键；TEMP 由槽位接管。
+        var (backend, _, _, _, home) = CreateBackend(SpawnCapturingRunner(spawnSeen),
+                                                     targetEnvironmentExtras :
+                                                     new Dictionary<string, string>
+                                                     {
+                                                         ["PATH"] = frozenPath,
+                                                         ["TINYHARNESS_FROZEN_EXTRA"] = frozenExtra
+                                                     });
+        using var homeScope = home;
+
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
+                                                new RecordingOutputCapture(), CancellationToken.None);
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var slotWritable = Path.Combine(SandboxRuntimeTempSlotLayout.SlotDirectory(home.Components.SandboxHome, 0),
+                                       SandboxRuntimeTempSlotLayout.WritableDirectoryName);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            // 冻结环境的非槽位键全部保留：PATH 不被改写（旧路径不追加工具根），自定义键进入 spawn。
+            Assert.That(spawn.Environment["PATH"], Is.EqualTo(frozenPath),
+                        "the legacy path must keep the frozen PATH verbatim and append no tools root");
+            Assert.That(spawn.Environment["TINYHARNESS_FROZEN_EXTRA"], Is.EqualTo(frozenExtra));
+            // 七个槽位目录仍使用新槽位路径，冻结的 TEMP 不再生效。
+            Assert.That(spawn.Environment["TEMP"], Is.EqualTo(slotWritable));
+            Assert.That(spawn.Environment["TEMP"], Is.Not.EqualTo(home.WorkspaceRoot));
+            Assert.That(spawn.Environment["TMP"], Is.EqualTo(slotWritable));
+            Assert.That(spawn.Environment["USERPROFILE"], Is.EqualTo(slotWritable));
+            Assert.That(spawn.Environment["HOME"], Is.EqualTo(slotWritable));
+            Assert.That(spawn.Environment["DOTNET_CLI_HOME"], Is.EqualTo(slotWritable));
+            Assert.That(spawn.Environment["APPDATA"], Is.EqualTo(Path.Combine(slotWritable, "AppData", "Roaming")));
+            Assert.That(spawn.Environment["LOCALAPPDATA"], Is.EqualTo(Path.Combine(slotWritable, "AppData", "Local")));
+        });
+    }
+
+    [Test]
+    public async Task Execute_LegacyConstruction_DropsEverySlotOwnedFrozenDirectoryKey()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var frozen = new TestTempDir();
+        // 冻结目标环境显式携带全部七个槽位目录键：legacy 派生层必须一个都不采纳，spawn 仍由本次槽位提供。
+        var frozenDirectories = SandboxTargetEnvironment.SlotUserDirectoryVariables.ToDictionary(
+            name => name, name => Path.Combine(frozen.Root, name), StringComparer.OrdinalIgnoreCase);
+        var (backend, _, _, _, home) = CreateBackend(SpawnCapturingRunner(spawnSeen),
+                                                     targetEnvironmentExtras : frozenDirectories);
+        using var homeScope = home;
+
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
+                                                new RecordingOutputCapture(), CancellationToken.None);
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var slotWritable = Path.Combine(SandboxRuntimeTempSlotLayout.SlotDirectory(home.Components.SandboxHome, 0),
+                                        SandboxRuntimeTempSlotLayout.WritableDirectoryName);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            // 结构性断言：剔除判定与写入共用同一份槽位目录定义，七个键必须全部由槽位重新提供且不在冻结值上。
+            foreach (var name in SandboxTargetEnvironment.SlotUserDirectoryVariables)
+                Assert.That(spawn.Environment.TryGetValue(name, out var value) &&
+                            value is not null && Workspace.IsInside(slotWritable, value), Is.True,
+                            $"'{name}' must be supplied by the exclusive slot instead of the frozen environment");
+        });
+    }
+
+#if DEBUG
+    [Test]
+    public async Task Execute_LegacyConstructionDiagnostics_LogKeyNamesWithoutValues()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var logs = new TestTempDir();
+        SandboxDiagnosticLog.ResetForTests();
+        SandboxDiagnosticLog.LogDirectoryOverrideForTests = logs.Root;
+        SandboxDiagnosticLog.Initialize();
+        try
+        {
+            const string secretValue = "diagnostic-must-never-echo-this-value";
+            const string ignoredDirectory = @"C:\frozen-roaming-directory";
+            // APPDATA 是槽位接管的七个目录键之一，且不构成策略写根：被忽略时只应出现键名，绝不出现值。
+            var (backend, _, _, _, home) = CreateBackend(NormalRunner,
+                                                         targetEnvironmentExtras :
+                                                         new Dictionary<string, string>
+                                                         {
+                                                             ["TINYHARNESS_DIAGNOSTIC_KEY"] = secretValue,
+                                                             ["APPDATA"] = ignoredDirectory
+                                                         });
+            using (home)
+            {
+                var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
+                                                        new RecordingOutputCapture(), CancellationToken.None);
+                Assert.That(result.ExitCode, Is.EqualTo(0));
+            }
+
+            await SandboxDiagnosticLog.FlushForTestsAsync();
+            var text = await File.ReadAllTextAsync(Directory.GetFiles(logs.Root, "sandbox-diagnostic-*.log").Single());
+            Assert.Multiple(() =>
+            {
+                Assert.That(text, Does.Contain("slot-environment"));
+                Assert.That(text, Does.Contain("TINYHARNESS_DIAGNOSTIC_KEY"),
+                            "the adopted key name must be observable");
+                Assert.That(text, Does.Contain("APPDATA"), "the ignored slot-owned key name must be observable");
+                Assert.That(text, Does.Not.Contain(secretValue), "environment values must never reach the log");
+                Assert.That(text, Does.Not.Contain(ignoredDirectory),
+                            "the ignored directory value must never reach the log");
+            });
+        }
+        finally
+        {
+            SandboxDiagnosticLog.LogDirectoryOverrideForTests = null;
+            SandboxDiagnosticLog.ResetForTests();
+        }
+    }
+#endif
+
+    [Test]
+    public async Task Execute_ExplicitSlotExtrasPreserveUserDirectoryOverrides()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var overrideRoot   = new TestTempDir();
+        var homeOverride    = Path.Combine(overrideRoot.Root, "home");
+        var profileOverride = Path.Combine(overrideRoot.Root, "profile");
+        var extras = new Dictionary<string, string>
+        {
+            ["HOME"]       = homeOverride,
+            ["USERPROFILE"] = profileOverride
+        };
+        var (backend, _, _, _, home) = CreateBackend(SpawnCapturingRunner(spawnSeen),
+                                                     slotEnvironmentExtras : extras);
+        using var homeScope = home;
+
+        var stdout = new RecordingOutputCapture();
+        var stderr = new RecordingOutputCapture();
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout, stderr, CancellationToken.None);
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var slotWritable = Path.Combine(SandboxRuntimeTempSlotLayout.SlotDirectory(home.Components.SandboxHome, 0),
+                                       SandboxRuntimeTempSlotLayout.WritableDirectoryName);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(spawn.Environment["HOME"], Is.EqualTo(homeOverride));
+            Assert.That(spawn.Environment["USERPROFILE"], Is.EqualTo(profileOverride));
+            Assert.That(spawn.Environment["TEMP"], Is.EqualTo(slotWritable),
+                        "only the explicitly overridden keys are preserved");
+            Assert.That(stderr.Content, Does.Not.Contain("migration notice"),
+                        "explicit slot environment extras must keep normal composition quiet");
+            Assert.That(backend.LegacySlotEnvironmentDiagnostics, Is.Empty,
+                        "an explicit override layer must not produce legacy diagnostics");
+        });
+    }
+
+    [Test]
+    public async Task Execute_LegacyConstructionReportsIgnoredDirectoryOverridesInRelease()
+    {
+        // Release 下通过公开接口调用，并从调用方 stderr 捕获器观察迁移提示。
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var overrideRoot = new TestTempDir();
+        var homeOverride    = Path.Combine(overrideRoot.Root, "home");
+        var profileOverride = Path.Combine(overrideRoot.Root, "profile");
+        var (backend, _, _, _, home) = CreateBackend(SpawnCapturingRunner(spawnSeen),
+                                                     targetEnvironmentExtras : new Dictionary<string, string>
+                                                     {
+                                                         ["HOME"]       = homeOverride,
+                                                         ["USERPROFILE"] = profileOverride
+                                                     });
+        using var homeScope = home;
+        var stdout = new RecordingOutputCapture();
+        var stderr = new RecordingOutputCapture();
+        IProcessExecutionBackend executionBackend = backend;
+        var result = await executionBackend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout, stderr,
+                                                          CancellationToken.None);
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var slotWritable = Path.Combine(SandboxRuntimeTempSlotLayout.SlotDirectory(home.Components.SandboxHome, 0),
+                                       SandboxRuntimeTempSlotLayout.WritableDirectoryName);
+        var text = stderr.Content;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            Assert.That(spawn.Environment["HOME"], Is.EqualTo(slotWritable));
+            Assert.That(spawn.Environment["USERPROFILE"], Is.EqualTo(slotWritable));
+            Assert.That(text, Does.Contain("HOME"));
+            Assert.That(text, Does.Contain("USERPROFILE"));
+            Assert.That(text, Does.Contain("slotEnvironmentExtras"));
+            Assert.That(text, Does.Contain("may be explicit overrides or legacy defaults"));
+            Assert.That(text, Does.Not.Contain(homeOverride), "caller-visible output must never echo environment values");
+            Assert.That(text, Does.Not.Contain(profileOverride), "caller-visible output must never echo environment values");
+        });
+    }
+
+    [Test]
+    public async Task Execute_LegacyConstructionDefaultSevenDirectoriesStillComeFromTheSlot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var spawnSeen = new TaskCompletionSource<RunnerSpawnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var frozenRoot = new TestTempDir();
+        var defaults = SandboxTargetEnvironment.Build(frozenRoot.Root);
+        var (backend, _, _, _, home) = CreateBackend(SpawnCapturingRunner(spawnSeen),
+                                                     targetEnvironmentExtras : defaults);
+        using var homeScope = home;
+
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), new RecordingOutputCapture(),
+                                                new RecordingOutputCapture(), CancellationToken.None);
+        var spawn = await spawnSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var slotWritable = Path.Combine(SandboxRuntimeTempSlotLayout.SlotDirectory(home.Components.SandboxHome, 0),
+                                       SandboxRuntimeTempSlotLayout.WritableDirectoryName);
+        var text = string.Join("\n", backend.LegacySlotEnvironmentDiagnostics);
+
+        Assert.That(result.ExitCode, Is.EqualTo(0));
+        Assert.That(text, Does.Contain("migration=pass-slotEnvironmentExtras"));
+        foreach (var name in SandboxTargetEnvironment.SlotUserDirectoryVariables)
+        {
+            Assert.That(spawn.Environment.TryGetValue(name, out var value) &&
+                        value is not null && Workspace.IsInside(slotWritable, value), Is.True,
+                        $"'{name}' must stay slot-owned when the frozen environment holds only legacy defaults");
+            Assert.That(value, Is.Not.EqualTo(defaults[name]),
+                        $"'{name}' must not leak the frozen default directory into this execution");
+            Assert.That(text, Does.Contain($"name={name}"),
+                        $"'{name}' ignored key must be observable in caller-visible diagnostics");
+            Assert.That(text, Does.Not.Contain(defaults[name]),
+                        $"'{name}' legacy default value must never reach diagnostics");
         }
     }
 
