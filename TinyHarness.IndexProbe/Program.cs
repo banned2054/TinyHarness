@@ -9,6 +9,7 @@ using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.IndexProbe;
@@ -82,7 +83,7 @@ internal static class Program
             {
                 "create-log" or "append-log" or "hold-lock" or "catalog-create" => 3,
                 "write-summary"                                                 => 6,
-                "sandbox-provision-timeout"                                     => 5,
+                "sandbox-provision-timeout"                                     => 6,
                 "reconcile" or "list" or "corrupt-index" or "sleep"             => 2,
                 "catalog-rename"                                                => 4,
                 _                                                               => 1
@@ -103,7 +104,8 @@ internal static class Program
                 "catalog-rename"            => await CatalogRenameAsync(args[1], args[2], string.Join(' ', args.Skip(3))),
                 "sleep"                     => await SleepAsync(ParsePositive(args, 1, "milliseconds")),
                 "sandbox-provision-timeout" => await SandboxProvisionTimeoutAsync(args[1], args[2], args[3],
-                                                                                  ParsePositive(args, 4, "milliseconds")),
+                                                                                  ParsePositive(args, 4, "milliseconds"),
+                                                                                  args[5]),
                 _                           => throw new ArgumentException($"Unknown probe mode '{args[0]}'.")
             };
         }
@@ -361,8 +363,13 @@ internal static class Program
     ///     </para>
     /// </summary>
     private static async Task<int> SandboxProvisionTimeoutAsync(
-        string sandboxHome, string workspaceRoot, string packageDir, int helperDurationMs)
+        string sandboxHome, string workspaceRoot, string packageDir, int helperDurationMs, string leaseDirectory)
     {
+        var leaseRoot = ValidateTestLeaseDirectory(leaseDirectory);
+        using var pinnedLeaseRoot = WorkspaceDirectoryAcl.Pin(leaseRoot);
+        SandboxProvisionLeaseStore.DefaultLeaseDirectoryOverrideForTests = leaseRoot.Path;
+        SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests = Path.GetDirectoryName(leaseRoot.Path)!;
+
         var probeDll = Path.Combine(AppContext.BaseDirectory, "TinyHarness.IndexProbe.dll");
         var elevator = new SpawningTimeoutElevator(probeDll, helperDurationMs);
         var provisioner = new WindowsSandboxProvisioner(elevator, new GlobalDenyReadRefreshGate(),
@@ -376,6 +383,25 @@ internal static class Program
         Console.Out.WriteLine($"HELPER_PID={helperPid}");
         Console.Out.Flush();
         return 1;
+    }
+
+    private static WorkspaceDirectoryIdentity ValidateTestLeaseDirectory(string directory)
+    {
+        const string diagnostic = "The probe requires an existing isolated provision-leases directory under the test temp root.";
+        if (!Path.IsPathFullyQualified(directory))
+            throw new ArgumentException(diagnostic, nameof(directory));
+
+        var full     = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var tempRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+        var parent   = Path.GetDirectoryName(full);
+        if (parent is null ||
+            !string.Equals(Path.GetDirectoryName(parent), tempRoot, StringComparison.OrdinalIgnoreCase) ||
+            !Path.GetFileName(parent).StartsWith("tinyharness-scratch-owner-", StringComparison.Ordinal) ||
+            !string.Equals(Path.GetFileName(full), "provision-leases", StringComparison.OrdinalIgnoreCase) ||
+            !Directory.Exists(full))
+            throw new ArgumentException(diagnostic, nameof(directory));
+
+        return WorkspaceDirectoryIdentity.Capture(full);
     }
 
     private sealed class SpawningTimeoutElevator(string probeDllPath, int helperDurationMs) : ISandboxSetupElevator

@@ -40,15 +40,19 @@ internal static class SandboxCommand
 
     /// <summary>
     ///     <para>
-    ///         严格只读的状态检查。逐项展示组件来源、有效绝对路径、文件与探针状态以及机器就绪状态。
+    ///         严格只读的状态检查。逐项展示组件来源、有效绝对路径、文件与探针状态、机器就绪状态及
+    ///         受管 scratch/归属声明/ACL 代际诊断；首次与合法覆盖按 info 输出，可迁移旧代提示需 provisioning 并按 fail 输出，
+    ///         归属冲突与损坏也按 fail 输出。
     ///         禁用且无显式配置错误、无发布包缺件时返回 0 并给出操作提示；启用后未就绪、显式配置错误
     ///         或已识别发布包缺件返回 1。
     ///     </para>
     ///     <para>
     ///         Strictly read-only status check. Reports each component's source, effective absolute path,
-    ///         file and probe state, and machine readiness. Returns 0 with guidance when disabled without
-    ///         configuration errors or missing release-package files; returns 1 when enabled and not ready,
-    ///         explicitly misconfigured, or missing release-package files.
+    ///         file and probe state, machine readiness, and managed scratch/ownership/ACL-generation diagnostics:
+    ///         first-time and legal custom bindings are informational; migratable old generations require provisioning
+    ///         and fail readiness, as do ownership conflicts and damage. Returns 0 with guidance
+    ///         when disabled without configuration errors or missing release-package files; returns 1 when
+    ///         enabled and not ready, explicitly misconfigured, or missing release-package files.
     ///     </para>
     /// </summary>
     private static async Task<int> StatusAsync(CommandContext context, CancellationToken cancellationToken)
@@ -132,15 +136,23 @@ internal static class SandboxCommand
             SandboxHome          = WindowsSandboxComponents.ResolveSandboxHome(effective.SandboxHome,
                                                                                effective.AllowTcpLoopback)
         };
-        var status = await new WindowsSandboxStateInspector(components).InspectAsync(cancellationToken)
-                                                                       .ConfigureAwait(false);
-        // 机器级问题（marker/cap_sid/credentials）：组件缺失已由上方的结构化诊断覆盖，此处过滤重复文件缺失项。
+        var scratchDiagnostics = await WindowsSandboxStateInspector.InspectScratchForSettingsAsync(
+                                     effective, context.ResolveWorkingDirectory(), appBaseDirectory, cancellationToken)
+                                 .ConfigureAwait(false);
+        var status = await new WindowsSandboxStateInspector(components, scratchDiagnostics).InspectAsync(cancellationToken)
+                                                                                           .ConfigureAwait(false);
+        // 机器级问题（marker/cap_sid/credentials/scratch）：组件缺失已由上方的结构化诊断覆盖，此处过滤重复文件缺失项。
         var machineProblems = status.Problems
                                     .Where(problem => !problem.StartsWith("Setup executable not found:",
                                                                           StringComparison.Ordinal) &&
                                                       !problem.StartsWith("Runner executable not found:",
                                                                           StringComparison.Ordinal))
                                     .ToList();
+        await io.WriteLineAsync($"  [info] 受管 NUGET_SCRATCH 状态：{ScratchStateDisplay(scratchDiagnostics.State)}",
+                                cancellationToken)
+                .ConfigureAwait(false);
+        foreach (var info in scratchDiagnostics.Information)
+            await io.WriteLineAsync($"  [info] {info}", cancellationToken).ConfigureAwait(false);
 
         if (componentErrors.Count > 0)
         {
@@ -295,10 +307,14 @@ internal static class SandboxCommand
             return 1;
         }
 
+        using var reportBudget = result.Outcome == SandboxProvisionOutcome.Completed
+            ? new CancellationTokenSource(TimeSpan.FromSeconds(15))
+            : null;
+        var reportToken = reportBudget?.Token ?? cancellationToken;
         if (result.AuditWriteError is not null)
-            await io.WriteLineAsync($"  [warn] {result.AuditWriteError}", cancellationToken).ConfigureAwait(false);
+            await io.WriteLineAsync($"  [warn] {result.AuditWriteError}", reportToken).ConfigureAwait(false);
 
-        return await ReportProvisionResultAsync(io, result, cancellationToken).ConfigureAwait(false);
+        return await ReportProvisionResultAsync(io, result, reportToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -318,7 +334,12 @@ internal static class SandboxCommand
                                 cancellationToken)
                 .ConfigureAwait(false);
         await io.WriteLineAsync($"  home     : {plan.Components.SandboxHome}", cancellationToken).ConfigureAwait(false);
-        await io.WriteLineAsync($"  tempRoot : {plan.TempRoot}（仅作为路径进入 payload，本命令不创建）",
+        // 静态临时根只有显式配置时才存在：未配置时如实说明由每次执行的独占槽位提供，且没有路径进入 payload。
+        await io.WriteLineAsync(plan.TempRoot is { } tempRoot
+                                    ? $"  tempRoot : {tempRoot}（仅作为路径进入 payload，本命令不创建）"
+                                    : "  tempRoot : （未配置；每次执行使用独占槽位目录，payload 不含静态临时根）",
+                                cancellationToken).ConfigureAwait(false);
+        await io.WriteLineAsync($"  nugetScratch : {plan.NuGetScratchRoot}（宿主受保护 DACL，不进入 helper write roots）",
                                 cancellationToken).ConfigureAwait(false);
         await io.WriteLineAsync("  writeRoots（将获得写授权）:", cancellationToken).ConfigureAwait(false);
         foreach (var root in plan.Payload.WriteRoots)
@@ -386,6 +407,21 @@ internal static class SandboxCommand
                 return 1;
         }
     }
+
+    /// <summary>
+    ///     <para>把只读 scratch 分类转换为 status 的稳定中文说明。</para>
+    ///     <para>Converts a read-only scratch classification into a stable Chinese status label.</para>
+    /// </summary>
+    private static string ScratchStateDisplay(SandboxManagedScratchInspectionState state) => state switch
+    {
+        SandboxManagedScratchInspectionState.NotCreated            => "首次尚未创建",
+        SandboxManagedScratchInspectionState.Current               => "当前契约",
+        SandboxManagedScratchInspectionState.CustomBinding         => "合法自定义覆盖",
+        SandboxManagedScratchInspectionState.RepairableSkeleton    => "可自动补齐的宿主骨架",
+        SandboxManagedScratchInspectionState.MigratableGeneration  => "可迁移旧代",
+        SandboxManagedScratchInspectionState.Damaged               => "损坏",
+        _                                                          => "未知"
+    };
 
     private static bool HasExplicitSandboxSettings(WindowsSandboxSettings? settings) =>
         settings is not null &&

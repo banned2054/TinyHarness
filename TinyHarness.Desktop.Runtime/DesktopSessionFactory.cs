@@ -237,13 +237,7 @@ public sealed partial class DesktopSessionFactory
         // 文件工具与 Shell 的统一资源访问策略：权限系统保护路径（用户配置、共享 trust.json、
         // 会话存储与沙箱组件）与可信附加根集中分类；保护根集合与 CLI 取超集（B7），
         // trust.json 尚未由 CLI 创建时按路径形态保护（将来落盘即受保护）。
-        // 沙箱 home 收缩为敏感子路径（凭据目录、deny 簿记、授权映射、执行组件目录与
-        // runtime-tmp-v2 容器）：默认 tmp/tools/nuget-cache 运行时根物理位于 home 下，整 home 入
-        // C1 会把运行时根恒判保护类；组合期完整性保护仍以整 home 为准（另一层，不受此影响）。
-        // The sandbox home is narrowed to those sensitive subpaths (the runtime-tmp-v2 container
-        // included) for application-layer C1: the default tmp/tools/nuget-cache runtime roots
-        // physically sit under the home and deliberately stay runtime roots, while composition-time
-        // integrity protection still keys on the whole home (a separate layer, unaffected).
+        // 与 CLI 共用应用层宿主管理路径清单，常驻包缓存和工具目录继续按运行时根分类。
         var permissionSystemRoots = new List<string> { userPath, trustPath, directory, provisionLeaseDirectory };
         if (sandboxComponents is not null)
         {
@@ -251,7 +245,7 @@ public sealed partial class DesktopSessionFactory
                 permissionSystemRoots.Add(setupPath);
             if (resolvedSandboxComponents?.Runner.CandidatePath is { } runnerPath)
                 permissionSystemRoots.Add(runnerPath);
-            permissionSystemRoots.AddRange(sandboxComponents.ProtectedHomeSubpaths);
+            permissionSystemRoots.AddRange(SandboxProtectedPathsStore.GetApplicationProtectedPaths(sandboxComponents));
         }
 
         // 应用层分类只消费可信配置；沙箱工具在冻结计划前必须完成同一配置的实际组合。

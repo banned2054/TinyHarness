@@ -160,8 +160,9 @@ internal static class Program
             return await ProcessWorkspaceAclGrant.ExecuteHelperAsync(args[1]).ConfigureAwait(false);
         }
 
-        ProjectInstructionDiagnosticLog.Initialize();
         var options = CommandLine.Parse(args);
+        // 离线 smoke 的数据限制在本次临时工作区内。
+        if (options.Kind != CliCommandKind.Smoke) ProjectInstructionDiagnosticLog.Initialize();
         switch (options.Kind)
         {
             case CliCommandKind.Help :
@@ -1114,7 +1115,7 @@ internal static class Program
     ///     <para>模型或 endpoint 缺失，或无法解析 API key（未允许降级时）。</para>
     ///     <para>The model or endpoint is missing, or the API key cannot be resolved (when degradation is not allowed).</para>
     /// </exception>
-    private static async Task<AgentComposition> ComposeAgentAsync(
+    internal static async Task<AgentComposition> ComposeAgentAsync(
         string? configPath, CancellationToken cancellationToken, bool persistSessions = false, TextReader? input = null,
         bool    allowMissingModelCredentials = false)
     {
@@ -1171,12 +1172,7 @@ internal static class Program
         var permissionSystemPaths   = new List<string> { trustPath, userConfigPath, provisionLeaseDirectory };
         if (sessionStoreDirectory is not null) permissionSystemPaths.Add(sessionStoreDirectory);
         // OS ACL 保护集保持整 home 不收缩（与组合期完整性保护同层）；应用层 C1 分类集把 home
-        // 收缩为敏感子路径（凭据目录、deny 簿记、授权映射、执行组件目录与 runtime-tmp-v2 容器），
-        // 默认 tmp/tools/nuget-cache 运行时根物理位于 home 下，不得被 C1 遮蔽。
-        // The OS ACL protection set still keeps the whole home; the application-layer C1 set narrows
-        // it to those sensitive subpaths (the runtime-tmp-v2 container included), while the default
-        // tmp/tools/nuget-cache runtime roots deliberately stay runtime roots and must not be
-        // shadowed by C1.
+        // 使用共享的宿主管理路径保护敏感状态，保留常驻包缓存和工具目录的运行时分类。
         var appBaseDirectory      = WindowsSandboxComponentResolver.NormalizeAppBaseDirectory();
         var protectedPaths        = new List<string>(permissionSystemPaths);
         var permissionSystemRoots = new List<string>(permissionSystemPaths);
@@ -1204,8 +1200,10 @@ internal static class Program
                 permissionSystemRoots.Add(runnerPath);
             }
 
+            var applicationProtectedPaths = SandboxProtectedPathsStore.GetApplicationProtectedPaths(components);
             protectedPaths.Add(sandboxHome);
-            permissionSystemRoots.AddRange(components.ProtectedHomeSubpaths);
+            protectedPaths.AddRange(applicationProtectedPaths);
+            permissionSystemRoots.AddRange(applicationProtectedPaths);
         }
 
         // 文件工具与 Shell 的统一资源访问策略：权限系统保护路径与可信附加根集中分类；

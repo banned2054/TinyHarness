@@ -36,12 +36,14 @@ internal static class Program
             }
         }
 
+        // 离线 smoke 只使用自身的临时目录。
+        if (args.Contains("--offline-smoke", StringComparer.Ordinal))
+            return OfflineSmoke.RunAsync().GetAwaiter().GetResult();
+
         ProjectInstructionDiagnosticLog.Initialize();
         // 沙箱细节与模型请求/重试观测仅在 Debug 构建记录；项目规则元数据在两种配置中均可诊断。
         SandboxDiagnosticLog.Initialize();
         ModelRequestDiagnosticLog.Initialize();
-        if (args.Contains("--offline-smoke", StringComparer.Ordinal))
-            return OfflineSmoke.RunAsync().GetAwaiter().GetResult();
         DesktopLifecycleDiagnostics.Initialize();
         try
         {

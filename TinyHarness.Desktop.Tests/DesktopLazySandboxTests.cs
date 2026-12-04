@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
 using NUnit.Framework;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -42,6 +43,29 @@ public sealed class DesktopLazySandboxTests
         var persisted = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
         Assert.That(persisted!.Conversation!.Messages.Any(message => message.Role    == "User" &&
                                                                      message.Content == "hello"), Is.True);
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task ProductionFileTools_HardDenyManagedScratchState(bool declaration, bool write)
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var target = declaration
+            ? Path.Combine(SandboxManagedNuGetScratchOwnership.ResolveDirectory(), "test.owner")
+            : Path.Combine(SandboxManagedNuGetScratchLayout.ContainerDirectory(fixture.SandboxHome),
+                           ".generation.json");
+        var tool = write ? "apply_patch" : "read_file";
+        var args = write
+            ? new JsonObject { ["patch"] = $"--- {target}\n+++ {target}\n@@ -1 +1 @@\n-unchanged\n+unchanged\n" }
+            : new JsonObject { ["path"] = target };
+        var factory = fixture.Factory(new ScriptModel(tool, args.ToJsonString()));
+        await using var session = await fixture.OpenAsync(factory);
+        var run = await session.SubmitAsync("check file-tool policy").WaitAsync(Limit);
+
+        Assert.That(run.Result!.ToolExecutions, Is.Zero);
+        Assert.That(run.Result.ToolCalls!.Single().PreparationError, Does.Contain("protected by the permission"));
     }
 
     [Test]
@@ -210,6 +234,16 @@ public sealed class DesktopLazySandboxTests
             Assert.That(scans, Is.EqualTo(1));
             Assert.That(run.Result.ToolExecutions, Is.Zero);
         }
+
+        var declarations = SandboxManagedNuGetScratchOwnershipScope.DeclarationDirectory!;
+        var fallback = SandboxManagedNuGetScratchOwnershipScope.FallbackDeclarationDirectory!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(SandboxManagedNuGetScratchOwnershipScope.FindDeclaration(declarations, fixture.Marker),
+                        Is.Not.Null, "the claim must be recorded in the test declaration directory");
+            Assert.That(Directory.Exists(fallback), Is.False,
+                        "the LocalApplicationData fallback must remain absent with a declaration override");
+        });
     }
 
     private const string ShellArguments = """{"mode":"direct","executable":"unused-command","arguments":[]}""";
@@ -251,6 +285,15 @@ public sealed class DesktopLazySandboxTests
         public string Store       => Path.Combine(_parent, "sessions");
         public string Config      => Path.Combine(_parent, "user.json");
         public string SandboxHome => Path.Combine(_parent, "sandbox-home");
+
+        /// <summary>
+        ///     <para>本次夹具唯一父目录名；用于在声明文件内容中定位本夹具，而不依赖临时目录的最终路径展开。</para>
+        ///     <para>
+        ///         The unique parent directory name of this fixture, used to locate it inside declaration contents
+        ///         without depending on final-path expansion of the temporary directory.
+        ///     </para>
+        /// </summary>
+        public string Marker => Path.GetFileName(_parent);
 
         public void Dispose() => Directory.Delete(_parent, true);
 
@@ -295,6 +338,9 @@ public sealed class DesktopLazySandboxTests
             Directory.CreateDirectory(SandboxHome);
             await File.WriteAllBytesAsync(Path.Combine(_parent, "missing-setup.exe"), []);
             await File.WriteAllBytesAsync(Path.Combine(_parent, "missing-runner.exe"), []);
+            var setup = Directory.CreateDirectory(Path.Combine(SandboxHome, ".sandbox"));
+            await File.WriteAllTextAsync(Path.Combine(setup.FullName, "setup_marker.json"),
+                """{"version":5,"offline_username":"TinyHarnessOffline","online_username":"TinyHarnessOnline"}""");
         }
 
         public Task<DesktopSession> OpenAsync(
@@ -311,4 +357,80 @@ public sealed class DesktopLazySandboxTests
         public void    Save(string   targetName, string secret) => throw new NotSupportedException();
         public bool    Delete(string targetName) => throw new NotSupportedException();
     }
+}
+
+/// <summary>
+///     <para>
+///         本程序集的归属声明隔离作用域：通过 Core 的进程内测试接缝把受管 scratch 的宿主级声明目录指向唯一临时目录，
+///         使 Desktop 测试不会写真实 <c>%LOCALAPPDATA%</c>；结束时恢复接缝并清理临时目录。生产路径没有环境变量
+///         开关，因此这里只改进程内状态；本程序集未声明程序集级并行，接缝在整轮测试内保持稳定。
+///     </para>
+///     <para>
+///         The assembly-wide ownership-declaration scope for this test assembly: it points the managed scratch
+///         host-level declaration directory at a unique temporary directory through the Core in-process test seam, so
+///         Desktop tests never write the real <c>%LOCALAPPDATA%</c>; the seam is restored and the directory removed at
+///         the end. Production has no environment switch, so only in-process state changes here; the assembly
+///         declares no assembly-level parallelism, so the seam stays stable for the whole run.
+///     </para>
+/// </summary>
+[SetUpFixture]
+public sealed class SandboxManagedNuGetScratchOwnershipScope
+{
+    private string? _previousOverride;
+    private string? _previousLeaseDirectory;
+    private Func<string?>? _previousLocalAppData;
+    private string? _root;
+
+    /// <summary>
+    ///     <para>本轮测试使用的临时声明目录；作用域结束或未启动时为 null。</para>
+    ///     <para>The temporary declaration directory for this run; null outside the scope.</para>
+    /// </summary>
+    internal static string? DeclarationDirectory { get; private set; }
+
+    internal static string? FallbackDeclarationDirectory { get; private set; }
+
+    [OneTimeSetUp]
+    public void SetUp()
+    {
+        _root = Path.Combine(Path.GetTempPath(),
+                             "tinyharness-desktop-scratch-owner-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_root);
+        _previousOverride = SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests;
+        _previousLocalAppData = SandboxManagedNuGetScratchOwnership.LocalApplicationDataOverrideForTests;
+        _previousLeaseDirectory = SandboxProvisionLeaseStore.DefaultLeaseDirectoryOverrideForTests;
+
+        var testLocalAppData = Path.Combine(_root, "local-app-data");
+        SandboxManagedNuGetScratchOwnership.LocalApplicationDataOverrideForTests = () => testLocalAppData;
+        SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests = null;
+        FallbackDeclarationDirectory = SandboxManagedNuGetScratchOwnership.ResolveDirectory();
+        DeclarationDirectory = Path.Combine(_root, "declarations");
+        SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests = DeclarationDirectory;
+        SandboxProvisionLeaseStore.DefaultLeaseDirectoryOverrideForTests = Path.Combine(_root, "provision-leases");
+    }
+
+    [OneTimeTearDown]
+    public void TearDown()
+    {
+        SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests = _previousOverride;
+        SandboxManagedNuGetScratchOwnership.LocalApplicationDataOverrideForTests = _previousLocalAppData;
+        SandboxProvisionLeaseStore.DefaultLeaseDirectoryOverrideForTests = _previousLeaseDirectory;
+        DeclarationDirectory = null;
+        FallbackDeclarationDirectory = null;
+        if (_root is not null && Directory.Exists(_root)) Directory.Delete(_root, true);
+    }
+
+    /// <summary>
+    ///     <para>在给定声明目录中查找内容包含夹具标记的声明文件；目录不存在或无匹配时返回 null。</para>
+    ///     <para>
+    ///         Finds the declaration whose content contains the fixture marker in the given directory; returns null
+    ///         when the directory is absent or nothing matches.
+    ///     </para>
+    /// </summary>
+    internal static string? FindDeclaration(string directory, string marker) =>
+        !Directory.Exists(directory)
+            ? null
+            : Directory.GetFiles(directory, "*.owner")
+                       .FirstOrDefault(file => File.ReadAllText(file)
+                                                  .Contains(marker, StringComparison.OrdinalIgnoreCase));
+
 }
