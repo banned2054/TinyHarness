@@ -80,9 +80,10 @@ public sealed record WindowsSandboxBackendLimits
 ///         客户端凭据；offline 不加载 profile。
 ///         退出码仅来自 exit 帧，超时标志独立保留；缺失终态不补造退出码。
 ///         运行期协议失败或回收无法确认时保留执行不确定性，停止后续工具。
-///         命令启动前在拒读刷新门外解析槽位主体并获取有界池租约，可写执行把槽位 capability SID 追加到
-///         <c>cap_sids</c> 末尾（ReadOnly 绝不追加），spawn 前统一校验槽位契约；每个租约按普通/严格进程树策略
-///         恰好终结一次，证据不足一律保留该槽位。
+///         命令启动前在拒读刷新门外解析槽位主体并获取有界池租约，随后在最终 home 门内、spawn 之前无条件复核
+///         当前部署主体与租约主体（普通与 C2 同路径）；可写执行把槽位 capability SID 追加到 <c>cap_sids</c>
+///         末尾（ReadOnly 绝不追加），spawn 前统一校验槽位契约；每个租约按普通/严格进程树策略恰好终结一次，
+///         证据不足一律保留该槽位。
 ///     </para>
 ///     <para>
 ///         Before launch, the backend checks readiness inside the home-keyed deny-read refresh gate
@@ -101,10 +102,11 @@ public sealed record WindowsSandboxBackendLimits
 ///         timeout flags remain independent and missing verdicts never fabricate exit codes.
 ///         Runtime protocol failures or unconfirmed reclamation preserve execution uncertainty and stop subsequent tools.
 ///         Before launch the backend resolves the slot principals outside the deny-read refresh gate and acquires a
-///         bounded-pool lease; writable executions append the slot capability SID to the end of <c>cap_sids</c>
-///         (ReadOnly never appends), the slot contract is validated once before spawn, and every lease is finalized
-///         exactly once under the ordinary or strict process-tree policy, retaining the slot whenever evidence is
-///         missing.
+///         bounded-pool lease; inside the final home gate the current deployed principals are rechecked against the
+///         lease before every spawn (ordinary and C2 alike), writable executions append the slot capability SID to the
+///         end of <c>cap_sids</c> (ReadOnly never appends), the slot contract is validated once before spawn, and every
+///         lease is finalized exactly once under the ordinary or strict process-tree policy, retaining the slot
+///         whenever evidence is missing.
 ///     </para>
 /// </remarks>
 public sealed class WindowsSandboxBackend : IProcessExecutionBackend
@@ -130,7 +132,77 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
     private readonly Func<string, ISandboxRuntimeTempSlotPool>           _slotPoolFactory;
     private readonly bool                                                _standingNetworkAccessEnabled;
     private readonly WindowsSandboxStateInspector                        _stateInspector;
-    private readonly IReadOnlyDictionary<string, string>                 _targetEnvironment;
+
+    /// <summary>
+    ///     <para>
+    ///         每次执行重建槽位环境时叠加的可信覆盖层（含受管 NUGET_SCRATCH 默认值、Git 配置等）；与组合期冻结
+    ///         环境同源，保证单次执行与策略规划不会漂移。工具根不在此层，由 <see cref="_toolsRoot" /> 单独追加。
+    ///     </para>
+    ///     <para>
+    ///         The trusted override layer merged when the per-slot environment is rebuilt for every execution (the
+    ///         managed NUGET_SCRATCH default, the Git configuration, and so on); it shares one source with the
+    ///         composition-time frozen environment so execution and policy planning never drift. The tools root is
+    ///         not part of this layer and is appended separately from <see cref="_toolsRoot" />.
+    ///     </para>
+    /// </summary>
+    private readonly IReadOnlyDictionary<string, string> _slotEnvironmentExtras;
+
+    /// <summary>
+    ///     <para>旧构造形态下不会进入槽位环境的冻结目录键名。</para>
+    ///     <para>Frozen directory key names omitted from the slot environment in the legacy construction shape.</para>
+    /// </summary>
+    private readonly IReadOnlyList<string> _legacyIgnoredSlotDirectoryKeys;
+
+    /// <summary>
+    ///     <para>
+    ///         沙箱工具根；非空时按 spawn 语义追加到 PATH 末尾（不覆盖宿主 PATH）。null 表示本端不追加（旧构造
+    ///         形态，冻结目标环境已自带完整 PATH）。
+    ///     </para>
+    ///     <para>
+    ///         The sandbox tools root; when non-null it is appended to the end of PATH as at spawn (never replacing
+    ///         the host PATH). Null means this side appends nothing (the legacy construction shape, whose frozen
+    ///         target environment already carries a complete PATH).
+    ///     </para>
+    /// </summary>
+    private readonly string? _toolsRoot;
+
+    /// <summary>
+    ///     <para>
+    ///         显式 <c>SandboxTempRoot</c>；null 表示未配置，槽位环境把 TEMP/TMP 指向本次槽位可写目录。
+    ///     </para>
+    ///     <para>
+    ///         The explicit <c>SandboxTempRoot</c>; null means unconfigured, and the slot environment points
+    ///         TEMP/TMP at the slot's writable directory.
+    ///     </para>
+    /// </summary>
+    private readonly string? _explicitSandboxTempRoot;
+
+    /// <summary>
+    ///     <para>
+    ///         组合期受管 NuGet scratch key 目录；null 表示本端未启用受管 scratch（例如非 Windows 测试形态）。
+    ///     </para>
+    ///     <para>
+    ///         The composition-time managed NuGet scratch key directory; null means this side has no managed scratch
+    ///         (for example non-Windows test shapes).
+    ///     </para>
+    /// </summary>
+    private readonly string? _nugetScratchRoot;
+
+    /// <summary>
+    ///     <para>
+    ///         spawn 前受管 scratch 确保与校验：接收组合期 key 目录、本次执行的槽位主体、已解析的 <c>cap_sids</c> 与
+    ///         "本令牌是否可写"标志，返回补齐后的 scratch 定义与本次 spawn 实际使用的完整 <c>cap_sids</c>；组合期
+    ///         未启用受管 scratch（key 目录为 null）时不会调用。
+    ///     </para>
+    ///     <para>
+    ///         The pre-spawn managed scratch ensure/validate step: receives the composition-time key directory, this
+    ///         execution's slot principals, the already resolved <c>cap_sids</c>, and whether this token is writable,
+    ///         and returns the repaired scratch definition plus the complete <c>cap_sids</c> this spawn actually uses;
+    ///         it is never called when the composition did not enable managed scratch (a null key directory).
+    ///     </para>
+    /// </summary>
+    private readonly Func<string, SandboxRuntimeTempSlotPrincipals, IReadOnlyList<string>, bool, Action?,
+        SandboxManagedNuGetScratchSpawn> _ensureScratch;
 
     private readonly Func<SandboxProcessTreeJob, CancellationToken, Task> _confirmWholeTreeExit;
 
@@ -155,6 +227,49 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
 
     private readonly Func<SandboxSetupPayload, CancellationToken, Task> _validateReadRootReadiness;
 
+    /// <summary>
+    ///     <para>
+    ///         旧构造形态（未提供 <c>slotEnvironmentExtras</c>）下从冻结目标环境派生槽位覆盖层时，被槽位接管的
+    ///         用户目录键诊断；每条仅含键名、原因与迁移说明，绝不含环境值。旧构造形态的执行还会把迁移提示写入
+    ///         调用方的 stderr 捕获器；显式提供覆盖层时为空且不产生提示。
+    ///     </para>
+    ///     <para>
+    ///         Diagnostics for slot-owned user-directory keys ignored while deriving the slot override layer from
+    ///         the frozen target environment in the legacy construction shape (no <c>slotEnvironmentExtras</c>).
+    ///         Each entry carries only the key name, reason, and migration hint, never environment values. Legacy
+    ///         executions also write the migration notice to the caller's stderr capture; an explicit layer produces
+    ///         neither diagnostics nor a notice.
+    ///     </para>
+    /// </summary>
+    public IReadOnlyList<string> LegacySlotEnvironmentDiagnostics { get; }
+
+    /// <summary>
+    ///     <para>
+    ///         创建沙箱后端。<paramref name="slotEnvironmentExtras" /> 是单次执行按槽位重建环境时叠加的可信覆盖层
+    ///         （受管 NUGET_SCRATCH 默认值、Git 配置等）。显式传入该层时按整键覆盖语义应用：它在槽位默认目录之后
+    ///         覆盖，因此七个用户目录键（例如 TEMP）也可以由该层显式生效；未传入时由冻结目标环境派生 legacy
+    ///         覆盖层（见 <see cref="LegacySlotEnvironmentExtras" />），并剔除七个槽位接管的用户目录键，让本次槽位
+    ///         的默认目录生效。<paramref name="toolsRoot" /> 非空时在最终 PATH 末尾追加该工具根（显式 PATH 覆盖
+    ///         优先，随后仍追加）；未提供时不追加。生产组合点必须显式传入覆盖层与工具根；漏传覆盖层时把冻结
+    ///         环境里被采纳或忽略的键记录为诊断，忽略项还写入普通执行的 stderr 捕获器，并报告键名与迁移路径，并作为
+    ///         <see cref="LegacySlotEnvironmentDiagnostics" /> 暴露给调用方，绝不静默丢弃调用方显式配置的目录覆盖。
+    ///     </para>
+    ///     <para>
+    ///         Creates the sandbox backend. <paramref name="slotEnvironmentExtras" /> is the trusted override layer
+    ///         merged when a single execution rebuilds its environment per slot (the managed NUGET_SCRATCH default,
+    ///         Git configuration, and so on). A supplied layer applies as whole-key overrides: it overrides after the slot
+    ///         default directories, so the seven user-directory keys (TEMP, for example) can take effect explicitly
+    ///         from the layer. When the layer is omitted, the legacy override layer is derived from the frozen target
+    ///         environment (see <see cref="LegacySlotEnvironmentExtras" />) and the seven slot-owned user-directory
+    ///         keys are dropped so this slot's defaults apply. A non-null
+    ///         <paramref name="toolsRoot" /> is appended to the end of the final PATH (an explicit PATH override leads
+    ///         and still receives the append); when omitted nothing is appended. Production composition must pass both
+    ///         explicitly; when the layer is omitted, adopted and ignored keys of the frozen environment are recorded
+    ///         as diagnostics, and ignored keys are also written to the ordinary execution's stderr capture with their
+    ///         names and a migration hint and exposed through <see cref="LegacySlotEnvironmentDiagnostics" />, so an
+    ///         explicitly configured directory override is never dropped silently.
+    ///     </para>
+    /// </summary>
     public WindowsSandboxBackend(
         WindowsSandboxComponents                            components,
         SandboxIsolationPolicy                              policy,
@@ -171,11 +286,17 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         Func<SandboxSetupPayload, CancellationToken, Task>? validateReadRootReadiness    = null,
         bool                                                standingNetworkAccessEnabled = false,
         IReadOnlyDictionary<string, string>?                proxyEnvironment             = null,
-        ISandboxDenyReadRefreshGate?                        denyReadRefreshGate          = null)
+        ISandboxDenyReadRefreshGate?                        denyReadRefreshGate          = null,
+        IReadOnlyDictionary<string, string>?                slotEnvironmentExtras        = null,
+        string?                                             explicitSandboxTempRoot      = null,
+        string?                                             nugetScratchRoot             = null,
+        string?                                             toolsRoot                    = null)
         : this(components, policy, targetEnvironment, knownSecrets, setupInvoker, credentialSource,
                capabilitySidStore, desktopFactory, runnerLauncher, limits, allowNullDeviceAccess,
                validateWriteAcls, validateReadRootReadiness, standingNetworkAccessEnabled, proxyEnvironment,
-               null, denyReadRefreshGate)
+               null, denyReadRefreshGate, slotEnvironmentExtras : slotEnvironmentExtras,
+               explicitSandboxTempRoot : explicitSandboxTempRoot, nugetScratchRoot : nugetScratchRoot,
+               toolsRoot : toolsRoot)
     {
     }
 
@@ -214,7 +335,11 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         Func<SecurityIdentifier, SandboxRuntimeTempSlotPrincipals>? resolveSlotPrincipals = null,
         Func<SandboxProcessTreeJob, int>?                          readActiveProcessCount = null,
         Func<SandboxProcessTreeJob, CancellationToken, Task>?      confirmWholeTreeExit   = null,
-        Action?                                                    onHandshakeAccepted    = null)
+        Action?                                                    onHandshakeAccepted    = null,
+        IReadOnlyDictionary<string, string>?                       slotEnvironmentExtras  = null,
+        string?                                                    explicitSandboxTempRoot = null,
+        string?                                                    nugetScratchRoot        = null,
+        string?                                                    toolsRoot               = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
@@ -223,11 +348,14 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
 
         _components = components;
         _policy = policy;
-        // 与策略临时根共用可信配置构建的冻结环境，避免 ACL 与实际进程环境漂移。
-        _targetEnvironment = targetEnvironment;
-        _knownSecrets = knownSecrets ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        // targetEnvironment 是组合期冻结环境；未显式提供覆盖层时由它派生（见 LegacySlotEnvironmentExtras）。
+        _knownSecrets = knownSecrets is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(knownSecrets, StringComparer.Ordinal);
         _standingNetworkAccessEnabled = standingNetworkAccessEnabled;
-        _proxyEnvironment = proxyEnvironment ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        _proxyEnvironment = proxyEnvironment is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(proxyEnvironment, StringComparer.Ordinal);
         _stateInspector = new WindowsSandboxStateInspector(components);
         _inspectOnlineAccount = inspectOnlineAccount ?? _stateInspector.InspectOnlineAccountAsync;
         _setupInvoker = setupInvoker ?? new ProcessSandboxSetupInvoker(components, limits?.RefreshTimeout);
@@ -252,7 +380,35 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         _readActiveProcessCount = readActiveProcessCount ?? (static job => job.ActiveProcesses);
         _confirmWholeTreeExit   = confirmWholeTreeExit   ?? ConfirmWholeTreeExitDefault;
         _onHandshakeAccepted    = onHandshakeAccepted;
+        // 槽位环境覆盖层、工具根与受管 scratch 位置来自组合期规划，生产组合点必须显式传入。未传覆盖层的调用方
+        // （测试与旧入口）从冻结环境派生覆盖层：剔除槽位接管的七个用户目录键，其余键全部保留到 spawn。
+        // 被忽略键的诊断同时收集到实例属性，Release 中调用方无需订阅事件即可观察。
+        var legacyDiagnostics    = new List<string>();
+        _legacyIgnoredSlotDirectoryKeys = slotEnvironmentExtras is null
+            ? targetEnvironment.Keys.Where(SandboxTargetEnvironment.IsSlotUserDirectoryVariable).ToArray()
+            : [];
+        _slotEnvironmentExtras = slotEnvironmentExtras is null
+            ? LegacySlotEnvironmentExtras(targetEnvironment, legacyDiagnostics)
+            : WindowsSandboxPolicyPlanner.NormalizeExtraEnvironment(slotEnvironmentExtras);
+        LegacySlotEnvironmentDiagnostics = legacyDiagnostics;
+        _toolsRoot               = toolsRoot;
+        _explicitSandboxTempRoot = explicitSandboxTempRoot;
+        _nugetScratchRoot        = nugetScratchRoot;
+        _ensureScratch           = EnsureManagedScratch;
     }
+
+    /// <summary>
+    ///     <para>组合期已声明的物理缓存与 scratch 绑定，供每次启动重新核对。</para>
+    ///     <para>The physical cache and scratch binding declared at composition, rechecked before each spawn.</para>
+    /// </summary>
+    internal (string Packages, string Scratch, string? HttpCache)? NuGetCacheBinding { get; init; }
+
+    /// <summary>
+    ///     <para>规划与策略身份使用的宿主白名单快照。独立构造的后端在构造时捕获。</para>
+    ///     <para>The host allowlist shared by planning and policy identity. Standalone backends capture it at construction.</para>
+    /// </summary>
+    internal IReadOnlyDictionary<string, string> HostEnvironmentSnapshot { private get; init; } =
+        SandboxTargetEnvironment.CaptureHostEnvironment();
 
     /// <summary>
     ///     <para>
@@ -308,6 +464,30 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
         SandboxRuntimeTempSlotContract.ValidateSlot(slot, foreignCapabilitySids);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         默认 spawn 前受管 scratch 确保：以组合期 DACL 主体（宿主 owner、管理身份与共享组）加上本次槽位解析出的
+    ///         实际沙箱账户 SID 构造完整模板，再按"本令牌是否可写"决定是否把 scratch capability SID 追加到 spawn
+    ///         的 <c>cap_sids</c>，并在同一份列表上校验或补齐 key 目录契约；非 Windows 平台直接拒绝。
+    ///     </para>
+    ///     <para>
+    ///         The default pre-spawn managed scratch ensure: builds the complete template from the composition-time
+    ///         DACL principals (host owner, management identities, and shared groups) plus this slot's actual sandbox
+    ///         account SIDs, then appends the scratch capability SID to the spawn <c>cap_sids</c> only when this token
+    ///         is writable and validates or repairs the key-directory contract on that same list; refuses non-Windows
+    ///         platforms.
+    ///     </para>
+    /// </summary>
+    private static SandboxManagedNuGetScratchSpawn EnsureManagedScratch(
+        string keyDirectory, SandboxRuntimeTempSlotPrincipals principals,
+        IReadOnlyList<string> capabilitySids, bool writableToken, Action? verifyRepairPrincipals)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("The Windows sandbox backend is available on Windows only.");
+        return SandboxManagedNuGetScratchExecution.Ensure(keyDirectory, principals, capabilitySids, writableToken,
+                                                          verifyRepairPrincipals);
     }
 
     public async Task<ProcessExecutionResult> ExecuteAsync(
@@ -391,6 +571,7 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         // 租约从此刻起必须恰好终结一次：ExecuteWithSlotAsync 的 try/catch/finally 覆盖其后全部退出路径。
         return await ExecuteWithSlotAsync(execution, stdoutCapture, stderrCapture, cancellationToken, windowHome,
                                           effectiveComponents, account, networkAccessEnabled,
+                                          authorizedReads.HasAuthorizedReads, slotPrincipals,
                                           new SlotLeaseGuard(slotLease))
            .ConfigureAwait(false);
     }
@@ -417,6 +598,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         WindowsSandboxComponents  effectiveComponents,
         WindowsSandboxAccount     account,
         bool                      networkAccessEnabled,
+        bool                      authorizedReadRequired,
+        SandboxRuntimeTempSlotPrincipals slotPrincipals,
         SlotLeaseGuard            slotGuard)
     {
         var                      spawnAttempted    = false;
@@ -424,28 +607,20 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         Exception?               runFailure        = null;
         try
         {
-            var capabilitySids = await ResolveCapabilitySids(execution, windowHome, effectiveComponents, cancellationToken)
-                                      .ConfigureAwait(false);
-            // 只按策略种类判定：只读策略在生产里也会携带 nuget/tools 等 additional write roots
-            // （UsesWriteCapabilities 为 true），若用它决定追加，只读令牌就会获得槽位可写目录的写权限。
-            // ReadOnly 一律不追加槽位 capability SID，保持只读边界。
-            if (_policy.Kind == SandboxPolicyKind.WorkspaceWrite)
-            {
-                capabilitySids = [..capabilitySids, slotGuard.CapabilitySid.Value];
-                SandboxDiagnosticLog.Event("runtime-tmp-slot",
-                                           $"capability-sid-appended slot={slotGuard.SlotIndex}");
-            }
-            else
-            {
-                SandboxDiagnosticLog.Event("runtime-tmp-slot",
-                                           $"capability-sid-not-appended slot={slotGuard.SlotIndex} kind=read-only " +
-                                           $"writeRoots={_policy.EffectiveWriteRoots.Count}");
-            }
+            await AppendLegacySlotEnvironmentNoticeAsync(stderrCapture, cancellationToken).ConfigureAwait(false);
+
+            // 门内核对的环境与 spawn 下发环境共用同一字典，包含代理覆盖和最后一轮密钥过滤。
+            var spawnEnvironment = BuildSpawnEnvironment(BuildSlotEnvironment(slotGuard.Slot), networkAccessEnabled);
+            var writableToken = _policy.Kind == SandboxPolicyKind.WorkspaceWrite;
+            var capabilitySids = await ResolveCapabilitySids(execution, windowHome, effectiveComponents,
+                                                             account, authorizedReadRequired,
+                                                             slotPrincipals, slotGuard.CapabilitySid.Value,
+                                                             slotGuard.SlotIndex, writableToken, spawnEnvironment,
+                                                             cancellationToken).ConfigureAwait(false);
 
             using var desktop = CreateDesktop(account);
-
             var request = BuildSpawnRequest(execution, effectiveComponents, capabilitySids, desktop.Name,
-                                            networkAccessEnabled);
+                                            networkAccessEnabled, spawnEnvironment);
             // 统一 spawn 前校验（普通 Shell 与 C2 内层执行同一代码路径）：此刻本租约内绝无沙箱进程进入，
             // 校验失败即按"证据充分"回收租约后 fail-closed。真实校验器在槽位目录被删或 ACL 拒绝时会抛裸
             // Win32Exception/PlatformNotSupportedException，因此除取消外一律包装为启动期失败。
@@ -732,6 +907,47 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
                 $"{ex.Message} Re-run provisioning from the management entry point so the managed sandbox groups " +
                 "exist, then retry the command.",
                 ex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在最终 home 门内复核当前部署共享组与租约共享组一致：普通与 C2 执行、以及注入和真实解析器路径都
+    ///         无条件调用；不一致或解析失败按命令未启动 fail-closed。组等待仍留在门外，本方法只做只读核对。
+    ///     </para>
+    ///     <para>
+    ///         Rechecks that the current deployed shared groups match the lease inside the final home gate. Ordinary
+    ///         and C2 executions and both injected and real resolver paths always call it; a mismatch or resolution
+    ///         failure fails closed with the command not started. Slot waiting stays outside the gate, and this method
+    ///         only performs a read-only check.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private void RequireCurrentSlotPrincipals(
+        WindowsSandboxAccount account, WindowsSandboxComponents effectiveComponents, bool authorizedReadRequired,
+        SandboxRuntimeTempSlotPrincipals slotPrincipals)
+    {
+        try
+        {
+            // 注入路径以同一解析器代表当前部署；真实路径按生效组件与 C2 形态重新查询本机受管组。
+            var currentShared = _resolveSlotPrincipals is { } resolver
+                ? resolver(account.AccountSid).SandboxSharedSids
+                : SandboxRuntimeTempSlotPrincipalsResolver.ResolveSharedGroups(
+                    effectiveComponents, authorizedReadRequired);
+            var current = currentShared.Select(sid => sid.Value)
+                                       .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var leased = slotPrincipals.SandboxSharedSids.Select(sid => sid.Value).ToArray();
+            if (current.Count == 0 || !current.SetEquals(leased))
+                throw new InvalidOperationException(
+                    "The managed sandbox groups changed after the runtime temp slot lease was acquired " +
+                    $"(leased [{string.Join(";", leased)}], current [{string.Join(";", current)}]).");
+        }
+        catch (Exception ex)
+        {
+            SandboxDiagnosticLog.Event("runtime-tmp-slot", $"principals-recheck-failed type={ex.GetType().Name}");
+            throw new ProcessExecutionStartException(
+                "The deployed sandbox principals changed while this command waited for a runtime temp slot; " +
+                $"the slot was not used and the command was not started: {ex.Message}", ex);
         }
     }
 
@@ -1158,9 +1374,12 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
                 // 本校验与组合期登记共用同一把按 home 键控的跨进程刷新门，消除跨端并发竞态。
                 // 运行时临时槽容器的双向互斥不依赖共享清单，也不要求容器已创建：refresh 前无条件显式校验一次。
                 phase = "protected-paths-check";
+                ValidateManagedScratchReadRoots(effectiveHome, execution.GrantScope);
                 WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(payload.WriteRoots,
                                                                                          effectiveHome,
                                                                                          "sandbox refresh write root");
+                WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratch(payload.WriteRoots, effectiveHome,
+                                                                              "sandbox refresh write root");
                 WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths(payload.WriteRoots,
                                                                                          effectiveHome,
                                                                                          "sandbox refresh write root");
@@ -1277,6 +1496,26 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         return payload with { DenyReadPaths = unioned };
     }
 
+    /// <summary>
+    ///     <para>在 home 门内复核静态和本次授权读根，基线广泛读根沿用既有契约。</para>
+    ///     <para>Rechecks configured and granted read roots under the home gate, preserving broad baseline roots.</para>
+    /// </summary>
+    private void ValidateManagedScratchReadRoots(string sandboxHome, SandboxGrantScope? grantScope)
+    {
+        var container = SandboxManagedNuGetScratchLayout.ContainerDirectory(sandboxHome);
+        var readRoots = _policy.EffectiveReadRoots.Select(root => (Root: root, Label: "additional read root"))
+                               .Concat((grantScope?.ReadRoots ?? []).Select(root => (Root: root, Label: "grant read root")));
+        foreach (var (root, label) in readRoots)
+        {
+            if (!WindowsSandboxComposer.OverlapsProtection(root, container)) continue;
+
+            throw new ProcessExecutionStartException(
+                $"The {label} '{root}' overlaps the managed NuGet scratch container '{container}'; " +
+                "host-managed scratch paths cannot be exposed to the sandbox.",
+                new InvalidOperationException("A configured or granted read root overlaps the managed NuGet scratch container."));
+        }
+    }
+
     private async Task<WindowsSandboxAccount> LoadAccount(
         bool                      networkAccessEnabled,
         bool                      authorizedReads,
@@ -1324,25 +1563,30 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
 
     /// <summary>
     ///     <para>
-    ///         在按 home 键控的拒读刷新门内解析 capability SID：get-or-create 与整表写回同另一端
-    ///         host 解析、门内 helper refresh 的表写共用一张 <c>cap_sid</c>，无门并发会产生共享
-    ///         冲突或丢更新（SID/ACE 失配）。仅解析这一小段持门，runner 启动与桌面创建不持门；
-    ///         此处无 helper 参与，门经 Dispose 直接归还，门等待超时按命令未启动 fail-closed。
+    ///         在按 home 键控的拒读刷新门内先复核当前部署主体与租约主体，再解析 capability SID 并确保受管 NuGet
+    ///         scratch，使主体判定、SID 表写回与 scratch ACL 校验共用同一 home 代际。C2 verified home pin 覆盖
+    ///         这些操作；runner 启动与桌面创建不持门，此处无 helper 参与，门经 Dispose 直接归还。
     ///     </para>
     ///     <para>
-    ///         Resolves capability SIDs while holding the home-keyed deny-read refresh gate: the
-    ///         get-or-create plus whole-table write-back share one cap_sid table with the other
-    ///         host's resolution and the helper's in-gate refresh writes, so ungated concurrency
-    ///         produces sharing violations or lost updates (SID/ACE mismatch). Only this short
-    ///         resolution holds the gate — the runner launch and desktop creation never do; no
-    ///         helper participates here, so Dispose returns the gate directly, and a gate-wait
-    ///         timeout fails closed with the command not started.
+    ///         Rechecks the current deployed principals against the lease inside the home-keyed deny-read refresh gate,
+    ///         then resolves capability SIDs and ensures the managed NuGet scratch, so principal verification, SID
+    ///         writes, and scratch ACL validation use one home generation. The verified C2 home pin covers these
+    ///         operations. Desktop creation and runner launch happen after the gate is released; no helper participates
+    ///         here.
     ///     </para>
     /// </summary>
+    [SupportedOSPlatform("windows")]
     private async Task<IReadOnlyList<string>> ResolveCapabilitySids(
         PreparedProcessExecution  execution,
         AuthorizedReadWindowHome? windowHome,
         WindowsSandboxComponents  effectiveComponents,
+        WindowsSandboxAccount     account,
+        bool                      authorizedReadRequired,
+        SandboxRuntimeTempSlotPrincipals slotPrincipals,
+        string                    slotCapabilitySid,
+        int                       slotIndex,
+        bool                      writableToken,
+        IReadOnlyDictionary<string, string> spawnEnvironment,
         CancellationToken         cancellationToken)
     {
         if (!OperatingSystem.IsWindows())
@@ -1352,29 +1596,34 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         ISandboxDenyReadRefreshGateHandle? gate = null;
         try
         {
-            // 门限时获取（语义对齐 preflight 的拒读门）：cap_sid 的 get-or-create + 整表写回绝不
-            // 在门外进行，否则与另一端 host 解析及门内 helper 的表写并发时共享冲突或丢更新；
-            // 超时即命令未启动，绝不无门写表。
+            // SID 表操作与 scratch ACL 准备共用此 home 临界区，避免并行 refresh 后仍按旧部署组改 ACL。
             gate = await _denyReadRefreshGate
                          .TryAcquireAsync(effectiveHome, _limits.DenyReadRefreshGateTimeout,
                                           cancellationToken).ConfigureAwait(false)
                    ?? throw new
                        ProcessExecutionStartException($"The deny-read refresh gate for sandbox home '{effectiveHome}' " +
                                                       $"was not acquired within {(int)_limits.DenyReadRefreshGateTimeout.TotalSeconds}s " +
-                                                      "before resolving capability SIDs; the command was not started, so the shared " +
+                                                      "before resolving capability SIDs and preparing managed scratch; the command was not started, so the shared " +
                                                       "capability SID table is never written without the gate. Retry the command once " +
                                                       "the concurrent refresh completes.",
                                                       new TimeoutException("The deny-read refresh gate acquisition timed out."));
             string? pinBlockReason = null;
             using var pinnedHomeHandle = windowHome is not null
                 ? AuthorizedReadDisableFile.TryPinVerifiedWindowHome(
-                    windowHome, "capability SID resolution", out pinBlockReason)
+                    windowHome, "capability SID and managed NuGet scratch preparation", out pinBlockReason)
                 : null;
             if (windowHome is not null && pinnedHomeHandle is null)
                 throw new ProcessExecutionStartException(
                     pinBlockReason ??
                     $"The pinned authorized sandbox home '{effectiveHome}' could not be verified before resolving capability SIDs.",
                     new InvalidOperationException("Pinned window home verification failed."));
+
+            // 等待槽位期间，读根的最终落点和组 SID 都可能变化。
+            ValidateManagedScratchReadRoots(effectiveHome, execution.GrantScope);
+            // 槽位等待在门外完成，等门期间组 SID 可能已变化：此刻在最终 home 门内、spawn 之前无条件复核，
+            // 不一致按启动期失败由现有生命周期退役未使用槽位。测试注入的解析器同样参与复核。
+            RequireCurrentSlotPrincipals(account, effectiveComponents, authorizedReadRequired, slotPrincipals);
+            RequireCurrentNuGetCacheBinding(spawnEnvironment);
 
             var capabilitySidStore = windowHome is null
                 ? _capabilitySidStore
@@ -1388,8 +1637,71 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
                                       .ResolveForPolicy(_policy, execution.GrantScope?.WriteRoots,
                                                         execution.WorkingDirectory, cancellationToken)
                                       .ConfigureAwait(false);
-            // 使用首个 capability SID 维持库的 NUL 访问契约；runner 还会为子进程设置。
+            // 保持既有顺序：NUL ACL 只取 capability 表解析结果首项，scratch SID 尚未追加。
             _allowNullDeviceAccess(new SecurityIdentifier(capabilitySids[0]));
+
+            if (writableToken)
+            {
+                capabilitySids = [..capabilitySids, slotCapabilitySid];
+                SandboxDiagnosticLog.Event("runtime-tmp-slot", $"capability-sid-appended slot={slotIndex}");
+            }
+            else
+            {
+                SandboxDiagnosticLog.Event("runtime-tmp-slot",
+                                           $"capability-sid-not-appended slot={slotIndex} kind=read-only " +
+                                           $"writeRoots={_policy.EffectiveWriteRoots.Count}");
+            }
+
+            if (_nugetScratchRoot is { } scratchRoot)
+            {
+                var (scratchKey, _) = SandboxManagedNuGetScratchLayout.RequireKeyDirectory(scratchRoot);
+                var lexicalScratchHome = Path.GetDirectoryName(
+                    Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(scratchRoot)))!);
+                var canonicalHome = SandboxFinalPathResolver.TryGetFinalPath(effectiveHome);
+                var canonicalScratchHome = lexicalScratchHome is null
+                    ? null
+                    : SandboxFinalPathResolver.TryGetFinalPath(lexicalScratchHome);
+                if (canonicalHome is null || canonicalScratchHome is null)
+                    throw new ProcessExecutionStartException(
+                        $"The active sandbox home '{effectiveHome}' or managed NuGet scratch '{scratchRoot}' " +
+                        "home ancestor could not be resolved to a canonical final path while holding the home gate; refusing to " +
+                        "apply an unverified managed-group ACL.",
+                        new InvalidOperationException("Canonical managed NuGet scratch path resolution failed."));
+
+                if (!string.Equals(canonicalScratchHome, canonicalHome, StringComparison.OrdinalIgnoreCase))
+                    throw new ProcessExecutionStartException(
+                        $"The managed NuGet scratch home '{canonicalScratchHome}' does not match the active sandbox " +
+                        $"home '{canonicalHome}'; refusing to apply stale managed groups.",
+                        new InvalidOperationException("Managed NuGet scratch home mismatch."));
+
+                // 保留原容器与 key 叶名，让初始化器沿句柄链拒绝容器/key 重解析点。
+                var canonicalKeyPath = Path.Combine(canonicalHome,
+                                                    SandboxManagedNuGetScratchLayout.ContainerDirectoryName,
+                                                    scratchKey);
+                try
+                {
+                    // 只在确需改 ACL 时重新核对本机组，避免把等门前取得的旧主体持久化为新一代。
+                    Action? verifyRepairPrincipals = _resolveSlotPrincipals is null
+                        ? () => RequireCurrentScratchGroups(slotPrincipals)
+                        : null;
+                    var scratchSpawn = _ensureScratch(canonicalKeyPath, slotPrincipals,
+                                                      capabilitySids, writableToken, verifyRepairPrincipals);
+                    capabilitySids = scratchSpawn.CapabilitySids;
+                    if (writableToken)
+                        SandboxDiagnosticLog.Event("managed-nuget-scratch",
+                                                   $"capability-sid-appended path='{scratchSpawn.Scratch.Directory}'");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    SandboxDiagnosticLog.Event("managed-nuget-scratch",
+                                               $"validation-failed path='{canonicalKeyPath}' " +
+                                               $"type={ex.GetType().Name}");
+                    throw new ProcessExecutionStartException(
+                        $"The managed NuGet scratch '{canonicalKeyPath}' failed its pre-spawn contract validation: " +
+                        ex.Message, ex);
+                }
+            }
+
             return capabilitySids;
         }
         catch (OperationCanceledException)
@@ -1407,10 +1719,52 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         }
         finally
         {
-            // 本段无 helper 参与（helper 的 cap 写只发生在门内 refresh），Dispose 直接归还；
-            // 解析失败路径同样先释放，命令保持未启动。
+            // 本段无 helper 参与；SID 解析或 scratch 准备失败时命令未启动，直接归还门。
             gate?.Dispose();
         }
+    }
+
+    private void RequireCurrentNuGetCacheBinding(IReadOnlyDictionary<string, string> spawnEnvironment)
+    {
+        if (NuGetCacheBinding is not { } expected) return;
+
+        try
+        {
+            RequireSamePath("NUGET_PACKAGES", expected.Packages, WindowsSandboxPolicyPlanner.RequireEffectiveBindingPath(
+                spawnEnvironment, "NUGET_PACKAGES", resolveFinalPath : RequireFinalPath));
+            RequireSamePath("NUGET_SCRATCH", expected.Scratch, WindowsSandboxPolicyPlanner.RequireEffectiveBindingPath(
+                spawnEnvironment, "NUGET_SCRATCH", resolveFinalPath : RequireFinalPath));
+            RequireSamePath("NUGET_HTTP_CACHE_PATH", expected.HttpCache,
+                WindowsSandboxPolicyPlanner.ResolveEffectiveHttpCacheRoot(spawnEnvironment, _slotEnvironmentExtras,
+                                                                         RequireFinalPath));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException
+                                       or UnauthorizedAccessException)
+        {
+            throw new ProcessExecutionStartException(
+                $"The managed NuGet cache binding could not be verified before spawn: {ex.Message} Recompose the sandbox before retrying.",
+                ex);
+        }
+
+        static string RequireFinalPath(string path) =>
+            SandboxFinalPathResolver.TryGetFinalPathAllowMissing(path) ??
+            throw new InvalidOperationException($"The final cache or scratch location '{path}' could not be resolved.");
+
+        static void RequireSamePath(string variable, string? expectedPath, string? actualPath)
+        {
+            if (!string.Equals(actualPath, expectedPath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"The effective {variable} no longer matches its declared binding.");
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void RequireCurrentScratchGroups(SandboxRuntimeTempSlotPrincipals principals)
+    {
+        var deployed = SandboxRuntimeTempSlotPrincipalsResolver.TryResolveSharedGroups();
+        if (deployed is null || !deployed.ToHashSet().SetEquals(principals.SandboxSharedSids))
+            throw new InvalidOperationException(
+                "The deployed managed sandbox groups could not be verified against this execution's principals. " +
+                "Retry the command with current sandbox principals before repairing the managed NuGet scratch ACL.");
     }
 
     private PrivateDesktop CreateDesktop(WindowsSandboxAccount account)
@@ -1430,7 +1784,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         WindowsSandboxComponents effectiveComponents,
         IReadOnlyList<string>    capabilitySids,
         string                   desktopName,
-        bool                     networkAccessEnabled)
+        bool                     networkAccessEnabled,
+        Dictionary<string, string> spawnEnvironment)
     {
         var timeoutMilliseconds = (ulong)execution.TimeoutSeconds * 1000;
         if (timeoutMilliseconds > MaximumRunnerTimeoutMilliseconds)
@@ -1440,7 +1795,7 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         {
             Command          = [execution.Executable, .. execution.Arguments],
             WorkingDirectory = execution.WorkingDirectory,
-            Environment      = BuildSpawnEnvironment(networkAccessEnabled),
+            Environment      = spawnEnvironment,
             PermissionProfile = _policy.SpawnProfile with
             {
                 Network = SandboxNetworkPolicyParser.ToProfileValue(networkAccessEnabled
@@ -1485,9 +1840,10 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
     ///         Removing secret keys again guards against key reuse and does not replace earlier cleanup.
     ///     </para>
     /// </remarks>
-    private Dictionary<string, string> BuildSpawnEnvironment(bool networkAccessEnabled)
+    private Dictionary<string, string> BuildSpawnEnvironment(
+        IReadOnlyDictionary<string, string> slotEnvironment, bool networkAccessEnabled)
     {
-        var environment = new Dictionary<string, string>(_targetEnvironment, StringComparer.OrdinalIgnoreCase);
+        var environment = new Dictionary<string, string>(slotEnvironment, StringComparer.OrdinalIgnoreCase);
         if (networkAccessEnabled)
             foreach (var (name, value) in _proxyEnvironment)
                 environment[name] = value;
@@ -1495,6 +1851,111 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         foreach (var secret in _knownSecrets) environment.Remove(secret.Key);
 
         return environment;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按本次独占槽位重建目标环境：槽位可写目录、显式 <c>SandboxTempRoot</c>、组合期可信覆盖层
+    ///         （含受管 <c>NUGET_SCRATCH</c> 默认值与 Git 配置）、已知密钥过滤，最后按 spawn 语义把工具根追加到
+    ///         PATH 末尾；代理环境留给 spawn 字典构造按生效网络追加，保持 base env → 代理 → 密钥移除的顺序。
+    ///     </para>
+    ///     <para>
+    ///         Rebuilds the target environment for this exclusive slot: the slot writable directory, the explicit
+    ///         <c>SandboxTempRoot</c>, the composition-time trusted override layer (the managed
+    ///         <c>NUGET_SCRATCH</c> default and the Git configuration), known-secret filtering, and finally the
+    ///         tools root appended to the end of PATH as at spawn; the proxy environment stays for the
+    ///         spawn-dictionary construction to append per effective network, keeping the base env → proxy →
+    ///         secret-removal order.
+    ///     </para>
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private IReadOnlyDictionary<string, string> BuildSlotEnvironment(SandboxRuntimeTempSlot slot) =>
+        SandboxTargetEnvironment.BuildForSlot(slot.WritableDirectory, _explicitSandboxTempRoot, _toolsRoot,
+                                              _slotEnvironmentExtras, _knownSecrets, HostEnvironmentSnapshot);
+
+    /// <summary>
+    ///     <para>
+    ///         将已忽略的旧目录键及迁移提示写入本次执行的 stderr 捕获器，不包含任何环境值。
+    ///     </para>
+    ///     <para>
+    ///         Writes ignored legacy directory keys and the migration hint to this execution's stderr capture,
+    ///         without environment values.
+    ///     </para>
+    /// </summary>
+    private async Task AppendLegacySlotEnvironmentNoticeAsync(
+        IProcessOutputCapture stderrCapture, CancellationToken cancellationToken)
+    {
+        if (_legacyIgnoredSlotDirectoryKeys.Count == 0) return;
+
+        var notice = "TinyHarness migration notice: frozen directory keys " +
+                     $"[{string.Join(", ", _legacyIgnoredSlotDirectoryKeys)}] may be explicit overrides or legacy defaults; " +
+                     "the legacy constructor cannot distinguish them, so the exclusive slot supplies these keys. " +
+                     "Pass intentional overrides through slotEnvironmentExtras." + Environment.NewLine;
+        await stderrCapture.AppendAsync(notice.AsMemory(), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         未显式提供槽位环境覆盖层时的旧构造语义：从冻结目标环境派生覆盖层，剔除
+    ///         <see cref="SandboxTargetEnvironment.SlotUserDirectoryVariables" /> 中由本次槽位接管的键，其余键
+    ///         （PATH、NUGET_PACKAGES、Git 配置、代理与自定义扩展）全部保留。该路径不追加工具根（冻结环境的 PATH
+    ///         已含它），也绝不把旧的 tools-only PATH 重新注入。每个键名按采纳/忽略记录诊断；旧形态无法区分显式目录
+    ///         覆盖与旧默认值，因此忽略项同时通过 <see cref="SandboxReleaseDiagnostic" /> 在 Release 中报告键名和
+    ///         迁移路径（传入显式 slotEnvironmentExtras），绝不记录值；同一份脱敏消息也写入
+    ///         <paramref name="diagnostics" />，供 <see cref="LegacySlotEnvironmentDiagnostics" /> 在 Release 中
+    ///         直接暴露给调用方。
+    ///     </para>
+    ///     <para>
+    ///         The legacy construction semantics when no slot environment override layer was supplied: derive the layer
+    ///         from the frozen target environment, dropping the keys the slot takes over (see
+    ///         <see cref="SandboxTargetEnvironment.SlotUserDirectoryVariables" />) while keeping every other key (PATH,
+    ///         NUGET_PACKAGES, Git configuration, proxy, and custom extensions). This path appends no tools root (the
+    ///         frozen PATH already carries it) and never re-injects a legacy tools-only PATH. Each key name is recorded
+    ///         as adopted or ignored; because this shape cannot distinguish an explicit directory override from a legacy
+    ///         default, ignored keys are also reported in Release through <see cref="SandboxReleaseDiagnostic" /> with
+    ///         their names and a migration hint (pass explicit slotEnvironmentExtras). Values are never logged. The same
+    ///         sanitized messages are added to <paramref name="diagnostics" /> so
+    ///         <see cref="LegacySlotEnvironmentDiagnostics" /> exposes them to callers in Release without events.
+    ///     </para>
+    /// </summary>
+    private static IReadOnlyDictionary<string, string> LegacySlotEnvironmentExtras(
+        IReadOnlyDictionary<string, string> targetEnvironment, ICollection<string> diagnostics)
+    {
+        var extras       = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var ignoredNames = new List<string>();
+        foreach (var (name, value) in targetEnvironment)
+        {
+            if (SandboxTargetEnvironment.IsSlotUserDirectoryVariable(name))
+            {
+                ignoredNames.Add(name);
+                var ignoredMessage =
+                    $"frozen-user-directory-override-ignored name={name} " +
+                    "reason=provided-by-exclusive-slot " +
+                    "migration=pass-slotEnvironmentExtras";
+                // Debug 文件日志、Release 可见通道与实例诊断共用同一份键名，值始终不进入诊断。
+                SandboxDiagnosticLog.Event("slot-environment",
+                                           $"frozen-user-directory-override-ignored name={name} " +
+                                           "reason=provided-by-exclusive-slot");
+                SandboxReleaseDiagnostic.Report("slot-environment", ignoredMessage);
+                diagnostics.Add(ignoredMessage);
+                continue;
+            }
+
+            extras[name] = value;
+            SandboxDiagnosticLog.Event("slot-environment",
+                                       $"derived-from-frozen-environment name={name} " +
+                                       "reason=caller-passed-no-override-layer");
+        }
+
+        var summary =
+            $"derived-extras keys={extras.Count} ignored={ignoredNames.Count} " +
+            $"ignoredNames=[{string.Join(",", ignoredNames)}] toolsAppended=false " +
+            "migration=pass-slotEnvironmentExtras-to-preserve-explicit-directory-overrides";
+        SandboxDiagnosticLog.Event("slot-environment",
+                                   $"derived-extras keys={extras.Count} ignored={ignoredNames.Count} toolsAppended=false");
+        SandboxReleaseDiagnostic.Report("slot-environment", summary);
+        diagnostics.Add(summary);
+        return extras;
     }
 
     private async Task<ProcessExecutionResult> RunSessionToEndAsync(

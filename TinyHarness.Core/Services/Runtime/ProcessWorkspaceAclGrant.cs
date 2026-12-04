@@ -188,9 +188,21 @@ public sealed partial class ProcessWorkspaceAclGrant(
             : await WorkspaceSandboxAclContext.CaptureAsync(sandboxSettings, identity, cancellationToken,
                                                             appBaseDirectory : appBaseDirectory)
                                               .ConfigureAwait(false);
+        // 组件路径显式传给提权 helper：helper 不复用本端解析结果，但在修改 ACL 前独立复核组件与授权目标、
+        // 受管 scratch 容器的位置关系，防止授权完成后把组件暴露成沙箱可写面。
+        string[]? componentPaths = null;
+        if (sandboxSettings is { } componentSettings)
+        {
+            var resolved = WindowsSandboxComponentResolver.RequireValidPaths(componentSettings, appBaseDirectory);
+            componentPaths =
+            [
+                resolved.Setup.CandidatePath!, resolved.Runner.CandidatePath!
+            ];
+        }
+
         var request = new WorkspaceAclRequest(identity, current.User!.Value, caller.Id,
                                               caller.StartTime.ToUniversalTime().Ticks, protectedPaths.ToArray(),
-                                              sandbox);
+                                              sandbox, componentPaths, writeRoots.ToArray());
         using var channel = new WorkspaceGrantChannel(request.CallerSid);
         using var process = new Process
         {
@@ -258,14 +270,16 @@ public sealed partial class ProcessWorkspaceAclGrant(
 
     /// <summary>
     ///     <para>
-    ///         只读检查授权范围及程序位置：目标与写根不得覆盖 home 或运行时临时槽容器（等于/落入容器同样拒绝），
-    ///         也不得暴露提权租约目录、C2 禁用状态与受保护路径；不启动子进程、不修改 ACL。
+    ///         只读检查授权范围及程序位置：目标与写根不得覆盖 home、运行时临时槽容器或受管 NuGet scratch 容器
+    ///         （等于/落入容器同样拒绝），可信组件不得落在这些根内，也不得暴露提权租约目录、C2 禁用状态与受保护
+    ///         路径；不启动子进程、不修改 ACL。
     ///     </para>
     ///     <para>
     ///         Checks the grant scope and executable placement read-only: the target and write roots must not
-    ///         cover the home or the runtime temp slot container (equaling or falling inside it is refused
-    ///         too), and must not expose the provisioning lease directory, C2 disable state, or protected
-    ///         paths; no child process starts and no ACL changes.
+    ///         cover the home, the runtime temp slot container, or the managed NuGet scratch container (equaling or
+    ///         falling inside them is refused too), trusted components must stay outside those roots, and neither
+    ///         the provisioning lease directory, C2 disable state, nor protected paths may be exposed; no child
+    ///         process starts and no ACL changes.
     ///     </para>
     /// </summary>
     public void ValidatePreparationScope(WorkspaceDirectoryIdentity identity)
@@ -276,19 +290,35 @@ public sealed partial class ProcessWorkspaceAclGrant(
         foreach (var root in writeRoots.Prepend(identity.Path))
             if (Workspace.IsInside(root, executable))
                 throw new InvalidDataException($"当前程序位于沙箱写根内：{executable}。请将完整程序发布到所有写根之外的独立目录，启动后再修复权限。");
-        var provisionLeaseDirectory = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
-        var authorizedStateDir      = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
-        var paths = new List<string>(protectedPaths) { executable, provisionLeaseDirectory, authorizedStateDir };
+        var provisionLeaseDirectory   = SandboxProvisionLeaseStore.ResolveDefaultLeaseDirectory();
+        var authorizedStateDir        = AuthorizedReadDisableFile.DefaultSharedStateDirectory;
+        var scratchOwnershipDirectory = SandboxManagedNuGetScratchOwnership.ResolveDirectory();
+        var paths = new List<string>(protectedPaths)
+        {
+            executable, provisionLeaseDirectory, authorizedStateDir, scratchOwnershipDirectory
+        };
         if (sandboxSettings is { } settings)
         {
             var resolved = WindowsSandboxComponentResolver.RequireValidPaths(settings, appBaseDirectory);
             var home     = WindowsSandboxComponents.ResolveSandboxHome(settings.SandboxHome, settings.AllowTcpLoopback);
-            // 运行时临时槽容器承载槽位租约与元数据：待授权目标或任一写根覆盖 home/容器、等于容器或落入
-            // 容器都在修改 ACL 之前拒绝；不依赖共享清单，也不要求容器已创建。
+            // 运行时临时槽容器承载槽位租约与元数据、受管 NuGet scratch 容器承载宿主独占 DACL：待授权目标或任一写根
+            // 覆盖 home/容器、等于容器或落入容器都在修改 ACL 之前拒绝；不依赖共享清单，也不要求容器已创建。
             WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer([identity.Path], home,
                                                                                      "workspace ACL preparation write root");
             WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(writeRoots, home,
                                                                                      "workspace ACL preparation write root");
+            WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratch([identity.Path], home,
+                                                                           "workspace ACL preparation write root");
+            WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratch(writeRoots, home,
+                                                                           "workspace ACL preparation write root");
+            // 这里只做位置复核而不要求组件已安装：本检查也会在 provisioning 之前运行，缺失组件由后续组合或
+            // 状态检查如实报告，不能因“尚未安装”被误判成越界。
+            var componentWriteRoots = WindowsSandboxComponentResolver.ComponentExclusionRoots(
+                [identity.Path, .. writeRoots], home);
+            RequireComponentOutsideRoots(resolved.Setup.CandidatePath!, "Windows sandbox setup executable",
+                                         componentWriteRoots);
+            RequireComponentOutsideRoots(resolved.Runner.CandidatePath!, "Windows sandbox runner executable",
+                                         componentWriteRoots);
             paths.Add(resolved.Setup.CandidatePath!);
             paths.Add(resolved.Runner.CandidatePath!);
             paths.Add(home);
@@ -305,6 +335,10 @@ public sealed partial class ProcessWorkspaceAclGrant(
             if (WindowsSandboxComposer.OverlapsProtection(root, authorizedStateDir))
                 throw new InvalidDataException(
                     $"Protected authorized-read disable state directory '{authorizedStateDir}' overlaps sandbox write or authorization root '{root}'.");
+            if (WindowsSandboxComposer.OverlapsProtection(root, scratchOwnershipDirectory))
+                throw new InvalidDataException(
+                    $"Protected managed NuGet scratch ownership declaration directory '{scratchOwnershipDirectory}' " +
+                    $"overlaps sandbox write or authorization root '{root}'.");
         }
 
         ValidateProtectedPaths(identity, paths);
@@ -379,7 +413,8 @@ public sealed partial class ProcessWorkspaceAclGrant(
                 // 提权 helper 不信任请求里的旧快照：在 GrantSandboxWritePermissions/ReapplyInheritance 之前
                 // 独立复核 sandbox home 与待授权目标，任何越界都在修改 ACL 之前失败返回。
                 stage = "sandbox-home-scope";
-                ValidateSandboxHomeAndGrantTarget(request.Directory, sandbox);
+                ValidateSandboxHomeAndGrantTarget(request.Directory, sandbox, request.ComponentPaths,
+                                                  request.WriteRoots);
                 stage = "sandbox-identity";
                 ValidateProtectedPaths(request.Directory, [sandbox.SandboxHome]);
                 // 提权 helper 侧读表不取跨进程门（调用无门重载）：跨完整性级别互斥体访问权限未经
@@ -446,19 +481,23 @@ public sealed partial class ProcessWorkspaceAclGrant(
     /// <summary>
     ///     <para>
     ///         提权 helper 侧的独立范围复核：沙箱 home 必须存在、可捕获目录身份且不是链接，授权目标与
-    ///         home 下的运行时临时槽容器双向互斥（覆盖 home 或容器、等于容器、落入容器都拒绝）。只信任
-    ///         helper 在当前文件系统上重新读取的状态，不信任请求里的旧路径快照。
+    ///         home 下的运行时临时槽容器、受管 NuGet scratch 容器双向互斥（覆盖 home 或容器、等于容器、
+    ///         落入容器都拒绝），且请求中的可信组件不得位于授权目标、写根或两个容器内。只信任 helper
+    ///         在当前文件系统上重新读取的状态，不信任请求里的旧路径快照。
     ///     </para>
     ///     <para>
     ///         The elevated helper's independent scope re-check: the sandbox home must exist, expose a
-    ///         capturable directory identity, and not be a link, and the authorization target must stay
-    ///         bidirectionally clear of the runtime temp slot container under that home (covering the home
-    ///         or container, equaling it, or falling inside it is refused). Only the filesystem state the
-    ///         helper re-reads now is trusted, never the request's stale path snapshot.
+    ///         capturable directory identity, and not be a link; the authorization target must stay
+    ///         bidirectionally clear of the runtime temp slot and managed NuGet scratch containers under that
+    ///         home (covering the home or container, equaling it, or falling inside it is refused); and the
+    ///         requested trusted components must not fall inside the authorization target, a write root, or either
+    ///         container. Only the filesystem state the helper re-reads now is trusted, never the request's
+    ///         stale path snapshot.
     ///     </para>
     /// </summary>
-    internal static void ValidateSandboxHomeAndGrantTarget(WorkspaceDirectoryIdentity target,
-                                                           WorkspaceSandboxAclContext    sandbox)
+    internal static void ValidateSandboxHomeAndGrantTarget(
+        WorkspaceDirectoryIdentity target, WorkspaceSandboxAclContext sandbox,
+        IReadOnlyList<string>? componentPaths = null, IReadOnlyList<string>? writeRoots = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(sandbox);
@@ -473,6 +512,49 @@ public sealed partial class ProcessWorkspaceAclGrant(
 
         WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(
             [target.Path], sandbox.SandboxHome, "workspace authorization target");
+        // 受管 NuGet scratch 容器同样不得被授权目标覆盖或落入：key 目录 DACL 只由宿主维护。
+        WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratch(
+            [target.Path], sandbox.SandboxHome, "workspace authorization target");
+        // 跨 home 归属声明目录只由宿主写入：提权 helper 再复核一次，防止经别名暴露给沙箱。
+        WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratchOwnershipDirectory(
+            [target.Path], "workspace authorization target");
+
+        if (componentPaths is not { Count: > 0 }) return;
+
+        var placementRoots = WindowsSandboxComponentResolver.ComponentExclusionRoots(
+            [target.Path, .. (writeRoots ?? [])], sandbox.SandboxHome);
+        foreach (var component in componentPaths)
+            RequireComponentOutsideRoots(component, "Windows sandbox component", placementRoots);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按词法路径与（可解析时的）句柄最终落点复核一个可信组件不在任何给定根内：与每个根的四组形态
+    ///         （根词法/根最终落点 × 组件词法/组件最终落点）任一方向重叠即拒绝。文件当前缺失时只按词法路径判定，
+    ///         避免把“尚未安装组件”误报成越界；已存在文件一定同时核对最终落点。
+    ///     </para>
+    ///     <para>
+    ///         Re-checks that one trusted component is outside every given root using the lexical path and, when
+    ///         resolvable, the handle-resolved final path: any directional overlap of the four pairings (root
+    ///         lexical/final × component lexical/final) is refused. A currently missing file is judged lexically
+    ///         only so "component not installed yet" is not misreported as an overlap; an existing file always also
+    ///         checks its final landing.
+    ///     </para>
+    /// </summary>
+    internal static void RequireComponentOutsideRoots(
+        string componentPath, string label, IReadOnlyList<string> roots)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(componentPath);
+        ArgumentNullException.ThrowIfNull(roots);
+        var identity = SandboxFinalPathResolver.TryResolveFileIdentity(componentPath);
+        if (identity is null && File.Exists(componentPath))
+            throw new InvalidDataException(
+                $"The {label} '{componentPath}' exists but could not be resolved to a final regular file path; " +
+                "refusing the ACL grant (fail closed).");
+        if (WindowsSandboxComponentResolver.FindPlacementConflict(componentPath, identity?.FinalPath, roots) is { } root)
+            throw new InvalidDataException(
+                $"The {label} '{componentPath}' overlaps the sandbox writable or host-managed root '{root}'; " +
+                "authorizing this directory would expose the component, refusing the ACL grant.");
     }
 
     internal static WorkspaceGrantOutcome ClassifyFailedExchange(bool exitConfirmed) => exitConfirmed
@@ -510,7 +592,9 @@ internal sealed record WorkspaceAclRequest(
     int                         CallerProcessId,
     long                        CallerStartTicks,
     string[]                    ProtectedPaths,
-    WorkspaceSandboxAclContext? Sandbox = null);
+    WorkspaceSandboxAclContext? Sandbox = null,
+    string[]?                   ComponentPaths = null,
+    string[]?                   WriteRoots = null);
 
 internal sealed record WorkspaceAclResponse(bool Succeeded, string? Error);
 

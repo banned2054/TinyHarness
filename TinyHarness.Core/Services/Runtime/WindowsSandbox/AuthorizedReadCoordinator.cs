@@ -101,6 +101,7 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
     private readonly IAuthorizedReadWindowLock   _windowLock;
     private readonly TimeSpan                    _windowTimeout;
     private readonly Func<SandboxSetupPayload, CancellationToken, Task> _postRefreshValidation;
+    private readonly Func<string, string?>?       _resolveFinalPath;
     private          string?                     _inMemoryRestoreFailedReason;
     private          string?                     _inMemoryUncertainReason;
     private          int                         _recoveryAttempted;
@@ -136,9 +137,11 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
         TimeSpan?                            windowTimeout        = null,
         Func<SandboxSetupPayload, CancellationToken, Task>? postRefreshValidation = null,
         ISandboxDenyReadRefreshGate?         denyReadRefreshGate  = null,
-        TimeSpan?                            denyReadGateTimeout  = null)
+        TimeSpan?                            denyReadGateTimeout  = null,
+        Func<string, string?>?               resolveFinalPath     = null)
         : this(innerBackend, components, policy, restoreInvoker, windowLock, disableStore, capabilityProbe,
-               windowTimeout, postRefreshValidation, denyReadRefreshGate, denyReadGateTimeout, null)
+               windowTimeout, postRefreshValidation, denyReadRefreshGate, denyReadGateTimeout, null, null,
+               resolveFinalPath)
     {
     }
 
@@ -155,7 +158,8 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
         ISandboxDenyReadRefreshGate?                        denyReadRefreshGate,
         TimeSpan?                                           denyReadGateTimeout,
         Func<int?>?                                         readSystemBootId,
-        Func<string, (string FinalPath, ulong VolumeSerialNumber, string FileIdHex)?>? captureHomeIdentity = null)
+        Func<string, (string FinalPath, ulong VolumeSerialNumber, string FileIdHex)?>? captureHomeIdentity = null,
+        Func<string, string?>?                              resolveFinalPath = null)
     {
         ArgumentNullException.ThrowIfNull(innerBackend);
         ArgumentNullException.ThrowIfNull(components);
@@ -173,6 +177,7 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
         _postRefreshValidation = postRefreshValidation ?? SandboxPostRefreshValidation.Default;
         _readSystemBootId      = readSystemBootId    ?? SandboxProvisionLeaseStore.TryReadSystemBootId;
         _captureHomeIdentity   = captureHomeIdentity ?? AuthorizedReadDisableFile.TryCaptureCanonicalHomeIdentity;
+        _resolveFinalPath      = resolveFinalPath;
     }
 
     /// <summary>
@@ -1026,14 +1031,35 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
             ? _components
             : _components with { SandboxHome = effectiveHome };
 
-        // 与后端 Preflight 的 payload 构造同一份确定性合并：read_roots 已剔除 deny 冲突根。
-        var payload = Policy.CreateSetupPayload(effectiveComponents, execution.WorkingDirectory, Environment.UserName, true,
-                                                execution.GrantScope);
-        // 门内复核恢复写根不得覆盖运行时临时槽容器（含 home 及以上祖先方向）或共享 home 下新登记的
-        // 另一端组件/C1 路径；抛出后由恢复/退出路径既有 catch 保留持久化禁用语义，不向 helper 下发恢复 refresh。
+        // 失效读根不能阻断入口或退出恢复。持 home 门时仅剔除与 scratch 重叠的附加和授权读根，
+        // 再按原有基线、写根与拒读契约生成恢复载荷。
+        var scratchContainer   = SandboxManagedNuGetScratchLayout.ContainerDirectory(effectiveHome);
+        var originalGrantScope = execution.GrantScope;
+        var originalGrantReads = originalGrantScope?.ReadRoots ?? [];
+        var safeStaticReads    = Policy.EffectiveReadRoots.Where(IsOutsideScratch).ToArray();
+        var safeGrantReads     = originalGrantReads.Where(IsOutsideScratch).ToArray();
+        var droppedStaticReads = Policy.EffectiveReadRoots.Count - safeStaticReads.Length;
+        var droppedGrantReads  = originalGrantReads.Count - safeGrantReads.Length;
+
+        if (droppedStaticReads + droppedGrantReads > 0)
+            SandboxDiagnosticLog.Event("authorized-read",
+                                        "restore dropped read roots overlapping the managed scratch container " +
+                                        $"additionalCount={droppedStaticReads} grantCount={droppedGrantReads}");
+        var safePolicy = droppedStaticReads == 0 ? Policy : Policy with { EffectiveReadRoots = safeStaticReads };
+        var safeGrantScope = originalGrantScope is null || droppedGrantReads == 0
+            ? originalGrantScope
+            : originalGrantScope with { ReadRoots = safeGrantReads };
+
+        var payload = safePolicy.CreateSetupPayload(effectiveComponents, execution.WorkingDirectory,
+                                                    Environment.UserName, true, safeGrantScope);
+        // 门内复核恢复写根不得覆盖运行时临时槽容器或受管 NuGet scratch 容器（含 home 及以上祖先方向）或共享
+        // home 下新登记的另一端组件/C1 路径；抛出后由恢复/退出路径既有 catch 保留持久化禁用语义，不向 helper
+        // 下发恢复 refresh。槽位不参与恢复：入口/退出恢复均不分配也不接触槽位。
         WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(payload.WriteRoots,
                                                                                  effectiveHome,
                                                                                  "authorized-read restore write root");
+        WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratch(payload.WriteRoots, effectiveHome,
+                                                                      "authorized-read restore write root");
         WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths(payload.WriteRoots,
                                                                                  effectiveHome,
                                                                                  "authorized-read restore write root");
@@ -1046,6 +1072,9 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
             DenyReadPaths       = SandboxIsolationPolicy.Deduplicate(denyPaths),
             AuthorizedReadPaths = []
         };
+
+        bool IsOutsideScratch(string root) =>
+            !WindowsSandboxComposer.OverlapsProtection(root, scratchContainer, _resolveFinalPath);
     }
 
     /// <summary>持久化禁用状态；写入失败随当前异常路径如实上抛。 Persists the disable state; a write failure propagates on the current exception path.</summary>

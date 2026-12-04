@@ -112,59 +112,79 @@ public static class WorkspaceAclInheritance
         }, cancellationToken);
 
     // 兼容旧语义：错误原样抛出，只把失败点降级为路径字符串。
-    private static string? Inspect(WorkspaceDirectoryIdentity identity, bool management, CancellationToken token) =>
-        Walk(identity, management, token)?.Path;
+    private static string? Inspect(WorkspaceDirectoryIdentity identity, bool management, CancellationToken token)
+    {
+        var currentPath = identity.Path;
+        return Walk(identity, management, token, ref currentPath)?.Path;
+    }
 
     /// <summary>
     ///     <para>执行检查并把检查期错误转换为结构化问题；取消令牌原样抛出。</para>
     ///     <para>Runs the inspection and converts inspection-time errors into a structured problem; cancellation propagates.</para>
     /// </summary>
-    private static WorkspaceAclProblem? InspectProblem(
-        WorkspaceDirectoryIdentity identity, bool management, CancellationToken token)
+    internal static WorkspaceAclProblem? InspectProblem(
+        WorkspaceDirectoryIdentity identity, bool management, CancellationToken token,
+        Func<string, (bool? CanManage, int? Win32Error)>? probeManagement = null)
     {
+        var currentPath = identity.Path;
         try
         {
-            return Walk(identity, management, token);
+            return Walk(identity, management, token, ref currentPath);
         }
         catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or IOException
                                       or InvalidDataException)
         {
-            var (canManage, probeError) = ProbeManagement(identity.Path);
-            return new WorkspaceAclProblem(identity.Path, identity.Path, WorkspaceAclProblemCategory.InspectionFailed,
+            var (canManage, probeError) = (probeManagement ?? ProbeManagement)(currentPath);
+            return new WorkspaceAclProblem(identity.Path, currentPath, WorkspaceAclProblemCategory.InspectionFailed,
                                            [], canManage, Win32Code(ex) ?? probeError,
                                            $"{ex.GetType().Name}: {ex.Message}");
         }
     }
 
     private static WorkspaceAclProblem? Walk(WorkspaceDirectoryIdentity identity, bool management,
-                                             CancellationToken          token)
+                                             CancellationToken          token,    ref string currentPath)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows ACL inspection is required.");
+        currentPath = identity.Path;
         identity.EnsureUnchanged();
         var pending = new Stack<string>();
         pending.Push(identity.Path);
         var count = 0;
         while (pending.TryPop(out var directory))
         {
+            currentPath = directory;
             token.ThrowIfCancellationRequested();
             var parent      = new DirectoryInfo(directory).GetAccessControl(AccessControlSections.Access);
             var parentRules = Rules(parent);
             foreach (var path in Directory.EnumerateFileSystemEntries(directory))
             {
+                currentPath = path;
                 token.ThrowIfCancellationRequested();
                 CheckLimit(++count);
                 var attributes = File.GetAttributes(path);
                 // 只读检查不跟随链接；提权修复会另行拒绝含链接的树。
-                if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    currentPath = directory;
+                    continue;
+                }
                 // 元数据 deny 是独立策略，不能据普通写根权限要求将其放宽。
                 if (directory == identity.Path && SandboxIsolationPolicy.ProtectedMetadataSubpaths.Contains(
-                     Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)) continue;
+                     Path.GetFileName(path), StringComparer.OrdinalIgnoreCase))
+                {
+                    currentPath = directory;
+                    continue;
+                }
                 var isDirectory = (attributes & FileAttributes.Directory) != 0;
                 FileSystemSecurity child = isDirectory
                     ? new DirectoryInfo(path).GetAccessControl(AccessControlSections.Access)
                     : new FileInfo(path).GetAccessControl(AccessControlSections.Access);
-                if (child.AreAccessRulesProtected) continue;
+                if (child.AreAccessRulesProtected)
+                {
+                    currentPath = directory;
+                    continue;
+                }
                 var childRules = Rules(child);
                 if (management
                         ? !WorkspaceDirectoryAcl.CanChangeObjectPermissions(path)
@@ -179,9 +199,11 @@ public static class WorkspaceAclInheritance
                 }
 
                 if (isDirectory) pending.Push(path);
+                currentPath = directory;
             }
         }
 
+        currentPath = identity.Path;
         identity.EnsureUnchanged();
         return null;
     }
