@@ -57,7 +57,8 @@ public static class SandboxPolicyResolver
                                                  IReadOnlyList<string>? additionalReadRoots   = null,
                                                  string?                sandboxHome           = null,
                                                  IReadOnlyList<string>? baselineReadRoots     = null,
-                                                 IReadOnlyList<string>? baselineDenyReadPaths = null)
+                                                 IReadOnlyList<string>? baselineDenyReadPaths = null,
+                                                 string?                nugetScratchRoot     = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         ArgumentNullException.ThrowIfNull(targetEnvironment);
@@ -67,12 +68,21 @@ public static class SandboxPolicyResolver
                 ArgumentException($"The workspace root must be a fully qualified absolute path: '{workspaceRoot}'.",
                                   nameof(workspaceRoot));
 
+        // 槽位身份模板占位符只用于策略身份哈希；它绝不可进入任何读写根或环境值。
+        RefuseSlotTemplatePlaceholder(additionalWriteRoots, nameof(additionalWriteRoots));
+        RefuseSlotTemplatePlaceholder(additionalReadRoots, nameof(additionalReadRoots));
+        RefuseSlotTemplatePlaceholder(baselineReadRoots, nameof(baselineReadRoots));
+        RefuseSlotTemplatePlaceholder(baselineDenyReadPaths, nameof(baselineDenyReadPaths));
+        RefuseSlotTemplatePlaceholder(targetEnvironment.Values, nameof(targetEnvironment));
+
         var extraRoots     = NormalizeAdditionalWriteRoots(additionalWriteRoots, workspaceRoot, sandboxHome);
         var readRoots      = NormalizeAdditionalReadRoots(additionalReadRoots, workspaceRoot, sandboxHome);
         var baselineReads  = NormalizeBaselineRoots(baselineReadRoots);
         var baselineDenies = NormalizeBaselineRoots(baselineDenyReadPaths);
         var tempRoots      = ResolveTempRoots(targetEnvironment);
         RequireTempRootsOutsideCredentials(tempRoots, sandboxHome, nameof(targetEnvironment));
+        // 受管 scratch 不进入 helper 的 write_roots，用户写根/附加读根/临时根也不得覆盖或落入它。
+        RequireManagedScratchOutsideRoots(nugetScratchRoot, extraRoots, readRoots, tempRoots);
         var profileValue = SandboxNetworkPolicyParser.ToProfileValue(network);
         return kind switch
         {
@@ -409,4 +419,70 @@ public static class SandboxPolicyResolver
                                       "it would expose the DPAPI-protected sandbox credentials.",
                                       targetEnvironmentParameterName);
     }
+
+    /// <summary>
+    ///     <para>
+    ///         槽位模板占位符（<see cref="SandboxTargetEnvironment.SlotTemplatePlaceholderRoot" />）只用于身份哈希：
+    ///         任一读写根或环境值等于/包含它都直接拒绝，确保模板路径绝不进入 helper payload 或 spawn 环境。
+    ///     </para>
+    ///     <para>
+    ///         The slot-template placeholder
+    ///         (<see cref="SandboxTargetEnvironment.SlotTemplatePlaceholderRoot" />) exists only for identity
+    ///         hashing: any read/write root or environment value equal to or containing it is refused outright so the
+    ///         template path never reaches a helper payload or the spawn environment.
+    ///     </para>
+    /// </summary>
+    private static void RefuseSlotTemplatePlaceholder(IEnumerable<string>? values, string parameterName)
+    {
+        if (values is null) return;
+
+        foreach (var value in values)
+            if (value is not null &&
+                value.Contains(SandboxTargetEnvironment.SlotTemplatePlaceholderRoot, StringComparison.OrdinalIgnoreCase))
+                throw new
+                    ArgumentException($"The runtime slot template placeholder '{SandboxTargetEnvironment.SlotTemplatePlaceholderRoot}' " +
+                                      "is reserved for policy-identity hashing and must never appear in sandbox roots or the " +
+                                      "target environment; refuse the configuration.",
+                                      parameterName);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         受管 NuGet scratch 容器（含 key）与用户写根、附加读根、临时根的双向互斥：scratch 是宿主独管资产，
+    ///         不得被任何用户配置根覆盖或落入；基线广泛读根按既有契约单独处理，不进入此限制。
+    ///     </para>
+    ///     <para>
+    ///         Bidirectional mutual exclusion between the managed NuGet scratch container (including its keys) and
+    ///         user write roots, additional read roots, and temp roots. Baseline broad-read roots retain their existing
+    ///         separate contract and are not included in this restriction.
+    ///     </para>
+    /// </summary>
+    private static void RequireManagedScratchOutsideRoots(
+        string?                         nugetScratchRoot,
+        IReadOnlyList<string>           extraRoots,
+        IReadOnlyList<string>           readRoots,
+        IReadOnlyList<string>           tempRoots)
+    {
+        if (string.IsNullOrWhiteSpace(nugetScratchRoot)) return;
+
+        var container = SandboxManagedNuGetScratchLayout.ContainerDirectoryForKeyDirectory(
+            Path.GetFullPath(nugetScratchRoot));
+        foreach (var (root, label) in extraRoots.Select(root => (root, "write root"))
+                                                .Concat(readRoots.Select(root => (root, "read root")))
+                                                .Concat(tempRoots.Select(root => (root, "temp root"))))
+        {
+            var overlap = WindowsSandboxComposer.TryCompareProtectionPaths(root, container);
+            if (overlap is false) continue;
+            if (overlap is null)
+                throw new InvalidOperationException(
+                    $"The final location of the sandbox {label} '{root}' or the managed NuGet scratch container " +
+                    $"'{container}' could not be verified; refusing the policy (fail closed).");
+
+            throw new
+                ArgumentException($"The sandbox {label} '{root}' overlaps the managed NuGet scratch root '{nugetScratchRoot}' " +
+                                  "bidirectionally; the host alone creates and owns the scratch root, refusing the policy.",
+                                  nameof(nugetScratchRoot));
+        }
+    }
+
 }

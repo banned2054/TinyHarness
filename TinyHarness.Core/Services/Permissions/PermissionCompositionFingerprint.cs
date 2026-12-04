@@ -343,16 +343,16 @@ public static class PermissionCompositionFingerprint
     /// <summary>追加显式目标命令环境（键值排序规范化；密钥过滤属于执行期行为，不在指纹内）。</summary>
     private static void AppendEnvironment(StringBuilder canonical, IReadOnlyDictionary<string, string>? environment)
     {
-        if (environment is not { Count: > 0 })
+        var effective = WindowsSandboxPolicyPlanner.NormalizeExtraEnvironment(environment);
+        if (effective.Count == 0)
         {
             canonical.Append("sandbox.environment=none\n");
             return;
         }
 
-        canonical.Append("sandbox.environment=")
-                 .Append(string.Join("|", environment.Select(pair => $"{pair.Key}={pair.Value}")
-                                                     .OrderBy(item => item, StringComparer.Ordinal)))
-                 .Append('\n');
+        canonical.Append("sandbox.environment=");
+        SandboxTargetEnvironment.AppendCanonicalEntries(canonical, effective);
+        canonical.Append('\n');
     }
 
     /// <summary>
