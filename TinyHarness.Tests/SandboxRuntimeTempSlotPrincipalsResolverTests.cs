@@ -11,7 +11,7 @@ namespace TinyHarness.Tests;
 ///     <para>
 ///         离线验证槽位主体解析器的部署代判定：legacy 单组普通执行允许缺少授权组，普通组缺失或任何非“组不存在”
 ///         的翻译错误 fail-closed，C2 授权执行始终要求两组；marker 与凭据代际分别判定（v6 marker + v7 凭据仍要求
-///         授权组），读取或 JSON 失败一律不允许降级，且单组 fallback 不进入缓存。
+///         授权组），读取或 JSON 失败一律不允许降级，且每次执行重新查询组 SID。
 ///     </para>
 ///     <para>
 ///         Offline validation of the slot principal resolver's deployment-generation judgement: a legacy single-group
@@ -19,7 +19,7 @@ namespace TinyHarness.Tests;
 ///         other than a genuinely missing group fails closed, and a C2 authorized execution always requires both
 ///         groups; the marker generation and the credential generation are judged separately (a v6 marker with v7
 ///         credentials still requires the authorization group), read or JSON failures never allow the fallback, and
-///         the single-group fallback never enters the cache.
+///         each execution resolves the group SIDs again.
 ///     </para>
 /// </summary>
 [TestFixture]
@@ -164,7 +164,7 @@ public class SandboxRuntimeTempSlotPrincipalsResolverTests
     }
 
     [Test]
-    public void Resolve_DoesNotCacheTheSingleGroupFallback_SoALaterUpgradeResolvesBothGroups()
+    public void Resolve_RequeriesGroupsAfterLegacyUpgrade()
     {
         if (!OperatingSystem.IsWindows()) return;
         using var home = new TestTempDir();
@@ -174,7 +174,7 @@ public class SandboxRuntimeTempSlotPrincipalsResolverTests
         var legacy = Resolve(home, authorizedReadRequired: false, usersPresent: true, authorizedPresent: false);
         Assert.That(legacy.SandboxSharedSids, Has.Count.EqualTo(1));
 
-        // 同一 home 升级后再解析：单组 fallback 未被缓存，因此两组都能解析出来。
+        // 同一 home 升级后再解析：本次必须读取新部署代的两个组。
         var upgraded = Resolve(home, authorizedReadRequired: false, usersPresent: true, authorizedPresent: true);
         Assert.That(upgraded.SandboxSharedSids.Select(sid => sid.Value),
                     Is.EqualTo(new[] { UsersSid.Value, AuthorizedSid.Value }));

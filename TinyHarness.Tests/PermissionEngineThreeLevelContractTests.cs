@@ -262,6 +262,59 @@ public class PermissionEngineThreeLevelContractTests
     // ---- M3 派生运行时写根门控（B7R）：未组合不注入 → harness 目录写 L2 Ask；组合后 L1 自动 ----
 
     [Test]
+    public void DerivedRuntimeRoots_DefaultSettingsDoNotCarryTheLegacyHomeTmp()
+    {
+        var settings = new WindowsSandboxSettings();
+        var derivedRoots = WindowsSandboxComposer.DeriveRuntimeWriteRoots(settings);
+        var sandboxHome  = WindowsSandboxComponents.ResolveSandboxHome(settings.SandboxHome,
+                                                                       settings.AllowTcpLoopback);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(derivedRoots, Has.Count.EqualTo(3),
+                        "only the NuGet cache, managed scratch, and tools roots are derived by default");
+            Assert.That(derivedRoots.Any(path => SamePath(path, Path.Combine(sandboxHome, "tmp"))),
+                        Is.False, "the default <home>\\tmp must stay outside the derived write roots");
+        });
+    }
+
+    [Test]
+    public void DerivedRuntimeRoots_ExplicitSandboxTempRootKeepsLevel1Classification()
+    {
+        using var workspace = new TestTempDir();
+        using var home      = new TestTempDir();
+        using var explicitTemp = new TestTempDir();
+        var settings = new WindowsSandboxSettings
+        {
+            SandboxHome     = home.Root,
+            SandboxTempRoot = explicitTemp.Root
+        };
+        var derivedRoots = WindowsSandboxComposer.DeriveRuntimeWriteRoots(settings);
+        var policy = new ResourceAccessPolicy(workspace.Root, sandboxRuntimeRoots : derivedRoots);
+        var engine = new PermissionEngine(workspace.Root, resourcePolicy : policy);
+
+        Assert.That(derivedRoots, Has.Count.EqualTo(4),
+                    "an explicit SandboxTempRoot is appended to the three managed runtime roots");
+        Assert.That(derivedRoots.Any(path => SamePath(path, explicitTemp.Root)), Is.True,
+                    "the explicit root must be present in the derived write roots");
+        Assert.That(derivedRoots.Any(path => SamePath(path, Path.Combine(home.Root, "tmp"))),
+                    Is.False, "the explicit root must not reintroduce the legacy default temp root");
+
+        var probe = Path.Combine(explicitTemp.Root, "probe.txt");
+        Assert.Multiple(() =>
+        {
+            Assert.That(policy.Classify(probe).Class, Is.EqualTo(ResourceClass.SandboxRuntimeRoot));
+            foreach (var capability in new[] { "filesystem.read", "filesystem.write" })
+            {
+                var evaluation = engine.Evaluate(Prep(capability, [probe]));
+                Assert.That(evaluation.Decision, Is.EqualTo(PermissionDecision.Allow), capability);
+                Assert.That(evaluation.Level, Is.EqualTo(PermissionLevel.Level1), capability);
+                Assert.That(evaluation.MissingCapabilities, Is.Empty, capability);
+            }
+        });
+    }
+
+    [Test]
     public void DerivedRuntimeRoots_Uncomposed_HarnessWriteAsksLevel2()
     {
         using var workspace = new TestTempDir();
@@ -325,15 +378,19 @@ public class PermissionEngineThreeLevelContractTests
         {
             home.Components.SetupExecutablePath, home.Components.RunnerExecutablePath
         };
-        permissionSystemRoots.AddRange(home.Components.ProtectedHomeSubpaths);
+        permissionSystemRoots.AddRange(SandboxProtectedPathsStore.GetApplicationProtectedPaths(home.Components));
         var policy = new ResourceAccessPolicy(workspace.Root,
                                               permissionSystemRoots : permissionSystemRoots,
                                               sandboxRuntimeRoots   : derivedRoots);
         var engine = new PermissionEngine(workspace.Root, resourcePolicy : policy);
 
-        // <home>\tmp、<home>\tools、<home>\nuget-cache：分类=SandboxRuntimeRoot，读写 L1 自动放行。
+        // 常驻包缓存和工具目录仍按 SandboxRuntimeRoot 分类，读写均为 L1。
         Assert.That(derivedRoots.Count, Is.EqualTo(3));
-        foreach (var root in derivedRoots)
+        Assert.That(derivedRoots, Does.Not.Contain(Path.Combine(home.Components.SandboxHome, "tmp")));
+        var ordinaryRuntimeRoots = new[] { "nuget-cache", "tools" }
+            .Select(name => Path.Combine(home.Components.SandboxHome, name)).ToArray();
+        Assert.That(ordinaryRuntimeRoots, Is.SubsetOf(derivedRoots));
+        foreach (var root in ordinaryRuntimeRoots)
         {
             var probe = Path.Combine(root, "probe.txt");
             Assert.That(policy.Classify(probe).Class, Is.EqualTo(ResourceClass.SandboxRuntimeRoot), root);
@@ -372,7 +429,10 @@ public class PermissionEngineThreeLevelContractTests
         {
             container,
             Path.Combine(container, SandboxRuntimeTempSlotLayout.MetadataDirectoryName),
-            leasePath
+            leasePath,
+            Path.Combine(SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Components.SandboxHome),
+                         ".generation.json"),
+            Path.Combine(SandboxManagedNuGetScratchOwnership.ResolveDirectory(), "test.owner")
         };
         foreach (var target in protectedTargets)
         {

@@ -660,8 +660,10 @@ public class ShellWriteRootRequestTests
             WindowsSandboxComposer.Compose(tempAtHomeRoot, workspace.Root));
         Assert.That(homeRootError!.Message, Does.Contain("credentials directory"));
 
-        // 对照：显式配置到 home 内非敏感子路径的运行时根（与默认派生根同类布局）可以组合。
+        // 对照：显式配置到 home 内非敏感子路径的运行时根（与默认派生根 nuget-cache/nuget-scratch/tools
+        // 同类布局）可以组合。
         var tempInPlainSubdir = settings with { SandboxTempRoot = Path.Combine(home.Root, "custom-tmp") };
+        SandboxTestHome.WriteCompletedMarker(home.Root);
         Assert.DoesNotThrow(() => WindowsSandboxComposer.Compose(tempInPlainSubdir, workspace.Root));
 
         // 用户显式配置的 temp 根覆盖会话存储目录：C1 实例重叠 → 拒绝组合。
@@ -681,8 +683,9 @@ public class ShellWriteRootRequestTests
                                            permissionSystemPaths : [storeDir.Root]));
         Assert.That(nugetError!.Message, Does.Contain("permission-system protected path"));
 
-        // 对照：默认派生根（home\tmp、home\nuget-cache）不触发新校验，
-        // 相同输入可以走到完整组合（真实文件占位齐备）。
+        // 对照：默认派生根（home\nuget-cache、home\nuget-scratch\<key>、home\tools；home\tmp 已不再派生）
+        // 不触发新校验，相同输入可以走到完整组合（真实文件占位齐备）。
+        SandboxTestHome.WriteCompletedMarker(home.Root);
         var execution = WindowsSandboxComposer.Compose(settings, workspace.Root,
                                                        permissionSystemPaths : [storeDir.Root]);
         Assert.That(execution, Is.Not.Null);

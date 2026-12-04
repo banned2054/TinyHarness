@@ -301,6 +301,59 @@ public class PermissionCompositionGuardTests
     // ---- 真实链路：常设信任确认记录变化使指纹不同 ----
 
     [Test]
+    public async Task ChangingWinningScratchOverrideInvalidatesExistingSession()
+    {
+        using var directory = new TestTempDir();
+        var configPath = Path.Combine(directory.Root, UserConfigStore.FileName);
+        var scratchA = Path.Combine(directory.Root, "scratch-a");
+        var scratchB = Path.Combine(directory.Root, "scratch-b");
+        var initial = new Dictionary<string, string>
+        {
+            ["NuGet_Scratch"] = scratchB,
+            [" NUGET_SCRATCH "] = scratchA,
+            ["NUGET_SCRATCH"] = scratchB
+        };
+        await SaveAsync(initial);
+        var loaded = await UserConfigStore.LoadAsync(configPath, CancellationToken.None);
+        Assert.That(loaded.Settings!.WindowsSandbox!.ExtraEnvironment!["NUGET_SCRATCH"], Is.EqualTo(scratchB));
+
+        var evaluator = PermissionCompositionFingerprint.CreateEvaluator(configPath, directory.Root,
+            sandboxComposed: false, [], trackSessionStoreDirectory: false);
+        var engine = new PermissionEngine(directory.Root);
+        using var host = new ChatSessionHost(directory.Root, Identity, Options(), new FakeChatClient(),
+            new ToolRegistry([]), SystemPrompt, engine,
+            compositionGuard: new PermissionCompositionGuard(evaluator()!, evaluator));
+        await SaveAsync(new Dictionary<string, string>
+        {
+            ["NuGet_Scratch"] = scratchB,
+            ["NUGET_SCRATCH"] = scratchB,
+            [" NUGET_SCRATCH "] = scratchA
+        });
+
+        var blocked = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            host.SubmitTurnAsync("hello", CancellationToken.None));
+        Assert.That(blocked!.Message, Is.EqualTo(ChatSessionHost.CompositionInvalidatedNotice));
+
+        Task SaveAsync(IReadOnlyDictionary<string, string> environment)
+        {
+            var extraEnvironment = new JsonObject();
+            foreach (var (key, value) in environment) extraEnvironment[key] = value;
+            var config = new JsonObject
+            {
+                ["settings"] = new JsonObject
+                {
+                    ["windowsSandbox"] = new JsonObject
+                    {
+                        ["enabled"] = true,
+                        ["extraEnvironment"] = extraEnvironment
+                    }
+                }
+            };
+            return File.WriteAllTextAsync(configPath, config.ToJsonString(), CancellationToken.None);
+        }
+    }
+
+    [Test]
     public void StandingTrustConfirmationTransition_ChangesFingerprint()
     {
         var workspace = NewTempPath("standing-trust-ws");

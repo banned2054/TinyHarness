@@ -346,6 +346,105 @@ public class AuthorizedReadCoordinatorTests
     }
 
     [Test]
+    public async Task ExecuteAsync_ExitRestore_DropsGrantReadRootOverlappingScratchByFinalPath()
+    {
+        using var home = new SandboxTestHome();
+        var       restore       = new FakeSetupInvoker();
+        var       scratch       = SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Components.SandboxHome);
+        var       aliasGrant    = Path.Combine(home.WorkspaceRoot, "alias-to-scratch");
+        var       aliasStatic   = Path.Combine(home.WorkspaceRoot, "static-alias-to-scratch");
+        var       safeGrant     = Path.Combine(home.WorkspaceRoot, "safe-extra-read");
+        var       safeStatic    = Path.Combine(home.WorkspaceRoot, "safe-configured-read");
+        var       baseline      = home.Components.SandboxHome;
+        var       aliasFinal    = Path.Combine(home.WorkspaceRoot, "canonical-scratch-target");
+        Func<string, string?> resolve = path =>
+            string.Equals(path, aliasGrant, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, aliasStatic, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, scratch, StringComparison.OrdinalIgnoreCase)
+                ? aliasFinal
+                : null;
+        var (coordinator, inner, _, _, _) = CreateCoordinator(home, probe : ProvisionedV7, restore : restore,
+                                                              resolveFinalPath : resolve,
+                                                              additionalReadRoots : [aliasStatic, safeStatic],
+                                                              baselineReadRoots : [baseline]);
+        var plan = AuthorizedPlan(home) with
+        {
+            GrantScope = new SandboxGrantScope
+            {
+                ReadRoots          = [DenyReadPath(home), aliasGrant, safeGrant],
+                WriteRoots         = [],
+                MetadataWritePaths = []
+            }
+        };
+
+        var (stdout, stderr) = Captures();
+        var result = await coordinator.ExecuteAsync(plan, stdout, stderr, CancellationToken.None);
+        var payload = TestAssert.Single(restore.RefreshPayloads);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            TestAssert.NotNull(inner.ReceivedExecution);
+            // 最终路径别名收敛到 scratch 的 grant 读根被剔除，不与 scratch 重叠的安全 grant 读根保留。
+            Assert.That(payload.ReadRoots, Does.Not.Contain(aliasGrant));
+            Assert.That(payload.ReadRoots, Does.Not.Contain(aliasStatic));
+            Assert.That(payload.ReadRoots, Does.Contain(safeGrant));
+            Assert.That(payload.ReadRoots, Does.Contain(safeStatic).And.Contain(baseline));
+            // 完整 deny 集与 v7 空授权路径语义保持。
+            Assert.That(payload.AuthorizedReadPaths, Is.Not.Null.And.Empty);
+            Assert.That(payload.DenyReadPaths, Does.Contain(DenyReadPath(home)));
+            Assert.That(payload.ReadRoots, Does.Not.Contain(DenyReadPath(home)));
+        });
+    }
+
+    [Test]
+    public async Task ExecuteAsync_EntryRecovery_DropsGrantReadRootOverlappingScratchByFinalPath()
+    {
+        using var home = new SandboxTestHome();
+        var       restore    = new FakeSetupInvoker();
+        var       scratch    = SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Components.SandboxHome);
+        var       aliasGrant = Path.Combine(home.WorkspaceRoot, "alias-to-scratch");
+        var       aliasStatic = Path.Combine(home.WorkspaceRoot, "static-alias-to-scratch");
+        var       aliasFinal = Path.Combine(home.WorkspaceRoot, "canonical-scratch-target");
+        Func<string, string?> resolve = path =>
+            string.Equals(path, aliasGrant, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, aliasStatic, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, scratch, StringComparison.OrdinalIgnoreCase)
+                ? aliasFinal
+                : null;
+        var (coordinator, inner, _, _, store) = CreateCoordinator(home, probe : ProvisionedV7, restore : restore,
+                                                                   resolveFinalPath : resolve,
+                                                                   additionalReadRoots : [aliasStatic]);
+        await store.DisableAsync("restore failed: earlier window", CancellationToken.None);
+        var plan = AuthorizedPlan(home) with
+        {
+            GrantScope = new SandboxGrantScope
+            {
+                ReadRoots          = [DenyReadPath(home), aliasGrant],
+                WriteRoots         = [],
+                MetadataWritePaths = []
+            }
+        };
+
+        var (stdout, stderr) = Captures();
+        var result = await coordinator.ExecuteAsync(plan, stdout, stderr, CancellationToken.None);
+        // 入口恢复先做一次 refresh，退出恢复再做一次；两次载荷都必须剔除失效 grant 读根。
+        Assert.That(restore.RefreshPayloads, Has.Count.EqualTo(2));
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ExitCode, Is.EqualTo(0));
+            TestAssert.NotNull(inner.ReceivedExecution);
+            foreach (var payload in restore.RefreshPayloads)
+            {
+                Assert.That(payload.ReadRoots, Does.Not.Contain(aliasGrant));
+                Assert.That(payload.ReadRoots, Does.Not.Contain(aliasStatic));
+                Assert.That(payload.AuthorizedReadPaths, Is.Not.Null.And.Empty);
+                Assert.That(payload.DenyReadPaths, Does.Contain(DenyReadPath(home)));
+            }
+        });
+    }
+
+    [Test]
     public async Task ExecuteAsync_RecoveryRefresh_PostRefreshValidationRunsBeforeInnerExecution()
     {
         using var home = new SandboxTestHome();
@@ -1571,11 +1670,13 @@ public class AuthorizedReadCoordinatorTests
         var denyPath   = Path.Combine(junctionHome, "sensitive");
         var policy = basePolicy with
         {
-            EffectiveReadRoots = [actualHomeA],
-            DenyReadPaths      = [denyPath]
+            BaselineReadRoots = [actualHomeA],
+            DenyReadPaths     = [denyPath]
         };
         var backend = new WindowsSandboxBackend(
             aliasComp, policy, targetEnv,
+            // 本用例不涉及槽位环境覆盖：按构造契约显式传空覆盖层。
+            slotEnvironmentExtras: new Dictionary<string, string>(),
             knownSecrets: null,
             setupInvoker: backendCallbackSetup,
             credentialSource: new FakeCredentialSource(),
@@ -2121,6 +2222,8 @@ public class AuthorizedReadCoordinatorTests
         };
         var backend = new WindowsSandboxBackend(
             aliasComp, policy, targetEnv,
+            // 本用例不涉及槽位环境覆盖：按构造契约显式传空覆盖层。
+            slotEnvironmentExtras: new Dictionary<string, string>(),
             knownSecrets: null,
             setupInvoker: backendCallbackSetup,
             credentialSource: new FakeCredentialSource(),
@@ -2500,7 +2603,10 @@ public class AuthorizedReadCoordinatorTests
         IProcessExecutionBackend?             innerBackend = null,
         Func<SandboxSetupPayload, CancellationToken, Task>? postRefreshValidation = null,
         ISandboxDenyReadRefreshGate?          denyReadRefreshGate   = null,
-        TimeSpan?                             denyReadGateTimeout   = null)
+        TimeSpan?                             denyReadGateTimeout   = null,
+        Func<string, string?>?                resolveFinalPath      = null,
+        IReadOnlyList<string>?                additionalReadRoots   = null,
+        IReadOnlyList<string>?                baselineReadRoots     = null)
     {
         Directory.CreateDirectory(DenyReadPath(home));
         var policy = new SandboxIsolationPolicy
@@ -2512,7 +2618,8 @@ public class AuthorizedReadCoordinatorTests
                 FileSystem = new SandboxFileSystemRestriction { Entries = [] },
                 Network    = "restricted"
             },
-            EffectiveReadRoots  = [],
+            EffectiveReadRoots  = additionalReadRoots ?? [],
+            BaselineReadRoots   = baselineReadRoots ?? [],
             EffectiveWriteRoots = [home.WorkspaceRoot],
             DenyWritePaths      = [],
             TempWriteRoots      = [],
@@ -2531,10 +2638,12 @@ public class AuthorizedReadCoordinatorTests
                                                         windowLock : lockGate,
                                                         disableStore : store,
                                                         capabilityProbe : probe,
+                                                        windowTimeout : null,
                                                         postRefreshValidation : postRefreshValidation ??
                                                                                 ((_, _) => Task.CompletedTask),
                                                         denyReadRefreshGate : denyReadRefreshGate,
-                                                        denyReadGateTimeout : denyReadGateTimeout);
+                                                        denyReadGateTimeout : denyReadGateTimeout,
+                                                        resolveFinalPath : resolveFinalPath);
         return (coordinator, inner, restoreInvoker, lockGate, store);
     }
 

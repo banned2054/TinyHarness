@@ -612,6 +612,7 @@ public class SandboxTopLevelReadProtectionTests
         var       protection = new SandboxBaselineReadProtection([readRoot], [deny]);
 
         // deny 与读根同父（已被排除出读根的顶层项）：放宽后合法配对。
+        SandboxTestHome.WriteCompletedMarker(home.Root);
         var composed = WindowsSandboxComposer.Compose(TrustedSettingsIn(home), workspace.Root, null, null, protection);
 
         Assert.Multiple(() =>
@@ -638,7 +639,8 @@ public class SandboxTopLevelReadProtectionTests
         var       deny      = Path.Combine(scope.Root, ".ssh");
         var       protection = new SandboxBaselineReadProtection([docs, pics], [deny]);
 
-        var composed       = WindowsSandboxComposer.Compose(TrustedSettingsIn(home), workspace.Root, null, null,
+        SandboxTestHome.WriteCompletedMarker(home.Root);
+        var composed = WindowsSandboxComposer.Compose(TrustedSettingsIn(home), workspace.Root, null, null,
                                                             protection);
         var payload        = composed.Policy.CreateSetupPayload(composed.Components, workspace.Root, "runner", true, null);
         var identityLines  = composed.ExecutionPolicy.PolicyIdentity.Split('\n');
@@ -700,13 +702,23 @@ public class SandboxTopLevelReadProtectionTests
     public void Compose_DenyReadPathCoveringSandboxHome_MultiRootForm_FailsClosed()
     {
         SkipOnNonWindows();
-        using var home      = new TestTempDir();
-        using var workspace = new TestTempDir();
-        var settings   = TrustedSettingsIn(home);
-        var secondRoot = Path.Combine(ProfileRoot, "th-wp1-second-read-root");
+        using var scope      = new TestTempDir();
+        using var workspace  = new TestTempDir();
+        var       firstRoot  = scope.CreateDirectory("first-read-root");
+        var       secondRoot = scope.CreateDirectory("second-read-root");
+        var       home       = Directory.CreateDirectory(Path.Combine(firstRoot, "sandbox-home")).FullName;
+        var       settings   = new WindowsSandboxSettings
+        {
+            Enabled              = true,
+            SetupExecutablePath  = Path.Combine(home, "setup.exe"),
+            RunnerExecutablePath = Path.Combine(home, "runner.exe"),
+            SandboxHome          = home
+        };
+        File.WriteAllBytes(settings.SetupExecutablePath, [0x4d, 0x5a]);
+        File.WriteAllBytes(settings.RunnerExecutablePath, [0x4d, 0x5a]);
 
-        // deny 覆盖沙箱 home（多读根形态下仍拒绝）：home 在 %TEMP%（profile 内），第一条读根覆盖它。
-        var protection = new SandboxBaselineReadProtection([ProfileRoot, secondRoot], [home.Root]);
+        // deny 覆盖沙箱 home（多读根形态下仍拒绝）：第一条读根显式覆盖 home，不依赖 %TEMP% 位于 UserProfile 内。
+        var protection = new SandboxBaselineReadProtection([firstRoot, secondRoot], [home]);
 
         var ex = TestAssert.Throws<InvalidOperationException>(() =>
             WindowsSandboxComposer.Compose(settings, workspace.Root, null, null, protection));
@@ -733,6 +745,7 @@ public class SandboxTopLevelReadProtectionTests
 
         // 顶层规划 → 组合全链：兄弟 deny（固定名）+ 覆盖内 deny（cap_sid）同时成立。
         var plan     = PlanTopLevel(root.Root, sandboxSettings : settings);
+        SandboxTestHome.WriteCompletedMarker(home);
         var composed = WindowsSandboxComposer.Compose(settings, workspace.Root, null, null, plan);
 
         Assert.Multiple(() =>

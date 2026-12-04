@@ -8,20 +8,40 @@ namespace TinyHarness.Tests;
 /// <summary>
 ///     <para>
 ///         沙箱环境派生：NUGET_PACKAGES 默认指向 sandbox home 内的 nuget-cache 并作为写根，可信覆盖生效；
-///         sandbox home 的 tools 目录进入写根并追加到 PATH；附加读根校验、去重且不得覆盖 sandbox home；
-///         缺少网络字段的旧配置反序列化为 Restricted 兼容。
+///         sandbox home 的 tools 目录进入写根并追加到宿主 PATH 之后（显式 PATH 覆盖优先但仍追加）；
+///         附加读根校验、去重且不得覆盖 sandbox home；缺少网络字段的旧配置反序列化为 Restricted 兼容。
 ///     </para>
 ///     <para>
 ///         Sandbox environment derivation: NUGET_PACKAGES defaults to the
 ///         nuget-cache inside the sandbox home and becomes a write root, with the
 ///         trusted override winning; the sandbox home's tools directory joins the
-///         write roots and is appended to PATH; additional read roots are
+///         write roots and is appended after the host PATH (an explicit PATH override
+///         leads and still receives the append); additional read roots are
 ///         validated, deduplicated, and may never cover the sandbox home; old
 ///         configs without the network fields deserialize as the Restricted default.
 ///     </para>
 /// </summary>
 public class SandboxEnvironmentDerivationTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public void PolicyIdentity_EncodesEnvironmentValuesAndNormalizesKeyCaseAndOrder(bool slotTemplate)
+    {
+        using var workspace = new TestTempDir();
+        var empty = new Dictionary<string, string>();
+        var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.ReadOnly, workspace.Root, empty);
+        var multiline = new Dictionary<string, string> { ["TH_SAMPLE_ALPHA"] = "first\nTH_SAMPLE_BETA=second" };
+        var separate  = new Dictionary<string, string> { ["TH_SAMPLE_ALPHA"] = "first", ["TH_SAMPLE_BETA"] = "second" };
+        var reordered = new Dictionary<string, string> { ["th_sample_beta"] = "second", ["th_sample_alpha"] = "first" };
+
+        string Identity(IReadOnlyDictionary<string, string> environment) => slotTemplate
+            ? WindowsSandboxComposer.BuildPolicyIdentity(policy, empty, empty, trustedExtras : environment)
+            : WindowsSandboxComposer.BuildPolicyIdentity(policy, environment, empty);
+
+        Assert.That(Identity(multiline), Is.Not.EqualTo(Identity(separate)));
+        Assert.That(Identity(reordered), Is.EqualTo(Identity(separate)));
+    }
+
     [Test]
     public void Compose_DefaultsNugetCacheInsideSandboxHomeAsWriteRoot()
     {
@@ -75,9 +95,83 @@ public class SandboxEnvironmentDerivationTests
 
         var toolsDirectory = Path.Combine(home.Root, "tools");
         Assert.That(composed.Policy.EffectiveWriteRoots, Does.Contain(toolsDirectory));
-        var path = composed.TargetEnvironment["PATH"];
-        Assert.That(path == toolsDirectory || path.EndsWith(";" + toolsDirectory, StringComparison.Ordinal),
-                    Is.True, $"PATH must append the sandbox tools directory: '{path}'.");
+        var path     = composed.TargetEnvironment["PATH"];
+        var hostPath = Environment.GetEnvironmentVariable("PATH");
+        Assert.Multiple(() =>
+        {
+            // PATH 不再由覆盖层写成 tools-only：宿主 PATH 原值在前，工具根追加在末尾。
+            Assert.That(path == toolsDirectory || path.EndsWith(Path.PathSeparator + toolsDirectory,
+                                                               StringComparison.Ordinal),
+                        Is.True, $"PATH must append the sandbox tools directory: '{path}'.");
+            if (string.IsNullOrEmpty(hostPath))
+            {
+                Assert.That(path, Is.EqualTo(toolsDirectory),
+                            "without a host PATH the tools root is the only PATH entry");
+                return;
+            }
+
+            Assert.That(path, Does.StartWith(hostPath),
+                        "the host PATH must stay the prefix of the composition-time PATH");
+            Assert.That(path, Is.EqualTo(hostPath + Path.PathSeparator + toolsDirectory));
+        });
+    }
+
+    [Test]
+    public void Compose_ExplicitPathOverrideLeadsAndToolsStayLast()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        const string overridePath = @"C:\trusted\bin";
+        var settings = TrustedSettings(home) with
+        {
+            ExtraEnvironment = new Dictionary<string, string> { ["PATH"] = overridePath }
+        };
+
+        var composed = WindowsSandboxComposer.Compose(settings, workspace.Root);
+        var toolsDirectory = Path.Combine(home.Root, "tools");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(composed.TargetEnvironment["PATH"],
+                        Is.EqualTo(overridePath + Path.PathSeparator + toolsDirectory),
+                        "an explicit PATH override must lead with the tools root last");
+            if (Environment.GetEnvironmentVariable("PATH") is { Length: > 0 } hostPath)
+                Assert.That(composed.TargetEnvironment["PATH"], Does.Not.Contain(hostPath),
+                            "the host PATH must not survive an explicit override");
+        });
+    }
+
+    [Test]
+    public void SlotEnvironment_LegacyExclusionKeysMatchTheWrittenSlotDirectoryKeys()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir = new TestTempDir();
+        var slot = Path.Combine(dir.Root, "runtime-tmp-v2", "slots", "slot-00", "work");
+        var environment = SandboxTargetEnvironment.BuildForSlot(slot, null);
+
+        // 结构性同源：legacy 覆盖层剔除使用的键常量必须恰好等于单次执行真实写入的槽位目录键。
+        // 任一侧新增或漏写（例如只改写入循环而忘记常量）都会让两组键不再相等并在此失败。
+        // 用纯字符串比较判断归属，避免对 PATH 这类多段值做路径规范化。
+        var slotPrefix      = Path.TrimEndingDirectorySeparator(slot) + Path.DirectorySeparatorChar;
+        var writtenSlotKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, value) in environment)
+            if (value.Equals(slot, StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith(slotPrefix, StringComparison.OrdinalIgnoreCase))
+                writtenSlotKeys.Add(name);
+        Assert.Multiple(() =>
+        {
+            var slotVariables = SandboxTargetEnvironment.SlotUserDirectoryVariables;
+            Assert.That(slotVariables.Count, Is.EqualTo(7),
+                        "the slot must take over exactly seven user directories");
+            Assert.That(slotVariables.ToHashSet(StringComparer.OrdinalIgnoreCase).Count, Is.EqualTo(7),
+                        "the slot user-directory table must not repeat a key");
+            Assert.That(writtenSlotKeys.SetEquals(slotVariables), Is.True,
+                        $"the legacy exclusion keys [{string.Join(", ", slotVariables)}] must equal the written " +
+                        $"slot directory keys [{string.Join(", ", writtenSlotKeys)}]");
+        });
     }
 
     [Test]
@@ -121,6 +215,35 @@ public class SandboxEnvironmentDerivationTests
         Assert.Throws<ArgumentException>(() => SandboxPolicyResolver.Resolve(
             SandboxPolicyKind.WorkspaceWrite, dir.Root, env,
             additionalReadRoots : [home.Root], sandboxHome : home.Root));
+    }
+
+    [Test]
+    public void Resolver_RejectsAdditionalReadRootOverlappingScratchContainerButAllowsBaselineAncestor()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var workspace = new TestTempDir();
+        using var home = new TestTempDir();
+        var environment = new Dictionary<string, string> { ["TEMP"] = workspace.Root };
+        var cacheRoot = Path.Combine(home.Root, "nuget-cache");
+        var scratchRoot = SandboxManagedNuGetScratchLayout.KeyDirectory(home.Root, cacheRoot);
+        var container = SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Root);
+
+        var error = Assert.Throws<ArgumentException>(() => SandboxPolicyResolver.Resolve(
+            SandboxPolicyKind.WorkspaceWrite, workspace.Root, environment,
+            additionalReadRoots: [container], sandboxHome: home.Root, nugetScratchRoot: scratchRoot));
+        var baselinePolicy = SandboxPolicyResolver.Resolve(
+            SandboxPolicyKind.WorkspaceWrite, workspace.Root, environment,
+            sandboxHome: home.Root, baselineReadRoots: [home.Root],
+            baselineDenyReadPaths: [Path.Combine(home.Root, ".sandbox-secrets")],
+            nugetScratchRoot: scratchRoot);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(error!.Message, Does.Contain("read root"));
+            Assert.That(baselinePolicy.BaselineReadRoots, Is.EqualTo([Path.GetFullPath(home.Root)]),
+                        "a trusted broad baseline ancestor stays valid; only additional roots are constrained");
+        });
     }
 
     [Test]
@@ -346,13 +469,17 @@ public class SandboxEnvironmentDerivationTests
     ///     Builds trusted settings with present components: setup/runner are stub
     ///     files so the composer's existence checks pass.
     /// </summary>
-    private static WindowsSandboxSettings TrustedSettings(TestTempDir home) => new()
+    private static WindowsSandboxSettings TrustedSettings(TestTempDir home)
     {
-        Enabled              = true,
-        SetupExecutablePath  = home.WriteBytes("setup.exe", [0x4d, 0x5a]),
-        RunnerExecutablePath = home.WriteBytes("runner.exe", [0x4d, 0x5a]),
-        SandboxHome          = home.Root
-    };
+        SandboxTestHome.WriteCompletedMarker(home.Root);
+        return new WindowsSandboxSettings
+        {
+            Enabled              = true,
+            SetupExecutablePath  = home.WriteBytes("setup.exe", [0x4d, 0x5a]),
+            RunnerExecutablePath = home.WriteBytes("runner.exe", [0x4d, 0x5a]),
+            SandboxHome          = home.Root
+        };
+    }
 
     private static IReadOnlyList<string> SpawnWritePaths(SandboxIsolationPolicy policy) =>
         policy.SpawnProfile.FileSystem.Entries

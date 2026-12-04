@@ -215,12 +215,20 @@ public class WindowsSandboxPolicyClosureTests
         Assert.That(environment["DOTNET_CLI_HOME"], Is.EqualTo(tempRoot));
         Assert.That(environment["APPDATA"], Is.EqualTo(Path.Combine(tempRoot, "AppData", "Roaming")));
         Assert.That(environment["LOCALAPPDATA"], Is.EqualTo(Path.Combine(tempRoot, "AppData", "Local")));
-        // 来自宿主的只有固定 allowlist 加重定向。
+        // 临时 CLI home 必须关闭 SDK 全局工具 PATH 注入与跨槽常驻编译服务器。
+        Assert.That(environment["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], Is.EqualTo("0"));
+        Assert.That(environment["DOTNET_CLI_USE_MSBUILD_SERVER"], Is.EqualTo("0"));
+        Assert.That(environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"], Is.EqualTo("1"));
+        Assert.That(environment["MSBUILDDISABLENODEREUSE"], Is.EqualTo("1"));
+        Assert.That(environment["UseSharedCompilation"], Is.EqualTo("false"));
+        // 来自宿主的只有固定 allowlist 加重定向与 .NET 槽位安全默认值。
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "PATH", "PATHEXT", "SystemRoot", "SystemDrive", "ComSpec", "OS", "NUMBER_OF_PROCESSORS",
             "PROCESSOR_ARCHITECTURE", "ProgramFiles", "ProgramFiles(x86)", "ProgramData",
-            "TEMP", "TMP", "USERPROFILE", "HOME", "DOTNET_CLI_HOME", "APPDATA", "LOCALAPPDATA"
+            "TEMP", "TMP", "USERPROFILE", "HOME", "DOTNET_CLI_HOME", "APPDATA", "LOCALAPPDATA",
+            "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "DOTNET_CLI_USE_MSBUILD_SERVER",
+            "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER", "MSBUILDDISABLENODEREUSE", "UseSharedCompilation"
         };
         TestAssert.All(environment.Keys, name => Assert.That(allowed, Does.Contain(name)));
         if (Environment.GetEnvironmentVariable("PATH") is { } hostPath)
@@ -254,6 +262,122 @@ public class WindowsSandboxPolicyClosureTests
     public void SandboxTargetEnvironment_RejectsRelativeTempRoot()
     {
         TestAssert.Throws<ArgumentException>(() => SandboxTargetEnvironment.Build("relative-tmp"));
+    }
+
+    [Test]
+    public void SandboxTargetEnvironment_RedirectedCliHomeDisablesSdkGlobalToolPathInjection()
+    {
+        var tempRoot    = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "temp");
+        var slot        = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "slot");
+        var scratchRoot = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "scratch");
+
+        var staticRoot = SandboxTargetEnvironment.Build(tempRoot);
+        var slotForm   = SandboxTargetEnvironment.BuildForSlot(slot, null);
+        var template   = SandboxTargetEnvironment.BuildSlotTemplate(tempRoot, scratchRoot, toolsRoot: null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(staticRoot["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], Is.EqualTo("0"));
+            Assert.That(slotForm["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], Is.EqualTo("0"));
+            // 模板形态同样重定向 CLI home，因此策略身份也绑定该安全默认值。
+            Assert.That(template["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], Is.EqualTo("0"));
+        });
+    }
+
+    [Test]
+    public void SandboxTargetEnvironment_CompositionInjectsSdkGlobalToolsKeyOnlyWithARedirectedCliHome()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "composition");
+
+        var unconfigured = SandboxTargetEnvironment.BuildCompositionEnvironment(null, toolsRoot: null);
+        var configured   = SandboxTargetEnvironment.BuildCompositionEnvironment(tempRoot, toolsRoot: null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(unconfigured.ContainsKey("DOTNET_CLI_HOME"), Is.False);
+            Assert.That(unconfigured.ContainsKey("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"), Is.False,
+                        "an unconfigured temp root writes no CLI home and must not inject the safety default");
+            Assert.That(configured["DOTNET_CLI_HOME"], Is.EqualTo(tempRoot));
+            Assert.That(configured["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], Is.EqualTo("0"));
+        });
+    }
+
+    [Test]
+    public void SandboxTargetEnvironment_TrustedExtrasOverrideThenSecretsRemoveTheSdkGlobalToolsKey()
+    {
+        var slot    = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "extras-slot");
+        var extras  = new Dictionary<string, string> { ["dotnet_add_global_tools_to_path"] = "1" };
+        var secrets = new Dictionary<string, string> { ["dotnet_add_global_tools_to_path"] = "test-only" };
+
+        var overridden = SandboxTargetEnvironment.BuildForSlot(slot, null, extras);
+        var filtered   = SandboxTargetEnvironment.BuildForSlot(slot, null, extras, secrets);
+
+        Assert.Multiple(() =>
+        {
+            // 可信覆盖优先于安全默认值，键名按大小写不敏感命中。
+            Assert.That(overridden["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], Is.EqualTo("1"));
+            // 密钥过滤最后执行：即使可信层显式给出该键也会被移除。
+            Assert.That(filtered.ContainsKey("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"), Is.False);
+        });
+    }
+
+    [Test]
+    public void SandboxTargetEnvironment_RedirectedCliHomeDisablesPersistentDotnetBuildServers()
+    {
+        var tempRoot    = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "temp");
+        var slot        = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "slot");
+        var scratchRoot = Path.Combine(Path.GetTempPath(), "tinyharness-env-probe", "scratch");
+
+        var staticRoot   = SandboxTargetEnvironment.Build(tempRoot);
+        var slotForm     = SandboxTargetEnvironment.BuildForSlot(slot, null);
+        var template     = SandboxTargetEnvironment.BuildSlotTemplate(tempRoot, scratchRoot, toolsRoot: null);
+        var unconfigured = SandboxTargetEnvironment.BuildCompositionEnvironment(null, toolsRoot: null);
+        var configured   = SandboxTargetEnvironment.BuildCompositionEnvironment(tempRoot, toolsRoot: null);
+
+        var expected = new (string Key, string Value)[]
+        {
+            ("DOTNET_CLI_USE_MSBUILD_SERVER", "0"),
+            ("DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER", "1"),
+            ("MSBUILDDISABLENODEREUSE", "1"),
+            ("UseSharedCompilation", "false")
+        };
+
+        Assert.Multiple(() =>
+        {
+            foreach (var (key, value) in expected)
+            {
+                Assert.That(staticRoot[key], Is.EqualTo(value), $"Build:{key}");
+                Assert.That(slotForm[key], Is.EqualTo(value), $"BuildForSlot:{key}");
+                Assert.That(template[key], Is.EqualTo(value), $"BuildSlotTemplate:{key}");
+                Assert.That(configured[key], Is.EqualTo(value), $"BuildComposition(configured):{key}");
+                Assert.That(unconfigured.ContainsKey(key), Is.False,
+                            $"BuildComposition(unconfigured) must not inject {key} without DOTNET_CLI_HOME");
+            }
+        });
+
+        // 可信 extraEnvironment 可按大小写不敏感覆盖默认值，knownSecrets 仍最后过滤。
+        var extras = new Dictionary<string, string>
+        {
+            ["dotnet_cli_use_msbuild_server"]        = "1",
+            ["dotnet_cli_do_not_use_msbuild_server"] = "0",
+            ["msbuilddisablenodereuse"]              = "0",
+            ["usesharedcompilation"]                 = "true"
+        };
+        var secrets = new Dictionary<string, string>
+        {
+            ["MSBUILDDISABLENODEREUSE"] = "test-only"
+        };
+        var overridden = SandboxTargetEnvironment.BuildForSlot(slot, null, extras);
+        var filtered   = SandboxTargetEnvironment.BuildForSlot(slot, null, extras, secrets);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(overridden["DOTNET_CLI_USE_MSBUILD_SERVER"], Is.EqualTo("1"));
+            Assert.That(overridden["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"], Is.EqualTo("0"));
+            Assert.That(overridden["MSBUILDDISABLENODEREUSE"], Is.EqualTo("0"));
+            Assert.That(overridden["UseSharedCompilation"], Is.EqualTo("true"));
+            Assert.That(filtered.ContainsKey("MSBUILDDISABLENODEREUSE"), Is.False);
+        });
     }
 
     // ---- 策略解析：额外写根 ----
@@ -322,25 +446,26 @@ public class WindowsSandboxPolicyClosureTests
         };
         using var workspace = new TestTempDir();
 
+        SandboxTestHome.WriteCompletedMarker(home.Root);
         var composed = WindowsSandboxComposer.Compose(settings, workspace.Root);
 
-        var expectedTemp = Path.Combine(home.Root, "tmp");
-        Assert.That(Directory.Exists(expectedTemp), Is.True);
-        Assert.That(composed.TargetEnvironment["TEMP"], Is.EqualTo(expectedTemp));
-        Assert.That(composed.Policy.TempWriteRoots, Is.EqualTo([expectedTemp]));
-        // 派生的 NuGet 缓存根与工具根进入有效写根。
+        // 默认临时根已退出静态写根：旧 <home>\tmp 不创建、不进入环境与有效写根；每次执行的七个用户目录
+        // 由独占槽位承载（见 SandboxTargetEnvironment.BuildForSlot 覆盖）。
+        var legacyTemp = Path.Combine(home.Root, "tmp");
+        Assert.That(Directory.Exists(legacyTemp), Is.False, "the legacy <home>\tmp must not be created");
+        Assert.That(composed.Policy.TempWriteRoots, Is.Empty);
         Assert.That(composed.Policy.EffectiveWriteRoots,
                     Is.EqualTo([
                         workspace.Root,
-                        expectedTemp,
                         Path.Combine(home.Root, "nuget-cache"),
                         Path.Combine(home.Root, "tools")
                     ]));
-        foreach (var name in new[] { "USERPROFILE", "HOME", "DOTNET_CLI_HOME", "APPDATA", "LOCALAPPDATA" })
-        {
-            Assert.That(Workspace.IsInside(expectedTemp, composed.TargetEnvironment[name]), Is.True);
-            Assert.That(Workspace.IsInside(workspace.Root, composed.TargetEnvironment[name]), Is.False);
-        }
+        Assert.That(composed.TargetEnvironment.ContainsKey("TEMP"), Is.False,
+                    "an unconfigured temp root emits no static TEMP default");
+        Assert.That(composed.TargetEnvironment.ContainsKey("USERPROFILE"), Is.False);
+        Assert.That(composed.TargetEnvironment["NUGET_SCRATCH"],
+                    Is.EqualTo(SandboxManagedNuGetScratchLayout.KeyDirectory(home.Root,
+                                                                            Path.Combine(home.Root, "nuget-cache"))));
 
         Assert.That(composed.Policy.WorkspaceRoot, Is.EqualTo(workspace.Root));
         TestAssert.Contains("workspace-write", composed.ExecutionPolicy.DisplayName, StringComparison.Ordinal);
@@ -353,7 +478,7 @@ public class WindowsSandboxPolicyClosureTests
 
         var overridden = WindowsSandboxComposer.Compose(settings with
         {
-            ExtraEnvironment = new Dictionary<string, string> { ["APPDATA"] = Path.Combine(expectedTemp, "custom") }
+            ExtraEnvironment = new Dictionary<string, string> { ["APPDATA"] = Path.Combine(legacyTemp, "custom") }
         }, workspace.Root);
         Assert.That(overridden.ExecutionPolicy.PolicyIdentity, Is.Not.EqualTo(composed.ExecutionPolicy.PolicyIdentity));
         Assert.That(overridden.Policy.EffectiveWriteRoots, Is.EqualTo(composed.Policy.EffectiveWriteRoots));
@@ -381,6 +506,7 @@ public class WindowsSandboxPolicyClosureTests
             SandboxHome          = home.Root
         };
 
+        SandboxTestHome.WriteCompletedMarker(home.Root);
         var withoutRoot = WindowsSandboxComposer.Compose(baseSettings, workspace.Root).ExecutionPolicy.PolicyIdentity;
         var withRoot = WindowsSandboxComposer.Compose(baseSettings with { AdditionalWriteRoots = [extra.Root] },
                                                       workspace.Root).ExecutionPolicy.PolicyIdentity;
@@ -507,6 +633,54 @@ public class WindowsSandboxPolicyClosureTests
         var error =
             TestAssert.Throws<ArgumentException>(() => WindowsSandboxComposer.Compose(settings, workspace.Root));
         TestAssert.Contains(home.Root, error.Message, StringComparison.Ordinal);
+    }
+
+    [Test]
+    public void WindowsSandboxComposer_FailsClosedWhenSetupExecutableLiesInsideManagedScratchContainer()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var       scratchContainer = Path.Combine(home.Root, SandboxManagedNuGetScratchLayout.ContainerDirectoryName);
+        // setup 落在受管 scratch 容器内部：容器由宿主独管、沙箱不可写，但组件在其中同样不可接受
+        // （DACL 刷新与回收会触碰子项），组合必须 fail closed 并点名容器。
+        var settings = new WindowsSandboxSettings
+        {
+            Enabled              = true,
+            SetupExecutablePath  = home.WriteFile(
+                $"{SandboxManagedNuGetScratchLayout.ContainerDirectoryName}\\setup.exe", "stub"),
+            RunnerExecutablePath = home.WriteFile("runner.exe", "stub"),
+            SandboxHome          = home.Root
+        };
+
+        var error =
+            TestAssert.Throws<InvalidOperationException>(() => WindowsSandboxComposer.Compose(settings, workspace.Root));
+        TestAssert.Contains("setup executable", error.Message, StringComparison.Ordinal);
+        TestAssert.Contains(scratchContainer, error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Test]
+    public void WindowsSandboxComposer_FailsClosedWhenRunnerExecutableLiesInsideManagedScratchContainer()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var       scratchContainer = Path.Combine(home.Root, SandboxManagedNuGetScratchLayout.ContainerDirectoryName);
+        var settings = new WindowsSandboxSettings
+        {
+            Enabled              = true,
+            SetupExecutablePath  = home.WriteFile("setup.exe", "stub"),
+            RunnerExecutablePath = home.WriteFile(
+                $"{SandboxManagedNuGetScratchLayout.ContainerDirectoryName}\\runner.exe", "stub"),
+            SandboxHome          = home.Root
+        };
+
+        var error =
+            TestAssert.Throws<InvalidOperationException>(() => WindowsSandboxComposer.Compose(settings, workspace.Root));
+        TestAssert.Contains("runner executable", error.Message, StringComparison.Ordinal);
+        TestAssert.Contains(scratchContainer, error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     // ---- 可信设置的存储边界 ----

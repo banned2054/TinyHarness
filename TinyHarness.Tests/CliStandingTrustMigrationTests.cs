@@ -325,6 +325,7 @@ public class CliStandingTrustMigrationTests
                                                                          settings,
                                                                          CancellationToken.None,
                                                                          readDenyBookkeeping : static _ => null);
+        SandboxTestHome.WriteCompletedMarker(homeDir);
         var execution = SandboxCliComposition.TryCompose(settings, workspace.Root,
                                                          new Dictionary<string, string>(), storage.Root,
                                                          baselineReadProtection : protection);

@@ -117,10 +117,16 @@ public class SandboxTargetEnvironmentTests
         start.Environment.Clear();
         foreach (var (key, value) in SandboxTargetEnvironment.Build(root, new Dictionary<string, string>
                  {
-                     ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1", ["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1",
-                     ["DOTNET_NOLOGO"]               = "1", ["MSBuildEnableWorkloadResolver"]     = "false"
+                     ["DOTNET_CLI_TELEMETRY_OPTOUT"]     = "1",
+                     ["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "0",
+                     ["DOTNET_NOLOGO"]                   = "1",
+                     ["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false",
+                     ["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "true",
+                     ["MSBuildEnableWorkloadResolver"]   = "false"
                  }))
             start.Environment[key] = value;
+        // 探针自保：临时 CLI home 下严禁 SDK 把全局工具目录写进持久用户 PATH，不依赖生产注入。
+        Assert.That(start.Environment["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], Is.EqualTo("0"));
         start.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
         if (omitRequiredPaths)
             foreach (var key in new[] { "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramData" })

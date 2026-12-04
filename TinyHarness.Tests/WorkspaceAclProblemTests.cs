@@ -128,6 +128,62 @@ public class WorkspaceAclProblemTests
     }
 
     [Test]
+    public async Task DeniedSubdirectory_ReportsFailingSubpathAndProbesSubpathInsteadOfRoot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var directory = new TestTempDir();
+        var       blocked   = directory.CreateDirectory(Path.Combine("nested", "unreadable"));
+        var       current   = WindowsIdentity.GetCurrent().User
+                              ?? throw new InvalidOperationException("Current Windows user SID is unavailable.");
+        var denyList = new FileSystemAccessRule(current, FileSystemRights.ListDirectory,
+                                                InheritanceFlags.None, PropagationFlags.None,
+                                                AccessControlType.Deny);
+        var info     = new DirectoryInfo(blocked);
+        var security = info.GetAccessControl();
+        security.AddAccessRule(denyList);
+        info.SetAccessControl(security);
+        try
+        {
+            var identity = WorkspaceDirectoryIdentity.Capture(directory.Root);
+
+            var problem = await WorkspaceAclInheritance.InspectAsync(identity, CancellationToken.None);
+            Assert.That(problem, Is.Not.Null);
+            Assert.Multiple(() =>
+            {
+                Assert.That(problem!.Category, Is.EqualTo(WorkspaceAclProblemCategory.InspectionFailed));
+                Assert.That(problem.WriteRoot, Is.EqualTo(identity.Path));
+                Assert.That(problem.Path, Is.EqualTo(blocked));
+                Assert.That(problem.Win32Error, Is.EqualTo(5));
+                Assert.That(problem.Detail, Does.Contain("UnauthorizedAccessException"));
+            });
+
+            // 确认管理探测针对真实失败子路径调用，而不是根目录；被拒时如实上报 CanManageAcl=false。
+            string? probedPath = null;
+            var probed = WorkspaceAclInheritance.InspectProblem(identity, false, CancellationToken.None, path =>
+            {
+                probedPath = path;
+                return (false, 5);
+            });
+            Assert.That(probed, Is.Not.Null);
+            Assert.Multiple(() =>
+            {
+                Assert.That(probedPath, Is.EqualTo(blocked));
+                Assert.That(probed!.Path, Is.EqualTo(blocked));
+                Assert.That(probed.WriteRoot, Is.EqualTo(identity.Path));
+                Assert.That(probed.CanManageAcl, Is.False);
+                Assert.That(probed.Win32Error, Is.EqualTo(5));
+            });
+        }
+        finally
+        {
+            var restore = info.GetAccessControl();
+            restore.RemoveAccessRule(denyList);
+            info.SetAccessControl(restore);
+        }
+    }
+
+    [Test]
     public async Task ValidateAsync_SkipsMissingRootsAndPassesConsistentTreeWithoutAclChanges()
     {
         if (!OperatingSystem.IsWindows()) return;

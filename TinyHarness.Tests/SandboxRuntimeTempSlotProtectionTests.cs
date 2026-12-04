@@ -57,11 +57,11 @@ public sealed class SandboxRuntimeTempSlotProtectionTests
     {
         if (!OperatingSystem.IsWindows()) Assert.Ignore("The Windows sandbox protection paths are Windows-only.");
 
-        using var home       = new SandboxTestHome();
+        using var homeParent = new TestTempDir();
+        using var home       = new SandboxTestHome(homeParent.Root);
         using var linkHolder = new TestTempDir();
         var       homePath   = home.Components.SandboxHome;
         var       container  = Directory.CreateDirectory(SandboxRuntimeTempSlotLayout.ContainerDirectory(homePath)).FullName;
-        var       homeParent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(homePath))!;
 
         // 共享 C1 清单缺席时 always-on 分支也必须生效。
         Assert.That(File.Exists(SandboxProtectedPathsStore.ResolvePath(home.Components)), Is.False,
@@ -82,7 +82,7 @@ public sealed class SandboxRuntimeTempSlotProtectionTests
                              SandboxRuntimeTempSlotLayout.SlotName(0)),
                 links[0],
                 homePath,
-                homeParent,
+                homeParent.Root,
                 links[1],
                 Path.Combine(links[1], SandboxRuntimeTempSlotLayout.ContainerDirectoryName)
             };
@@ -362,6 +362,7 @@ public sealed class SandboxRuntimeTempSlotProtectionTests
             RunnerBody = (_, _, _) => Task.CompletedTask
         };
         var backend = new WindowsSandboxBackend(home.Components, policy, targetEnvironment,
+                                                slotEnvironmentExtras : new Dictionary<string, string>(),
                                                 setupInvoker : setup,
                                                 credentialSource : new FakeCredentialSource(),
                                                 desktopFactory : new FakeDesktopFactory(),
@@ -555,6 +556,63 @@ public sealed class SandboxRuntimeTempSlotProtectionTests
         finally
         {
             DeleteJunctions([link]);
+        }
+    }
+
+    [Test]
+    public void ManagedScratchOwnershipDirectory_IsProtectedInManifestAndRejectsWriteRootsIncludingAliases()
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Ignore("The Windows sandbox protection paths are Windows-only.");
+
+        using var home       = new SandboxTestHome();
+        using var temp       = new TestTempDir();
+        var       previous   = SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests;
+        var       ownership  = Path.Combine(temp.Root, "coordination");
+        Directory.CreateDirectory(ownership);
+        SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests = ownership;
+        try
+        {
+            var manifest = SandboxProtectedPathsStore.ComposeManifest(home.Components, null);
+            Assert.That(manifest.Any(path => SamePath(path, ownership)), Is.True,
+                        "the ownership declaration directory must be in the shared protection manifest");
+
+            using var linkHolder = new TestTempDir();
+            var link = CreateJunction(linkHolder.Root, "ownership-link", ownership);
+            try
+            {
+                // 双向：父目录、目录本身、子目录与 junction 别名都拒绝；相邻目录不受影响。
+                var rejected = new[]
+                {
+                    temp.Root,
+                    ownership,
+                    Path.Combine(ownership, "child"),
+                    link,
+                    Path.Combine(link, "child")
+                };
+                foreach (var root in rejected)
+                {
+                    Assert.Throws<InvalidOperationException>(() =>
+                        WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratchOwnershipDirectory([root],
+                            WriteRootLabel), $"write root '{root}' must be rejected");
+                    Assert.Throws<InvalidOperationException>(() =>
+                        WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths([root],
+                            home.Components.SandboxHome, WriteRootLabel),
+                        $"the manifest-independent branch in ValidateWriteRootsAgainstRegisteredProtectedPaths must reject '{root}'");
+                }
+
+                var adjacent = Path.Combine(temp.Root, "adjacent");
+                Assert.DoesNotThrow(() =>
+                    WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratchOwnershipDirectory([adjacent],
+                        WriteRootLabel));
+            }
+            finally
+            {
+                DeleteJunctions([link]);
+            }
+        }
+        finally
+        {
+            SandboxManagedNuGetScratchOwnership.DirectoryOverrideForTests = previous;
         }
     }
 

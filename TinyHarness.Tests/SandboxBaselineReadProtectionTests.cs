@@ -116,12 +116,12 @@ public class SandboxBaselineReadProtectionTests
     public void Plan_EnsureDirectoryOutsideProfile_IsSkippedWithoutCreation()
     {
         SkipOnNonWindows();
-        var driveRoot = Path.GetPathRoot(ProfileRoot)!;
-        var outside   = Path.Combine(driveRoot, "Code", "Temp", "th3-ensure-outside-probe");
-        if (Directory.Exists(outside))
-            Assert.Ignore("The probe directory already exists; skipping the creation check.");
+        using var profile = new TestTempDir();
+        using var sibling = new TestTempDir();
+        var outside = Path.Combine(sibling.Root, "uncreated-session-store");
 
-        var protection = WindowsSandboxComposer.PlanBaselineReadProtection([], outside, null, static _ => []);
+        var protection = WindowsSandboxComposer.PlanBaselineReadProtectionCore(profile.Root, [], outside, null,
+                                                                                 static _ => []);
 
         // 覆盖范围外的 ensureDirectory 不创建、不入 deny 集。
         Assert.Multiple(() =>
@@ -166,7 +166,8 @@ public class SandboxBaselineReadProtectionTests
         using var workspace  = new TestTempDir();
         var       settings   = TrustedSettingsIn(home);
         var       protection = WindowsSandboxComposer.PlanBaselineReadProtection([], null, settings, static _ => []);
-        var       composed   = WindowsSandboxComposer.Compose(settings, workspace.Root, null, null, protection);
+        SandboxTestHome.WriteCompletedMarker(home.Root);
+        var composed = WindowsSandboxComposer.Compose(settings, workspace.Root, null, null, protection);
         var       policy     = composed.Policy;
 
         Assert.Multiple(() =>
@@ -188,14 +189,15 @@ public class SandboxBaselineReadProtectionTests
                         "coverage");
         });
 
-        // 身份串（v8 授权读段随本轮引入）：版本与既有段以规范化键进入；结构化断言行内容而非逐字全串。
+        // 身份串（v9 运行时临时槽与受管 scratch 段随本阶段引入）：版本与既有段以规范化键进入；
+        // 结构化断言行内容而非逐字全串。
         var identity      = composed.ExecutionPolicy.PolicyIdentity;
         var identityLines = identity.Split('\n');
         var baselineKey   = SandboxCapabilitySidStore.CanonicalRootKey(ProfileRoot);
         var denyCodexKey  = SandboxCapabilitySidStore.CanonicalRootKey(Path.Combine(ProfileRoot, ".codex"));
         Assert.Multiple(() =>
         {
-            Assert.That(identity, Does.Contain("policyVersion=8"));
+            Assert.That(identity, Does.Contain("policyVersion=9"));
             Assert.That(identityLines.Any(line => line.StartsWith("baselineReadRoots=" + baselineKey,
                                                                   StringComparison.Ordinal)),
                         Is.True, "baselineReadRoots section");
@@ -252,14 +254,15 @@ public class SandboxBaselineReadProtectionTests
     public void Compose_DenyReadPathCoveringSandboxHome_FailsClosed()
     {
         SkipOnNonWindows();
-        using var home      = new TestTempDir();
+        using var profile   = new TestTempDir();
+        using var home      = new TestTempDir(profile.Root);
         using var workspace = new TestTempDir();
         var       settings  = TrustedSettingsIn(home);
 
         // deny 覆盖沙箱 home（相等语义同样拒绝）：沙箱必须读取自身运行时状态与组件。
-        var planned = WindowsSandboxComposer.PlanBaselineReadProtection([], null, settings, static _ => []);
-        Assert.That(planned, Is.Not.Null);
-        var protection = planned! with
+        var planned = WindowsSandboxComposer.PlanBaselineReadProtectionCore(profile.Root, [], null, settings,
+                                                                              static _ => []);
+        var protection = planned with
         {
             DenyReadPaths = [home.Root]
         };
@@ -274,35 +277,22 @@ public class SandboxBaselineReadProtectionTests
     public void Compose_CustomHomeOutsideProfile_ComposesWithoutCapSidEntry()
     {
         SkipOnNonWindows();
-        var driveRoot   = Path.GetPathRoot(ProfileRoot)!;
-        var outsideHome = Path.Combine(driveRoot, "Code", "Temp", "th3-custom-home-probe");
-        if (!Directory.Exists(outsideHome)) Directory.CreateDirectory(outsideHome);
-        try
-        {
-            var settings = new WindowsSandboxSettings
-            {
-                Enabled              = true,
-                SetupExecutablePath  = Path.Combine(outsideHome, "setup.exe"),
-                RunnerExecutablePath = Path.Combine(outsideHome, "runner.exe"),
-                SandboxHome          = outsideHome
-            };
-            File.WriteAllBytes(settings.SetupExecutablePath, [0x4d, 0x5a]);
-            File.WriteAllBytes(settings.RunnerExecutablePath, [0x4d, 0x5a]);
-            using var workspace = new TestTempDir();
-            var protection = WindowsSandboxComposer.PlanBaselineReadProtection([], null, settings, static _ => []);
-            var composed = WindowsSandboxComposer.Compose(settings, workspace.Root, null, null, protection);
+        using var profile   = new TestTempDir();
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var settings = TrustedSettingsIn(home);
+        SandboxTestHome.WriteCompletedMarker(home.Root);
+        var protection = WindowsSandboxComposer.PlanBaselineReadProtectionCore(profile.Root, [], null, settings,
+                                                                                  static _ => []);
+        var composed = WindowsSandboxComposer.Compose(settings, workspace.Root, null, null, protection);
 
-            Assert.Multiple(() =>
-            {
-                Assert.That(composed.Policy.DenyReadPaths.Any(path => path.StartsWith(outsideHome,
-                                                                  StringComparison.OrdinalIgnoreCase)), Is.False);
-                Assert.That(composed.Policy.BaselineReadRoots, Has.Count.EqualTo(1));
-            });
-        }
-        finally
+        Assert.Multiple(() =>
         {
-            Directory.Delete(outsideHome, true);
-        }
+            Assert.That(composed.Policy.DenyReadPaths.Any(path => path.StartsWith(home.Root,
+                                                                                  StringComparison.OrdinalIgnoreCase)),
+                        Is.False);
+            Assert.That(composed.Policy.BaselineReadRoots, Is.EqualTo(new[] { profile.Root }).IgnoreCase);
+        });
     }
 
     // ---------------------------------------------------------------- 有界敏感名扫描（C2 OS 层补强）

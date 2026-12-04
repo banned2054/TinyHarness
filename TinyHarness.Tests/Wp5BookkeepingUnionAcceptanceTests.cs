@@ -180,7 +180,8 @@ public sealed class Wp5BookkeepingUnionAcceptanceTests
                                                     sandboxHome: components.SandboxHome,
                                                     baselineReadRoots: readRoots,
                                                     baselineDenyReadPaths: deny);
-        var backend = new WindowsSandboxBackend(components, policy, SandboxTargetEnvironment.Build(tempRoot));
+        var backend = new WindowsSandboxBackend(components, policy, SandboxTargetEnvironment.Build(tempRoot),
+                                                slotEnvironmentExtras : new Dictionary<string, string>());
         var stdout  = new StringBuilderCapture();
         var stderr  = new StringBuilderCapture();
         var execution = new PreparedProcessExecution("cmd.exe", ["/c", $"type {target}"], workspace, 60, false, null);

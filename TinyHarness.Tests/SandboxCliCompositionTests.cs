@@ -1,13 +1,67 @@
+using System.Text.Json.Nodes;
 using TinyHarness.Cli;
+using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
+using TinyHarness.Core.Services.ChatCompletions.Configuration;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Tests;
 
 public sealed class SandboxCliCompositionTests
 {
+    [Test]
+    [NonParallelizable]
+    public async Task ProductionFileTools_HardDenyManagedScratchState()
+    {
+        using var workspace = new TestTempDir();
+        using var home      = new TestTempDir();
+        using var config    = new TestTempDir();
+        var variable = UserConfigStore.DirectoryOverrideVariable;
+        var previous = Environment.GetEnvironmentVariable(variable);
+        Environment.SetEnvironmentVariable(variable, config.Root);
+        try
+        {
+            await UserConfigStore.SaveAsync(UserConfigStore.DefaultFilePath(), new UserConfig
+            {
+                Settings = new UserConfigSettings
+                {
+                    WindowsSandbox = new WindowsSandboxSettings { Enabled = true, SandboxHome = home.Root }
+                }
+            }, default);
+            var explicitConfig = config.WriteFile("project.json",
+                new JsonObject { ["workspaceRoot"] = workspace.Root }.ToJsonString());
+            var composition = await Program.ComposeAgentAsync(explicitConfig, default, allowMissingModelCredentials : true);
+            using var access = composition.Access;
+            var chat = Program.CreateChatExecutionStack(composition);
+            var targets = new[]
+            {
+                Path.Combine(SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Root),
+                             ".generation.json"),
+                Path.Combine(SandboxManagedNuGetScratchOwnership.ResolveDirectory(), "test.owner")
+            };
+            foreach (var registry in new[] { composition.Tools, chat.Tools })
+            foreach (var target in targets)
+            {
+                var read = new JsonObject { ["path"] = target };
+                var patch = new JsonObject { ["patch"] = $"--- {target}\n+++ {target}\n@@ -1 +1 @@\n-unchanged\n+unchanged\n" };
+                foreach (var (name, args) in new[] { ("read_file", read), ("apply_patch", patch) })
+                {
+                    var tool = registry.Values.Single(tool => tool.Definition.Name == name);
+                    var error = Assert.Throws<InvalidDataException>(() =>
+                        tool.Prepare(new ChatToolCall("contract", name, args.ToJsonString())));
+                    Assert.That(error!.Message, Does.Contain("protected by the permission"), $"{name}: {target}");
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+        }
+    }
+
     [Test]
     public void ExternalSessionStore_AllowsDefaultLegacyDirectoryInsideWorkspace()
     {
@@ -28,6 +82,7 @@ public sealed class SandboxCliCompositionTests
             SandboxHome          = home.Root
         };
 
+        SandboxTestHome.WriteCompletedMarker(home.Root);
         var execution = SandboxCliComposition.TryCompose(settings, config.WorkspaceRoot,
                                                          new Dictionary<string, string>(), storage.Root);
 
@@ -190,8 +245,10 @@ public sealed class SandboxCliCompositionTests
     }
 
     private static WindowsSandboxSettings ExpansionSettings(TestTempDir home, TestTempDir readRoot,
-                                                            TestTempDir writeRoot) =>
-        new()
+                                                            TestTempDir writeRoot)
+    {
+        SandboxTestHome.WriteCompletedMarker(home.Root);
+        return new WindowsSandboxSettings
         {
             Enabled              = true,
             SetupExecutablePath  = home.WriteFile("setup.exe", "stub"),
@@ -201,4 +258,5 @@ public sealed class SandboxCliCompositionTests
             AdditionalReadRoots  = [readRoot.Root],
             AdditionalWriteRoots = [writeRoot.Root]
         };
+    }
 }

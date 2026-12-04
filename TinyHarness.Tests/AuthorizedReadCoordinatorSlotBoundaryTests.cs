@@ -96,6 +96,8 @@ public class AuthorizedReadCoordinatorSlotBoundaryTests
         };
         var backend = new WindowsSandboxBackend(
             home.Components, policy, targetEnvironment,
+            // 本用例不涉及槽位环境覆盖：按构造契约显式传空覆盖层。
+            slotEnvironmentExtras : new Dictionary<string, string>(),
             knownSecrets : null, setupInvoker : new FakeSetupInvoker(),
             credentialSource : new FakeCredentialSource(), capabilitySidStore : null,
             desktopFactory : new FakeDesktopFactory(), runnerLauncher : launcher,

@@ -369,6 +369,7 @@ public class SandboxAuthorizedReadTests
         using var workspace = new TestTempDir();
         var trustPath = Path.Combine(home.Root, "workspace-trust.json");
 
+        SandboxTestHome.WriteCompletedMarker(settings.SandboxHome);
         var composed = WindowsSandboxComposer.Compose(settings, workspace.Root, null, null, null, [trustPath]);
 
         var manifestPath = SandboxProtectedPathsStore.ResolvePath(composed.Components);
@@ -429,7 +430,7 @@ public class SandboxAuthorizedReadTests
     {
         Backend        = ProcessExecutionBackendKind.WindowsSandbox,
         DisplayName    = "windows-sandbox: workspace-write",
-        PolicyIdentity = "backend=windows-sandbox\npolicyVersion=8\nkind=workspace-write"
+        PolicyIdentity = "backend=windows-sandbox\npolicyVersion=9\nkind=workspace-write"
     };
 
     /// <summary>以匿名对象序列化构造工具调用参数。 Builds tool-call arguments from an anonymous object.</summary>
