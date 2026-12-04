@@ -1,6 +1,6 @@
 # 沙箱运行时临时写根隔离与按契约校验计划（`runtime-tmp-v2`）
 
-状态：待实施（施工规格已对齐，2026-11-26）。
+状态：阶段 1／阶段 2／阶段 3 已实施（阶段 3 含受管 `NUGET_SCRATCH`、环境拆分与策略身份 v9 收口，本地验证通过），阶段 4 待验收（2026-11-30）。
 
 ## 1. 背景与问题
 
@@ -105,3 +105,119 @@
   6. 槽位根缺少必要权限、存在超模板上限的越权权限、ACE 顺序异常、缺少 `OWNER RIGHTS` 继承约束或被篡改时在 spawn 前 fail-closed；且实测沙箱令牌在运行期既无法删除 `slot-XX` 根，也无法对其执行 `FSCTL_SET_REPARSE_POINT` 原地重解析点化；
   7. 宿主异常退出后，证据不足的槽位不被误删且其余空闲槽位可用，池耗尽时给出清晰原因；
   8. 共享 `NUGET_PACKAGES`（含默认与外部可信配置覆盖）+ 对应受管 `NUGET_SCRATCH` 下的并发 `dotnet restore` 正常通过。
+
+## 6. 阶段 3 实施与本地验证记录（2026-11-30）
+
+状态：已实施，本地验证通过；阶段 4 真机验收项仍为待验收（见 6.3），本记录不等于验收通过。
+
+### 6.1 实施内容
+
+1. **槽位环境（`SandboxTargetEnvironment`）**
+   - 新增 `BuildForSlot`：按本次独占槽位生成 `TEMP`、`TMP`、`HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` 与 `DOTNET_CLI_HOME`；`TEMP`/`TMP` 在未显式配置 `SandboxTempRoot` 时指向槽位可写目录，其余用户目录始终收敛到槽位（`APPDATA`/`LOCALAPPDATA` 落在槽位内受管子目录）。
+   - 默认 `<sandboxHome>\tmp` 退出默认环境、静态写根、刷新扫描与目录创建；旧目录保留，不删除、不扫描、不授权。显式 `SandboxTempRoot` 与可信 `extraEnvironment` 覆盖 `TEMP`/`TMP` 的既有语义保留（可信覆盖优先，已知密钥最后过滤）。
+   - 组合期新增 `BuildCompositionEnvironment`（未配置显式 temp 根时不写入七个用户目录键）与仅用于身份哈希的 `BuildSlotTemplate`（固定占位根 `<runtime-tmp-slot>`）；`SandboxPolicyResolver` 拒绝占位符出现在任何读写根或环境值中。
+   - `WindowsSandboxBackend` 每次执行用 `BuildForSlot` 叠加组合期可信覆盖层重建环境；未显式提供覆盖层时逐键记录诊断，不静默丢弃显式配置。
+
+2. **受管 `NUGET_SCRATCH`（`SandboxManagedNuGetScratchLayout`／`SandboxManagedNuGetScratchInitializer`／`SandboxManagedNuGetScratchContract`／`SandboxManagedNuGetScratchExecution`）**
+   - 按最终生效的 `NUGET_PACKAGES` 规范化映射：`FinalPathResolutionSeam` 接缝 → `GetFullPath`、去尾分隔符、大小写不敏感 → SHA-256 定长键 → `<sandboxHome>\nuget-scratch\<key>`。同一缓存共用同一 scratch、不同缓存相互分离；默认缓存与可信外部缓存覆盖均覆盖，规划器与组合期创建共用同一条最终路径接缝。
+   - `NUGET_SCRATCH` 由 `BuildTrustedEnvironmentExtras` 作为受管默认值注入，注入顺序先于可信 extras 覆盖，最终仍受 `knownSecrets` 过滤。
+   - 受保护显式 DACL 与契约校验：组合期 `EnsureForComposition`（home 必须已 provisioning）、执行期 `EnsureForExecution`、provisioning `EnsureForProvisioning` 三处共用同一契约；新建目录在创建瞬间套用受保护显式 DACL 并复验，已存在目录只读校验，仅组合期宿主专用骨架可在执行期就地补齐为主体感知模板，其余不符 fail-closed。
+   - 写根互斥：`ValidateWriteRootsAgainstManagedScratch` 接入组合期、执行期 refresh、C2 恢复（`AuthorizedReadCoordinator`）、provisioning 与工作区 ACL grant 准备；`SandboxPolicyResolver.RequireManagedScratchOutsideRoots` 拒绝用户写根、附加读根与临时根的双向重叠；`SandboxProtectedPathsStore` 清单纳入 scratch 容器。
+   - spawn 接线：`WorkspaceWrite` 下 scratch capability SID 追加在槽位 SID 之后进入 spawn `cap_sids`，且该列表就是契约校验第二轮所用的同一份列表；`ReadOnly` 零追加并核对 scratch 根零写；scratch 确保失败按启动期失败（`ProcessExecutionStartException`）回收槽位，命令不会启动。
+   - provisioning 在提权完成后按当前受管组受控刷新 scratch DACL：仅当现有 DACL 恰为“本受管 scratch 模板、但主体属于另一代受管组”时重建；刷新失败不改变 provisioning 终态，但并入事后就绪检查（`Ready=false`），其他异常一律 fail-closed。
+
+3. **策略身份 v9（`WindowsSandboxComposer`）**
+   - `PolicyIdentityVersion` 由 8 递增到 9；身份绑定 `runtimeTemp=slot`、显式 temp 根、`NUGET_PACKAGES` 与 `NUGET_SCRATCH` 映射、槽位环境模板哈希（固定占位根），不绑定具体槽位路径与 capability SID，因此旧 v8 身份按设计失效。
+   - `DeriveRuntimeWriteRoots` 更新为 `[nuget-cache, nuget-scratch/<key>, tools]`；scratch 作为宿主独管写根同时进入组合期配置根、组件写根、共享保护清单、执行期 refresh、C2 恢复、provisioner 与 ACL grant 的写根互斥校验。
+
+### 6.2 本地验证结果
+
+- 构建：`dotnet build -c Release` 构建 `TinyHarness.Core` 与 `TinyHarness.Tests`，0 错误。
+- 定向测试：`dotnet test -c Release --filter` 的 13 组定向过滤器合计 304 通过／0 失败／0 跳过。
+- 相邻回归：不含本轮定向过滤器的相邻既有测试 287 通过／1 跳过／0 失败。
+- 全量回归：`TinyHarness.Tests` 2725 通过／12 跳过／0 失败；`TinyHarness.Desktop.Tests` 432 通过／4 跳过／0 失败。
+- NativeAOT：按仓库约束对 `TinyHarness.Cli` 执行 `win-x64` NativeAOT publish（产物位于仓库外目录），0 警告；产物 `--help` 与 `sandbox status` smoke 均退出码 `0`。产物随后已清理，仓库内无新增发布产物，持久化 `PATH` 未被污染。
+- 缺陷复现：P1（scratch capability SID 未进入 spawn `cap_sids`）与 P2（组合期词法 key 与规划器最终路径接缝不一致）均通过独立扰动先复现失败、修复后转绿，未以放宽断言方式通过。
+
+### 6.3 遗留边界与阶段 4 待验收项
+
+以下各项均为**未验证**，不得视为已通过：
+
+- 真实 provisioning／`verify` 流程、CLI 与 Desktop 双进程真机验收、共享 `NUGET_PACKAGES` + 对应 `NUGET_SCRATCH` 下的并发 `dotnet restore`、Desktop `--offline-smoke` 与 GUI 路径。
+- 真实受管组代际重建下的 scratch DACL 刷新（当前只有离线单测与结构等价判据）；8.3 短名别名收敛（junction 路径已覆盖，短名未实测）。
+- `<home>\nuget-scratch` 未纳入 `WindowsSandboxComponents.ProtectedHomeSubpaths`，属应用层 C1 分类缺口，尚待评估。
+- `EnsureForProvisioning` 判断“另一代受管组”目前依据 DACL 结构等价，未核验主体身份本身。（该边界已于 2026-12-01 收尾修复中由代际记录的主体 SID 与容器身份证明取代，见 §6.5。）
+
+### 6.4 冷启动测量
+
+测量状态：已实测，但仅限本节列出的命令与离线环境；真实沙箱受限令牌下的启动、真实编译、空包缓存 restore、联网首跑等均为**未实测**（见“测量局限”）。
+
+- **环境**：SDK 11.0.100，Windows 10.0.26300，32 逻辑核；全程离线（代理指向死地址 `127.0.0.1:9`）；`NUGET_PACKAGES` 指向本机已有缓存；所有子进程统一设置 `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0`、`DOTNET_CLI_TELEMETRY_OPTOUT=1`、`DOTNET_NOLOGO=1`、`MSBUILDDISABLENODEREUSE=1`。
+- **方法**：A（空 home）与 B（复用 home）交替执行，各 10 个样本。主命令为 `dotnet msbuild TinyHarness.Core/TinyHarness.Core.csproj -t:GetTargetPath -nologo -v:q -nodeReuse:false`，会真实初始化 CLI home；次命令为已预热的 up-to-date 构建 `dotnet build TinyHarness.Core -c Release --no-restore`。
+
+| 命令（场景） | A 空 home 中位数 | B 复用 home 中位数 | 中位数差 | 均值差 | 配对差 |
+| --- | --- | --- | --- | --- | --- |
+| 主命令（`-t:GetTargetPath`，真实初始化 CLI home） | 642.2 ms | 605.5 ms | +36.8 ms（+6.1%） | +31.0 ms（+5.1%） | 9/10 为正 |
+| 次命令（`--no-restore`，已预热 up-to-date） | 963.4 ms | 964.2 ms | −0.8 ms（−0.1%） | +13.9 ms（+1.5%） | 混合 |
+
+主命令样本标准差：A 25.7 ms、B 23.5 ms。次命令在该模式下空 home 无可测惩罚。
+
+**初始化证据**：
+
+- 空 home 首跑新增 3 个 0 字节文件：`.dotnet/11.0.100.dotnetFirstUseSentinel`、`.dotnet/11.0.100.aspNetCertificateSentinel`、`AppData/Local/NuGet/Migrations/1`；build 模式另创建 210 字节的 `AppData/Roaming/NuGet/NuGet.Config`。
+- `dotnet --info` 与 `dotnet --list-sdks` 不写 home，因此“启动会初始化 CLI home”必须指明具体命令。
+
+**关键发现**：
+
+1. 槽位冷启动代价约 30–50 ms/次（约 6%）；单凭此不足以否决按槽位 `DOTNET_CLI_HOME`，但该结论未覆盖真实受限令牌、真实编译与空包缓存。
+2. `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH` 必须设为 `0`/`false`，否则首跑会把 `<DOTNET_CLI_HOME>\.dotnet\tools` 写入持久用户 `PATH`（实测发生，已清理）。
+3. 联网首跑还可能触发 workload 广告与 SDK 漏洞缓存（单次探针 7.2 s）；离线时不发生，触发频率未测。
+
+**测量局限（未实测）**：
+
+- 真实沙箱受限令牌下的启动；
+- 真实编译（非 up-to-date）；
+- 空包缓存 restore；
+- 联网首跑频率；
+- 并发负载；
+- 受限令牌下 PATH 写入是否仍发生。
+
+**资源与事件**：
+
+- BENCH 目录已删除。
+- 测量脚本缺陷：PowerShell 5.1 以 GBK 解码 UTF-8 无 BOM 脚本，导致环境变量丢失，曾造成 22 条用户 `PATH` 污染；已清理并从测量前备份恢复，终态用户 `PATH` 93 条、机器 `PATH` 25 条，无 bench 条目与重复，`C:\Users\banned\.dotnet\tools` 在位。
+- 无残留 dotnet／MSBuild／VBCSCompiler 进程；仓库状态未变。
+- 附带发现：`Scripts/clean-test-artifacts.ps1` 在 Windows PowerShell 5.1 下因 UTF-8 无 BOM 中文解析失败，清理时改为按明确归属手工处理；该问题非阶段 3 改动，记录待后续修。
+
+### 6.5 收尾修复（2026-12-01）
+
+状态：三项收尾修复已实施。代际记录的后续复核补齐了旧文件升级、执行期骨架补齐、迁移完成判定和持久化。阶段 4 真机验收仍待执行。
+
+1. **槽位 PATH 安全默认值**：`SandboxTargetEnvironment.BuildForSlot` 只要重定向了 `DOTNET_CLI_HOME`，就同时默认写入 `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0`，阻止 SDK 首次运行把 `<临时 CLI home>\.dotnet\tools` 写进持久用户 `PATH`。判定与写入同源，仍先于可信附加变量覆盖与密钥过滤，因此可信 `extraEnvironment` 可以显式覆盖该值；组合期静态形态（未配置临时根、不写 `DOTNET_CLI_HOME`）不注入该键。
+2. **跨 home 协调目录固定位置**：受管 scratch 归属声明的协调目录不再接受环境变量覆盖，固定为当前用户 `%LOCALAPPDATA%\tinyharness\managed-nuget-scratch\coordination`（解析顺序：进程内测试接缝 → LocalApplicationData，路径串不变）。LocalApplicationData 无法确定为绝对路径时抛出 `InvalidOperationException`，不回退 `Path.GetTempPath()`、也不按当前目录猜测；错误消息明确说明无法确定当前用户 LocalApplicationData、拒绝猜测协调目录、生产协调目录必须让同一宿主用户的 CLI 与 Desktop 指向同一位置。组合期 `EnsureForComposition` 不吞该异常（Compose fail-closed），provisioning `RefreshForProvisioning` 沿用既有 `IOException`／`UnauthorizedAccessException`／`InvalidOperationException` 捕获，把它转为问题项并保持 `Ready=false`，provisioning 终态仍为 Completed。此前环境变量与各进程 `TEMP` 可把同一物理 `NUGET_PACKAGES` 分流到两个声明目录，使两个 home 各自“首次声明”而绕过冲突检测；修复后该分流不再可能。测试隔离改走仅供测试的进程内接缝：`TinyHarness.Core` 新增 `InternalsVisibleTo("TinyHarness.Desktop.Tests")`，Desktop 的 `SandboxManagedNuGetScratchOwnershipScope` 改为保存/恢复该接缝，不再设置进程环境变量。
+3. **代际记录证明旧代迁移**。`<sandboxHome>\nuget-scratch\.generation.json` 记录规范 home、容器的 128 位身份、当前受管组及有界历史。provisioning 只有在非管理主体完整匹配某条可信历史代时，才重建该旧代的 DACL。已有记录须在受控容器内经同一文件句柄核对身份、所有者、DACL 和内容。符合旧版继承模板的记录可原子升级为受保护 DACL。来源或内容无法证明时保留记录及 ACL，并报告就绪问题。
+   - Compose、普通执行、C2 执行和 provisioning 的 ACL 更新共用同一个 home 门。新容器先以宿主专用模板建立身份。开放容器或 key ACL 前，用写透文件句柄写入迁移意图，在同目录原子替换前后执行原生刷新。即使相同意图已可读，本次确需改写 ACL 时也须确认成功持久化。已经核对当前部署组的执行路径才能补齐骨架。持久化失败即停止 ACL 改写。
+   - 只有 provisioning 在同一门内核对容器与全部现存受管 key 后提交全局完成标记。Compose 和执行期只处理选中的 key。中断时，已持久化的历史仍可用于重试或后续代际切换。
+   - 读取和推进均接受第 1 代至 `int.MaxValue - 1`。达到上限后允许继续使用同一组集合，切换组集合时在写记录和 ACL 前失败。
+
+已知边界（未验证或不在当前契约内）：
+
+- 协调目录本身未纳入 C1 保护清单（`WindowsSandboxComponents.ProtectedHomeSubpaths`）；它位于用户 LocalApplicationData 下、不属于沙箱 home，写入面与宿主用户相同。
+- 协调目录按 Windows 用户作用域定位：不同用户共用同一物理 `NUGET_PACKAGES` 时各自看到独立声明目录，跨用户冲突检测不在当前契约内；声明不设过期或轮换。
+- 记录缺失时，provisioning 只有在容器及全部现存受管 key 均符合当前契约后才补写第 1 代的空历史记录。缺少可信历史的旧代 ACL 仍需人工核对。真实受管组重建、ReFS 和断电恢复仍待验收。
+- 2026-12-01 至 2026-12-02 在 Windows NTFS 上用保留目录的独立入口执行 26 项定向检查，全部通过。覆盖旧版记录升级、部分 key 迁移、执行期代际补齐、落盘失败及重试、后端只读和可写路径。Core、CLI 与测试项目 Release 编译成功，测试项目仍有既有的 CA1416 警告。CLI 的 win-x64 NativeAOT 发布验证通过，原生产物 `--help` 返回 0，隔离空 home 的只读 `sandbox status` 返回预期的缺少 marker 诊断与退出码 1。本轮验证目录保留，用户和机器持久化 PATH 前后相同。阶段 4 另行验收。
+
+### 6.6 阶段 3 review 收尾与综合验证（2026-12-02）
+
+状态：本轮六项复查修复已实施；以下仅记录本轮测试结果，阶段 4 验收仍未完成。
+
+1. **NuGet 包缓存路径同源**：归一可信环境键与重复项，`NUGET_PACKAGES` 的有效值同时用于目标环境、缓存根、scratch key 与 Compose 创建；缓存路径先解析最终落点，再由同一路径派生 key。
+2. **HTTP 缓存锁协调**：显式非空 `NUGET_HTTP_CACHE_PATH` 以规范物理路径进入 spawn，并按 HTTP 缓存单独绑定唯一有效 `NUGET_SCRATCH`；冲突拒绝，缺失绝对 scratch 时给出诊断。空值保留 NuGet 默认行为，默认 HTTP 缓存不改变按包缓存隔离。
+3. **组 SID 刷新**：移除长驻进程内的成功 SID 缓存；每次解析当前受管组，同时保留 legacy 单组判定与执行前组复核。
+4. **读根边界**：用户附加读根与受管 scratch 容器（含 key）按词法和最终落点双向互斥；基线广泛读祖先保持合法，grant 读根在构造及执行期分别复核。
+5. **句柄所有权**：provisioning 刷新在目录校验失败时由 `finally` 释放尚未移交的句柄。
+6. **测试目录收尾**：代际刷新用例改用 `TestTempDir` 的可释放目录；成功及断言失败均经 `using` 清理。
+
+**验证结果**：受限环境定向测试 279 项通过；另有 1 项 NTFS junction 测试以普通宿主权限通过。`DesktopLazySandboxTests` 8 项通过；14 项代际刷新用例使用专用 `TEMP` 后完成，并检查 TinyHarness 测试目录零残留（这 14 项包含在 279 项内）。Core、CLI、Tests 的 Release 构建通过。win-x64 NativeAOT 本地 publish 通过；产物 `--help` 退出码为 0，隔离空 home 的 `sandbox status` 退出码为 1，并报告缺少 setup marker。
+
+预跑旧二进制的 9 个管理测试受共享租约目录与默认 home 限制，未计入通过结果。阶段 4 真机验收、双进程共享缓存并发 restore 与真实受管组重建仍未验收。
