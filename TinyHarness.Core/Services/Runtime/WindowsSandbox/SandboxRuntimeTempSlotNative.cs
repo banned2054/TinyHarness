@@ -37,8 +37,12 @@ internal static partial class SandboxRuntimeTempSlotNative
     internal const uint ReadControl        = 0x0002_0000;
     internal const uint WriteDac           = 0x0004_0000;
     internal const uint WriteOwner         = 0x0008_0000;
-    internal const uint FileReadAttributes = 0x0000_0080;
-    internal const uint FileListDirectory  = 0x0000_0001;
+    internal const uint FileReadData        = 0x0000_0001;
+    internal const uint FileWriteData       = 0x0000_0002;
+    internal const uint FileReadAttributes  = 0x0000_0080;
+    internal const uint FileWriteAttributes = 0x0000_0100;
+    internal const uint GenericWrite        = 0x4000_0000;
+    internal const uint FileListDirectory   = 0x0000_0001;
     internal const uint FileTraverse       = 0x0000_0020;
     internal const uint DeleteAccess       = 0x0001_0000;
     internal const uint Synchronize        = 0x0010_0000;
@@ -51,11 +55,13 @@ internal static partial class SandboxRuntimeTempSlotNative
     private const  long IoStatusFileCreated = 2;
 
     internal const uint FileDirectoryFile          = 0x0000_0001;
+    internal const uint FileNonDirectoryFile       = 0x0000_0040;
     internal const uint FileFlagBackupSemantics    = 0x0200_0000;
     internal const uint FileFlagOpenReparsePoint   = 0x0020_0000;
     internal const uint OpenReparsePointOptions    = 0x0020_0000;
     internal const uint OpenForBackupIntentOptions = 0x0000_4000; // FILE_OPEN_FOR_BACKUP_INTENT
     internal const uint SynchronousIoOptions       = 0x0000_0020;
+    internal const uint FileWriteThroughOption     = 0x0000_0002;
     internal const uint ObjCaseInsensitive         = 0x0000_0040;
 
     internal const uint DaclSecurityInformation          = 0x0000_0004;
@@ -87,6 +93,7 @@ internal static partial class SandboxRuntimeTempSlotNative
     internal const uint FileDispositionInfoClass       = 4;
     internal const uint FileDispositionInfoExClass     = 21;
     internal const uint FileRenameInfoExClass          = 22;
+    private const  uint NtFileRenameInformationExClass  = 65;
     internal const uint FileDispositionDelete          = 0x0000_0001;
     internal const uint FileDispositionPosixSemantics  = 0x0000_0002;
     internal const uint FileRenameReplaceIfExists      = 0x0000_0001;
@@ -469,6 +476,177 @@ internal static partial class SandboxRuntimeTempSlotNative
 
     /// <summary>
     ///     <para>
+    ///         在已校验父句柄下相对打开普通文件子项：使用 <c>FILE_NON_DIRECTORY_FILE</c> 与
+    ///         <c>FILE_OPEN_REPARSE_POINT</c>，不跟随重解析点也不把目录当文件打开；失败返回 null 与 Win32 错误码。
+    ///     </para>
+    ///     <para>
+    ///         Opens a regular-file child relative to a validated parent handle using
+    ///         <c>FILE_NON_DIRECTORY_FILE</c> and <c>FILE_OPEN_REPARSE_POINT</c>, never following reparse points or
+    ///         treating a directory as a file; returns null with the Win32 code on failure.
+    ///     </para>
+    /// </summary>
+    internal static SafeFileHandle? OpenChildRegularFile(
+        SafeFileHandle parent, string name, uint desiredAccess, out int win32Error,
+        uint           shareMode = FileShareAll)
+    {
+        RequireChildName(name);
+        var addedRef   = false;
+        var nameBuffer = Marshal.StringToHGlobalUni(name);
+        var nameStruct = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+        try
+        {
+            parent.DangerousAddRef(ref addedRef);
+            Marshal.StructureToPtr(new UnicodeString
+            {
+                Length        = (ushort)(name.Length * sizeof(char)),
+                MaximumLength = (ushort)(name.Length * sizeof(char) + sizeof(char)),
+                Buffer        = nameBuffer
+            }, nameStruct, false);
+            var attributes = new ObjectAttributes
+            {
+                Length                   = (uint)Marshal.SizeOf<ObjectAttributes>(),
+                RootDirectory            = parent.DangerousGetHandle(),
+                ObjectName               = nameStruct,
+                Attributes               = ObjCaseInsensitive,
+                SecurityDescriptor       = IntPtr.Zero,
+                SecurityQualityOfService = IntPtr.Zero
+            };
+            var status = IoStatusBlock.Empty;
+            var result = NtCreateFile(out var fileHandle, desiredAccess | Synchronize, ref attributes, ref status,
+                                      IntPtr.Zero, 0, shareMode, FileOpen,
+                                      FileNonDirectoryFile | OpenReparsePointOptions | OpenForBackupIntentOptions |
+                                      SynchronousIoOptions,
+                                      IntPtr.Zero, 0);
+            if (result < 0)
+            {
+                win32Error = (int)RtlNtStatusToDosError(result);
+                return null;
+            }
+
+            win32Error = 0;
+            return new SafeFileHandle(fileHandle, ownsHandle: true);
+        }
+        finally
+        {
+            if (addedRef) parent.DangerousRelease();
+            Marshal.FreeHGlobal(nameStruct);
+            Marshal.FreeHGlobal(nameBuffer);
+        }
+    }
+
+    /// <summary>
+    ///     <para>要求句柄指向普通文件而不是目录或重解析点；违反时抛出带路径的异常。</para>
+    ///     <para>
+    ///         Requires the handle to point at a regular file rather than a directory or reparse point; violations
+    ///         throw with the path.
+    ///     </para>
+    /// </summary>
+    internal static ByHandleFileInformation RequireRegularFile(SafeFileHandle handle, string path)
+    {
+        if (!TryGetFileInformation(handle, out var information, out var error))
+            throw new Win32Exception(error, $"Cannot identify the file '{path}'.");
+
+        var attributes = information.FileAttributes;
+        if ((attributes & AttributeReparsePoint) != 0)
+            throw new InvalidDataException($"The path must be a regular file, not a reparse point: {path}");
+        if ((attributes & AttributeDirectory) != 0)
+            throw new InvalidDataException($"The path must be a regular file: {path}");
+        return information;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在已校验父句柄下以 <c>FILE_CREATE</c> 原子创建全新普通文件子项；目标已存在时抛异常拒绝复用，
+    ///         传入 <paramref name="initialProtectedDacl" /> 时创建瞬间写入受保护显式 DACL。
+    ///     </para>
+    ///     <para>
+    ///         Atomically creates a brand-new regular-file child under a validated parent handle with
+    ///         <c>FILE_CREATE</c>; an existing target throws instead of being reused, and a supplied
+    ///         <paramref name="initialProtectedDacl" /> is applied at creation time as a protected explicit DACL.
+    ///     </para>
+    /// </summary>
+    internal static SafeFileHandle CreateNewChildFile(
+        SafeFileHandle              parent,
+        string                      name,
+        uint                        desiredAccess,
+        uint                        shareMode,
+        IReadOnlyList<RawAclEntry>? initialProtectedDacl = null,
+        bool                        writeThrough        = false)
+    {
+        RequireChildName(name);
+        var addedRef   = false;
+        var nameBuffer = Marshal.StringToHGlobalUni(name);
+        var nameStruct = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+        var sdBuffer   = IntPtr.Zero;
+        try
+        {
+            if (initialProtectedDacl is { Count: > 0 })
+            {
+                var sdBytes = BuildSelfRelativeProtectedSecurityDescriptor(initialProtectedDacl);
+                sdBuffer = Marshal.AllocHGlobal(sdBytes.Length);
+                Marshal.Copy(sdBytes, 0, sdBuffer, sdBytes.Length);
+            }
+
+            parent.DangerousAddRef(ref addedRef);
+            Marshal.StructureToPtr(new UnicodeString
+            {
+                Length        = (ushort)(name.Length * sizeof(char)),
+                MaximumLength = (ushort)(name.Length * sizeof(char) + sizeof(char)),
+                Buffer        = nameBuffer
+            }, nameStruct, false);
+            var attributes = new ObjectAttributes
+            {
+                Length                   = (uint)Marshal.SizeOf<ObjectAttributes>(),
+                RootDirectory            = parent.DangerousGetHandle(),
+                ObjectName               = nameStruct,
+                Attributes               = ObjCaseInsensitive,
+                SecurityDescriptor       = sdBuffer,
+                SecurityQualityOfService = IntPtr.Zero
+            };
+            var status = IoStatusBlock.Empty;
+            var result = NtCreateFile(out var fileHandle, desiredAccess | Synchronize, ref attributes, ref status,
+                                      IntPtr.Zero, 0, shareMode, FileCreate,
+                                      FileNonDirectoryFile | OpenReparsePointOptions | OpenForBackupIntentOptions |
+                                      SynchronousIoOptions | (writeThrough ? FileWriteThroughOption : 0),
+                                      IntPtr.Zero, 0);
+            if (result < 0)
+            {
+                var error = (int)RtlNtStatusToDosError(result);
+                if (error == ErrorAlreadyExists)
+                    throw new IOException($"The record temporary file '{name}' already exists; refusing to reuse it.");
+                throw new Win32Exception(error, $"Cannot create the record temporary file '{name}'.");
+            }
+
+            return new SafeFileHandle(fileHandle, ownsHandle: true);
+        }
+        finally
+        {
+            if (addedRef) parent.DangerousRelease();
+            if (sdBuffer != IntPtr.Zero) Marshal.FreeHGlobal(sdBuffer);
+            Marshal.FreeHGlobal(nameStruct);
+            Marshal.FreeHGlobal(nameBuffer);
+        }
+    }
+
+    /// <summary>
+    ///     <para>刷新文件句柄的数据与元数据；失败时保留原生错误并抛出。</para>
+    ///     <para>Flushes data and metadata for a file handle; preserves and throws native failures.</para>
+    /// </summary>
+    internal static void FlushFileBuffers(SafeFileHandle handle, string path)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        if (!FlushFileBuffersNative(handle))
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), $"Cannot flush '{path}'.");
+    }
+
+    private static void RequireChildName(string name)
+    {
+        if (name.Length is 0 or > 32767 || name.Contains('\\') || name.Contains('/') || name is "." or "..")
+            throw new ArgumentException($"A child name must be a single path component: '{name}'.", nameof(name));
+    }
+
+    /// <summary>
+    ///     <para>
     ///         以已校验句柄为基准有界枚举直接子项名（跳过 <c>.</c> 与 <c>..</c>）；达到上限时提前停止并标记
     ///         截断，不在内存中无界缓存目录项。
     ///     </para>
@@ -668,6 +846,60 @@ internal static partial class SandboxRuntimeTempSlotNative
         }
         finally
         {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         用 <c>NtSetInformationFile</c> 和 <c>FileRenameInfoEx</c> 在同一目录原子替换源文件名：文件名保持单个
+    ///         路径组件，<c>RootDirectory</c> 为 null；源文件由已校验父句柄相对创建并保持打开。失败时输出 Win32 错误码。
+    ///     </para>
+    ///     <para>
+    ///         Atomically replaces a source file name within the same directory using <c>NtSetInformationFile</c>
+    ///         and <c>FileRenameInfoEx</c>: the name remains one component and <c>RootDirectory</c> is null; the source
+    ///         was created relative to the validated parent and remains open. Failures report the Win32 code.
+    ///     </para>
+    /// </summary>
+    internal static bool TryReplaceChildFilePosix(
+        SafeFileHandle parent, string name, SafeFileHandle source, out int win32Error)
+    {
+        RequireChildName(name);
+        var addedRef = false;
+        // FILE_RENAME_INFO：uint Flags（x64 补 4 字节对齐）+ IntPtr RootDirectory + uint FileNameLength + WCHAR[]。
+        var fileNameOffset = IntPtr.Size * 2 + sizeof(uint);
+        var fileNameBytes  = checked(name.Length * sizeof(char));
+        var structureSize  = checked(
+            (fileNameOffset + sizeof(char) + IntPtr.Size - 1) / IntPtr.Size * IntPtr.Size);
+        var bufferSize     = checked(structureSize + fileNameBytes);
+        var buffer         = Marshal.AllocHGlobal(bufferSize);
+        try
+        {
+            parent.DangerousAddRef(ref addedRef);
+            for (var index = 0; index < fileNameOffset; index++)
+                Marshal.WriteByte(buffer, index, 0);
+
+            Marshal.WriteInt32(buffer, 0, unchecked((int)(FileRenameReplaceIfExists | FileRenamePosixSemantics)));
+            // 源文件由此父句柄相对创建且仍保持打开；同目录改名使用 NULL RootDirectory 与简单文件名。
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, IntPtr.Zero);
+            Marshal.WriteInt32(buffer, IntPtr.Size * 2, fileNameBytes);
+            Marshal.Copy(name.ToCharArray(), 0, IntPtr.Add(buffer, fileNameOffset), name.Length);
+
+            var ioStatus = IoStatusBlock.Empty;
+            var status = NtSetInformationFile(source, ref ioStatus, buffer, (uint)bufferSize,
+                                               NtFileRenameInformationExClass);
+            if (status >= 0)
+            {
+                win32Error = 0;
+                return true;
+            }
+
+            win32Error = unchecked((int)RtlNtStatusToDosError(status));
+            return false;
+        }
+        finally
+        {
+            if (addedRef) parent.DangerousRelease();
             Marshal.FreeHGlobal(buffer);
         }
     }
@@ -965,6 +1197,10 @@ internal static partial class SandboxRuntimeTempSlotNative
     private static partial bool SetFileInformationByHandle(
         SafeFileHandle file, uint informationClass, IntPtr information, uint bufferSize);
 
+    [LibraryImport("kernel32.dll", EntryPoint = "FlushFileBuffers", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FlushFileBuffersNative(SafeFileHandle file);
+
     [LibraryImport("kernel32.dll", EntryPoint = "GetFileAttributesW", StringMarshalling = StringMarshalling.Utf16,
                    SetLastError = true)]
     private static partial uint GetFileAttributesW(string fileName);
@@ -974,6 +1210,11 @@ internal static partial class SandboxRuntimeTempSlotNative
         out IntPtr        fileHandle,       uint   desiredAccess, ref ObjectAttributes objectAttributes,
         ref IoStatusBlock ioStatusBlock,    IntPtr allocationSize, uint fileAttributes, uint shareAccess,
         uint              createDisposition, uint  createOptions,  IntPtr eaBuffer,     uint eaLength);
+
+    [LibraryImport("ntdll.dll", EntryPoint = "NtSetInformationFile")]
+    private static partial int NtSetInformationFile(
+        SafeFileHandle fileHandle, ref IoStatusBlock ioStatusBlock, IntPtr fileInformation,
+        uint length, uint fileInformationClass);
 
     [LibraryImport("ntdll.dll", EntryPoint = "RtlNtStatusToDosError")]
     private static partial uint RtlNtStatusToDosError(int status);

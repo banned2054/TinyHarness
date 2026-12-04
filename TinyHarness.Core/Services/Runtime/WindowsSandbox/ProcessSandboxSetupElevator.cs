@@ -4,6 +4,8 @@ using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
+internal sealed class SandboxSetupLaunchException(string message, Exception inner) : InvalidOperationException(message, inner);
+
 /// <summary>
 ///     提权执行 setup.exe 的结果：helper 进程已结束（见 ExitCode）、用户在 UAC 对话框拒绝、
 ///     超时或等待被取消。超时/取消后 helper 状态未知——绝不试图 kill 提权进程，由调用方如实报告。
@@ -209,9 +211,8 @@ public sealed class ProcessSandboxSetupElevator(TimeSpan? timeout = null) : ISan
             }
             catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
             {
-                throw new
-                    InvalidOperationException($"Failed to launch the elevated sandbox setup helper '{components.SetupExecutablePath}': {ex.Message}",
-                                              ex);
+                throw new SandboxSetupLaunchException(
+                    $"Failed to launch the elevated sandbox setup helper '{components.SetupExecutablePath}': {ex.Message}", ex);
             }
 
             // 进程启动后立刻捕获 PID + 创建时间并通知调用方落盘跨进程租约，防止等待中途进程崩溃失守。

@@ -157,6 +157,22 @@ public sealed record WindowsSandboxComponents
 
     /// <summary>
     ///     <para>
+    ///         仅测试使用的默认 sandbox home 根目录覆盖（替代 <c>%LOCALAPPDATA%</c> 作为默认 home 的父目录）；
+    ///         生产路径始终为 <see langword="null" />。
+    ///     </para>
+    ///     <para>
+    ///         Test-only override for the base directory of default sandbox homes (replacing <c>%LOCALAPPDATA%</c> as
+    ///         their parent directory); always <see langword="null" /> in production.
+    ///     </para>
+    /// </summary>
+    internal static string? DefaultSandboxHomeBaseDirectoryOverrideForTests { get; set; }
+
+    private static string DefaultSandboxHomeBaseDirectory =>
+        DefaultSandboxHomeBaseDirectoryOverrideForTests ??
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+    /// <summary>
+    ///     <para>
     ///         独立固定的默认 sandbox home（每用户 %LOCALAPPDATA%\tinyharness\windows-sandbox-home）。
     ///         home 持有的是机器绑定状态（DPAPI LocalMachine 凭据、本机账户 SID），因此放 Local 而非
     ///         Roaming；它与 Codex 发布版的 home 完全独立。
@@ -170,12 +186,10 @@ public sealed record WindowsSandboxComponents
     ///     </para>
     /// </summary>
     public static string DefaultSandboxHome =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "tinyharness",
-                     "windows-sandbox-home");
+        Path.Combine(DefaultSandboxHomeBaseDirectory, "tinyharness", "windows-sandbox-home");
 
     public static string DefaultTcpLoopbackSandboxHome =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "tinyharness",
-                     "windows-sandbox-tcp-loopback-home");
+        Path.Combine(DefaultSandboxHomeBaseDirectory, "tinyharness", "windows-sandbox-tcp-loopback-home");
 
     public string SandboxDirectory  => Path.Combine(SandboxHome, ".sandbox");
     public string MarkerPath        => Path.Combine(SandboxDirectory, "setup_marker.json");

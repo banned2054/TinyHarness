@@ -94,11 +94,19 @@ internal static partial class SandboxProvisionLeaseStore
     private const int  ReadRetryDelayMs               = 20;
 
     /// <summary>
+    ///     <para>仅供离线测试隔离默认提权租约目录。</para>
+    ///     <para>Isolates the default provisioning lease directory during offline tests.</para>
+    /// </summary>
+    internal static string? DefaultLeaseDirectoryOverrideForTests { get; set; }
+
+    /// <summary>
     ///     <para>返回默认跨进程租约目录（CLI 与 Desktop 共享当前用户的 LocalApplicationData 目录）。</para>
     ///     <para>Returns the default cross-process lease directory shared by CLI and Desktop under LocalApplicationData.</para>
     /// </summary>
     internal static string ResolveDefaultLeaseDirectory()
     {
+        if (DefaultLeaseDirectoryOverrideForTests is { } directory) return directory;
+
         var baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrWhiteSpace(baseDir))
             baseDir = Path.GetTempPath();

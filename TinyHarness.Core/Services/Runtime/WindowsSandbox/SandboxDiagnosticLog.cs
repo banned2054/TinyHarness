@@ -233,3 +233,37 @@ public static class SandboxDiagnosticLog
     }
 #endif
 }
+
+/// <summary>
+///     <para>
+///         非条件编译的进程内诊断通道：Release 构建同样保留，供调用方观察必须显式告知的兼容路径事件；
+///         没有订阅者时只是一次空调用，不写文件、不阻塞执行。
+///     </para>
+///     <para>
+///         An unconditional in-process diagnostic channel: it survives Release builds so callers can observe
+///         compatibility-path events that must be reported explicitly; with no subscriber it is a no-op that never
+///         writes files or blocks execution.
+///     </para>
+/// </summary>
+/// <remarks>
+///     <para>消息只允许白名单字段（键名、原因与迁移提示），不得携带环境变量值、命令正文或凭据。</para>
+///     <para>Messages carry whitelisted fields only (key names, reasons, and migration hints), never environment values, command text, or credentials.</para>
+/// </remarks>
+internal static class SandboxReleaseDiagnostic
+{
+    /// <summary>
+    ///     <para>订阅 Release 可见诊断；订阅者必须自行决定输出位置。</para>
+    ///     <para>Subscribes to Release-visible diagnostics; subscribers choose their own sink.</para>
+    /// </summary>
+    internal static event Action<string, string>? Reported;
+
+    /// <summary>
+    ///     <para>发布一条 Release 可见诊断；调用点保证消息已按白名单脱敏。</para>
+    ///     <para>Publishes one Release-visible diagnostic; call sites guarantee the message is whitelist-sanitized.</para>
+    /// </summary>
+    internal static void Report(string category, string message)
+    {
+        var handler = Reported;
+        if (handler is not null) handler(category, message);
+    }
+}

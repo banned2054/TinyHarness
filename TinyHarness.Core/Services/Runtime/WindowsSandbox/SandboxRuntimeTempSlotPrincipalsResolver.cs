@@ -11,16 +11,14 @@ namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 ///     <para>
 ///         解析一次沙箱执行所需的槽位主体：本次执行的沙箱账户 SID（来自 <c>LoadAccount</c>）与受管沙箱组
 ///         （<c>TinyHarnessUsers</c>，以及当前部署代要求的 <c>TinyHarnessAuthUsers</c>）。组 SID 与账户族无关，
-///         完整的两组结果在进程内缓存，使同一槽位索引在普通执行与 C2 授权执行之间复用同一份 DACL 主体集合，
-///         避免“一端创建、另一端校验失败”的自伤。
+///         每次解析都会查询当前组 SID，使长驻宿主在 provisioning 重建受管组后立即使用新代主体。
 ///     </para>
 ///     <para>
 ///         Resolves the slot principals of one sandbox execution: the execution's sandbox account SID (from
 ///         <c>LoadAccount</c>) plus the managed sandbox groups (<c>TinyHarnessUsers</c> and, on the current
 ///         deployment generation, <c>TinyHarnessAuthUsers</c>). The group SIDs are independent of the account family
-///         and the complete two-group result is cached per process, so the same slot index reuses one DACL principal
-///         set across ordinary and C2 authorized executions instead of letting one side create a slot the other side
-///         can never re-validate.
+///         and are resolved on every call so a long-lived host observes new principals after provisioning recreates
+///         the managed groups.
 ///     </para>
 /// </summary>
 /// <remarks>
@@ -43,15 +41,13 @@ namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 ///         both groups.
 ///     </para>
 ///     <para>
-///         只缓存两组齐全的成功结果：单组 fallback 绝不进入缓存，因此 provisioning 升级到 v7 后同一进程内的下一次
-///         解析仍能解析出两组。解析只读本地账户数据库与两个小型 JSON 文件，必须在 <c>LoadAccount</c> 之后、槽位
-///         获取之前调用，且禁止在拒读刷新门内调用。
+///         组 SID 不跨调用缓存，因此 provisioning 更换受管组后下一次解析即采用新主体。解析只读本地账户数据库与
+///         两个小型 JSON 文件，必须在 <c>LoadAccount</c> 之后、槽位获取之前调用，且禁止在拒读刷新门内调用。
 ///     </para>
 ///     <para>
-///         Only a successful two-group result is cached: the single-group fallback never enters the cache, so after
-///         provisioning upgrades to v7 the same process still resolves both groups on its next call. Resolution only
-///         reads the local account database and two small JSON files and must run after <c>LoadAccount</c> and before
-///         acquiring a slot, never inside the deny-read refresh gate.
+///         Group SIDs are not cached across calls, so the next resolution observes replacement managed groups after
+///         provisioning. Resolution only reads the local account database and two small JSON files and must run after
+///         <c>LoadAccount</c> and before acquiring a slot, never inside the deny-read refresh gate.
 ///     </para>
 /// </remarks>
 [SupportedOSPlatform("windows")]
@@ -68,10 +64,6 @@ internal static class SandboxRuntimeTempSlotPrincipalsResolver
     ///     <para>The managed local group name used by the C2 authorized sandbox principals.</para>
     /// </summary>
     internal const string SandboxAuthorizedUsersGroupName = "TinyHarnessAuthUsers";
-
-    private static readonly Lock Gate = new();
-
-    private static IReadOnlyList<SecurityIdentifier>? _cachedSharedSids;
 
     /// <summary>
     ///     <para>
@@ -112,12 +104,11 @@ internal static class SandboxRuntimeTempSlotPrincipalsResolver
     /// <summary>
     ///     <para>
     ///         带组查询接缝的解析重载：<paramref name="resolveGroupSid" /> 返回 null 表示该组确实不存在，抛出
-    ///         异常表示翻译失败。接缝旁路进程内缓存，避免测试注入的合成 SID 污染生产解析结果。
+///         异常表示翻译失败。
     ///     </para>
     ///     <para>
     ///         The resolver overload with a group-lookup seam: <paramref name="resolveGroupSid" /> returns null when
-    ///         the group genuinely does not exist and throws when the translation fails. The seam bypasses the
-    ///         process-wide cache so test-injected synthetic SIDs never pollute production resolution.
+///         the group genuinely does not exist and throws when the translation fails.
     ///     </para>
     /// </summary>
     internal static SandboxRuntimeTempSlotPrincipals Resolve(
@@ -130,6 +121,72 @@ internal static class SandboxRuntimeTempSlotPrincipalsResolver
         return ResolveCore(sandboxAccountSid, components, authorizedReadRequired, resolveGroupSid);
     }
 
+    /// <summary>
+    ///     <para>
+    ///         只解析受管共享组集合（不涉及执行账户、不读取 marker/凭据），供组合期受管 NuGet scratch 模板使用。
+    ///         缺少 <c>TinyHarnessUsers</c> 或任何翻译错误返回 null，调用方据此退回宿主专用骨架；本方法不缓存，
+    ///         使组合期失败不会固化为进程级状态。
+    ///     </para>
+    ///     <para>
+    ///         Resolves only the managed shared-group set (no execution account, no marker or credential read) for
+    ///         the composition-time managed NuGet scratch template. A missing <c>TinyHarnessUsers</c> or any
+    ///         translation error returns null so callers fall back to the host-only skeleton; nothing is cached, so a
+    ///         composition-time failure never becomes process-wide state.
+    ///     </para>
+    /// </summary>
+    internal static IReadOnlyList<SecurityIdentifier>? TryResolveSharedGroups(
+        Func<string, SecurityIdentifier?>? resolveGroupSid = null)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+
+        try
+        {
+            var lookup = resolveGroupSid ?? TranslateGroup;
+            var users = lookup(SandboxUsersGroupName);
+            if (users is null) return null;
+
+            // 授权组缺失或不可翻译都退回单组：组合骨架不负责判定部署代。
+            var authorized = lookup(SandboxAuthorizedUsersGroupName);
+            return authorized is null ? [users] : [users, authorized];
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按当前部署代解析受管共享组：普通组必需，授权组缺失时只有已确认 legacy 的普通 home 才允许单组。
+    ///         组缺失、翻译失败或 legacy 证据不足都抛出，由调用方计入就绪问题，绝不静默降级。
+    ///     </para>
+    ///     <para>
+    ///         Resolves the managed shared groups for the current deployment generation: the ordinary group is always
+    ///         required, and a missing authorization group is only allowed for a confirmed legacy ordinary home.
+    ///         Missing groups, translation failures, or insufficient legacy evidence throw so the caller records a
+    ///         readiness problem instead of silently degrading.
+    ///     </para>
+    /// </summary>
+    /// <param name="components">
+    ///     <para>用于判定 legacy 证据的生效组件。</para>
+    ///     <para>The effective components used to judge legacy-generation evidence.</para>
+    /// </param>
+    /// <param name="authorizedReadRequired">
+    ///     <para>C2 授权执行为 true，此时无条件要求两组。</para>
+    ///     <para>True for a C2 authorized execution, which unconditionally requires both groups.</para>
+    /// </param>
+    /// <param name="resolveGroupSid">
+    ///     <para>组查询接缝；null 时查询本机组，返回 null 表示该组确实不存在。</para>
+    ///     <para>
+    ///         Group-lookup seam; null queries the local machine, and a null result means the group genuinely does not
+    ///         exist.
+    ///     </para>
+    /// </param>
+    internal static IReadOnlyList<SecurityIdentifier> ResolveSharedGroups(
+        WindowsSandboxComponents components, bool authorizedReadRequired,
+        Func<string, SecurityIdentifier?>? resolveGroupSid = null) =>
+        ResolveSharedGroupSidsCore(components, authorizedReadRequired, resolveGroupSid ?? TranslateGroup);
+
     private static SandboxRuntimeTempSlotPrincipals ResolveCore(
         SecurityIdentifier                  sandboxAccountSid,
         WindowsSandboxComponents            components,
@@ -139,28 +196,9 @@ internal static class SandboxRuntimeTempSlotPrincipalsResolver
         ArgumentNullException.ThrowIfNull(sandboxAccountSid);
         ArgumentNullException.ThrowIfNull(components);
 
-        var shared  = ResolveSharedGroupSids(components, authorizedReadRequired, resolveGroupSid);
+        var shared  = ResolveSharedGroupSidsCore(components, authorizedReadRequired,
+                                                 resolveGroupSid ?? TranslateGroup);
         return new SandboxRuntimeTempSlotPrincipals(shared, [sandboxAccountSid]);
-    }
-
-    private static IReadOnlyList<SecurityIdentifier> ResolveSharedGroupSids(
-        WindowsSandboxComponents            components,
-        bool                                authorizedReadRequired,
-        Func<string, SecurityIdentifier?>?  resolveGroupSid)
-    {
-        if (resolveGroupSid is not null)
-            return ResolveSharedGroupSidsCore(components, authorizedReadRequired, resolveGroupSid);
-
-        lock (Gate)
-        {
-            // 只有两组齐全的结果才进入缓存：失败与单组 fallback 必须每次重新解析，避免把暂时性失败或旧部署代
-            // 固化为进程级状态。
-            if (_cachedSharedSids is { } cached) return cached;
-
-            var resolved = ResolveSharedGroupSidsCore(components, authorizedReadRequired, TranslateGroup);
-            if (resolved.Count > 1) _cachedSharedSids = resolved;
-            return resolved;
-        }
     }
 
     private static IReadOnlyList<SecurityIdentifier> ResolveSharedGroupSidsCore(

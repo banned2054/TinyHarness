@@ -696,7 +696,27 @@ internal static class SandboxRuntimeTempSlotContract
     }
 
     private static void CheckOwnerRightsInheritance(
-        IReadOnlyList<SandboxRuntimeTempSlotNative.RawAce> aces, List<string> problems)
+        IReadOnlyList<SandboxRuntimeTempSlotNative.RawAce> aces, List<string> problems) =>
+        CheckOwnerRightsInheritance(aces, problems, SandboxRuntimeTempSlotAcl.OwnerRightsChildRights, "slot");
+
+    /// <summary>
+    ///     <para>
+    ///         校验子项 <c>OWNER RIGHTS</c>（<c>S-1-3-4</c>）继承约束：必须以 <c>CI|OI|IO</c> 且不带
+    ///         <c>NoPropagateInherit</c> 向全部深层子项传播，且只授予调用方给出的最小权限（不含任何写位）。
+    ///         槽位契约与受管 NuGet scratch 契约共用本实现，仅标签与期望掩码不同。
+    ///     </para>
+    ///     <para>
+    ///         Validates the child <c>OWNER RIGHTS</c> (<c>S-1-3-4</c>) inheritance constraint: it must propagate
+    ///         to all deeper children with <c>CI|OI|IO</c> and without <c>NoPropagateInherit</c>, granting only the
+    ///         caller-supplied minimal rights (no write bits). The slot and managed NuGet scratch contracts share
+    ///         this implementation and differ only in label and expected mask.
+    ///     </para>
+    /// </summary>
+    internal static void CheckOwnerRightsInheritance(
+        IReadOnlyList<SandboxRuntimeTempSlotNative.RawAce> aces,
+        List<string>                                       problems,
+        uint                                               expectedChildRights,
+        string                                             label)
     {
         var ownerRightsAces = aces
             .Where(ace => !ace.Denied &&
@@ -705,8 +725,8 @@ internal static class SandboxRuntimeTempSlotContract
             .ToArray();
         if (ownerRightsAces.Length == 0)
         {
-            problems.Add("owner rights: missing inheritable OWNER RIGHTS (S-1-3-4) ACE to strip implicit child " +
-                         "owner WRITE_DAC");
+            problems.Add($"owner rights: missing inheritable OWNER RIGHTS (S-1-3-4) ACE on the {label} to strip " +
+                         "implicit child owner WRITE_DAC");
             return;
         }
 
@@ -716,12 +736,12 @@ internal static class SandboxRuntimeTempSlotContract
             if ((expanded & WriteBits) != 0)
                 problems.Add($"owner rights: OWNER RIGHTS (S-1-3-4) ACE must not grant write rights " +
                              $"0x{expanded & WriteBits:x8}");
-            var extraOwnerRights = expanded & ~SandboxRuntimeTempSlotAcl.OwnerRightsChildRights;
+            var extraOwnerRights = expanded & ~expectedChildRights;
             if (extraOwnerRights != 0)
                 problems.Add($"owner rights: OWNER RIGHTS (S-1-3-4) ACE grants rights beyond READ_CONTROL " +
                              $"(extra 0x{extraOwnerRights:x8})");
             if (!ace.InheritOnly)
-                problems.Add("owner rights: OWNER RIGHTS (S-1-3-4) ACE on the slot root must be inherit-only");
+                problems.Add($"owner rights: OWNER RIGHTS (S-1-3-4) ACE on the {label} root must be inherit-only");
         }
 
         var propagatesToAllChildren = ownerRightsAces.Any(ace =>
@@ -746,7 +766,7 @@ internal static class SandboxRuntimeTempSlotContract
         return root | dir | files;
     }
 
-    private static void CheckBaseSecurity(
+    internal static void CheckBaseSecurity(
         SandboxRuntimeTempSlotNative.RawSecurity security,
         string                                   label,
         SecurityIdentifier                       expectedOwner,
@@ -785,7 +805,7 @@ internal static class SandboxRuntimeTempSlotContract
         }
     }
 
-    private static void RequireExactNonPropagatingDeny(
+    internal static void RequireExactNonPropagatingDeny(
         IReadOnlyList<SandboxRuntimeTempSlotNative.RawAce> aces,
         SecurityIdentifier                                 sid,
         uint                                               expectedMask,
@@ -809,7 +829,7 @@ internal static class SandboxRuntimeTempSlotContract
             problems.Add($"explicit deny: the {label} deny ACE for {sid.Value} must not propagate");
     }
 
-    private static void ReportNonAllowlistedPrincipals(
+    internal static void ReportNonAllowlistedPrincipals(
         IReadOnlyList<SandboxRuntimeTempSlotNative.RawAce> aces,
         HashSet<string>                                    allowlist,
         string                                             label,
@@ -825,7 +845,7 @@ internal static class SandboxRuntimeTempSlotContract
         }
     }
 
-    private static void RequirePropagatingInheritableAllow(
+    internal static void RequirePropagatingInheritableAllow(
         SandboxRuntimeTempSlotNative.RawSecurity security,
         string                                   sidValue,
         uint                                     required,
@@ -848,7 +868,7 @@ internal static class SandboxRuntimeTempSlotContract
             problems.Add($"required {role}: {sidValue} misses 0x{required & ~granted:x8} of the expected rights");
     }
 
-    private static HashSet<string> ManagementPrincipals(
+    internal static HashSet<string> ManagementPrincipals(
         SecurityIdentifier hostOwner, IReadOnlyList<SecurityIdentifier> managementSids)
     {
         var management = new HashSet<string>(managementSids.Select(sid => sid.Value), StringComparer.OrdinalIgnoreCase)

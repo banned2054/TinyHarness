@@ -132,6 +132,12 @@ public sealed class ProcessSandboxSetupInvoker(WindowsSandboxComponents componen
                 ArgumentException("The process invoker runs refreshes only; provisioning must go through the management entry point.",
                                   nameof(payload));
 
+        var componentRoots = WindowsSandboxComponentResolver.ComponentExclusionRoots(payload.WriteRoots,
+                                                                                     components.SandboxHome);
+        RequireRefreshComponentPlacement(components.SetupExecutablePath, "setup executable", componentRoots);
+        if (!string.IsNullOrWhiteSpace(components.RunnerExecutablePath))
+            RequireRefreshComponentPlacement(components.RunnerExecutablePath, "runner executable", componentRoots);
+
         var payloadJson =
             JsonSerializer.SerializeToUtf8Bytes(payload, WindowsSandboxJsonContext.Default.SandboxSetupPayload);
         var base64Payload = Convert.ToBase64String(payloadJson);
@@ -264,6 +270,19 @@ public sealed class ProcessSandboxSetupInvoker(WindowsSandboxComponents componen
             if (!exitConfirmationOwningProcess)
                 process.Dispose();
         }
+    }
+
+    private static void RequireRefreshComponentPlacement(string path, string label, IReadOnlyList<string> roots)
+    {
+        var identity = SandboxFinalPathResolver.TryResolveFileIdentity(path);
+        if (identity is null && File.Exists(path) && OperatingSystem.IsWindows())
+            throw new InvalidOperationException(
+                $"The Windows sandbox {label} '{path}' could not be resolved to a final regular file path; " +
+                "refusing to launch the sandbox setup helper.");
+        if (WindowsSandboxComponentResolver.FindPlacementConflict(path, identity?.FinalPath, roots) is { } root)
+            throw new InvalidOperationException(
+                $"The Windows sandbox {label} '{path}' overlaps the sandbox writable or host-managed root '{root}'; " +
+                "refusing to launch the sandbox setup helper.");
     }
 
     internal ProcessStartInfo BuildStartInfo(string base64Payload)

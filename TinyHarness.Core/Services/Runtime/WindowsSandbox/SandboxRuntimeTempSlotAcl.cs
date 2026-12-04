@@ -262,7 +262,18 @@ internal sealed class SandboxRuntimeTempSlotAclSpec
                              StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static void ValidatePrincipals(IReadOnlyList<SecurityIdentifier> all, string parameterName)
+    /// <summary>
+    ///     <para>
+    ///         校验模板主体集合：拒绝宽泛或特殊主体与重复主体；<paramref name="parameterName" /> 只在调用方确实能指向
+    ///         单个参数时提供，合并多组主体的调用方传 null，避免把问题错误归到某一个集合参数名下。
+    ///     </para>
+    ///     <para>
+    ///         Validates a template's principal set, refusing overly broad or special principals and duplicates;
+    ///         <paramref name="parameterName" /> is supplied only when it truly names one parameter, so callers that
+    ///         merge several principal groups pass null instead of attributing the problem to one collection.
+    ///     </para>
+    /// </summary>
+    internal static void ValidatePrincipals(IReadOnlyList<SecurityIdentifier> all, string? parameterName = null)
     {
         var distinct = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var sid in all)

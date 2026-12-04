@@ -76,15 +76,21 @@ public sealed record WindowsSandboxSettings
 
     /// <summary>
     ///     <para>
-    ///         目标命令的临时写根（TEMP/TMP/USERPROFILE 重定向目标）。缺省 &lt;sandboxHome&gt;\tmp。
-    ///         必须是绝对路径，且不得位于工作区写根内，也不得覆盖凭据目录
-    ///         （&lt;sandboxHome&gt;\.sandbox-secrets）或落入其中——任一重叠都拒绝执行（fail closed）。
+    ///         目标命令的显式临时写根。缺省为 null：不派生静态临时根，每次执行由独占槽位提供 TEMP/TMP 与
+    ///         其余用户目录。显式配置时 TEMP/TMP 指向该根；组合期静态环境还让七个用户目录
+    ///         （TEMP/TMP/USERPROFILE/HOME/DOTNET_CLI_HOME/APPDATA/LOCALAPPDATA）都指向它，而单次执行的
+    ///         spawn 环境把其余用户目录继续收敛到本次槽位。必须是绝对路径，且不得位于工作区写根内，
+    ///         也不得覆盖凭据目录（&lt;sandboxHome&gt;\.sandbox-secrets）或落入其中——任一重叠都拒绝执行
+    ///         （fail closed）。
     ///     </para>
     ///     <para>
-    ///         The temp write root for target commands (TEMP/TMP/USERPROFILE redirect
-    ///         target). Defaults to &lt;sandboxHome&gt;\tmp. It must be absolute, must not
-    ///         sit inside a workspace write root, and must never cover the credentials
-    ///         directory (&lt;sandboxHome&gt;\.sandbox-secrets) or lie inside it — any overlap
+    ///         The explicit temp write root for target commands. Defaults to null: no static temp root is derived,
+    ///         and each execution takes TEMP/TMP and the other user directories from its exclusive slot. When
+    ///         configured explicitly, TEMP/TMP point at that root; the composition-time static environment also
+    ///         points all seven user directories (TEMP/TMP/USERPROFILE/HOME/DOTNET_CLI_HOME/APPDATA/LOCALAPPDATA)
+    ///         at it, while the per-execution spawn environment keeps the remaining user directories inside this
+    ///         slot. The value must be absolute, must not sit inside a workspace write root, and must never cover
+    ///         the credentials directory (&lt;sandboxHome&gt;\.sandbox-secrets) or lie inside it — any overlap
     ///         refuses execution (fail closed).
     ///     </para>
     /// </summary>
