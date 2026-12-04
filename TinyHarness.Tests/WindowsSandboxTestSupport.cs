@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Runtime;
@@ -403,11 +404,12 @@ internal sealed class FakeDesktopFactory : ISandboxDesktopFactory
 /// </summary>
 internal sealed class SandboxTestHome : IDisposable
 {
-    private readonly TestTempDir _directory = new();
+    private readonly TestTempDir _directory;
     private readonly TestTempDir _workspace = new();
 
-    public SandboxTestHome()
+    public SandboxTestHome(string? parentDirectory = null)
     {
+        _directory = new TestTempDir(parentDirectory);
         var home      = _directory.Root;
         var setupExe  = _directory.WriteBytes("setup.exe", [0x4d, 0x5a]);
         var runnerExe = _directory.WriteBytes("runner.exe", [0x4d, 0x5a]);
@@ -426,6 +428,22 @@ internal sealed class SandboxTestHome : IDisposable
     }
 
     public WindowsSandboxComponents Components { get; }
+
+    internal static void WriteCompletedMarker(string home, bool allowTcpLoopback = false)
+    {
+        var components = new WindowsSandboxComponents
+        {
+            SandboxHome = home, AllowTcpLoopback = allowTcpLoopback, SetupExecutablePath = "", RunnerExecutablePath = ""
+        };
+        Directory.CreateDirectory(components.SandboxDirectory);
+        File.WriteAllText(components.MarkerPath, JsonSerializer.Serialize(new SandboxSetupMarker
+        {
+            Version          = components.RequiredSetupVersion,
+            AllowTcpLoopback = allowTcpLoopback,
+            OfflineUsername = components.OfflineUsername,
+            OnlineUsername  = components.OnlineUsername
+        }, WindowsSandboxJsonContext.Default.SandboxSetupMarker));
+    }
 
     /// <summary>
     ///     <para>独立于沙箱 home 的工作区/临时根目录，供策略工作区与 TEMP 使用。</para>

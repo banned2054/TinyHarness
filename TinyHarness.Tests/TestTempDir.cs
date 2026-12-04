@@ -7,9 +7,9 @@ namespace TinyHarness.Tests;
 /// </summary>
 internal sealed class TestTempDir : IDisposable
 {
-    public TestTempDir()
+    public TestTempDir(string? parentDirectory = null)
     {
-        Root = Path.Combine(Path.GetTempPath(), "tinyharness-m3-" + Guid.NewGuid().ToString("N"));
+        Root = Path.Combine(parentDirectory ?? Path.GetTempPath(), "tinyharness-m3-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Root);
     }
 

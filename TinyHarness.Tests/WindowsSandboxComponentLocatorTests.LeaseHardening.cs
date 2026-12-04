@@ -317,14 +317,19 @@ public sealed partial class WindowsSandboxComponentLocatorTests
                 SandboxHome = home.Components.SandboxHome
             };
 
-            TestAssert.Throws<InvalidOperationException>(() =>
+            var composeError = TestAssert.Throws<InvalidOperationException>(() =>
                 WindowsSandboxComposer.Compose(baseSettings with { AdditionalWriteRoots = [danglingLink] },
                                                workspace.Root, appBaseDirectory : packageDir.Root));
 
             var provisioner = new WindowsSandboxProvisioner(new StubElevator());
-            TestAssert.Throws<InvalidOperationException>(() =>
+            var provisionError = TestAssert.Throws<InvalidOperationException>(() =>
                 provisioner.BuildPlan(baseSettings with { AdditionalWriteRoots = [danglingLink] },
                                       workspace.Root, "TestUser", packageDir.Root));
+            Assert.Multiple(() =>
+            {
+                Assert.That(composeError.Message, Does.Contain("could not be verified").And.Contain(danglingLink));
+                Assert.That(provisionError.Message, Does.Contain("could not be verified").And.Contain(danglingLink));
+            });
 
             var validExec = WindowsSandboxComposer.Compose(baseSettings, workspace.Root,
                                                            appBaseDirectory : packageDir.Root);

@@ -79,9 +79,9 @@ public class WindowsSandboxNetworkTests
                                                       workspace.Root);
         var identity = composed.ExecutionPolicy.PolicyIdentity;
         TestAssert.Contains("network=enabled", identity, StringComparison.Ordinal);
-        // v8 引入授权读段（C2 获批读授权通道），旧 v7 身份随之失效（预期语义成本）。
-        Assert.That(WindowsSandboxComposer.PolicyIdentityVersion, Is.EqualTo(8));
-        TestAssert.Contains("policyVersion=8", identity, StringComparison.Ordinal);
+        // v9 引入运行时临时槽分配规则与受管 NuGet scratch 映射，旧 v8 身份随之失效（预期语义成本）。
+        Assert.That(WindowsSandboxComposer.PolicyIdentityVersion, Is.EqualTo(9));
+        TestAssert.Contains("policyVersion=9", identity, StringComparison.Ordinal);
         Assert.That(composed.ExecutionPolicy.DisplayName, Does.Contain("enabled"));
     }
 
@@ -187,6 +187,7 @@ public class WindowsSandboxNetworkTests
 
         using var home      = new TestTempDir();
         using var workspace = new TestTempDir();
+        SandboxTestHome.WriteCompletedMarker(home.Root);
         var settings = TrustedSettingsFor(home) with
         {
             NetworkPolicy = SandboxNetworkPolicy.Enabled,

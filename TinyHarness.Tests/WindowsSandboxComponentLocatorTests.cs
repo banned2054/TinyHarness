@@ -720,6 +720,7 @@ public sealed partial class WindowsSandboxComponentLocatorTests
         var invoker  = new StubSetupInvoker();
         var launcher = new StubRunnerLauncher();
         var backend = new WindowsSandboxBackend(composed.Components, composed.Policy, composed.TargetEnvironment,
+                                                slotEnvironmentExtras : new Dictionary<string, string>(),
                                                 setupInvoker : invoker,
                                                 runnerLauncher : launcher,
                                                 validateWriteAcls : (_, _) => Task.CompletedTask);

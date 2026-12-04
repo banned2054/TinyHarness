@@ -86,7 +86,9 @@ public class WindowsSandboxTcpLoopbackTests
             SetupExecutablePath  = home.WriteFile("setup.exe", "stub"),
             RunnerExecutablePath = home.WriteFile("runner.exe", "stub")
         };
-        var strict   = WindowsSandboxComposer.Compose(settings, workspace.Root);
+        SandboxTestHome.WriteCompletedMarker(home.Root);
+        var strict = WindowsSandboxComposer.Compose(settings, workspace.Root);
+        SandboxTestHome.WriteCompletedMarker(home.Root, allowTcpLoopback : true);
         var loopback = WindowsSandboxComposer.Compose(settings with { AllowTcpLoopback = true }, workspace.Root);
         Assert.That(loopback.Policy.EffectiveWriteRoots, Is.EqualTo(strict.Policy.EffectiveWriteRoots));
         Assert.That(loopback.Policy.DenyWritePaths, Is.EqualTo(strict.Policy.DenyWritePaths));

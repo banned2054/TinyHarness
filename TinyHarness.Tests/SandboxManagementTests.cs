@@ -1,4 +1,6 @@
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -130,15 +132,29 @@ public sealed class SandboxManagementTests
     }
 
     [Test]
+    [NonParallelizable]
     public async Task Status_ReadyHomeExitsZeroWithOkSummary()
     {
         using var home    = new SandboxTestHome();
         using var fixture = new CliFixture();
         await UserConfigStore.SaveAsync(fixture.UserConfigPath, SandboxConfig(home, true), CancellationToken.None);
 
-        var result = await SandboxCommand.ExecuteAsync(fixture.CreateContext(),
+        var previousLookup = WindowsSandboxStateInspector.SharedGroupLookupForTests;
+        WindowsSandboxStateInspector.SharedGroupLookupForTests = name =>
+            name == SandboxRuntimeTempSlotPrincipalsResolver.SandboxUsersGroupName && OperatingSystem.IsWindows()
+                ? new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid)
+                : null;
+        int result;
+        try
+        {
+            result = await SandboxCommand.ExecuteAsync(fixture.CreateContext(),
                                                        CommandLine.Parse(["sandbox", "status"]),
                                                        CancellationToken.None);
+        }
+        finally
+        {
+            WindowsSandboxStateInspector.SharedGroupLookupForTests = previousLookup;
+        }
 
         Assert.That(result, Is.EqualTo(0));
         Assert.That(fixture.Io.Output, Does.Contain("[ok]"));
@@ -347,12 +363,13 @@ public sealed class SandboxManagementTests
         using var home     = new SandboxTestHome();
         using var fixture  = new CliFixture();
         var       elevator = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed(0) };
+        var sharedGroup = new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid);
         await UserConfigStore.SaveAsync(fixture.UserConfigPath, SandboxConfig(home, true), CancellationToken.None);
 
         var result = await SandboxCommand.ExecuteAsync(fixture.CreateContext(),
                                                        CommandLine.Parse(["sandbox", "provision", "--yes"]),
                                                        CancellationToken.None,
-                                                       new WindowsSandboxProvisioner(elevator));
+                                                       new WindowsSandboxProvisioner(elevator, null, null, _ => [sharedGroup]));
 
         Assert.That(result, Is.EqualTo(0));
         var request = TestAssert.Single(elevator.Requests);
@@ -492,20 +509,27 @@ public sealed class SandboxManagementTests
         Assert.That(plan.Payload.OfflineUsername, Is.EqualTo(WindowsSandboxComponents.DefaultOfflineUsername));
         Assert.That(plan.Payload.OnlineUsername, Is.EqualTo(WindowsSandboxComponents.DefaultOnlineUsername));
 
-        // 与 composer/policy 相同的推导：workspace-write 授予工作区、沙箱临时根与派生的
-        // NuGet 缓存/工具根；读根覆盖工作区与临时根；元数据子目录保持 deny-write 保护。
-        var expectedTemp = Path.Combine(home.Components.SandboxHome, "tmp");
-        Assert.That(plan.Payload.ReadRoots, Is.EqualTo([workspace.Root, expectedTemp]));
+        // 与 composer/policy 相同的推导：workspace-write 授予工作区与派生的 NuGet 缓存/工具根；
+        // 默认临时根已退出静态写根（每次执行使用独占槽位目录），旧 <home>\tmp 不创建、不进入 payload。
+        var legacyTemp = Path.Combine(home.Components.SandboxHome, "tmp");
+        Assert.That(plan.Payload.ReadRoots, Is.EqualTo([workspace.Root]));
         Assert.That(plan.Payload.WriteRoots,
                     Is.EqualTo([workspace.Root,
-                                expectedTemp,
                                 Path.Combine(home.Components.SandboxHome, "nuget-cache"),
                                 Path.Combine(home.Components.SandboxHome, "tools")]));
         Assert.That(plan.Payload.DenyWritePaths, Is.Empty,
                     "Missing metadata paths must not be materialized by the setup helper.");
 
-        Assert.That(plan.TempRoot, Is.EqualTo(expectedTemp));
-        Assert.That(Directory.Exists(expectedTemp), Is.False, "BuildPlan must not create the temp root");
+        // 未显式配置 SandboxTempRoot 时 payload 不含静态临时根，plan 也如实报告 null。
+        Assert.That(plan.TempRoot, Is.Null);
+        Assert.That(Directory.Exists(legacyTemp), Is.False, "BuildPlan must not create the legacy temp root");
+        Assert.That(plan.Payload.WriteRoots, Does.Not.Contain(legacyTemp));
+        // 受管 scratch 只作为宿主侧路径暴露，绝不进入 helper write_roots。
+        Assert.That(plan.NuGetScratchRoot,
+                    Is.EqualTo(SandboxManagedNuGetScratchLayout.KeyDirectory(
+                                   home.Components.SandboxHome,
+                                   Path.Combine(home.Components.SandboxHome, "nuget-cache"))));
+        Assert.That(plan.Payload.WriteRoots, Does.Not.Contain(plan.NuGetScratchRoot));
         Assert.That(plan.Base64Payload.Length <= ProcessSandboxSetupInvoker.PayloadArgumentCharacterLimit, Is.True);
         Assert.That(plan.PayloadSha256, Is.EqualTo(Convert.ToHexString(SHA256.HashData(plan.PayloadJson))));
         Assert.That(plan.AuditPath,
@@ -513,23 +537,369 @@ public sealed class SandboxManagementTests
     }
 
     [Test]
-    public void Provisioner_BlankHomeUsesFixedDefaultAndForkAccountNames()
+    public void Provisioner_RejectsComponentsPlacedInsideTheManagedScratchContainer()
     {
         if (!OperatingSystem.IsWindows()) return;
 
         using var home      = new SandboxTestHome();
         using var workspace = new TestTempDir();
-        var       settings  = SandboxSettings(home) with { SandboxHome = "" };
+        // setup 与 runner 都放在受管 scratch 容器内：组合期与 provisioning 都必须在提权前拒绝，
+        // 且该容器不因组件校验进入 helper write_roots。
+        var scratchContainer = Directory.CreateDirectory(
+            SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Components.SandboxHome)).FullName;
+        var setupInScratch  = Path.Combine(scratchContainer, "setup.exe");
+        var runnerInScratch = Path.Combine(scratchContainer, "runner.exe");
+        File.WriteAllText(setupInScratch, "stub-setup");
+        File.WriteAllText(runnerInScratch, "stub-runner");
+        var settings = SandboxSettings(home) with
+        {
+            SetupExecutablePath = setupInScratch, RunnerExecutablePath = runnerInScratch
+        };
 
-        var plan =
-            new WindowsSandboxProvisioner(new FakeSetupElevator()).BuildPlan(settings, workspace.Root, "TestUser");
+        var planError = TestAssert.Throws<InvalidOperationException>(() =>
+            new WindowsSandboxProvisioner(new FakeSetupElevator()).BuildPlan(settings, workspace.Root, "TestUser"));
+        Assert.Multiple(() =>
+        {
+            Assert.That(planError!.Message, Does.Contain(scratchContainer));
+            Assert.That(planError.Message, Does.Contain("writable root"));
+        });
 
-        Assert.That(plan.Payload.SandboxHome, Is.EqualTo(WindowsSandboxComponents.DefaultSandboxHome));
-        Assert.That(plan.Components.SandboxHome, Is.EqualTo(WindowsSandboxComponents.DefaultSandboxHome));
-        Assert.That(plan.Payload.OfflineUsername, Is.EqualTo("TinyHarnessOffline"));
-        Assert.That(plan.Payload.OnlineUsername, Is.EqualTo("TinyHarnessOnline"));
-        // 固定默认 home 必须位于所有工作区写根之外，否则组合会因其可被篡改而拒绝。
-        Assert.That(Workspace.IsInside(workspace.Root, plan.Components.SandboxHome), Is.False);
+        // 正常位置的组件仍通过，且 helper write_roots 与受管 scratch 容器保持互斥。
+        var normalPlan = new WindowsSandboxProvisioner(new FakeSetupElevator())
+                        .BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+        Assert.Multiple(() =>
+        {
+            Assert.That(normalPlan.Payload.WriteRoots, Does.Not.Contain(scratchContainer));
+            Assert.That(normalPlan.Payload.WriteRoots, Does.Not.Contain(normalPlan.NuGetScratchRoot));
+            Assert.That(normalPlan.Payload.WriteRoots, Does.Not.Contain(Path.GetDirectoryName(normalPlan.NuGetScratchRoot)));
+        });
+    }
+
+    [Test]
+    public void WorkspaceAclGrant_RejectsComponentsInsideWritableRootsOrTheScratchContainer()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        // 组件位于授权目标（将成为沙箱可写根）与受管 scratch 容器内两种情况都必须按词法落点拒绝。
+        var inTarget = workspace.WriteFile("setup.exe", "stub");
+        var inScratch = Directory.CreateDirectory(
+            SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Root)).FullName;
+        var inContainer = Path.Combine(inScratch, "runner.exe");
+        File.WriteAllText(inContainer, "stub");
+
+        var targetError = TestAssert.Throws<InvalidDataException>(() =>
+            Core.Services.Runtime.ProcessWorkspaceAclGrant.RequireComponentOutsideRoots(
+                inTarget, "Windows sandbox setup executable", [workspace.Root]));
+        Assert.Multiple(() =>
+        {
+            Assert.That(targetError!.Message, Does.Contain(inTarget));
+            Assert.That(targetError.Message, Does.Contain(workspace.Root));
+        });
+
+        var placeholder = home.WriteFile("placeholder.txt", "x");
+        var containerError = TestAssert.Throws<InvalidDataException>(() =>
+            Core.Services.Runtime.ProcessWorkspaceAclGrant.RequireComponentOutsideRoots(
+                inContainer, "Windows sandbox runner executable", [placeholder, inScratch]));
+        Assert.That(containerError!.Message, Does.Contain(inScratch));
+
+        // 正常位置（组件不在任何授权/写根/scratch 容器内）必须通过。
+        var outside = home.WriteFile("outside/runner.exe", "stub");
+        Assert.DoesNotThrow(() => Core.Services.Runtime.ProcessWorkspaceAclGrant.RequireComponentOutsideRoots(
+                                      outside, "Windows sandbox runner executable",
+                                      [workspace.Root, inScratch]));
+    }
+
+    [Test]
+    public void WorkspaceAclGrant_ValidatePreparationScopeRejectsComponentsInsideTheScratchContainer()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new SandboxTestHome();
+        using var workspace = new TestTempDir();
+        var       homePath  = home.Components.SandboxHome;
+        // 容器内放置一个真实存在的组件候选文件：准备范围的组件校验必须按最终落点拒绝，而不是只做纯函数判断。
+        var container = Directory.CreateDirectory(
+            SandboxManagedNuGetScratchLayout.ContainerDirectory(homePath)).FullName;
+        var inContainer = Path.Combine(container, "runner.exe");
+        File.WriteAllText(inContainer, "stub");
+        var settings = new WindowsSandboxSettings
+        {
+            Enabled              = true,
+            SandboxHome          = homePath,
+            SetupExecutablePath  = home.Components.SetupExecutablePath,
+            RunnerExecutablePath = inContainer
+        };
+
+        // 合法位置作为对照：同一调用路径在组件位于容器外时通过（不依赖容器已 provisioning）。
+        var target   = WorkspaceDirectoryIdentity.Capture(workspace.Root);
+        var legalSettings = settings with { RunnerExecutablePath = home.Components.RunnerExecutablePath };
+        var legalGrant = new Core.Services.Runtime.ProcessWorkspaceAclGrant(
+            [], [workspace.Root], legalSettings);
+        Assert.DoesNotThrow(() => legalGrant.ValidatePreparationScope(target));
+
+        // 组件落在受管 scratch 容器内：准备阶段在修改任何 ACL 之前按容器边界拒绝。
+        var grant = new Core.Services.Runtime.ProcessWorkspaceAclGrant(
+            [], [workspace.Root], settings);
+        var error = TestAssert.Throws<InvalidDataException>(() => grant.ValidatePreparationScope(target));
+        Assert.Multiple(() =>
+        {
+            Assert.That(error!.Message, Does.Contain(inContainer));
+            Assert.That(error.Message, Does.Contain(container));
+            Assert.That(error.Message, Does.Contain("host-managed root"));
+        });
+    }
+
+    [Test]
+    public void HelperGrantScopeRecheck_RejectsComponentsInsideTheScratchContainer()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new SandboxTestHome();
+        using var workspace = new TestTempDir();
+        var       homePath  = home.Components.SandboxHome;
+        var container = Directory.CreateDirectory(
+            SandboxManagedNuGetScratchLayout.ContainerDirectory(homePath)).FullName;
+        var inContainer = Path.Combine(container, "setup.exe");
+        File.WriteAllText(inContainer, "stub");
+        var context = new Core.Services.Runtime.WorkspaceSandboxAclContext(
+            homePath, "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002");
+        var target = WorkspaceDirectoryIdentity.Capture(workspace.Root);
+
+        // helper 侧独立复核使用请求携带的组件路径：容器内组件必须在任何 ACL 变更之前失败。
+        var error = TestAssert.Throws<InvalidDataException>(() =>
+            Core.Services.Runtime.ProcessWorkspaceAclGrant.ValidateSandboxHomeAndGrantTarget(
+                target, context, [inContainer], [workspace.Root]));
+        Assert.Multiple(() =>
+        {
+            Assert.That(error!.Message, Does.Contain(inContainer));
+            Assert.That(error.Message, Does.Contain(container));
+        });
+
+        // 同一请求把组件放在容器外即通过，证明拒绝来自组件位置而不是其他前置条件。
+        Assert.DoesNotThrow(() => Core.Services.Runtime.ProcessWorkspaceAclGrant.ValidateSandboxHomeAndGrantTarget(
+                                      target, context, [home.Components.SetupExecutablePath], [workspace.Root]));
+    }
+
+    [Test]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Provisioner_ScratchRefreshFailureFailsReadinessButStillCompletes()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new SandboxTestHome();
+        using var workspace = new TestTempDir();
+        var cache = Path.Combine(home.Components.SandboxHome, "nuget-cache");
+        var spec  = ScratchSpecFor(cache);
+        var scratch = SandboxManagedNuGetScratchInitializer.EnsureForComposition(
+            home.Components.SandboxHome, cache, spec);
+        // key 被不明主体放宽：刷新必须计入问题并使就绪检查失败，但 provisioning 终态仍是 Completed。
+        SandboxRuntimeTempSlotTestSupport.Tamper(scratch.Directory, security =>
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                                       new System.Security.Principal.SecurityIdentifier(
+                                           System.Security.Principal.WellKnownSidType.WorldSid, null),
+                                       System.Security.AccessControl.FileSystemRights.Modify,
+                                       System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                                       System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                                       System.Security.AccessControl.PropagationFlags.None,
+                                       System.Security.AccessControl.AccessControlType.Allow)));
+
+        var elevator    = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var provisioner = new WindowsSandboxProvisioner(elevator);
+        var plan        = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+
+        var result = await provisioner.ProvisionAsync(plan, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(plan.NuGetScratchRoot, Is.EqualTo(scratch.Directory));
+            Assert.That(result.Outcome, Is.EqualTo(SandboxProvisionOutcome.Completed));
+            Assert.That(result.PostInspection, Is.Not.Null);
+            Assert.That(result.PostInspection!.Ready, Is.False,
+                        "an abnormal scratch DACL must fail the post-provisioning readiness check");
+            Assert.That(string.Join("; ", result.PostInspection.Problems),
+                        Does.Contain("managed NuGet scratch"));
+        });
+    }
+
+    [Test]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Provisioner_MissingAuthUsersOnModernHome_FailsReadinessWithoutTouchingScratch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new SandboxTestHome();
+        using var workspace = new TestTempDir();
+        // 明确写入授权代 marker/凭据，使“仅普通组”不再有 legacy 单组兼容依据。
+        WriteAuthorizedGeneration(home);
+        var cache = Path.Combine(home.Components.SandboxHome, "nuget-cache");
+        var currentGroups = new[]
+        {
+            new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid),
+            new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.AuthorizedSharedSid)
+        };
+        var scratch = SandboxManagedNuGetScratchInitializer.EnsureForComposition(
+            home.Components.SandboxHome, cache, SharedGroupSpecFor(cache, currentGroups));
+        var container   = SandboxManagedNuGetScratchLayout.ContainerDirectory(home.Components.SandboxHome);
+        var recordPath  = SandboxManagedScratchGenerationRecordStore.ResolveRecordPath(container);
+        var recordBefore = await File.ReadAllBytesAsync(recordPath, CancellationToken.None);
+        var aclBefore    = SnapshotAcl(scratch.Directory);
+
+        var elevator = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var provisioner = new WindowsSandboxProvisioner(
+            elevator, null, null,
+            // 只翻译普通组：现代部署缺 AuthUsers 必须走部署感知失败，而不是退回单组。
+            resolveScratchSharedGroups : components =>
+                SandboxRuntimeTempSlotPrincipalsResolver.ResolveSharedGroups(
+                    components, authorizedReadRequired : false,
+                    name => name == SandboxRuntimeTempSlotPrincipalsResolver.SandboxUsersGroupName
+                        ? currentGroups[0]
+                        : null));
+        var plan   = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+        var result = await provisioner.ProvisionAsync(plan, CancellationToken.None);
+
+        var recordAfter = await File.ReadAllBytesAsync(recordPath, CancellationToken.None);
+        var aclAfter    = SnapshotAcl(scratch.Directory);
+        var problems    = string.Join("; ", result.PostInspection?.Problems ?? []);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Outcome, Is.EqualTo(SandboxProvisionOutcome.Completed));
+            Assert.That(result.PostInspection, Is.Not.Null);
+            Assert.That(result.PostInspection!.Ready, Is.False);
+            TestAssert.Contains("managed NuGet scratch", problems, StringComparison.Ordinal);
+            TestAssert.Contains(SandboxRuntimeTempSlotPrincipalsResolver.SandboxAuthorizedUsersGroupName,
+                                problems, StringComparison.Ordinal);
+            Assert.That(recordAfter, Is.EqualTo(recordBefore), "a failed group resolution must not rewrite the generation record");
+            Assert.That(aclAfter, Is.EqualTo(aclBefore), "a failed group resolution must not rewrite the scratch ACL");
+        });
+    }
+
+    [Test]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Provisioner_LegacyHomeWithoutAuthUsers_RefreshesWithSingleGroup()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home      = new SandboxTestHome();
+        using var workspace = new TestTempDir();
+        var cache        = Path.Combine(home.Components.SandboxHome, "nuget-cache");
+        var legacyGroup  = new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid);
+        var scratch      = SandboxManagedNuGetScratchInitializer.EnsureForComposition(
+            home.Components.SandboxHome, cache, SharedGroupSpecFor(cache, [legacyGroup]));
+        var resolveCalls = 0;
+        var elevator     = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var provisioner  = new WindowsSandboxProvisioner(
+            elevator, null, null,
+            resolveScratchSharedGroups : components =>
+            {
+                resolveCalls++;
+                return SandboxRuntimeTempSlotPrincipalsResolver.ResolveSharedGroups(
+                    components, authorizedReadRequired : false,
+                    name => name == SandboxRuntimeTempSlotPrincipalsResolver.SandboxUsersGroupName
+                        ? legacyGroup
+                        : null);
+            });
+        var plan   = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+        var result = await provisioner.ProvisionAsync(plan, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Outcome, Is.EqualTo(SandboxProvisionOutcome.Completed));
+            Assert.That(result.PostInspection, Is.Not.Null);
+            Assert.That(result.PostInspection!.Ready, Is.True,
+                        "a confirmed legacy home may keep the single shared group");
+            Assert.That(string.Join("; ", result.PostInspection!.Problems), Does.Not.Contain("managed NuGet scratch"));
+            Assert.That(resolveCalls, Is.EqualTo(1));
+            Assert.That(Directory.Exists(scratch.Directory), Is.True);
+        });
+    }
+
+    [Test]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Provisioner_ScratchRefreshProcessesOtherKeysWhenThePlanKeyIsMissing()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        // 注入合成受管组作为当前代：刷新迁移是否有证据不依赖主机是否已部署受管组。
+        var currentGroups = new[]
+        {
+            new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid),
+            new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.AuthorizedSharedSid)
+        };
+
+        using var home       = new SandboxTestHome();
+        using var workspace  = new TestTempDir();
+        using var otherCache = new TestTempDir();
+        var currentCache = Path.Combine(home.Components.SandboxHome, "nuget-cache");
+        // 其他 key 属于旧一代受管组：只有刷新真正枚举并迁移它，旧主体才会从 DACL 中消失；
+        // 去掉刷新调用时该断言必然失败。
+        var oldGenerationSid = "S-1-5-21-9-8-7-1005";
+        var otherKey = SandboxManagedNuGetScratchInitializer.EnsureForComposition(
+            home.Components.SandboxHome, otherCache.Root,
+            SharedGroupSpecFor(otherCache.Root, [new System.Security.Principal.SecurityIdentifier(oldGenerationSid)]));
+        // 计划 key 未被创建：刷新不得新建它，仍须处理其他现存 key 且就绪状态只由真实问题决定。
+        var planKey = SandboxManagedNuGetScratchLayout.KeyDirectory(home.Components.SandboxHome, currentCache);
+        Assert.That(Directory.Exists(planKey), Is.False, "precondition: the plan key directory does not exist");
+
+        var elevator    = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var provisioner = new WindowsSandboxProvisioner(elevator, null, null,
+                              resolveScratchSharedGroups : _ => currentGroups);
+        var plan        = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
+        var result      = await provisioner.ProvisionAsync(plan, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Outcome, Is.EqualTo(SandboxProvisionOutcome.Completed));
+            Assert.That(Directory.Exists(plan.NuGetScratchRoot), Is.False,
+                        "the refresh must never create the missing plan key");
+            Assert.That(Directory.Exists(otherKey.Directory), Is.True);
+            // 其他现存 key 确实被刷新处理：旧代共享组已从该 key 的 DACL 迁移到本机当前受管组。
+            var allowRules = SandboxRuntimeTempSlotTestSupport.ReadAccess(otherKey.Directory)
+                                                             .GetAccessRules(true, false, typeof(SecurityIdentifier))
+                                                             .Cast<FileSystemAccessRule>();
+            Assert.That(allowRules.Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                                               rule.IdentityReference.Value == oldGenerationSid),
+                        Is.False,
+                        "the refresh must migrate the other key away from the old managed-group generation");
+            Assert.That(result.PostInspection, Is.Not.Null);
+            var problems = string.Join("; ", result.PostInspection!.Problems);
+            Assert.That(problems, Does.Not.Contain("managed NuGet scratch"),
+                        "the existing key matches the current managed groups, so the refresh must succeed");
+        });
+    }
+
+    [Test]
+    [NonParallelizable]
+    public void Provisioner_BlankHomeUsesFixedDefaultAndForkAccountNames()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var defaultBase = new TestTempDir();
+        using var home        = new SandboxTestHome();
+        using var workspace   = new TestTempDir();
+        var       previous    = WindowsSandboxComponents.DefaultSandboxHomeBaseDirectoryOverrideForTests;
+        WindowsSandboxComponents.DefaultSandboxHomeBaseDirectoryOverrideForTests = defaultBase.Root;
+        try
+        {
+            var settings = SandboxSettings(home) with { SandboxHome = "" };
+
+            var plan =
+                new WindowsSandboxProvisioner(new FakeSetupElevator()).BuildPlan(settings, workspace.Root, "TestUser");
+
+            Assert.That(plan.Payload.SandboxHome, Is.EqualTo(WindowsSandboxComponents.DefaultSandboxHome));
+            Assert.That(plan.Components.SandboxHome, Is.EqualTo(WindowsSandboxComponents.DefaultSandboxHome));
+            Assert.That(plan.Components.SandboxHome,
+                        Does.EndWith(Path.Combine("tinyharness", "windows-sandbox-home")));
+            Assert.That(plan.Payload.OfflineUsername, Is.EqualTo("TinyHarnessOffline"));
+            Assert.That(plan.Payload.OnlineUsername, Is.EqualTo("TinyHarnessOnline"));
+            // 固定默认 home 必须位于所有工作区写根之外，否则组合会因其可被篡改而拒绝。
+            Assert.That(Workspace.IsInside(workspace.Root, plan.Components.SandboxHome), Is.False);
+        }
+        finally
+        {
+            WindowsSandboxComponents.DefaultSandboxHomeBaseDirectoryOverrideForTests = previous;
+        }
     }
 
     [Test]
@@ -771,6 +1141,7 @@ public sealed class SandboxManagementTests
         var policy = SandboxPolicyResolver.Resolve(SandboxPolicyKind.WorkspaceWrite, home.WorkspaceRoot,
                                                    targetEnvironment);
         var backend = new WindowsSandboxBackend(home.Components, policy, targetEnvironment,
+                                                slotEnvironmentExtras : new Dictionary<string, string>(),
                                                 setupInvoker : invoker, credentialSource : new FakeCredentialSource(),
                                                 desktopFactory : new FakeDesktopFactory(),
                                                 runnerLauncher : launcher,
@@ -802,6 +1173,60 @@ public sealed class SandboxManagementTests
 
     private static UserConfig SandboxConfig(SandboxTestHome home, bool enabled = false) => new()
         { Settings = new UserConfigSettings { WindowsSandbox = SandboxSettings(home, enabled) } };
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static SandboxManagedNuGetScratchAclSpec ScratchSpecFor(string cache) =>
+        SandboxManagedNuGetScratchAclSpec.Create(
+            new System.Security.Principal.SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.HostUserSid()),
+            [new System.Security.Principal.SecurityIdentifier(
+                 System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null)],
+            [new System.Security.Principal.SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid)],
+            [new System.Security.Principal.SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxAccountSid)],
+            SandboxManagedNuGetScratchLayout.CapabilitySid(SandboxManagedNuGetScratchLayout.Key(cache)));
+
+    private static void WriteAuthorizedGeneration(SandboxTestHome home)
+    {
+        File.WriteAllText(home.Components.MarkerPath,
+                          JsonSerializer.Serialize(new SandboxSetupMarker
+                          {
+                              Version         = WindowsSandboxComponents.AuthorizedSetupVersion,
+                              OfflineUsername = WindowsSandboxComponents.DefaultOfflineUsername,
+                              OnlineUsername  = WindowsSandboxComponents.DefaultOnlineUsername
+                          }, WindowsSandboxJsonContext.Default.SandboxSetupMarker));
+        File.WriteAllText(home.Components.UsersFilePath,
+                          JsonSerializer.Serialize(new SandboxUsersFile
+                          {
+                              Version = WindowsSandboxComponents.AuthorizedSetupVersion,
+                              Offline = new SandboxUserCredential
+                              {
+                                  Username          = WindowsSandboxComponents.DefaultOfflineUsername,
+                                  ProtectedPassword = "QUJDRA=="
+                              },
+                              Online = new SandboxUserCredential
+                              {
+                                  Username          = WindowsSandboxComponents.DefaultOnlineUsername,
+                                  ProtectedPassword = "QUJDRA=="
+                              }
+                          }, WindowsSandboxJsonContext.Default.SandboxUsersFile));
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static string SnapshotAcl(string directory) =>
+        SandboxRuntimeTempSlotTestSupport.ReadAccess(directory)
+            .GetSecurityDescriptorSddlForm(AccessControlSections.Access | AccessControlSections.Owner);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static SandboxManagedNuGetScratchAclSpec SharedGroupSpecFor(
+        string cache, IReadOnlyList<System.Security.Principal.SecurityIdentifier> sharedGroups) =>
+        SandboxManagedNuGetScratchAclSpec.Create(
+            new System.Security.Principal.SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.HostUserSid()),
+            // 生产刷新固定使用 SYSTEM + Administrators：测试必须给出同一管理主体，否则契约按真实差异拒绝。
+            [new System.Security.Principal.SecurityIdentifier(
+                 System.Security.Principal.WellKnownSidType.LocalSystemSid, null),
+             new System.Security.Principal.SecurityIdentifier(
+                 System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null)],
+            sharedGroups, [],
+            SandboxManagedNuGetScratchLayout.CapabilitySid(SandboxManagedNuGetScratchLayout.Key(cache)));
 
     private static async Task<JsonObject> ParseSingleAuditRecordAsync(string auditPath)
     {

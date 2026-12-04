@@ -370,15 +370,19 @@ public class ProcessSandboxSetupInvokerExitTests
     }
 
     /// <summary>构造最小 refresh payload（refresh_only=true）。 Builds a minimal refresh payload (refresh_only=true).</summary>
-    private static SandboxSetupPayload Payload(string workingDirectory) => new()
+    private static SandboxSetupPayload Payload(string sandboxHome)
     {
-        OfflineUsername         = "TinyHarnessOffline",
-        OnlineUsername          = "TinyHarnessOnline",
-        RealUser                = "TinyHarnessHost",
-        SandboxHome             = workingDirectory,
-        CommandWorkingDirectory = workingDirectory,
-        ReadRoots               = [],
-        WriteRoots              = [workingDirectory],
-        RefreshOnly             = true
-    };
+        var workspace = Directory.CreateDirectory(Path.Combine(sandboxHome, "workspace")).FullName;
+        return new SandboxSetupPayload
+        {
+            OfflineUsername         = "TinyHarnessOffline",
+            OnlineUsername          = "TinyHarnessOnline",
+            RealUser                = "TinyHarnessHost",
+            SandboxHome             = sandboxHome,
+            CommandWorkingDirectory = workspace,
+            ReadRoots               = [],
+            WriteRoots              = [workspace],
+            RefreshOnly             = true
+        };
+    }
 }

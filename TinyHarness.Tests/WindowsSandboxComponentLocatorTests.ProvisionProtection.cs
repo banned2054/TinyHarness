@@ -292,6 +292,89 @@ public sealed partial class WindowsSandboxComponentLocatorTests
         });
     }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task TrustedComponents_RejectRuntimeSlotPlacementBeforeLaunch(bool runner, bool viaJunction)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var home       = new SandboxTestHome();
+        using var linkHolder = new TestTempDir();
+        var homePath  = home.Components.SandboxHome;
+        var container = SandboxRuntimeTempSlotLayout.ContainerDirectory(homePath);
+        var slotWork  = Directory.CreateDirectory(
+            Path.Combine(container, SandboxRuntimeTempSlotLayout.SlotsDirectoryName,
+                         SandboxRuntimeTempSlotLayout.SlotName(0), "work")).FullName;
+        const string componentName = "placeholder.exe";
+        File.WriteAllBytes(Path.Combine(slotWork, componentName), [0x4d, 0x5a]);
+        var link = viaJunction ? CreateJunction(linkHolder.Root, "slot-work", slotWork) : null;
+        var path = Path.Combine(link ?? slotWork, componentName);
+
+        try
+        {
+            var components = runner
+                ? home.Components with { RunnerExecutablePath = path }
+                : home.Components with { SetupExecutablePath = path };
+            var settings = new WindowsSandboxSettings
+            {
+                Enabled              = true,
+                SandboxHome          = homePath,
+                SetupExecutablePath  = components.SetupExecutablePath,
+                RunnerExecutablePath = components.RunnerExecutablePath
+            };
+            var workspace = home.WorkspaceRoot;
+            var identity  = WorkspaceDirectoryIdentity.Capture(workspace);
+            var context   = new WorkspaceSandboxAclContext(homePath, "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002");
+            var elevator  = new StubElevator();
+            var provisioner = new WindowsSandboxProvisioner(elevator);
+
+            Assert.That(TestAssert.Throws<InvalidOperationException>(
+                            () => WindowsSandboxComposer.Compose(settings, workspace)).Message, Does.Contain(container));
+            Assert.That(TestAssert.Throws<InvalidOperationException>(
+                            () => provisioner.BuildPlan(settings, workspace, "TestUser")).Message, Does.Contain(container));
+            Assert.That(TestAssert.Throws<InvalidDataException>(() =>
+                new ProcessWorkspaceAclGrant([], [workspace], settings).ValidatePreparationScope(identity)).Message,
+                        Does.Contain(container));
+            Assert.That(TestAssert.Throws<InvalidDataException>(() =>
+                ProcessWorkspaceAclGrant.ValidateSandboxHomeAndGrantTarget(identity, context, [path])).Message,
+                        Does.Contain(container));
+
+            var cleanSettings = settings with
+            {
+                SetupExecutablePath  = home.Components.SetupExecutablePath,
+                RunnerExecutablePath = home.Components.RunnerExecutablePath
+            };
+            var plan = provisioner.BuildPlan(cleanSettings, workspace, "TestUser");
+            if (runner)
+            {
+                var rejectedPlan = plan with
+                {
+                    Components         = components,
+                    ResolvedComponents = WindowsSandboxComponentResolver.RequireValidPaths(settings)
+                };
+                var preElevation = await TestAssert.ThrowsAsync<InvalidOperationException>(
+                    () => provisioner.ProvisionAsync(rejectedPlan, CancellationToken.None));
+                Assert.That(preElevation!.Message, Does.Contain(container));
+            }
+
+            var payload = plan.Payload with { RefreshOnly = true };
+            var refresh = await TestAssert.ThrowsAsync<InvalidOperationException>(
+                () => new ProcessSandboxSetupInvoker(components).RefreshAsync(payload, CancellationToken.None));
+            Assert.Multiple(() =>
+            {
+                Assert.That(refresh!.Message, Does.Contain(container).And.Contain("refusing to launch"));
+                Assert.That(refresh.InnerException, Is.Null);
+                Assert.That(elevator.Requests, Is.Empty);
+            });
+        }
+        finally
+        {
+            if (link is not null) Directory.Delete(link, false);
+        }
+    }
+
     private static void AssertContainerOverlapError(Exception error, string offendingRoot)
     {
         Assert.Multiple(() =>
@@ -511,31 +594,22 @@ public sealed partial class WindowsSandboxComponentLocatorTests
         using var freshParent = new TestTempDir();
         WriteBundledComponents(packageDir.Root, includeSetup : true, includeRunner : true, includeProbe : false);
 
-        var probeDll = Path.Combine(AppContext.BaseDirectory, "TinyHarness.IndexProbe.dll");
-        Assert.That(File.Exists(probeDll), Is.True, $"Expected probe assembly at '{probeDll}'.");
-
         // 使用尚未创建的首次 home 同时覆盖“首次初始化 + 子进程超时退出后写入者仍在运行”两条边界。
         var freshHome = Path.Combine(freshParent.Root, "subprocess-provision-home");
         var homeKey   = GlobalDenyReadRefreshGate.HomeKeyForHome(freshHome, allowMissingHome : true);
-        var leasePath = SandboxProvisionLeaseStore.ResolveLeasePath(homeKey);
+        var leaseDirectory = SandboxProvisionLeaseStore.DefaultLeaseDirectoryOverrideForTests
+                             ?? throw new InvalidOperationException("The isolated provisioning lease scope is required.");
+        var leasePath = SandboxProvisionLeaseStore.ResolveLeasePath(homeKey, leaseDirectory);
+        var coordination = Path.GetDirectoryName(leaseDirectory)!;
+        var cacheLeaseDirectory = Path.Combine(coordination, "cache-provision-leases");
+        var cacheKey = SandboxManagedNuGetScratchLayout.Key(Path.Combine(freshHome, "nuget-cache"));
+        var cacheBinding = Path.Combine(coordination, "cache-bindings", cacheKey);
+        var cacheLeaseKey = GlobalDenyReadRefreshGate.HomeKeyForHome(cacheBinding, allowMissingHome : true);
+        var cacheLeasePath = SandboxProvisionLeaseStore.ResolveLeasePath(cacheLeaseKey, cacheLeaseDirectory);
         Process? writerProcess = null;
         try
         {
-            var startInfo = new ProcessStartInfo("dotnet")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError  = true,
-                UseShellExecute        = false,
-                CreateNoWindow         = true
-            };
-            startInfo.ArgumentList.Add("exec");
-            startInfo.ArgumentList.Add(probeDll);
-            startInfo.ArgumentList.Add("sandbox-provision-timeout");
-            startInfo.ArgumentList.Add(freshHome);
-            startInfo.ArgumentList.Add(workspace.Root);
-            startInfo.ArgumentList.Add(packageDir.Root);
-            startInfo.ArgumentList.Add("30000");
-
+            var startInfo = CreateProvisionTimeoutProbe(freshHome, workspace.Root, packageDir.Root, leaseDirectory);
             using var cliSubprocess = Process.Start(startInfo)!;
             // 按行读取 HELPER_PID 后直接等待 CLI 子进程退出，不调用 ReadToEndAsync（Windows 下孙进程可能继承管道句柄）。
             var pidLine = await cliSubprocess.StandardOutput.ReadLineAsync();
@@ -543,16 +617,18 @@ public sealed partial class WindowsSandboxComponentLocatorTests
 
             // CLI 子进程已彻底退出（后台线程全部终止，内核互斥体已被放弃），退出码为 1。
             Assert.That(cliSubprocess.ExitCode, Is.EqualTo(1), $"stdout='{pidLine}'");
-            Assert.That(pidLine, Is.Not.Null.And.StartsWith("HELPER_PID="));
+            Assert.That(pidLine, Is.Not.Null.And.StartsWith("HELPER_PID="),
+                        pidLine is null ? await cliSubprocess.StandardError.ReadToEndAsync() : null);
             var writerPid = int.Parse(pidLine!["HELPER_PID=".Length..]);
 
             writerProcess = Process.GetProcessById(writerPid);
             Assert.That(writerProcess.HasExited, Is.False, "Simulated helper writer should still be running after CLI exit.");
             Assert.That(File.Exists(leasePath), Is.True, "Durable provision lease must persist after CLI exits on timeout.");
+            Assert.That(File.Exists(cacheLeasePath), Is.True, "The cache reservation must stay in the same test scope.");
 
             // 模拟仍在运行的写入者已创建 home 目录：此时即使前 CLI 进程已退出，另一端仍必须被门持续阻断。
             Directory.CreateDirectory(freshHome);
-            var realGate = new GlobalDenyReadRefreshGate();
+            var realGate = new GlobalDenyReadRefreshGate(leaseDirectory);
             var blockedRefreshGate = await realGate.TryAcquireAsync(freshHome, TimeSpan.FromMilliseconds(250),
                                                                     CancellationToken.None);
             Assert.That(blockedRefreshGate, Is.Null,
@@ -573,6 +649,12 @@ public sealed partial class WindowsSandboxComponentLocatorTests
                         "Gate must become available immediately once the actual writer process has exited.");
             Assert.That(File.Exists(leasePath), Is.False,
                         "Stale durable provision lease must be cleaned automatically after writer exit.");
+            var cacheGate = new GlobalDenyReadRefreshGate(cacheLeaseDirectory);
+            using var reacquiredCache = await cacheGate.TryAcquireForProvisioningAsync(cacheBinding,
+                                                                                        TimeSpan.FromSeconds(5),
+                                                                                        CancellationToken.None);
+            Assert.That(reacquiredCache, Is.Not.Null);
+            Assert.That(File.Exists(cacheLeasePath), Is.False, "The stale cache reservation must also be reclaimed.");
         }
         finally
         {
@@ -595,8 +677,50 @@ public sealed partial class WindowsSandboxComponentLocatorTests
                 }
             }
 
-            SandboxProvisionLeaseStore.TryDeleteLease(homeKey);
+            SandboxProvisionLeaseStore.TryDeleteLease(homeKey, leaseDirectory);
+            SandboxProvisionLeaseStore.TryDeleteLease(cacheLeaseKey, cacheLeaseDirectory);
         }
+    }
+
+    [TestCase(false, "requires 6 arguments")]
+    [TestCase(true, "requires an existing isolated provision-leases directory")]
+    public async Task ProvisionTimeoutProbe_RejectsMissingOrUnscopedLeaseDirectory(bool specifyDirectory, string diagnostic)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var temp = new TestTempDir();
+        var sandboxHome = Path.Combine(temp.Root, "uncreated-home");
+        var startInfo = CreateProvisionTimeoutProbe(sandboxHome, temp.Root, temp.Root,
+                                                    specifyDirectory ? temp.Root : null);
+        using var probe = Process.Start(startInfo)!;
+        var stderr = await probe.StandardError.ReadToEndAsync();
+        await probe.WaitForExitAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(probe.ExitCode, Is.EqualTo(1));
+            Assert.That(stderr, Does.Contain(diagnostic));
+            Assert.That(Directory.Exists(sandboxHome), Is.False);
+        });
+    }
+
+    private static ProcessStartInfo CreateProvisionTimeoutProbe(
+        string sandboxHome, string workspace, string packageDirectory, string? leaseDirectory)
+    {
+        var probeDll = Path.Combine(AppContext.BaseDirectory, "TinyHarness.IndexProbe.dll");
+        Assert.That(File.Exists(probeDll), Is.True, $"Expected probe assembly at '{probeDll}'.");
+        var startInfo = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError  = true,
+            UseShellExecute        = false,
+            CreateNoWindow         = true
+        };
+        foreach (var argument in new[] { "exec", probeDll, "sandbox-provision-timeout", sandboxHome, workspace,
+                                         packageDirectory, "30000" })
+            startInfo.ArgumentList.Add(argument);
+        if (leaseDirectory is not null) startInfo.ArgumentList.Add(leaseDirectory);
+        return startInfo;
     }
 
     private sealed class AsyncStubElevator(
