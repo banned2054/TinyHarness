@@ -595,8 +595,9 @@ public static class SessionStoreBackup
 
                 try
                 {
-                    if (FileExists(databasePath)) File.Replace(tempPath, databasePath, null);
-                    else File.Move(tempPath, databasePath);
+                    await AtomicFileReplacement.CommitAsync(tempPath, databasePath, CancellationToken.None,
+                                                            destinationExists : FileExists)
+                                               .ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -807,8 +808,9 @@ public static class SessionStoreBackup
 
             try
             {
-                if (FileExists(databasePath)) File.Replace(tempPath, databasePath, null);
-                else File.Move(tempPath, databasePath);
+                await AtomicFileReplacement.CommitAsync(tempPath, databasePath, cancellationToken,
+                                                        destinationExists : FileExists)
+                                           .ConfigureAwait(false);
             }
             catch (Exception ex)
             {

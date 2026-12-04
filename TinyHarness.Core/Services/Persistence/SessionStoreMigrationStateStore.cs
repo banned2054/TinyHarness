@@ -23,12 +23,6 @@ internal static class SessionStoreMigrationStateStore
     private const int LeaseTimeoutMs    = 5000;
     private const int LeaseRetryDelayMs = 25;
 
-    private const int CommitRetryTimeoutMs = 2000;
-    private const int CommitRetryDelayMs   = 25;
-
-    private const int SharingViolationHResult = unchecked((int)0x80070020);
-    private const int LockViolationHResult    = unchecked((int)0x80070021);
-
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     /// <summary>
@@ -189,24 +183,10 @@ internal static class SessionStoreMigrationStateStore
                 await temp.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            SessionStorePaths.EnsureStoreLeaf(storeDirectory, markerPath);
-            var deadline = Environment.TickCount64 + CommitRetryTimeoutMs;
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    if (File.Exists(markerPath)) File.Replace(tempPath, markerPath, null);
-                    else File.Move(tempPath, markerPath);
-                    committed = true;
-                    return;
-                }
-                catch (IOException ex) when (ex.HResult is SharingViolationHResult or LockViolationHResult &&
-                                             Environment.TickCount64 < deadline)
-                {
-                    await Task.Delay(CommitRetryDelayMs, cancellationToken).ConfigureAwait(false);
-                }
-            }
+            await AtomicFileReplacement.CommitAsync(tempPath, markerPath, cancellationToken,
+                                                    beforeAttempt : () => SessionStorePaths.EnsureStoreLeaf(storeDirectory, markerPath))
+                                       .ConfigureAwait(false);
+            committed = true;
         }
         catch (OperationCanceledException)
         {

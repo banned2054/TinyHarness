@@ -58,12 +58,8 @@ public static class SessionStorePinStore
     /// </summary>
     public const int MaxIdentifierLength = SessionStorePins.MaxIdentifierLength;
 
-    private const int SaveLockTimeoutMs       = 5000;
-    private const int SaveLockRetryDelayMs    = 25;
-    private const int CommitRetryTimeoutMs    = 2000;
-    private const int CommitRetryDelayMs      = 25;
-    private const int SharingViolationHResult = unchecked((int)0x80070020);
-    private const int LockViolationHResult    = unchecked((int)0x80070021);
+    private const int SaveLockTimeoutMs    = 5000;
+    private const int SaveLockRetryDelayMs = 25;
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
@@ -518,30 +514,13 @@ public static class SessionStorePinStore
     }
 
     /// <summary>
-    ///     <para>以替换或移动提交临时文件，并短暂重试共享冲突。</para>
-    ///     <para>Commits the temporary file by replace or move, briefly retrying sharing conflicts.</para>
+    ///     <para>以替换或移动提交临时文件，并短暂重试瞬时共享、锁及目标暂不可移除冲突。</para>
+    ///     <para>Commits the temporary file by replace or move, briefly retrying transient sharing, lock, and target-removal conflicts.</para>
     /// </summary>
-    private static async Task CommitTempAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken)
-    {
-        var deadline = Environment.TickCount64 + CommitRetryTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            EnsureRegularLeaf(filePath, "Session-store pin state");
-            try
-            {
-                if (File.Exists(filePath)) File.Replace(tempPath, filePath, null);
-                else File.Move(tempPath, filePath);
-                return;
-            }
-            catch (IOException ex) when (ex.HResult is SharingViolationHResult or LockViolationHResult &&
-                                         Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(CommitRetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
+    private static Task CommitTempAsync(
+        string tempPath, string filePath, CancellationToken cancellationToken) =>
+        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken,
+                                          beforeAttempt : () => EnsureRegularLeaf(filePath, "Session-store pin state"));
 
     /// <summary>
     ///     <para>在有限期限内获取独占保存锁。</para>

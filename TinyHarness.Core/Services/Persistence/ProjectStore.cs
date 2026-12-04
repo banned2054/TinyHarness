@@ -667,38 +667,17 @@ public static class ProjectStore
     /// <summary>
     ///     <para>
     ///         把已 flush 的临时文件提交为目录册：已有目标走 <c>File.Replace</c>，首次创建走 <c>File.Move</c>；
-    ///         Windows 共享冲突在有限窗口内有界重试，其他错误立即抛出。
+    ///         Windows 共享、锁及目标暂不可移除冲突在有限窗口内有界重试，其他错误立即抛出。
     ///     </para>
     ///     <para>
     ///         Commits the flushed temp file as the catalog: <c>File.Replace</c> over an existing target and
-    ///         <c>File.Move</c> for first creation; Windows sharing violations retry within a bounded window,
-    ///         everything else fails immediately.
+    ///         <c>File.Move</c> for first creation; transient Windows sharing, lock, and target-removal conflicts retry
+    ///         within a bounded window, and everything else fails immediately.
     ///     </para>
     /// </summary>
-    private static async Task CommitTempIntoPlaceAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken)
-    {
-        var deadline = Environment.TickCount64 + TransientRetryTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                if (File.Exists(filePath))
-                    File.Replace(tempPath, filePath, null);
-                else
-                    File.Move(tempPath, filePath);
-
-                return;
-            }
-            catch (IOException ex) when (ex.HResult is SharingViolationHResult or LockViolationHResult &&
-                                         Environment.TickCount64 < deadline)
-            {
-                // Windows 共享冲突（外部程序短暂占用目标文件）时有界重试；其他错误不掩盖。
-                await Task.Delay(TransientRetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
+    private static Task CommitTempIntoPlaceAsync(
+        string tempPath, string filePath, CancellationToken cancellationToken) =>
+        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken);
 
     /// <summary>
     ///     <para>尽力删除尚未替换的临时文件；任何清理失败都静默忽略，避免掩盖保存过程中的原始错误。</para>

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Desktop.Models;
 
 namespace TinyHarness.Desktop.Services;
@@ -94,30 +95,6 @@ internal static class SidebarPreferencesStore
     ///     <para>The retry interval when acquiring the save lock.</para>
     /// </summary>
     private const int SaveLockRetryDelayMs = 25;
-
-    /// <summary>
-    ///     <para>提交临时文件时的共享冲突重试时限。</para>
-    ///     <para>The retry window for sharing conflicts while committing the temporary file.</para>
-    /// </summary>
-    private const int CommitRetryTimeoutMs = 2000;
-
-    /// <summary>
-    ///     <para>提交临时文件时的重试间隔。</para>
-    ///     <para>The retry interval while committing the temporary file.</para>
-    /// </summary>
-    private const int CommitRetryDelayMs = 25;
-
-    /// <summary>
-    ///     <para>Windows 文件共享冲突的 HRESULT。</para>
-    ///     <para>The HRESULT for a Windows file-sharing violation.</para>
-    /// </summary>
-    private const int SharingViolationHResult = unchecked((int)0x80070020);
-
-    /// <summary>
-    ///     <para>Windows 文件锁冲突的 HRESULT。</para>
-    ///     <para>The HRESULT for a Windows file-lock violation.</para>
-    /// </summary>
-    private const int LockViolationHResult = unchecked((int)0x80070021);
 
     /// <summary>
     ///     <para>拒绝非法字节的严格 UTF-8 解码器。</para>
@@ -562,33 +539,13 @@ internal static class SidebarPreferencesStore
     }
 
     /// <summary>
-    ///     <para>把已 flush 的临时文件原子提交为偏好文件，并有限重试 Windows 文件共享冲突。</para>
-    ///     <para>Atomically commits the flushed temporary file and briefly retries Windows sharing conflicts.</para>
+    ///     <para>把已 flush 的临时文件原子提交为偏好文件，并有限重试 Windows 瞬时文件共享、锁及目标暂不可移除冲突。</para>
+    ///     <para>Atomically commits the flushed temporary file and briefly retries transient Windows sharing, lock, and target-removal conflicts.</para>
     /// </summary>
-    private static async Task CommitTempAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken)
-    {
-        var deadline = Environment.TickCount64 + CommitRetryTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            EnsureRegularLeaf(filePath, "Sidebar preferences");
-            try
-            {
-                if (File.Exists(filePath))
-                    File.Replace(tempPath, filePath, null);
-                else
-                    File.Move(tempPath, filePath);
-
-                return;
-            }
-            catch (IOException ex) when (ex.HResult is SharingViolationHResult or LockViolationHResult &&
-                                         Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(CommitRetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
+    private static Task CommitTempAsync(
+        string tempPath, string filePath, CancellationToken cancellationToken) =>
+        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken,
+                                          beforeAttempt : () => EnsureRegularLeaf(filePath, "Sidebar preferences"));
 
     /// <summary>
     ///     <para>校验文件路径并返回绝对路径；路径必须指向文件而非根目录。</para>

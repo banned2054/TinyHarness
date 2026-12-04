@@ -23,11 +23,8 @@ public static class SessionStoreArchiveStore
     public const string SaveLockSuffix = ".lock";
     public const int    MaxFileBytes   = 1 << 20;
 
-    private const int SaveLockTimeoutMs       = 5000;
-    private const int RetryDelayMs            = 25;
-    private const int CommitRetryTimeoutMs    = 2000;
-    private const int SharingViolationHResult = unchecked((int)0x80070020);
-    private const int LockViolationHResult    = unchecked((int)0x80070021);
+    private const int SaveLockTimeoutMs = 5000;
+    private const int RetryDelayMs      = 25;
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
@@ -249,28 +246,10 @@ public static class SessionStoreArchiveStore
         }
     }
 
-    private static async Task CommitTempAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken)
-    {
-        var deadline = Environment.TickCount64 + CommitRetryTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            EnsureRegularLeaf(filePath, "Session-store archive state");
-            try
-            {
-                if (File.Exists(filePath)) File.Replace(tempPath, filePath, null);
-                else File.Move(tempPath, filePath);
-                return;
-            }
-            catch (IOException ex) when (
-                ex.HResult is SharingViolationHResult or LockViolationHResult &&
-                Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(RetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
+    private static Task CommitTempAsync(
+        string tempPath, string filePath, CancellationToken cancellationToken) =>
+        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken,
+                                          beforeAttempt : () => EnsureRegularLeaf(filePath, "Session-store archive state"));
 
     private static async Task<FileStream> OpenSaveLockAsync(
         string filePath, CancellationToken cancellationToken)
