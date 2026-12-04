@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using TinyHarness.Core.Models.Configuration;
@@ -54,7 +55,77 @@ public sealed record WindowsSandboxProvisionPlan
     /// </summary>
     public required string AuditPath { get; init; }
 
-    public required string TempRoot { get; init; }
+    /// <summary>
+    ///     <para>
+    ///         显式 <c>SandboxTempRoot</c> 的绝对路径；未显式配置时为 null，表示每次执行使用独占槽位目录，
+    ///         payload 中不存在静态临时根。
+    ///     </para>
+    ///     <para>
+    ///         The absolute explicit <c>SandboxTempRoot</c>; null when unconfigured, meaning each execution uses its
+    ///         exclusive slot directory and the payload carries no static temp root.
+    ///     </para>
+    /// </summary>
+    public string? TempRoot { get; init; }
+
+    /// <summary>
+    ///     <para>
+    ///         按生效 NUGET_PACKAGES 规范化路径映射的受管 scratch 根（绝对路径）；provisioning 只把它作为宿主侧
+    ///         ACL/诊断信息，绝不进入 helper write_roots。
+    ///     </para>
+    ///     <para>
+    ///         The managed scratch root mapped from the effective NUGET_PACKAGES normalized path (absolute);
+    ///         provisioning treats it as host-side ACL/diagnostic information only, and it never enters the helper's
+    ///         write_roots.
+    ///     </para>
+    /// </summary>
+    public required string NuGetScratchRoot { get; init; }
+
+    /// <summary>
+    ///     <para>
+    ///         生效的物理 NUGET_PACKAGES 根；提权前只读归属检查据此核对包缓存绑定，缺省时按 home 默认缓存推导。
+    ///     </para>
+    ///     <para>
+    ///         The effective physical NUGET_PACKAGES root used by the pre-elevation read-only ownership check; when
+    ///         absent, the home's default cache root is derived.
+    ///     </para>
+    /// </summary>
+    public string? NuGetCacheRoot { get; init; }
+
+    /// <summary>
+    ///     <para>生效的 NuGet HTTP 缓存根；非空时其归属声明也纳入提权前只读检查。</para>
+    ///     <para>
+    ///         The effective NuGet HTTP cache root; when nonblank, its ownership declaration joins the
+    ///         pre-elevation read-only check.
+    ///     </para>
+    /// </summary>
+    public string? EffectiveHttpCacheRoot { get; init; }
+
+    /// <summary>
+    ///     <para>过滤后实际传给沙箱的包缓存根；归属声明键由此推导，不使用 scratch 目录名反推。</para>
+    ///     <para>
+    ///         The filtered package cache root actually delivered to the sandbox; ownership keys derive from it and
+    ///         never from the scratch directory name.
+    ///     </para>
+    /// </summary>
+    public required string EffectiveNuGetPackagesRoot { get; init; }
+
+    /// <summary>
+    ///     <para>过滤后实际传给 NuGet 的 scratch 根，可与 ACL 管理的派生 key 目录不同。</para>
+    ///     <para>
+    ///         The filtered scratch root actually delivered to NuGet; it may differ from the ACL-managed derived key
+    ///         directory.
+    ///     </para>
+    /// </summary>
+    public required string EffectiveNuGetScratchRoot { get; init; }
+
+    /// <summary>
+    ///     <para>归属声明使用的包缓存键，由生效包缓存根经最终路径接缝派生。</para>
+    ///     <para>
+    ///         The package cache key used by ownership declarations, derived from the effective package cache root
+    ///         through the final-path seam.
+    ///     </para>
+    /// </summary>
+    public required string EffectiveBindingCacheKey { get; init; }
 
     public required IReadOnlyList<string> AdditionalWriteRoots { get; init; }
 }
@@ -144,14 +215,52 @@ public sealed record WindowsSandboxProvisionResult
 ///         <see cref="ProcessSandboxSetupInvoker" />, which this type never widens.
 ///     </para>
 /// </summary>
-public sealed class WindowsSandboxProvisioner(
-    ISandboxSetupElevator        elevator,
-    ISandboxDenyReadRefreshGate? denyReadRefreshGate = null,
-    TimeSpan?                    denyReadGateTimeout = null)
+public sealed class WindowsSandboxProvisioner
 {
-    private const    int                         ErrorSummaryLimit    = 400;
-    private readonly ISandboxDenyReadRefreshGate _denyReadRefreshGate = denyReadRefreshGate ?? new GlobalDenyReadRefreshGate();
-    private readonly TimeSpan                    _denyReadGateTimeout = denyReadGateTimeout ?? GlobalDenyReadRefreshGate.DefaultAcquireTimeout;
+    private static readonly TimeSpan PostInspectionTimeout = TimeSpan.FromSeconds(15);
+    private const    int                        ErrorSummaryLimit   = 400;
+    private readonly ISandboxSetupElevator       _elevator;
+    private readonly ISandboxDenyReadRefreshGate _denyReadRefreshGate;
+    private readonly TimeSpan                    _denyReadGateTimeout;
+
+    /// <summary>
+    ///     <para>受管 scratch 刷新使用的部署感知组解析接缝；null 时查询本机受管组。</para>
+    ///     <para>
+    ///         The deployment-aware group-resolution seam used by the managed scratch refresh; null queries the local
+    ///         managed groups.
+    ///     </para>
+    /// </summary>
+    private readonly Func<WindowsSandboxComponents, IReadOnlyList<SecurityIdentifier>?>? _resolveScratchSharedGroups;
+
+    /// <summary>
+    ///     <para>创建 provisioning 编排器，使用真实本机受管组刷新 scratch。</para>
+    ///     <para>Creates the provisioning orchestrator, using the real local managed groups for scratch refresh.</para>
+    /// </summary>
+    public WindowsSandboxProvisioner(
+        ISandboxSetupElevator elevator, ISandboxDenyReadRefreshGate? denyReadRefreshGate = null,
+        TimeSpan? denyReadGateTimeout = null)
+        : this(elevator, denyReadRefreshGate, denyReadGateTimeout, resolveScratchSharedGroups : null)
+    {
+    }
+
+    /// <summary>
+    ///     <para>创建带组解析接缝的 provisioning 编排器，供离线测试注入受管组证据。解析失败计入就绪问题，不改变终态。</para>
+    ///     <para>
+    ///         Creates the provisioning orchestrator with a group-resolution seam for offline tests. A resolution
+    ///         failure becomes a readiness problem and never rewrites the outcome.
+    ///     </para>
+    /// </summary>
+    internal WindowsSandboxProvisioner(
+        ISandboxSetupElevator elevator, ISandboxDenyReadRefreshGate? denyReadRefreshGate,
+        TimeSpan? denyReadGateTimeout,
+        Func<WindowsSandboxComponents, IReadOnlyList<SecurityIdentifier>?>? resolveScratchSharedGroups)
+    {
+        ArgumentNullException.ThrowIfNull(elevator);
+        _elevator                   = elevator;
+        _denyReadRefreshGate        = denyReadRefreshGate ?? new GlobalDenyReadRefreshGate();
+        _denyReadGateTimeout        = denyReadGateTimeout ?? GlobalDenyReadRefreshGate.DefaultAcquireTimeout;
+        _resolveScratchSharedGroups = resolveScratchSharedGroups;
+    }
 
     /// <summary>
     ///     <para>
@@ -185,24 +294,32 @@ public sealed class WindowsSandboxProvisioner(
 
         var plan = WindowsSandboxPolicyPlanner.Plan(settings, commandWorkingDirectory,
                                                     appBaseDirectory : appBaseDirectory);
+        // 归属声明与提权前后诊断都按过滤后实际下发的绑定核对；派生 key 目录只用于 ACL 与容器边界。
+        var (effectivePackages, effectiveScratch, bindingCacheKey) =
+            WindowsSandboxStateInspector.ResolveEffectiveScratchBindings(
+                plan.TargetEnvironment);
         IReadOnlyList<string> effectiveWriteRoots = SandboxIsolationPolicy.Deduplicate(
         [
             commandWorkingDirectory,
             .. plan.Policy.EffectiveWriteRoots,
             .. plan.Policy.TempWriteRoots,
-            plan.TempRoot,
-            .. plan.AdditionalWriteRoots
+            .. plan.AdditionalWriteRoots,
+            .. (string.IsNullOrWhiteSpace(plan.TempRoot) ? Array.Empty<string>() : new[] { plan.TempRoot })
         ]);
         // 提权前与运行时共用同一套组件与实际写根集合校验：setup 与 runner 均须存在、合法、随包不越界且落在所有写根之外。
+        var componentWriteRoots = WindowsSandboxComponentResolver.ComponentExclusionRoots(effectiveWriteRoots,
+                                                                                         plan.SandboxHome);
         var setupIdentity = WindowsSandboxComponentResolver.ValidateExecutableForUse(
-            plan.ResolvedComponents.Setup, plan.ResolvedComponents.AppBaseDirectory, effectiveWriteRoots);
+            plan.ResolvedComponents.Setup, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
         WindowsSandboxComponentResolver.ValidateExecutableForUse(
-            plan.ResolvedComponents.Runner, plan.ResolvedComponents.AppBaseDirectory, effectiveWriteRoots);
-        // 运行时临时槽容器承载槽位租约与元数据：写根覆盖容器（含 home 或更上层祖先）、等于容器或
-        // 落入容器（含 junction/8.3 别名）都在提权前拒绝，不依赖共享清单或容器已创建。
+            plan.ResolvedComponents.Runner, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
+        // 运行时临时槽容器与受管 NuGet scratch 容器承载宿主独管状态：写根覆盖容器（含 home 或更上层祖先）、
+        // 等于容器或落入容器（含 junction/8.3 别名）都在提权前拒绝，不依赖共享清单或容器已创建。
         WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(effectiveWriteRoots,
                                                                                 plan.SandboxHome,
                                                                                 "provisioning write root");
+        WindowsSandboxComposer.ValidateWriteRootsAgainstManagedScratch(effectiveWriteRoots, plan.SandboxHome,
+                                                                       "provisioning write root");
         // 若该 home 已由另一端登记了保护路径（例如另一套安装包组件），provisioning 写根同样不得覆盖它们。
         WindowsSandboxComposer.ValidateWriteRootsAgainstRegisteredProtectedPaths(effectiveWriteRoots,
                                                                                  plan.SandboxHome,
@@ -240,8 +357,14 @@ public sealed class WindowsSandboxProvisioner(
             Base64Payload        = base64Payload,
             PayloadSha256        = Convert.ToHexString(SHA256.HashData(payloadJson)),
             AuditPath            = Path.Combine(components.SandboxDirectory, "tinyharness-provision.jsonl"),
-            TempRoot             = plan.TempRoot,
-            AdditionalWriteRoots = plan.AdditionalWriteRoots
+            TempRoot                   = plan.TempRoot,
+            NuGetScratchRoot           = plan.NuGetScratchRoot,
+            NuGetCacheRoot             = effectivePackages,
+            EffectiveHttpCacheRoot     = plan.EffectiveHttpCacheRoot,
+            EffectiveNuGetPackagesRoot = effectivePackages,
+            EffectiveNuGetScratchRoot  = effectiveScratch,
+            EffectiveBindingCacheKey   = bindingCacheKey,
+            AdditionalWriteRoots       = plan.AdditionalWriteRoots
         };
     }
 
@@ -354,10 +477,12 @@ public sealed class WindowsSandboxProvisioner(
     /// <summary>
     ///     <para>
     ///         提权执行计划并汇总结果。开头顶型 payload 快照，并复核计划里的 base64/哈希/载荷对象与快照一致、
-    ///         快照目标 home 与计划组件一致，任何不一致都在提权前拒绝；随后无论 <c>SandboxHome</c> 是已存在
+    ///         快照目标 home 与计划组件一致，任何不一致都在提权前拒绝；已知的受管 scratch/归属冲突同样在
+    ///         取门与发起 UAC 前只读拒绝，未创建按首次信息处理。随后无论 <c>SandboxHome</c> 是已存在
     ///         还是首次初始化尚未创建，均在按 home 规范键控的拒读刷新门内串行执行最终身份复核、共享保护
     ///         清单与槽位容器双向复核、并以该快照下发提权写 ACL，使之与另一端的组件登记
-    ///         （<see cref="WindowsSandboxComposer.Compose" />）使用同一同步边界。正常结束
+    ///         （<see cref="WindowsSandboxComposer.Compose" />）使用同一同步边界。已知归属冲突在提权前拒绝；
+    ///         ACL/代际损坏、可迁移旧代与合法自定义覆盖不阻断 provisioning，留到只读诊断与门内刷新处理。正常结束
     ///         （Completed / Failed / Declined）立即清理持久化租约并释放门；NotFinished 不 kill 提权进程，
     ///         通过 <see cref="ISandboxDenyReadRefreshGateHandle.PersistUntilProcessExits" /> 持久化绑定实际
     ///         写入者进程身份，使即便 CLI 进程立即退出、互斥体被内核标记为已放弃，保护仍持续到 OS 确认
@@ -367,11 +492,15 @@ public sealed class WindowsSandboxProvisioner(
     ///         Runs the plan elevated and summarizes the outcome. It freezes a payload snapshot up front and
     ///         re-checks that the plan's base64 payload, hash, and payload object all match that snapshot,
     ///         and that the snapshot targets the plan's sandbox home; any mismatch is refused before
-    ///         elevation. Then, for both existing homes and first-time provisioning (before the home
+    ///         elevation. Known managed scratch/ownership conflicts are likewise refused read-only before taking
+    ///         the gate or starting UAC, while a missing scratch is treated as first-time information. Then, for
+    ///         both existing homes and first-time provisioning (before the home
     ///         directory exists), it holds the canonical home-keyed deny-read refresh gate across the
     ///         final identity check, the shared protected-path and slot-container bidirectional checks, and
     ///         the elevated ACL writes delivered from that snapshot, sharing the same synchronization
-    ///         boundary with peer component registration (<see cref="WindowsSandboxComposer.Compose" />).
+    ///         boundary with peer component registration (<see cref="WindowsSandboxComposer.Compose" />). Known ownership
+    ///         conflicts are refused before elevation, while ACL/generation damage, migratable old generations, and
+    ///         legal custom bindings stay non-blocking until read-only diagnostics and the in-gate refresh.
     ///         Completed / Failed / Declined clear the durable lease and release the gate immediately;
     ///         NotFinished never kills the elevated process and durably binds protection to the actual
     ///         writer process through
@@ -418,6 +547,9 @@ public sealed class WindowsSandboxProvisioner(
                                           $"but the plan components target '{plan.Components.SandboxHome}'; " +
                                           "refusing to start provisioning.");
 
+        // 已知归属冲突必须在获取门和发起 UAC 之前只读拦截；ACL/代际诊断不阻断提权，首次、合法覆盖与可迁移旧代同样不阻断。
+        await RequireNoScratchOwnershipConflictAsync(plan, cancellationToken).ConfigureAwait(false);
+
         // 首次 provisioning（home 尚未创建）与已有 home 均使用同一规范 home 键获取跨进程刷新门，
         // 避免 helper 创建 home 后、ACL 尚未写完期间另一端并发登记组件。
         ISandboxDenyReadRefreshGateHandle? gate =
@@ -430,6 +562,8 @@ public sealed class WindowsSandboxProvisioner(
                                           "refusing to start provisioning while another operation holds the home gate.");
 
         SandboxSetupElevationResult elevation;
+        string?                            scratchProblem      = null;
+        IReadOnlyList<SecurityIdentifier>? scratchSharedGroups = null;
         try
         {
             // 提权前重新核对计划里的 setup 文件身份与共享保护清单，发现替换或冲突即停止，绝不发起 UAC。
@@ -437,6 +571,13 @@ public sealed class WindowsSandboxProvisioner(
                 WindowsSandboxComponentResolver.VerifyFileIdentityUnchanged(plan.Components.SetupExecutablePath,
                                                                             plan.SetupIdentity,
                                                                             "Windows sandbox setup executable");
+            // 按快照写根及宿主独管容器复核两个组件的词法位置与最终落点。
+            var componentWriteRoots = WindowsSandboxComponentResolver.ComponentExclusionRoots(
+                snapshotPayload.WriteRoots, plan.Components.SandboxHome);
+            WindowsSandboxComponentResolver.ValidateExecutableForUse(
+                plan.ResolvedComponents.Setup, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
+            WindowsSandboxComponentResolver.ValidateExecutableForUse(
+                plan.ResolvedComponents.Runner, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
             // 提权前复核快照实际下发的写根：覆盖容器（home 及以上祖先）、等于容器或落入容器
             // （含 junction/8.3 别名）都必须在本端发起 UAC 之前拒绝。
             WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(snapshotPayload.WriteRoots,
@@ -446,25 +587,59 @@ public sealed class WindowsSandboxProvisioner(
                                                                                      plan.Components.SandboxHome,
                                                                                      "provisioning write root");
 
-            // 启动提权 helper 前先建立持久化预启动租约：若落盘失败则不发起 UAC；若启动后 CLI 退出或
-            // 后续租约更新失败，已落盘的预启动租约仍能持续阻断另一端。
-            gate.BeginProvisioning(plan.Components.SetupExecutablePath);
+            using var cacheGate = await SandboxManagedNuGetScratchOwnership.AcquireBindingGatesAsync(
+                plan.EffectiveBindingCacheKey, plan.EffectiveHttpCacheRoot, _denyReadGateTimeout, cancellationToken)
+                .ConfigureAwait(false);
+            // 在 home 与缓存租约内核对最终落点和最新声明，再持久化预启动租约。
+            RequireUnchangedCachePath(plan.EffectiveNuGetPackagesRoot);
+            RequireUnchangedCachePath(plan.EffectiveNuGetScratchRoot);
+            if (plan.EffectiveHttpCacheRoot is { } httpCache) RequireUnchangedCachePath(httpCache);
+            await RequireNoScratchOwnershipConflictAsync(plan, cancellationToken).ConfigureAwait(false);
+            var setup = plan.Components.SetupExecutablePath;
+            gate.BeginProvisioning(setup);
+            cacheGate.BeginProvisioning(setup);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            elevation = await elevator.ElevateAsync(plan.Components,
-                                                    snapshotBase64,
-                                                    identity => gate.BeginExternalWriter(identity,
-                                                        plan.Components.SetupExecutablePath),
-                                                    cancellationToken)
-                                      .ConfigureAwait(false);
+            SandboxElevatedProcessIdentity? writer = null;
+            try
+            {
+                elevation = await _elevator.ElevateAsync(plan.Components, snapshotBase64, identity =>
+                {
+                    writer = identity;
+                    gate.BeginExternalWriter(identity, setup);
+                    cacheGate.BeginExternalWriter(identity, setup);
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (writer is null && _elevator is ProcessSandboxSetupElevator)
+            {
+                // 生产提权器在启动后用 DidNotFinish 表达取消。这里只可能还未请求提权。
+                throw;
+            }
+            catch (Exception ex) when (ex is not SandboxSetupLaunchException)
+            {
+                // 没有退出结果的提权异常与 DidNotFinish 使用同一保守生命周期。
+                var unconfirmed = Task.FromResult(false);
+                cacheGate.PersistUntilProcessExits(writer, unconfirmed, setup);
+                gate.PersistUntilProcessExits(writer, unconfirmed, setup);
+                gate = null;
+                throw;
+            }
             if (elevation.Outcome == SandboxSetupElevationOutcome.DidNotFinish)
             {
                 // helper 退出未确认（超时或取消，可能仍在后台修改 ACL）：先断开 finally 的 Dispose 路径，
                 // 再转移所有权并尽力更新持久化租约（更新失败保留既有租约），确保 CLI 退出后保护不中断。
                 var handedOffGate = gate;
                 gate = null;
-                handedOffGate.PersistUntilProcessExits(elevation.ProcessIdentity,
-                                                       elevation.ExitConfirmation ?? Task.FromResult(false),
-                                                       plan.Components.SetupExecutablePath);
+                var confirmation = elevation.ExitConfirmation ?? Task.FromResult(false);
+                cacheGate.PersistUntilProcessExits(elevation.ProcessIdentity ?? writer, confirmation, setup);
+                handedOffGate.PersistUntilProcessExits(elevation.ProcessIdentity ?? writer, confirmation, setup);
+            }
+            else if (elevation is { Outcome: SandboxSetupElevationOutcome.Completed, ExitCode: 0 })
+            {
+                // 受管组可能在本次 provisioning 中被重建（SID 变化）：刷新必须与 helper 写 ACL、组件登记
+                // 同处 home 门的同步边界内，否则门释放后另一端可能并发登记而看到半刷新的 scratch DACL。
+                // 刷新自身失败不改变 provisioning 终态，但会并入随后的就绪检查（Ready=false）。
+                scratchProblem = TryRefreshManagedScratch(plan, cancellationToken, out scratchSharedGroups);
             }
         }
         finally
@@ -520,14 +695,162 @@ public sealed class WindowsSandboxProvisioner(
         result = result with { AuditWriteError = auditError };
 
         if (result.Outcome == SandboxProvisionOutcome.Completed)
-            result = result with
-            {
-                PostInspection = await new WindowsSandboxStateInspector(plan.Components)
-                                      .InspectAsync(cancellationToken)
-                                      .ConfigureAwait(false)
-            };
+        {
+            var inspection = await InspectAfterProvisioningAsync(plan, scratchSharedGroups).ConfigureAwait(false);
+            if (scratchProblem is not null)
+                inspection = inspection with
+                {
+                    Ready    = false,
+                    Problems = [.. inspection.Problems, scratchProblem]
+                };
+            result = result with { PostInspection = inspection };
+        }
 
         return result;
+    }
+
+    private static void RequireUnchangedCachePath(string path)
+    {
+        var current = SandboxFinalPathResolver.TryGetFinalPathAllowMissing(path);
+        if (!string.Equals(path, current, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"The managed NuGet cache binding for '{path}' changed or cannot be verified; rebuild the provisioning plan. " +
+                "No elevation was attempted.");
+    }
+
+    private static async Task RequireNoScratchOwnershipConflictAsync(
+        WindowsSandboxProvisionPlan plan, CancellationToken cancellationToken)
+    {
+        var diagnostics = await WindowsSandboxStateInspector.InspectScratchBindingsAsync(
+            plan.Components.SandboxHome, plan.EffectiveNuGetPackagesRoot, plan.EffectiveNuGetScratchRoot,
+            plan.EffectiveHttpCacheRoot, plan.EffectiveBindingCacheKey, cancellationToken).ConfigureAwait(false);
+        if (diagnostics.ConflictProblems.Count > 0)
+            throw new InvalidOperationException(
+                $"Known managed NuGet scratch ownership conflict for sandbox home '{plan.Components.SandboxHome}'; " +
+                "no elevation was attempted: " + string.Join("; ", diagnostics.ConflictProblems));
+    }
+
+    /// <summary>
+    ///     <para>用独立的时间预算检查已完成 provisioning 后的就绪状态。</para>
+    ///     <para>Checks readiness after completed provisioning with an independent time budget.</para>
+    /// </summary>
+    private static async Task<WindowsSandboxStatus> InspectAfterProvisioningAsync(
+        WindowsSandboxProvisionPlan plan, IReadOnlyList<SecurityIdentifier>? scratchSharedGroups)
+    {
+        using var budget = new CancellationTokenSource(PostInspectionTimeout);
+        var cancellationToken = budget.Token;
+        try
+        {
+            var diagnostics = await WindowsSandboxStateInspector.InspectScratchBindingsAsync(
+                plan.Components.SandboxHome, plan.EffectiveNuGetPackagesRoot, plan.EffectiveNuGetScratchRoot,
+                plan.EffectiveHttpCacheRoot, plan.EffectiveBindingCacheKey,
+                cancellationToken, scratchSharedGroups).ConfigureAwait(false);
+            var status = await new WindowsSandboxStateInspector(plan.Components, diagnostics)
+                              .InspectAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return status;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return WindowsSandboxStatus.Blocked([
+                $"The post-provisioning readiness check timed out for '{plan.Components.SandboxHome}'."
+            ]);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
+                                        InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return WindowsSandboxStatus.Blocked([
+                $"The post-provisioning readiness check failed for '{plan.Components.SandboxHome}': {ex.Message}"
+            ]);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在 home 门的同步边界内按当前受管组受控刷新整棵受管 NuGet scratch：枚举容器下全部合法 key 目录，
+    ///         只把“本受管 scratch 模板、但共享写主体属于另一代受管组”的容器与 key 就地重建；其他形态（宽泛主体、
+    ///         缺失 deny、owner/结构/身份异常）不修改并计为失败。调用方 key 不存在的场景不提前返回：容器与其他
+    ///         现存 key 仍要处理，且绝不为缺失 key 新建目录。当前受管组按部署代解析：缺必需组、翻译失败或解析接缝
+    ///         失败都计为问题，不改记录与 ACL。返回本次刷新使用的主体快照和可选问题，供事后就绪检查复用。
+    ///         刷新失败不改变 provisioning 终态，但会让事后就绪检查失败。
+    ///     </para>
+    ///     <para>
+    ///         Refreshes the whole managed NuGet scratch against the current managed groups inside the home gate's
+    ///         synchronization boundary: every valid key directory under the container is enumerated, and only
+    ///         containers and keys matching this managed scratch template with another managed-group generation are
+    ///         rebuilt in place; every other shape (broad principals, a missing deny, ownership, structural, or
+    ///         identity anomalies) stays untouched and counts as a failure. A missing caller key never short-circuits
+    ///         the refresh: the container and the other existing keys are still processed and the missing key is never
+    ///         created. Managed groups are resolved per deployment generation: a missing required group, a translation
+    ///         failure, or a failed resolution seam becomes a problem without changing the record or ACLs. Returns
+    ///         the principal snapshot used by the refresh and any problem for the post-run readiness check.
+    ///         A failed refresh never rewrites the provisioning outcome, but it fails the post-run readiness check.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         刷新使用同步的 Win32 句柄与 ACL 操作。刷新取消或失败时返回诊断，供事后检查报告 Ready=false。
+    ///     </para>
+    ///     <para>
+    ///         The refresh uses synchronous Win32 handle and ACL operations. Cancellation or failure returns a
+    ///         diagnostic for the post-provisioning inspection to report with Ready=false.
+    ///     </para>
+    /// </remarks>
+    private string? TryRefreshManagedScratch(
+        WindowsSandboxProvisionPlan plan, CancellationToken cancellationToken,
+        out IReadOnlyList<SecurityIdentifier>? refreshedSharedGroups)
+    {
+        refreshedSharedGroups = null;
+        if (!OperatingSystem.IsWindows()) return null;
+
+        try
+        {
+            // helper 已确认成功。先提交保留的绑定，再处理可取消的 ACL 刷新。
+            SandboxManagedNuGetScratchOwnership.ClaimCompositionBindings(plan.EffectiveBindingCacheKey,
+                plan.Components.SandboxHome, plan.EffectiveNuGetPackagesRoot, plan.EffectiveNuGetScratchRoot,
+                plan.EffectiveHttpCacheRoot);
+            cancellationToken.ThrowIfCancellationRequested();
+            // 部署感知解析保留 legacy 单组兼容；现代部署缺授权组或解析失败都成为就绪问题，
+            // 在调用初始化器之前返回，确保记录与 ACL 一字不改。
+            var sharedGroups = _resolveScratchSharedGroups?.Invoke(plan.Components) ??
+                               SandboxRuntimeTempSlotPrincipalsResolver.ResolveSharedGroups(
+                                   plan.Components, authorizedReadRequired : false);
+            if (sharedGroups is null || sharedGroups.Count == 0)
+                return $"the managed NuGet scratch DACL for '{plan.NuGetScratchRoot}' could not be refreshed after " +
+                       "provisioning: the current managed sandbox groups could not be resolved; no record or ACL was changed.";
+
+            using var identity = WindowsIdentity.GetCurrent();
+            var hostUser = identity.User ?? throw new InvalidOperationException("The current process has no user SID.");
+            var management = new[]
+            {
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
+            };
+            var (_, capabilitySid) = SandboxManagedNuGetScratchLayout.RequireKeyDirectory(plan.NuGetScratchRoot);
+            // 账户 SID 由执行期补齐；这里只用当前受管组验证共享写主体是否仍属于本代。
+            var spec = SandboxManagedNuGetScratchAclSpec.Create(hostUser, management, sharedGroups, [], capabilitySid);
+            refreshedSharedGroups = spec.SandboxSharedSids;
+            var refresh = SandboxManagedNuGetScratchInitializer.RefreshForProvisioning(
+                plan.Components.SandboxHome, plan.NuGetScratchRoot, spec, cancellationToken,
+                ownershipAlreadyClaimed : true);
+            return refresh.Problems.Count == 0
+                ? null
+                : "the managed NuGet scratch could not be refreshed after provisioning: " +
+                  string.Join("; ", refresh.Problems);
+        }
+        catch (OperationCanceledException)
+        {
+            // helper 已成功退出。将取消记录为未完成的 scratch 刷新，留给独立事后检查与结果报告。
+            return $"the managed NuGet scratch DACL for '{plan.NuGetScratchRoot}' was not fully refreshed after " +
+                   "provisioning: the refresh was cancelled before verification completed.";
+        }
+        catch (Exception ex)
+        {
+            // 契约校验、目录识别与 DACL 写入会抛出 Win32、IO、无效数据与状态异常等多种类型；本入口的职责是
+            // 把任何刷新失败如实并入就绪检查，因此按边界统一记录为问题项，而不是让部分类型穿出跳过汇报。
+            return $"the managed NuGet scratch DACL for '{plan.NuGetScratchRoot}' could not be refreshed after " +
+                   $"provisioning ({ex.GetType().Name}): {ex.Message}";
+        }
     }
 
     /// <summary>

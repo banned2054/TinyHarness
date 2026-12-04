@@ -288,17 +288,8 @@ public static class WindowsSandboxComponentResolver
 
         var candidate = component.CandidatePath!;
         var finalPath = inspection.Identity.FinalPath;
-
-        foreach (var root in writeRoots)
+        if (FindPlacementConflict(candidate, finalPath, writeRoots) is { } root)
         {
-            var rootFull  = Path.GetFullPath(root);
-            var rootFinal = SandboxFinalPathResolver.TryGetFinalPath(rootFull) ?? rootFull;
-            var overlaps = Workspace.IsInside(rootFull, candidate)  || Workspace.IsInside(candidate, rootFull)  ||
-                           Workspace.IsInside(rootFull, finalPath)  || Workspace.IsInside(finalPath, rootFull)  ||
-                           Workspace.IsInside(rootFinal, candidate) || Workspace.IsInside(candidate, rootFinal) ||
-                           Workspace.IsInside(rootFinal, finalPath) || Workspace.IsInside(finalPath, rootFinal);
-            if (!overlaps) continue;
-
             var locationDetail = string.Equals(candidate, finalPath, StringComparison.OrdinalIgnoreCase)
                 ? $"'{candidate}'"
                 : $"'{candidate}' (resolves to '{finalPath}')";
@@ -310,6 +301,43 @@ public static class WindowsSandboxComponentResolver
         }
 
         return inspection.Identity;
+    }
+
+    /// <summary>
+    ///     <para>返回可信组件的禁入根，包括独立管理的 scratch 与运行时槽位容器；供位置校验使用。</para>
+    ///     <para>Returns placement exclusions for trusted executables, including the separately managed scratch and slot containers.</para>
+    /// </summary>
+    internal static IReadOnlyList<string> ComponentExclusionRoots(IReadOnlyList<string> writeRoots, string sandboxHome) =>
+        SandboxIsolationPolicy.Deduplicate(
+        [
+            .. writeRoots,
+            SandboxManagedNuGetScratchLayout.ContainerDirectory(sandboxHome),
+            SandboxRuntimeTempSlotLayout.ContainerDirectory(sandboxHome)
+        ]);
+
+    /// <summary>
+    ///     <para>比较组件和禁入根的词法路径与可解析的最终落点，返回第一个双向重叠的根。</para>
+    ///     <para>Returns the first bidirectional overlap across the lexical and resolvable final component and root paths.</para>
+    /// </summary>
+    internal static string? FindPlacementConflict(string componentPath, string? finalPath, IReadOnlyList<string> roots)
+    {
+        foreach (var root in roots)
+        {
+            var rootFull = Path.GetFullPath(root);
+            if (Overlaps(rootFull, componentPath) || (finalPath is not null && Overlaps(rootFull, finalPath)))
+                return root;
+
+            var rootFinal = SandboxFinalPathResolver.TryGetFinalPath(rootFull) ??
+                            SandboxFinalPathResolver.TryGetFinalPathAllowMissing(rootFull);
+            if (rootFinal is not null &&
+                (Overlaps(rootFinal, componentPath) || (finalPath is not null && Overlaps(rootFinal, finalPath))))
+                return root;
+        }
+
+        return null;
+
+        static bool Overlaps(string left, string right) =>
+            Workspace.IsInside(left, right) || Workspace.IsInside(right, left);
     }
 
     /// <summary>
