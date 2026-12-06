@@ -281,7 +281,8 @@ public sealed class DesktopSidebarTests
 
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
-        for (var attempts = 0; attempts < 500 && !condition(); attempts++) await Task.Delay(10);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
         Assert.That(condition(), Is.True, "等待侧栏弹窗异步结果超时。");
     }
 

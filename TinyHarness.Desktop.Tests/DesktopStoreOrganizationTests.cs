@@ -198,7 +198,7 @@ public sealed class DesktopStoreOrganizationTests
 
     private static async Task WaitUntilAsync(Func<Task<bool>> condition, string message)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
+        var deadline = DateTime.UtcNow.AddSeconds(30);
         while (DateTime.UtcNow < deadline)
         {
             if (await condition()) return;

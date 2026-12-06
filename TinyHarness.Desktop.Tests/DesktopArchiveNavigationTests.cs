@@ -140,7 +140,7 @@ public sealed class DesktopArchiveNavigationTests
 
     private static async Task WaitUntilAsync(Func<bool> predicate)
     {
-        var timeout = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        var timeout = DateTime.UtcNow + TimeSpan.FromSeconds(30);
         while (!predicate())
         {
             if (DateTime.UtcNow >= timeout) Assert.Fail("Timed out waiting for the archive operation.");

@@ -490,6 +490,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     internal Task? ProjectSyncLoopCompletion => _projectSyncFinished?.Task;
 
     /// <summary>
+    ///     <para>当前或最近一轮后台整理的完成观察缝；未启动时为 null，供测试等待整轮结束。</para>
+    ///     <para>
+    ///         Observation seam for the current or latest background organize round's completion; null when never
+    ///         started, letting tests await round exit.
+    ///     </para>
+    /// </summary>
+    internal Task? OrganizeRoundCompletion => _organizeFinished?.Task;
+
+    /// <summary>
     ///     <para>
     ///         窗口关闭时全局槽位交接收敛点的内部测试注入点；生产不设置时运行共享交接流程，委托返回失败入口数。
     ///     </para>

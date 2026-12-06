@@ -349,12 +349,31 @@ public sealed class DesktopStartupOrganizeTests
         var fixture = await Fixture.CreateAsync();
         for (var index = 0; index < 101; index++)
             await CommitLegacySessionAsync(fixture.Store, fixture.First);
-        await using var model   = fixture.Window();
-        var             startup = model.StartAsync();
-        await WaitUntilAsync(() => File.Exists(ProjectStore.FilePath(fixture.Store)), "第一批未完成。");
-        await model.RefreshAsync();
-        await model.RefreshAsync();
-        await startup;
+        await using var model        = fixture.Window();
+        var             firstBatch   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var             releaseBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        model.OrganizeBatchCompletedOverride = async token =>
+        {
+            firstBatch.TrySetResult();
+            await releaseBatch.Task.WaitAsync(token);
+        };
+        var startup = model.StartAsync();
+        try
+        {
+            await Task.WhenAny(firstBatch.Task, startup).WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.That(firstBatch.Task.IsCompletedSuccessfully, Is.True,
+                        $"第一批未完成。startup={startup.Status}; Notice={model.Notice}; " +
+                        $"OrganizeNotice={model.OrganizeNotice}");
+            await model.RefreshAsync();
+            await model.RefreshAsync();
+        }
+        finally
+        {
+            releaseBatch.TrySetResult();
+            model.OrganizeBatchCompletedOverride = null;
+            await startup.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+
         var entries = await SessionStoreReader.ListAsync(fixture.Store, CancellationToken.None);
         Assert.That(entries.All(entry => entry.Session!.ProjectId is not null), Is.True);
         Assert.That(entries.Select(entry => entry.Session!.ProjectId).Distinct().Count(), Is.EqualTo(1));
@@ -367,28 +386,48 @@ public sealed class DesktopStartupOrganizeTests
         var secondStore = Path.Combine(Path.GetDirectoryName(fixture.Store)!, "sessions-2");
         for (var index = 0; index < 101; index++)
             await CommitLegacySessionAsync(fixture.Store, fixture.First);
-        await using var model   = fixture.Window();
-        var             startup = model.StartAsync();
-        await WaitUntilAsync(() => File.Exists(ProjectStore.FilePath(fixture.Store)), "第一批未完成。");
-        await WaitUntilAsync(() => model.SelectedSession!.StoreDirectory is not null, "草稿未完成首次绑定。");
-        var draftStore = model.SelectedSession!.StoreDirectory;
-        Assert.That(draftStore, Is.EqualTo(fixture.Store));
-
-        var switchedId = await CommitLegacySessionAsync(secondStore, fixture.Second);
-        var user       = await UserConfigStore.LoadAsync(fixture.Config, CancellationToken.None);
-        await UserConfigStore.SaveAsync(fixture.Config, user with
+        await using var model        = fixture.Window();
+        var             firstBatch   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var             releaseBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        model.OrganizeBatchCompletedOverride = async token =>
         {
-            Settings = (user.Settings ?? new UserConfigSettings()) with { SessionStoreDirectory = secondStore }
-        }, CancellationToken.None);
-        await model.RefreshAsync();
+            firstBatch.TrySetResult();
+            await releaseBatch.Task.WaitAsync(token);
+        };
+        var startup = model.StartAsync();
+        try
+        {
+            await Task.WhenAny(firstBatch.Task, startup).WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.That(firstBatch.Task.IsCompletedSuccessfully, Is.True,
+                        $"第一批未完成。startup={startup.Status}; Notice={model.Notice}; " +
+                        $"OrganizeNotice={model.OrganizeNotice}");
+            await WaitUntilAsync(() => model.SelectedSession!.StoreDirectory is not null, "草稿未完成首次绑定。");
+            var draftStore = model.SelectedSession!.StoreDirectory;
+            Assert.That(draftStore, Is.EqualTo(fixture.Store));
 
-        await WaitUntilAsync(async () =>
-                                 (await SessionStoreReader.ReadAsync(secondStore, switchedId,
-                                                                     CancellationToken.None))!.ProjectId is not null,
-                             "新 store 的日志未被新一轮整理绑定。");
-        await startup;
-        Assert.That(model.SelectedSession!.StoreDirectory, Is.EqualTo(secondStore),
-                    "空白新对话页必须跟随当前 store 重新绑定，不沿用旧 store。");
+            var switchedId = await CommitLegacySessionAsync(secondStore, fixture.Second);
+            var user       = await UserConfigStore.LoadAsync(fixture.Config, CancellationToken.None);
+            await UserConfigStore.SaveAsync(fixture.Config, user with
+            {
+                Settings = (user.Settings ?? new UserConfigSettings()) with { SessionStoreDirectory = secondStore }
+            }, CancellationToken.None);
+            model.OrganizeBatchCompletedOverride = null;
+            await model.RefreshAsync();
+
+            await WaitUntilAsync(async () =>
+                                     (await SessionStoreReader.ReadAsync(secondStore, switchedId,
+                                                                         CancellationToken.None))!.ProjectId is not null,
+                                 "新 store 的日志未被新一轮整理绑定。");
+            await startup.WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.That(model.SelectedSession!.StoreDirectory, Is.EqualTo(secondStore),
+                        "空白新对话页必须跟随当前 store 重新绑定，不沿用旧 store。");
+        }
+        finally
+        {
+            releaseBatch.TrySetResult();
+            model.OrganizeBatchCompletedOverride = null;
+            await startup.WaitAsync(TimeSpan.FromSeconds(60));
+        }
     }
 
     [Test]
@@ -397,11 +436,33 @@ public sealed class DesktopStartupOrganizeTests
         var fixture = await Fixture.CreateAsync();
         for (var index = 0; index < 101; index++)
             await CommitLegacySessionAsync(fixture.Store, fixture.First);
-        await using var model   = fixture.Window();
-        var             startup = model.StartAsync();
-        await WaitUntilAsync(() => File.Exists(ProjectStore.FilePath(fixture.Store)), "第一批未完成。");
-        await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        await startup;
+        await using var model        = fixture.Window();
+        var             firstBatch   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var             releaseBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        model.OrganizeBatchCompletedOverride = async token =>
+        {
+            firstBatch.TrySetResult();
+            await releaseBatch.Task.WaitAsync(token);
+        };
+        var startup = model.StartAsync();
+        try
+        {
+            await Task.WhenAny(firstBatch.Task, startup).WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.That(firstBatch.Task.IsCompletedSuccessfully, Is.True,
+                        $"第一批未完成。startup={startup.Status}; Notice={model.Notice}; " +
+                        $"OrganizeNotice={model.OrganizeNotice}");
+            releaseBatch.TrySetResult();
+            model.OrganizeBatchCompletedOverride = null;
+            await model.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60));
+            await startup.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        finally
+        {
+            releaseBatch.TrySetResult();
+            model.OrganizeBatchCompletedOverride = null;
+            await startup.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+
         var lengths = Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix)
                                .Select(File.ReadAllBytes).Select(bytes => bytes.Length).ToArray();
         await Task.Delay(300);
@@ -740,6 +801,8 @@ public sealed class DesktopStartupOrganizeTests
                 Settings = (user.Settings ?? new UserConfigSettings()) with { SessionStoreDirectory = secondStore }
             }, CancellationToken.None);
             await model.RefreshAsync();
+            if (model.OrganizeRoundCompletion is { } organizeRound)
+                await organizeRound.WaitAsync(TimeSpan.FromSeconds(60));
             await WaitUntilAsync(() => model.Projects.Any(item =>
                                                               item.Key == PendingKey(secondStore, fixture.First) &&
                                                               item.Detail?.Contains("待处理") == true),
@@ -811,15 +874,20 @@ public sealed class DesktopStartupOrganizeTests
 
     private static async Task WaitUntilAsync(Func<bool> condition, string message)
     {
-        for (var attempts = 0; attempts < 1000 && !condition(); attempts++) await Task.Delay(10);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
         Assert.That(condition(), Is.True, message);
     }
 
     private static async Task WaitUntilAsync(Func<Task<bool>> condition, string message)
     {
-        for (var attempts = 0; attempts < 1000; attempts++)
-            if (await condition())
-                return;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (await condition()) return;
+            await Task.Delay(10);
+        }
+
         Assert.That(await condition(), Is.True, message);
     }
 

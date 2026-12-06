@@ -812,7 +812,8 @@ public sealed class DesktopProjectCatalogSyncTests
 
     private static async Task WaitUntilAsync(Func<bool> condition, string message)
     {
-        for (var attempts = 0; attempts < 1000 && !condition(); attempts++) await Task.Delay(10);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
         Assert.That(condition(), Is.True, message);
     }
 

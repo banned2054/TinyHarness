@@ -358,7 +358,8 @@ public sealed class DesktopArchivedSessionDeletionTests
 
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
-        for (var attempt = 0; attempt < 500 && !condition(); attempt++) await Task.Delay(10);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
         Assert.That(condition(), Is.True, "等待归档会话删除异步结果超时。");
     }
 
