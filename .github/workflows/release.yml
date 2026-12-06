@@ -14,7 +14,7 @@ concurrency:
 
 env:
     CODEX_REPOSITORY: banned2054/codex
-    CODEX_REF: a79f27f57984a0dc9651e38ccb9787b2ed25ac7f
+    CODEX_REF: cd3862b2f624ed3f19e9929a1459454d59afcb0b
     DOTNET_NOLOGO: "true"
     DOTNET_CLI_TELEMETRY_OPTOUT: "true"
 
