@@ -458,12 +458,13 @@ internal static class SandboxRuntimeTempSlotAcl
 
     /// <summary>
     ///     <para>
-    ///         在已校验的非重解析点目录句柄上写入槽位受保护显式 DACL，并在 owner 不符时经同句柄重开固定为宿主
-    ///         用户；全程不按路径重开。
+    ///         在已校验的非重解析点目录句柄上先在 owner 不符时经同句柄重开固定为宿主用户，再写入槽位受保护
+    ///         显式 DACL；全程不按路径重开。
     ///     </para>
     ///     <para>
-    ///         Writes the slot's protected explicit DACL through a validated non-reparse directory handle and
-    ///         pins the owner via same-handle reopen if it differs; no path-based reopen is performed.
+    ///         Pins the owner to the host user via same-handle reopen if it differs and then writes the slot's
+    ///         protected explicit DACL through a validated non-reparse directory handle; no path-based reopen is
+    ///         performed.
     ///     </para>
     /// </summary>
     internal static void ApplySlotHandle(
@@ -474,19 +475,20 @@ internal static class SandboxRuntimeTempSlotAcl
         ArgumentException.ThrowIfNullOrWhiteSpace(slotPath);
         ArgumentNullException.ThrowIfNull(spec);
 
+        // 先固定 owner 再写受保护 DACL：后置 SetOwner 会清除子项 OWNER RIGHTS ACE 的 CI 与 OI 继承位。
+        EnsureOwner(handle, slotPath, spec.HostOwner);
+
         var result = SandboxRuntimeTempSlotNative.ApplyProtectedDacl(handle, BuildSlotDacl(spec));
         if (result != 0)
             throw new Win32Exception(result,
                                      $"Failed to write the protected DACL of the runtime temp slot '{slotPath}'.");
-
-        EnsureOwner(handle, slotPath, spec.HostOwner);
     }
 
     /// <summary>
-    ///     <para>在已校验的非重解析点目录句柄上写入容器受保护显式 DACL 并确认 owner 为宿主用户。</para>
+    ///     <para>在已校验的非重解析点目录句柄上确认 owner 为宿主用户后写入容器受保护显式 DACL。</para>
     ///     <para>
-    ///         Writes the container's protected explicit DACL through a validated non-reparse directory handle
-    ///         and ensures the owner is pinned to the host user.
+    ///         Ensures the owner is pinned to the host user and then writes the container's protected explicit DACL
+    ///         through a validated non-reparse directory handle.
     ///     </para>
     /// </summary>
     internal static void ApplyContainerHandle(
@@ -497,12 +499,12 @@ internal static class SandboxRuntimeTempSlotAcl
         ArgumentException.ThrowIfNullOrWhiteSpace(containerPath);
         ArgumentNullException.ThrowIfNull(spec);
 
+        EnsureOwner(handle, containerPath, spec.HostOwner);
+
         var result = SandboxRuntimeTempSlotNative.ApplyProtectedDacl(handle, BuildContainerDacl(spec));
         if (result != 0)
             throw new Win32Exception(
                 result, $"Failed to write the protected DACL of the runtime temp slot container '{containerPath}'.");
-
-        EnsureOwner(handle, containerPath, spec.HostOwner);
     }
 
     internal static IEnumerable<SecurityIdentifier> SlotSandboxPrincipals(SandboxRuntimeTempSlotAclSpec spec)
