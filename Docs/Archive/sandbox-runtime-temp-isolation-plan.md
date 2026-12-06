@@ -1,6 +1,6 @@
 # 沙箱运行时临时写根隔离与按契约校验计划（`runtime-tmp-v2`）
 
-状态：阶段 1／阶段 2／阶段 3 已实施（阶段 3 含受管 `NUGET_SCRATCH`、环境拆分与策略身份 v9 收口，本地验证通过），阶段 4 待验收（2026-11-30）。
+状态：阶段 1／阶段 2／阶段 3 已实施，阶段 4 核心真机验收已于 2026-12-06 完成并归档（未单测边界见 §7）。
 
 ## 1. 背景与问题
 
@@ -221,3 +221,11 @@
 **验证结果**：受限环境定向测试 279 项通过；另有 1 项 NTFS junction 测试以普通宿主权限通过。`DesktopLazySandboxTests` 8 项通过；14 项代际刷新用例使用专用 `TEMP` 后完成，并检查 TinyHarness 测试目录零残留（这 14 项包含在 279 项内）。Core、CLI、Tests 的 Release 构建通过。win-x64 NativeAOT 本地 publish 通过；产物 `--help` 退出码为 0，隔离空 home 的 `sandbox status` 退出码为 1，并报告缺少 setup marker。
 
 预跑旧二进制的 9 个管理测试受共享租约目录与默认 home 限制，未计入通过结果。阶段 4 真机验收、双进程共享缓存并发 restore 与真实受管组重建仍未验收。
+
+## 7. 阶段 4 真机验收与归档边界记录（2026-12-04 至 2026-12-06）
+
+- **2026-12-04 现场验收**：矩阵 #1 前半、#2、#3（`ReadOnly` 只读边界）、#4（同账户跨槽写隔离与槽位根防删／防篡改）、#5（CLI + Desktop 双进程并发 `dotnet restore`，5 轮全过且结束零残留）及 #7 主链路（`status` → `provision` → `verify` 16/17）通过。
+- **2026-12-06 补测**（基于 `banned2054/codex@cd3862b2f624ed3f19e9929a1459454d59afcb0b` 沙箱组件）：
+  - **矩阵 #6（槽位根防护与 spawn 前 fail-closed）**：真实沙箱令牌运行期尝试删除 `slot-00` 根与调用 `FSCTL_SET_REPARSE_POINT` 均返回 Win32 `ERROR_ACCESS_DENIED (5)`，同时 `slot-00\work` 正常可写；`SandboxRuntimeTempSlotTests` + `WindowsSandboxBackendSlotWiringTests` 74/74 通过，覆盖缺少权限、越权、ACE 顺序异常、缺少 `OWNER RIGHTS` 与目录篡改时的 spawn 前 fail-closed。
+  - **矩阵 #1 后半（C2 授权窗口整树退出）**：随 [V2 权限会话外部路径指令覆盖修复计划](v2-permission-instruction-coverage-fix-plan.md#5-真机补测记录2026-12-06) 现场用例 6 补测通过；runner 退出后窗口持续持有至 6 秒后代进程退出、Job 归零后才恢复 ACL 并释放窗口，下一用户回合恢复内核拒读，结束零禁用残留与零槽位残留。
+- **归档保留的未验证边界**：#7 可选强杀保留态（7B）、外层 Job 等待超时强制终止与退出未知持久化禁用路径、真实受管组代际切换下的 scratch DACL 刷新、8.3 短名别名收敛及真实 Desktop GUI 交互路径未单独真机实测，按原边界保留。

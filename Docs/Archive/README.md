@@ -22,6 +22,8 @@
 | [Windows 沙箱可用性收口计划](windows-sandbox-readiness-plan.md) | 2026-11-25 归档；第 1～3 步实施、CLI／Desktop NativeAOT 发布、离线 smoke 与真机主闭环验收完成；受阻目录真实 UAC 与已删除旧路径真实簿记清理未真机实测；现场发现的 `tmp` 历史子项继承漂移转入后续方案 |
 | [CLI 工作区 ACL 按需准备](cli-workspace-acl-preparation-plan.md) | 2026-11-25 归档；启动解耦、首次可写 Shell 按需准备与 `/trust` `[a]` 显式修复已实施并完成离线与真机主闭环验证；受阻目录真实 UAC 弹窗流仅离线单测覆盖 |
 | [会话存储治理与删除优化](session-storage-plan.md) | 2026-11-25 归档；S1–S5 实施、静态审查修复与离线／NativeAOT smoke 已于 2026-11-17 完成；真实用户 store 迁移、真实 GUI 删除交互、双进程并发恢复与断电现场验收仍未执行，原边界保留 |
+| [沙箱运行时临时写根隔离与按契约校验（`runtime-tmp-v2`）](sandbox-runtime-temp-isolation-plan.md) | 2026-12-06 归档；阶段 1–3 实施、离线回归与 NativeAOT 完成，阶段 4 真机矩阵 #1–#7 核心项通过（含 2026-12-06 矩阵 #6 与 #1 后半补测）；可选强杀保留态 7B、Job 超时强杀、真实受管组代际刷新、8.3 短名与真实 Desktop GUI 路径未单独真机实测，原边界保留 |
+| [V2 权限会话外部路径指令覆盖修复](v2-permission-instruction-coverage-fix-plan.md) | 2026-12-06 归档；`ChatSessionHost` V2 权限判断修复与离线回归于 2026-12-05 完成，2026-12-06 现场用例 6（C2 授权窗口整树退出正常路径）真机补测通过；Job 超时强杀与退出未知持久化禁用未实测，原边界保留 |
 
 活动计划见 [PLAN.md](../../PLAN.md)。
 
