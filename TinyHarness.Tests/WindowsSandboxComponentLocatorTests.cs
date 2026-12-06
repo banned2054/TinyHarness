@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using TinyHarness.Cli.Commands;
@@ -198,8 +199,9 @@ public sealed partial class WindowsSandboxComponentLocatorTests
             }
         }, CancellationToken.None);
 
-        var io       = new RecordingConsole();
-        var elevator = new StubElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var io          = new RecordingConsole();
+        var elevator    = new StubElevator { Result = SandboxSetupElevationResult.Completed0 };
+        var sharedGroup = new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid);
         var context = new CommandContext
         {
             Io               = io,
@@ -209,9 +211,9 @@ public sealed partial class WindowsSandboxComponentLocatorTests
             AppBaseDirectory = packageDir.Root
         };
 
-        var exitCode = await SandboxCommand.ExecuteAsync(context, CommandLine.Parse(["sandbox", "provision", "--yes"]),
-                                                         CancellationToken.None,
-                                                         new WindowsSandboxProvisioner(elevator));
+        var exitCode = await SandboxCommand.ExecuteAsync(
+            context, CommandLine.Parse(["sandbox", "provision", "--yes"]), CancellationToken.None,
+            new WindowsSandboxProvisioner(elevator, null, null, _ => [sharedGroup]));
 
         Assert.That(exitCode, Is.EqualTo(0), io.Output);
         var request = TestAssert.Single(elevator.Requests);

@@ -114,7 +114,17 @@ public class SandboxManagedNuGetScratchOwnershipTests
         };
 
         var error = Assert.Catch(() => WindowsSandboxComposer.Compose(SettingsFor(failedHome), failedHome.WorkspaceRoot));
-        Assert.That(error!.Message, Does.Contain(damagedState).IgnoreCase);
+        if (damagedState == "container")
+        {
+            Assert.That(error!.Message, Does.Contain(container).IgnoreCase);
+            Assert.That(error.Message,
+                        Does.Contain("must be a directory").IgnoreCase
+                            .Or.Contain("Cannot open the managed NuGet scratch container").IgnoreCase);
+        }
+        else
+        {
+            Assert.That(error!.Message, Does.Contain(damagedState).IgnoreCase);
+        }
         Assert.That(Directory.GetFiles(_declarations.Root, "*.owner"), Is.EqualTo(new[] { legacyPath }));
         Assert.That(File.ReadAllBytes(legacyPath), Is.EqualTo(legacy));
 

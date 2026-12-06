@@ -226,6 +226,7 @@ public sealed class SandboxManagementTests
     }
 
     [Test]
+    [NonParallelizable]
     public async Task Status_ChangesNoFileOrDirectory()
     {
         using var home    = new SandboxTestHome();
@@ -234,9 +235,22 @@ public sealed class SandboxManagementTests
         var beforeHome    = Snapshot(home.Components.SandboxHome);
         var beforeHomeDir = Snapshot(Path.GetDirectoryName(fixture.UserConfigPath)!);
 
-        var result = await SandboxCommand.ExecuteAsync(fixture.CreateContext(),
+        var previousLookup = WindowsSandboxStateInspector.SharedGroupLookupForTests;
+        WindowsSandboxStateInspector.SharedGroupLookupForTests = name =>
+            name == SandboxRuntimeTempSlotPrincipalsResolver.SandboxUsersGroupName && OperatingSystem.IsWindows()
+                ? new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid)
+                : null;
+        int result;
+        try
+        {
+            result = await SandboxCommand.ExecuteAsync(fixture.CreateContext(),
                                                        CommandLine.Parse(["sandbox", "status"]),
                                                        CancellationToken.None);
+        }
+        finally
+        {
+            WindowsSandboxStateInspector.SharedGroupLookupForTests = previousLookup;
+        }
 
         Assert.That(result, Is.EqualTo(0));
         Assert.That(Snapshot(home.Components.SandboxHome), Is.EqualTo(beforeHome));
@@ -706,7 +720,8 @@ public sealed class SandboxManagementTests
                                        System.Security.AccessControl.AccessControlType.Allow)));
 
         var elevator    = new FakeSetupElevator { Result = SandboxSetupElevationResult.Completed0 };
-        var provisioner = new WindowsSandboxProvisioner(elevator);
+        var sharedGroup = new SecurityIdentifier(SandboxRuntimeTempSlotTestSupport.SandboxSharedSid);
+        var provisioner = new WindowsSandboxProvisioner(elevator, null, null, _ => [sharedGroup]);
         var plan        = provisioner.BuildPlan(SandboxSettings(home), workspace.Root, "TestUser");
 
         var result = await provisioner.ProvisionAsync(plan, CancellationToken.None);

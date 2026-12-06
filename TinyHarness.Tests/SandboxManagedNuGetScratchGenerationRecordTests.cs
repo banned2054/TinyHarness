@@ -284,9 +284,9 @@ public class SandboxManagedNuGetScratchGenerationRecordTests
         var container = ContainerPath(home.Root);
 
         // 记录仍可解析，但容器身份被改成另一个目录：旧代证明必须失败。
+        // 正式 writer 会在写入前拒绝错误身份，这里原位截断改写以保留文件 owner 与受保护 DACL。
         var record = ReadRecord(container, home.Root);
-        SandboxManagedScratchGenerationRecordStore.Write(
-            container, record with { ContainerFileIdHigh = record.ContainerFileIdHigh + 1 });
+        OverwriteRecordInPlace(container, record with { ContainerFileIdHigh = record.ContainerFileIdHigh + 1 });
 
         var result = SandboxManagedNuGetScratchInitializer.RefreshForProvisioning(
             home.Root, scratch.Directory, Spec(cache.Root, CurrentSharedSid), CancellationToken.None);
@@ -310,8 +310,7 @@ public class SandboxManagedNuGetScratchGenerationRecordTests
         var container = ContainerPath(home.Root);
         var recordPath = SandboxManagedScratchGenerationRecordStore.ResolveRecordPath(container);
         var record = ReadRecord(container, home.Root);
-        SandboxManagedScratchGenerationRecordStore.Write(
-            container, record with { ContainerFileIdHigh = record.ContainerFileIdHigh + 1 });
+        OverwriteRecordInPlace(container, record with { ContainerFileIdHigh = record.ContainerFileIdHigh + 1 });
         var recordBytes = File.ReadAllBytes(recordPath);
         var acl = SandboxRuntimeTempSlotTestSupport.ReadAccess(scratch.Directory)
                                                .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
@@ -491,20 +490,47 @@ public class SandboxManagedNuGetScratchGenerationRecordTests
         var record     = ReadRecord(container, home.Root);
         var tempPath   = recordPath + ".legacy.tmp";
 
-        // 复现旧版 File.WriteAllText + 同目录改名：新文件继承容器 ACL，JSON 与可信记录保持一致。
-        System.IO.File.WriteAllText(tempPath, System.Text.Json.JsonSerializer.Serialize(
-            record, WindowsSandboxJsonContext.Default.SandboxManagedScratchGenerationRecord));
-        File.Move(tempPath, recordPath, overwrite: true);
+        var tempName = Path.GetFileName(tempPath);
 
         using var containerHandle = SandboxRuntimeTempSlotNative.OpenDirectory(
             container,
             SandboxRuntimeTempSlotNative.ReadControl | SandboxRuntimeTempSlotNative.FileReadAttributes |
             SandboxRuntimeTempSlotNative.Synchronize,
             SandboxRuntimeTempSlotNative.FileShareReadWrite, "legacy generation-record container");
-        var identity = SandboxRuntimeTempSlotIdentity.Capture(containerHandle, container);
+        var identity          = SandboxRuntimeTempSlotIdentity.Capture(containerHandle, container);
         var containerSecurity = SandboxRuntimeTempSlotNative.ReadSecurity(containerHandle, container);
-        var recordSecurity = SandboxManagedScratchGenerationRecordStore.BuildRecordSecurity(
+        var recordSecurity    = SandboxManagedScratchGenerationRecordStore.BuildRecordSecurity(
             spec.ToContainerSpec(), containerSecurity);
+
+        // 复现旧版 File.WriteAllText + 同目录改名：新文件继承容器 ACL，JSON 与可信记录保持一致。
+        System.IO.File.WriteAllText(tempPath, System.Text.Json.JsonSerializer.Serialize(
+            record, WindowsSandboxJsonContext.Default.SandboxManagedScratchGenerationRecord));
+        using (var tempHandle = SandboxRuntimeTempSlotNative.OpenChildRegularFile(
+            containerHandle, tempName,
+            SandboxRuntimeTempSlotNative.ReadControl | SandboxRuntimeTempSlotNative.WriteOwner |
+            SandboxRuntimeTempSlotNative.FileReadAttributes | SandboxRuntimeTempSlotNative.Synchronize,
+            out var tempOpenError, SandboxRuntimeTempSlotNative.FileShareReadWrite))
+        {
+            Assert.That(tempHandle, Is.Not.Null,
+                        $"Failed to open legacy temporary record (Win32 error {tempOpenError}).");
+            var beforeSecurity = SandboxRuntimeTempSlotNative.ReadSecurity(tempHandle!, tempPath);
+            TestContext.Out.WriteLine(
+                $"legacy temp original owner={beforeSecurity.Owner.Value}, aceCount={beforeSecurity.Aces.Count}");
+
+            // 高权限进程下新建文件默认归属 Administrators；固定为宿主 owner 并确认继承 DACL 字节保持一致。
+            Assert.That(SandboxRuntimeTempSlotNative.SetOwner(tempHandle!, recordSecurity.Owner), Is.Zero);
+            var afterSecurity = SandboxRuntimeTempSlotNative.ReadSecurity(tempHandle!, tempPath);
+            Assert.Multiple(() =>
+            {
+                Assert.That(afterSecurity.Owner.Value,
+                            Is.EqualTo(recordSecurity.Owner.Value).IgnoreCase);
+                Assert.That(afterSecurity.DaclPresent, Is.EqualTo(beforeSecurity.DaclPresent));
+                Assert.That(afterSecurity.DaclProtected, Is.EqualTo(beforeSecurity.DaclProtected));
+                Assert.That(afterSecurity.Aces, Is.EqualTo(beforeSecurity.Aces));
+            });
+        }
+
+        File.Move(tempPath, recordPath, overwrite: true);
         var legacy = SandboxManagedScratchGenerationRecordStore.TryRead(
             containerHandle, container,
             SandboxManagedScratchGenerationRecordStore.NormalizeHome(home.Root), identity, recordSecurity);
@@ -762,6 +788,17 @@ public class SandboxManagedNuGetScratchGenerationRecordTests
             CaptureIdentity(containerPath));
         Assert.That(result.Status, Is.EqualTo(SandboxManagedScratchGenerationRecordStatus.Valid), result.Reason);
         return result.Record!;
+    }
+
+    private static void OverwriteRecordInPlace(
+        string container, SandboxManagedScratchGenerationRecord record)
+    {
+        var recordPath = SandboxManagedScratchGenerationRecordStore.ResolveRecordPath(container);
+        var bytes = System.Text.Encoding.UTF8.GetBytes(
+            System.Text.Json.JsonSerializer.Serialize(
+                record, WindowsSandboxJsonContext.Default.SandboxManagedScratchGenerationRecord));
+        using var stream = new FileStream(recordPath, FileMode.Truncate, FileAccess.Write, FileShare.None);
+        stream.Write(bytes);
     }
 
     private static bool AllowsSid(string directory, string sid) =>

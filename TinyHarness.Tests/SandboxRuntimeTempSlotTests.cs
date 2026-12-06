@@ -991,22 +991,42 @@ public class SandboxRuntimeTempSlotTests
             SandboxRuntimeTempSlotNative.FileTraverse | SandboxRuntimeTempSlotNative.FileReadAttributes |
             SandboxRuntimeTempSlotNative.Synchronize,
             SandboxRuntimeTempSlotNative.FileShareAll, "test parent");
+        var expectedDacl = SandboxRuntimeTempSlotAcl.BuildContainerDacl(containerSpec);
         using var childHandle = SandboxRuntimeTempSlotNative.CreateNewChildDirectory(
             parentHandle, "atomic-container",
-            SandboxRuntimeTempSlotNative.ReadControl | SandboxRuntimeTempSlotNative.FileReadAttributes |
-            SandboxRuntimeTempSlotNative.Synchronize,
+            SandboxRuntimeTempSlotNative.ReadControl | SandboxRuntimeTempSlotNative.WriteOwner |
+            SandboxRuntimeTempSlotNative.FileReadAttributes | SandboxRuntimeTempSlotNative.Synchronize,
             SandboxRuntimeTempSlotNative.FileShareReadWrite,
             childPath, "atomic container",
-            SandboxRuntimeTempSlotAcl.BuildContainerDacl(containerSpec));
+            expectedDacl);
 
-        // 未调用 ApplyContainerHandle 之前即直接核对磁盘安全描述符：创建瞬间已受保护且无任何继承 ACE。
+        // 未固定宿主 owner 之前即直接核对磁盘安全描述符：创建瞬间已受保护、无任何继承 ACE 且显式 ACE 匹配模板。
         var security = SandboxRuntimeTempSlotNative.ReadSecurity(childHandle, childPath);
         Assert.Multiple(() =>
         {
             Assert.That(security.DaclPresent, Is.True);
             Assert.That(security.DaclProtected, Is.True);
             Assert.That(security.Aces.Any(ace => ace.Inherited), Is.False);
+            Assert.That(security.Aces, Has.Count.EqualTo(expectedDacl.Count));
+            for (var index = 0; index < expectedDacl.Count; index++)
+            {
+                var actual   = security.Aces[index];
+                var expected = expectedDacl[index];
+                var actualInheritance =
+                    (actual.ContainerInherit ? SandboxRuntimeTempSlotNative.ContainerInheritAce : 0) |
+                    (actual.ObjectInherit ? SandboxRuntimeTempSlotNative.ObjectInheritAce : 0) |
+                    (actual.InheritOnly ? SandboxRuntimeTempSlotNative.InheritOnlyAce : 0);
+                Assert.That(actual.Denied, Is.EqualTo(expected.Denied));
+                Assert.That(actual.Sid.Value, Is.EqualTo(expected.Sid.Value).IgnoreCase);
+                Assert.That(SandboxRuntimeTempSlotContract.Expand(actual.Mask),
+                            Is.EqualTo(SandboxRuntimeTempSlotContract.Expand(expected.Mask)));
+                Assert.That(actualInheritance, Is.EqualTo(expected.Inheritance));
+                Assert.That(actual.NoPropagateInherit, Is.False);
+            }
         });
+
+        // 宿主 owner 检查放到固定 owner 后的完整契约校验中。
+        Assert.That(SandboxRuntimeTempSlotNative.SetOwner(childHandle, containerSpec.HostOwner), Is.Zero);
         SandboxRuntimeTempSlotContract.ValidateContainerHandle(childHandle, childPath, containerSpec);
     }
 
