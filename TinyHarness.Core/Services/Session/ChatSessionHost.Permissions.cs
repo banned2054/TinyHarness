@@ -10,6 +10,23 @@ public sealed partial class ChatSessionHost
 {
     /// <summary>
     ///     <para>
+    ///         会话是否存在可裁决工作区外目标的权限权威来源：注入的权限引擎，或任一时代的持久化权限选择。
+    ///         它只表示该来源存在，不表示任何路径已获授权，也不替代引擎的基线、审批与派发复核。
+    ///     </para>
+    ///     <para>
+    ///         Whether the session has a permission authority able to adjudicate out-of-workspace targets: an
+    ///         injected permission engine or a persisted selection from either generation. It only means such a
+    ///         source exists; it never means a path is already authorized and does not replace the engine's
+    ///         baseline, approval, or dispatch rechecks.
+    ///     </para>
+    /// </summary>
+    private bool HasPermissionAuthority =>
+        _permissions is not null                  ||
+        Session.PermissionSelectionV2 is not null ||
+        Session.PermissionSelection is not null;
+
+    /// <summary>
+    ///     <para>
     ///         组合授权指纹守卫的共用检查点（发送入口与每次工具派发前）：已闩死立即返回提示不再重算；
     ///         否则取当前指纹，取值失败（异常或 null）或与组合期基线不一致时，撤销全部活动授权
     ///         （递增授权修订，使已签发的一次性派发凭据失效）并置会话失效闩。未注入守卫时不检查。

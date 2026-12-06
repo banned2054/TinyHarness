@@ -984,7 +984,7 @@ public sealed partial class ChatSessionHost : IDisposable
             string phase, IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken)
         {
             var scopes = preparations.SelectMany(preparation => preparation.InstructionScopes)
-                                     .Where(scope => host.Session.PermissionSelection is null ||
+                                     .Where(scope => !host.HasPermissionAuthority ||
                                                      Workspace.IsInside(host.Session.WorkspaceRoot, scope.Path))
                                      .Distinct()
                                      .ToArray();
@@ -1086,7 +1086,7 @@ public sealed partial class ChatSessionHost : IDisposable
             return current?.Revision == snapshot.Revision
                 ? new InstructionBoundaryCheck(InstructionBoundaryStatus.Unchanged, null, null,
                                                new InstructionCoverage(host.Session.WorkspaceRoot, snapshot,
-                                                                       host.Session.PermissionSelection is not null))
+                                                                       host.HasPermissionAuthority))
                 : new InstructionBoundaryCheck(InstructionBoundaryStatus.Updated, null, snapshot.Revision, null);
         }
 
