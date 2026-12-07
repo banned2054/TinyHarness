@@ -79,7 +79,7 @@ namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 ///         the authorization window.
 ///     </para>
 /// </remarks>
-public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
+public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend, IWorkspaceAclProblemNotifier
 {
     /// <summary>
     ///     授权窗口等待的缺省有界期限；超时即本次授权执行失败可见。 The default bounded deadline for waiting on the authorization window; a timeout
@@ -102,6 +102,7 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
     private readonly TimeSpan                    _windowTimeout;
     private readonly Func<SandboxSetupPayload, CancellationToken, Task> _postRefreshValidation;
     private readonly Func<string, string?>?       _resolveFinalPath;
+    private          Func<WorkspaceAclProblem, ValueTask>? _reportAclProblem;
     private          string?                     _inMemoryRestoreFailedReason;
     private          string?                     _inMemoryUncertainReason;
     private          int                         _recoveryAttempted;
@@ -174,10 +175,28 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend
         _windowTimeout         = windowTimeout       ?? DefaultWindowTimeout;
         _denyReadRefreshGate   = denyReadRefreshGate ?? new GlobalDenyReadRefreshGate();
         _denyReadGateTimeout   = denyReadGateTimeout ?? GlobalDenyReadRefreshGate.DefaultAcquireTimeout;
-        _postRefreshValidation = postRefreshValidation ?? SandboxPostRefreshValidation.Default;
+        _postRefreshValidation = postRefreshValidation ?? ((payload, token) =>
+            SandboxPostRefreshValidation.ValidateAsync(payload,
+                                                       (setup, ct) => WorkspaceAclInheritance
+                                                          .ValidateAdvisoryAsync(setup, _reportAclProblem, ct),
+                                                       SandboxReadRootReadiness.ValidateAsync, token));
         _readSystemBootId      = readSystemBootId    ?? SandboxProvisionLeaseStore.TryReadSystemBootId;
         _captureHomeIdentity   = captureHomeIdentity ?? AuthorizedReadDisableFile.TryCaptureCanonicalHomeIdentity;
         _resolveFinalPath      = resolveFinalPath;
+    }
+
+    /// <summary>
+    ///     <para>非阻断写 ACL 检查发现问题时的通知回调；同时转发给内层沙箱后端与恢复后校验。</para>
+    ///     <para>Non-blocking write-ACL notification callback; forwarded to the inner backend and recovery validation.</para>
+    /// </summary>
+    Func<WorkspaceAclProblem, ValueTask>? IWorkspaceAclProblemNotifier.ReportAclProblem
+    {
+        get => _reportAclProblem;
+        set
+        {
+            _reportAclProblem = value;
+            if (_inner is IWorkspaceAclProblemNotifier notifier) notifier.ReportAclProblem = value;
+        }
     }
 
     /// <summary>

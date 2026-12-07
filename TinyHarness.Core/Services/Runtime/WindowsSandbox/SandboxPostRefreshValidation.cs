@@ -39,15 +39,17 @@ namespace TinyHarness.Core.Services.Runtime.WindowsSandbox;
 internal static class SandboxPostRefreshValidation
 {
     /// <summary>
-    ///     <para>生产默认：写 ACL 继承校验 + 组读根就绪门，顺序固定。</para>
+    ///     <para>生产默认：按 TinyHarness 所需 SID 非阻断检查写 ACL 继承 + 组读根就绪门，顺序固定。</para>
     ///     <para>
-    ///         The production default: write-ACL inheritance validation followed by the group
-    ///         read-root readiness gate, in a fixed order.
+    ///         The production default: non-blocking write-ACL inheritance inspection for TinyHarness-required SIDs
+    ///         followed by the group read-root readiness gate, in a fixed order.
     ///     </para>
     /// </summary>
     public static readonly Func<SandboxSetupPayload, CancellationToken, Task> Default =
         (payload, cancellationToken) =>
-            ValidateAsync(payload, WorkspaceAclInheritance.ValidateAsync, SandboxReadRootReadiness.ValidateAsync,
+            ValidateAsync(payload,
+                          (setup, token) => WorkspaceAclInheritance.ValidateAdvisoryAsync(setup, null, token),
+                          SandboxReadRootReadiness.ValidateAsync,
                           cancellationToken);
 
     /// <summary>

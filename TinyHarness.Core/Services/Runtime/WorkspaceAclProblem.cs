@@ -92,10 +92,17 @@ public sealed class WorkspaceAclPreparationException : Exception
     public WorkspaceAclProblem Problem { get; }
 
     // 只陈述观察到的类别、掩码与管理探测结果；不输出修复命令，也不声称必须提权。
-    private static string Describe(WorkspaceAclProblem problem)
+    private static string Describe(WorkspaceAclProblem problem) => Describe(problem, commandStarted : false);
+
+    internal static string DescribeAdvisory(WorkspaceAclProblem problem) => Describe(problem, commandStarted : true);
+
+    private static string Describe(WorkspaceAclProblem problem, bool commandStarted)
     {
+        var isRoot = IsSamePath(problem.Path, problem.WriteRoot);
         var header = problem.Category switch
         {
+            WorkspaceAclProblemCategory.MissingInheritedAccess when isRoot =>
+                $"Sandbox write root ACL is incomplete at '{problem.WriteRoot}'.",
             WorkspaceAclProblemCategory.MissingInheritedAccess =>
                 $"Sandbox ACL inheritance is incomplete at '{problem.Path}' under write root '{problem.WriteRoot}'.",
             WorkspaceAclProblemCategory.ManagementDenied =>
@@ -104,6 +111,9 @@ public sealed class WorkspaceAclPreparationException : Exception
         };
         var detail = problem.Category switch
         {
+            WorkspaceAclProblemCategory.MissingInheritedAccess when isRoot =>
+                "The write root lacks required inheritable allow ACEs" +
+                DescribeEntries(problem.MissingAces)                + ".",
             WorkspaceAclProblemCategory.MissingInheritedAccess =>
                 "The setup helper returned success but existing children lack inherited allow ACEs" +
                 DescribeEntries(problem.MissingAces)                                                + ".",
@@ -115,8 +125,17 @@ public sealed class WorkspaceAclPreparationException : Exception
                           problem.Category     != WorkspaceAclProblemCategory.ManagementDenied
             ? " The current account cannot open an ACL-management handle for the path."
             : string.Empty;
-        var win32 = problem.Win32Error is { } code ? $" (Win32 error {code})" : string.Empty;
-        return header + win32 + " " + detail + observation + " No command was started.";
+        var win32   = problem.Win32Error is { } code ? $" (Win32 error {code})" : string.Empty;
+        var outcome = commandStarted ? " Command execution continued." : " No command was started.";
+        return header + win32 + " " + detail + observation + outcome;
+    }
+
+    private static bool IsSamePath(string left, string right)
+    {
+        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right)) return false;
+        return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+                             Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
+                             StringComparison.OrdinalIgnoreCase);
     }
 
     private static string DescribeEntries(IReadOnlyList<WorkspaceAclMissingAce> entries) =>

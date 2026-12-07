@@ -306,7 +306,10 @@ public sealed partial class DesktopSessionFactory
             {
                 if (!await grant.IsReadyAsync(access.Identity, token).ConfigureAwait(false))
                     throw new InvalidOperationException("工作区沙箱权限仍未就绪。");
-            }, () => grant.ValidatePreparationScope(access.Identity));
+            }, () => grant.ValidatePreparationScope(access.Identity),
+               token => WorkspaceAclInheritance.InspectWorkspaceForRequiredSidsAsync(access.Identity,
+                                                                                     sandboxComponents.SandboxHome,
+                                                                                     token));
             repair = new DesktopWorkspaceCoordinator(access.Identity, services, state =>
                                                          events(new DesktopEvent("workspace-repair", null,
                                                                     WorkspaceRepair : state)));

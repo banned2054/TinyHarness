@@ -1,7 +1,9 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text.Json;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Tests;
 
@@ -206,5 +208,215 @@ public class WorkspaceAclProblemTests
         Assert.That(new DirectoryInfo(workspace.Root).GetAccessControl()
                                                      .GetSecurityDescriptorSddlForm(AccessControlSections.All),
                     Is.EqualTo(before));
+    }
+
+    [Test]
+    public void RequiredSidsFilter_IgnoresUnrelatedParentSidsWhileCheckingRequiredOnes()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var requiredSid  = new SecurityIdentifier("S-1-5-21-1-2-3-1001");
+        var unrelatedSid = new SecurityIdentifier("S-1-5-21-1-2-3-9999");
+        var parentRequired = new FileSystemAccessRule(requiredSid, FileSystemRights.Modify,
+                                                      InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                                                      PropagationFlags.None, AccessControlType.Allow);
+        var parentUnrelated = new FileSystemAccessRule(unrelatedSid, FileSystemRights.Modify,
+                                                       InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                                                       PropagationFlags.None, AccessControlType.Allow);
+        var childRequired = new FileSystemAccessRule(requiredSid, FileSystemRights.Modify,
+                                                     InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                                                     PropagationFlags.None, AccessControlType.Allow);
+        var requiredSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { requiredSid.Value };
+
+        Assert.That(WorkspaceAclInheritance.HasMissingAllow([parentRequired, parentUnrelated], [childRequired], true,
+                                                          requiredSet), Is.False);
+        Assert.That(WorkspaceAclInheritance.MissingAces([parentRequired, parentUnrelated], [childRequired], true,
+                                                        requiredSet), Is.Empty);
+
+        var missing = WorkspaceAclInheritance.MissingAces([parentRequired, parentUnrelated], [], true, requiredSet);
+        Assert.That(missing, Has.Count.EqualTo(1));
+        Assert.That(missing[0].Sid, Is.EqualTo(requiredSid.Value));
+    }
+
+    [Test]
+    public async Task ValidateAdvisoryAsync_SkipsChildTraversalWhenRootIsReadyWhileOnDemandStillDetectsChild()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        using var staging   = new TestTempDir();
+        var       capSid    = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null).Value;
+        var       key       = SandboxCapabilitySidStore.CanonicalRootKey(workspace.Root);
+        var sids = new SandboxCapabilitySids
+        {
+            Workspace          = "S-1-5-21-1-2-3-1001",
+            ReadOnly           = "S-1-5-21-1-2-3-1002",
+            WorkspaceByCwd     = new Dictionary<string, string>(StringComparer.Ordinal) { [key] = capSid },
+            WritableRootByPath = new Dictionary<string, string>(StringComparer.Ordinal)
+        };
+        await File.WriteAllTextAsync(Path.Combine(home.Root, "cap_sid"),
+                                     JsonSerializer.Serialize(sids, WindowsSandboxJsonContext.Default.SandboxCapabilitySids));
+
+        var rootInfo = new DirectoryInfo(workspace.Root);
+        var rootSec  = rootInfo.GetAccessControl();
+        var grant = new FileSystemAccessRule(new SecurityIdentifier(capSid), FileSystemRights.Modify,
+                                             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                                             PropagationFlags.None, AccessControlType.Allow);
+        rootSec.AddAccessRule(grant);
+        try
+        {
+            var groupSid = (SecurityIdentifier)new NTAccount(Environment.MachineName, "TinyHarnessUsers")
+               .Translate(typeof(SecurityIdentifier));
+            rootSec.AddAccessRule(new FileSystemAccessRule(groupSid, FileSystemRights.Modify,
+                                                           InheritanceFlags.ContainerInherit |
+                                                           InheritanceFlags.ObjectInherit,
+                                                           PropagationFlags.None, AccessControlType.Allow));
+        }
+        catch (SystemException)
+        {
+            // 本机未建立 TinyHarnessUsers 组时无需额外授权。
+        }
+        rootInfo.SetAccessControl(rootSec);
+
+        // 在外部临时目录创建文件再移动到工作区，保留原 DACL 以模拟未继承 capSid 的历史文件。
+        var stagedFile = staging.WriteFile("item.txt", "data");
+        var destDir    = workspace.CreateDirectory("obj");
+        var destFile   = Path.Combine(destDir, "item.txt");
+        File.Move(stagedFile, destFile);
+
+        var payload = new SandboxSetupPayload
+        {
+            OfflineUsername         = "TinyHarnessOffline",
+            OnlineUsername          = "TinyHarnessOnline",
+            SandboxHome             = home.Root,
+            CommandWorkingDirectory = workspace.Root,
+            ReadRoots               = [workspace.Root],
+            WriteRoots              = [workspace.Root],
+            RealUser                = "tester"
+        };
+
+        var reported = new List<WorkspaceAclProblem>();
+        await Assert.DoesNotThrowAsync(() =>
+                                           WorkspaceAclInheritance.ValidateAdvisoryAsync(payload, problem =>
+                                           {
+                                               reported.Add(problem);
+                                               return ValueTask.CompletedTask;
+                                           }, CancellationToken.None));
+
+        Assert.That(reported, Is.Empty, "常规启动前只做根目录 O(1) 检查，不扫描子项。");
+
+        // 按需诊断（ValidateAsync / InspectWriteRootsAsync）仍能精确捕获缺失继承的子文件。
+        var onDemand = await WorkspaceAclInheritance.InspectWriteRootsAsync(payload, CancellationToken.None);
+        Assert.That(onDemand, Has.Count.EqualTo(1));
+        Assert.That(onDemand[0].Category, Is.EqualTo(WorkspaceAclProblemCategory.MissingInheritedAccess));
+        Assert.That(onDemand[0].Path, Is.EqualTo(destFile));
+        Assert.That(onDemand[0].MissingAces.Select(ace => ace.Sid), Does.Contain(capSid));
+    }
+
+    [Test]
+    public async Task ValidateAdvisoryAsync_ReportsMissingRootSidWithoutThrowing()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var       capSid    = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null).Value;
+        var       key       = SandboxCapabilitySidStore.CanonicalRootKey(workspace.Root);
+        var sids = new SandboxCapabilitySids
+        {
+            Workspace          = "S-1-5-21-1-2-3-1001",
+            ReadOnly           = "S-1-5-21-1-2-3-1002",
+            WorkspaceByCwd     = new Dictionary<string, string>(StringComparer.Ordinal) { [key] = capSid },
+            WritableRootByPath = new Dictionary<string, string>(StringComparer.Ordinal)
+        };
+        await File.WriteAllTextAsync(Path.Combine(home.Root, "cap_sid"),
+                                     JsonSerializer.Serialize(sids, WindowsSandboxJsonContext.Default.SandboxCapabilitySids));
+
+        var payload = new SandboxSetupPayload
+        {
+            OfflineUsername         = "TinyHarnessOffline",
+            OnlineUsername          = "TinyHarnessOnline",
+            SandboxHome             = home.Root,
+            CommandWorkingDirectory = workspace.Root,
+            ReadRoots               = [workspace.Root],
+            WriteRoots              = [workspace.Root],
+            RealUser                = "tester"
+        };
+
+        var reported = new List<WorkspaceAclProblem>();
+        await Assert.DoesNotThrowAsync(() =>
+                                           WorkspaceAclInheritance.ValidateAdvisoryAsync(payload, problem =>
+                                           {
+                                               reported.Add(problem);
+                                               return ValueTask.CompletedTask;
+                                           }, CancellationToken.None));
+
+        Assert.That(reported, Has.Count.EqualTo(1));
+        Assert.That(reported[0].Category, Is.EqualTo(WorkspaceAclProblemCategory.MissingInheritedAccess));
+        Assert.That(reported[0].Path, Is.EqualTo(workspace.Root));
+        Assert.That(reported[0].MissingAces.Select(ace => ace.Sid), Does.Contain(capSid));
+
+        var advisoryText = WorkspaceAclPreparationException.DescribeAdvisory(reported[0]);
+        Assert.That(advisoryText, Does.Contain("write root lacks required inheritable allow ACEs"));
+        Assert.That(advisoryText, Does.Contain("Command execution continued."));
+        Assert.That(advisoryText, Does.Not.Contain("No command was started."));
+    }
+
+    [Test]
+    public async Task ValidateAdvisoryAsync_ReportsInspectionFailedWhenCapSidIsCorrupt()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        await File.WriteAllTextAsync(Path.Combine(home.Root, "cap_sid"), "{not-valid-json");
+
+        var payload = new SandboxSetupPayload
+        {
+            OfflineUsername         = "TinyHarnessOffline",
+            OnlineUsername          = "TinyHarnessOnline",
+            SandboxHome             = home.Root,
+            CommandWorkingDirectory = workspace.Root,
+            ReadRoots               = [workspace.Root],
+            WriteRoots              = [workspace.Root],
+            RealUser                = "tester"
+        };
+
+        var reported = new List<WorkspaceAclProblem>();
+        await Assert.DoesNotThrowAsync(() =>
+                                           WorkspaceAclInheritance.ValidateAdvisoryAsync(payload, problem =>
+                                           {
+                                               reported.Add(problem);
+                                               return ValueTask.CompletedTask;
+                                           }, CancellationToken.None));
+
+        Assert.That(reported, Has.Count.EqualTo(1));
+        Assert.That(reported[0].Category, Is.EqualTo(WorkspaceAclProblemCategory.InspectionFailed));
+        Assert.That(reported[0].Path, Is.EqualTo(Path.Combine(home.Root, "cap_sid")));
+    }
+
+    [Test]
+    public async Task InspectWorkspaceForRequiredSidsAsync_DetectsMissingRootSidBeforeChildTraversal()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var home      = new TestTempDir();
+        using var workspace = new TestTempDir();
+        workspace.WriteFile("src/main.cs", "ok");
+        var capSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null).Value;
+        var key    = SandboxCapabilitySidStore.CanonicalRootKey(workspace.Root);
+        var sids = new SandboxCapabilitySids
+        {
+            Workspace          = "S-1-5-21-1-2-3-1001",
+            ReadOnly           = "S-1-5-21-1-2-3-1002",
+            WorkspaceByCwd     = new Dictionary<string, string>(StringComparer.Ordinal) { [key] = capSid },
+            WritableRootByPath = new Dictionary<string, string>(StringComparer.Ordinal)
+        };
+        await File.WriteAllTextAsync(Path.Combine(home.Root, "cap_sid"),
+                                     JsonSerializer.Serialize(sids, WindowsSandboxJsonContext.Default.SandboxCapabilitySids));
+
+        var problem = await WorkspaceAclInheritance.InspectWorkspaceForRequiredSidsAsync(
+                          WorkspaceDirectoryIdentity.Capture(workspace.Root), home.Root, CancellationToken.None);
+
+        Assert.That(problem, Is.Not.Null);
+        Assert.That(problem!.Category, Is.EqualTo(WorkspaceAclProblemCategory.MissingInheritedAccess));
+        Assert.That(problem.Path, Is.EqualTo(workspace.Root));
+        Assert.That(problem.MissingAces.Select(ace => ace.Sid), Does.Contain(capSid));
     }
 }

@@ -1,9 +1,20 @@
 using System.ComponentModel;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text.Json;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Core.Services.Runtime;
+
+/// <summary>
+///     <para>非阻断工作区 ACL 问题通知源；供 Desktop 与 CLI 在外层包装后端上挂接提示回调。</para>
+///     <para>Non-blocking workspace ACL problem notification source for Desktop and CLI backend wrappers.</para>
+/// </summary>
+internal interface IWorkspaceAclProblemNotifier
+{
+    Func<WorkspaceAclProblem, ValueTask>? ReportAclProblem { get; set; }
+}
 
 /// <summary>
 ///     <para>只读检查既有子项的可继承 allow ACE；保留独立 DACL、deny 和元数据边界。</para>
@@ -25,17 +36,261 @@ public static class WorkspaceAclInheritance
     /// </summary>
     public static async Task ValidateAsync(SandboxSetupPayload payload, CancellationToken cancellationToken)
     {
-        foreach (var root in payload.WriteRoots)
+        var problems = await InspectWriteRootsAsync(payload, cancellationToken).ConfigureAwait(false);
+        if (problems.Count > 0) throw new WorkspaceAclPreparationException(problems[0]);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         普通 refresh 后按 TinyHarness 所需 SID 对实际写根根目录执行 O(1) 非阻断检查；
+    ///         不递归遍历子项，发现根目录缺失权限时记录诊断并回调提示，不阻止命令启动。
+    ///     </para>
+    ///     <para>
+    ///         Performs O(1) non-blocking root-only inspection on actual write roots for TinyHarness-required SIDs
+    ///         after normal refresh without enumerating children; logs diagnostics and invokes the advisory callback
+    ///         without blocking launch.
+    ///     </para>
+    /// </summary>
+    internal static async Task ValidateAdvisoryAsync(
+        SandboxSetupPayload                    payload,
+        Func<WorkspaceAclProblem, ValueTask>? reportProblem,
+        CancellationToken                      cancellationToken)
+    {
+        var problems = await InspectWriteRootsAsync(payload, cancellationToken, rootOnly : true)
+                          .ConfigureAwait(false);
+        foreach (var problem in problems)
         {
-            if (!Directory.Exists(root)) continue;
-            var problem = await InspectAsync(WorkspaceDirectoryIdentity.Capture(root), cancellationToken)
-               .ConfigureAwait(false);
+            SandboxDiagnosticLog.Event("validate",
+                                       $"advisory writeRoot='{problem.WriteRoot}' path='{problem.Path}' " +
+                                       $"category={problem.Category} canManage={problem.CanManageAcl?.ToString() ?? "null"} " +
+                                       $"win32={problem.Win32Error?.ToString() ?? "null"}");
+            if (reportProblem is not null) await reportProblem(problem).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    ///     <para>按 TinyHarness 所需 SID 检查实际写根的继承（支持仅查根目录或完整子项扫描），返回发现的问题列表。</para>
+    ///     <para>
+    ///         Inspects actual write roots for TinyHarness-required SIDs (either root-only or full child traversal)
+    ///         and returns any discovered problems.
+    ///     </para>
+    /// </summary>
+    internal static async Task<IReadOnlyList<WorkspaceAclProblem>> InspectWriteRootsAsync(
+        SandboxSetupPayload payload, CancellationToken cancellationToken, bool rootOnly = false)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        var existingRoots = new List<string>();
+        foreach (var root in payload.WriteRoots)
+            if (Directory.Exists(root)) existingRoots.Add(root);
+        if (existingRoots.Count == 0) return [];
+
+        var (groupSid, table, resolutionError) = await LoadRequiredSidSnapshotAsync(
+                                                     payload.SandboxHome, existingRoots[0], cancellationToken)
+                                                    .ConfigureAwait(false);
+        if (resolutionError is not null) return [resolutionError];
+
+        var problems = new List<WorkspaceAclProblem>();
+        foreach (var root in existingRoots)
+        {
+            var requiredSids = SelectRequiredSids(groupSid, table, root, payload.CommandWorkingDirectory, false);
+            if (requiredSids.Count == 0) continue;
+            var identity = WorkspaceDirectoryIdentity.Capture(root);
+            var problem = rootOnly
+                ? InspectRoot(identity, requiredSids)
+                : await InspectAsync(identity, cancellationToken, requiredSids).ConfigureAwait(false);
             if (problem is null) continue;
 #if DEBUG
             await WorkspaceAclInheritanceDiagnostics
                  .LogCapabilityContextAsync(payload, root, problem.Path, cancellationToken).ConfigureAwait(false);
 #endif
-            throw new WorkspaceAclPreparationException(problem);
+            problems.Add(problem);
+        }
+
+        return problems;
+    }
+
+    /// <summary>
+    ///     <para>O(1) 只读检查写根根目录自身是否具备所需 SID 的可继承写权限，不遍历子项。</para>
+    ///     <para>
+    ///         Performs an O(1) read-only check on the write root directory itself for required inheritable write
+    ///         permissions without enumerating children.
+    ///     </para>
+    /// </summary>
+    internal static WorkspaceAclProblem? InspectRoot(
+        WorkspaceDirectoryIdentity identity, IReadOnlySet<string>? requiredSids)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Windows ACL inspection is required.");
+        if (requiredSids is { Count: 0 }) return null;
+        try
+        {
+            identity.EnsureUnchanged();
+            var rules = Rules(new DirectoryInfo(identity.Path).GetAccessControl(AccessControlSections.Access));
+            if (requiredSids is null) return null;
+
+            var missing = new List<WorkspaceAclMissingAce>();
+            foreach (var sid in requiredSids)
+            {
+                var satisfied  = false;
+                uint effective = 0;
+                uint containers = 0;
+                uint objects    = 0;
+                foreach (var rule in rules)
+                {
+                    if (rule.AccessControlType != AccessControlType.Allow ||
+                        !string.Equals(rule.IdentityReference.Value, sid, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var mask = Expand(rule.FileSystemRights);
+                    if (!rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly)) effective |= mask;
+                    if (!rule.PropagationFlags.HasFlag(PropagationFlags.NoPropagateInherit))
+                    {
+                        if (rule.InheritanceFlags.HasFlag(InheritanceFlags.ContainerInherit)) containers |= mask;
+                        if (rule.InheritanceFlags.HasFlag(InheritanceFlags.ObjectInherit)) objects       |= mask;
+                    }
+
+                    if (WorkspaceSandboxAclContext.HasRequiredWriteFlags(rule)) satisfied = true;
+                }
+
+                if (!satisfied)
+                    missing.Add(new WorkspaceAclMissingAce(sid, 0x1301BF, effective, containers, objects));
+            }
+
+            if (missing.Count == 0) return null;
+            var (canManage, win32Error) = ProbeManagement(identity.Path);
+            return new WorkspaceAclProblem(identity.Path, identity.Path,
+                                           WorkspaceAclProblemCategory.MissingInheritedAccess,
+                                           missing, canManage, win32Error);
+        }
+        catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or IOException
+                                      or InvalidDataException)
+        {
+            var (canManage, probeError) = ProbeManagement(identity.Path);
+            return new WorkspaceAclProblem(identity.Path, identity.Path, WorkspaceAclProblemCategory.InspectionFailed,
+                                           [], canManage, Win32Code(ex) ?? probeError,
+                                           $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>按需对工作区执行完整继承诊断：先核对写根自身，再检查子项继承，覆盖沙箱组及工作区全部已登记 capability SID。</para>
+    ///     <para>
+    ///         Performs on-demand full inheritance diagnosis for a workspace: checks the write root itself first,
+    ///         then checks child inheritance across the sandbox group and all registered capability SIDs.
+    ///     </para>
+    /// </summary>
+    internal static async Task<WorkspaceAclProblem?> InspectWorkspaceForRequiredSidsAsync(
+        WorkspaceDirectoryIdentity identity, string? sandboxHome, CancellationToken cancellationToken)
+    {
+        var (groupSid, table, resolutionError) = await LoadRequiredSidSnapshotAsync(
+                                                     sandboxHome, identity.Path, cancellationToken)
+                                                    .ConfigureAwait(false);
+        if (resolutionError is not null) return resolutionError;
+        var requiredSids = SelectRequiredSids(groupSid, table, identity.Path, identity.Path, true);
+        if (requiredSids.Count == 0) return null;
+        return InspectRoot(identity, requiredSids) ??
+               await InspectAsync(identity, cancellationToken, requiredSids).ConfigureAwait(false);
+    }
+
+    private static IReadOnlySet<string> SelectRequiredSids(
+        string? groupSid, SandboxCapabilitySids? table, string root, string? commandWorkingDirectory,
+        bool    includeAllWorkspaceMappings)
+    {
+        var required = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(groupSid)) required.Add(groupSid);
+        if (table is null) return required;
+
+        var key    = SandboxCapabilitySidStore.CanonicalRootKey(root);
+        var cwdKey = string.IsNullOrWhiteSpace(commandWorkingDirectory)
+            ? key
+            : SandboxCapabilitySidStore.CanonicalRootKey(commandWorkingDirectory);
+        if (includeAllWorkspaceMappings)
+        {
+            if (table.WorkspaceByCwd?.TryGetValue(key, out var cwdSid) == true &&
+                !string.IsNullOrWhiteSpace(cwdSid))
+                required.Add(cwdSid);
+            if (table.WritableRootByPath?.TryGetValue(key, out var writableSid) == true &&
+                !string.IsNullOrWhiteSpace(writableSid))
+                required.Add(writableSid);
+        }
+        else
+        {
+            var map = string.Equals(key, cwdKey, StringComparison.Ordinal)
+                ? table.WorkspaceByCwd
+                : table.WritableRootByPath;
+            if (map is not null && map.TryGetValue(key, out var capabilitySid) &&
+                !string.IsNullOrWhiteSpace(capabilitySid))
+            {
+                required.Add(capabilitySid);
+            }
+        }
+
+        return required;
+    }
+
+    /// <summary>
+    ///     <para>在单次刷新门获取内读取沙箱组 SID 与 cap_sid 表快照；表读取失败时返回结构化错误。</para>
+    ///     <para>
+    ///         Loads the sandbox group SID and cap_sid table snapshot under one refresh-gate acquisition;
+    ///         returns a structured failure if the SID table cannot be read.
+    ///     </para>
+    /// </summary>
+    internal static async Task<(string? GroupSid, SandboxCapabilitySids? Table, WorkspaceAclProblem? Error)>
+        LoadRequiredSidSnapshotAsync(string? sandboxHome, string primaryWriteRoot, CancellationToken cancellationToken)
+    {
+        if (!OperatingSystem.IsWindows()) return (null, null, null);
+
+        string? groupSid = null;
+        try
+        {
+            groupSid = ((SecurityIdentifier)new NTAccount(Environment.MachineName, "TinyHarnessUsers")
+                           .Translate(typeof(SecurityIdentifier))).Value;
+        }
+        catch (SystemException)
+        {
+            // 未在本机建立 TinyHarnessUsers 组时跳过组 SID，仅继续解析 cap_sid。
+        }
+
+        if (string.IsNullOrWhiteSpace(sandboxHome)) return (groupSid, null, null);
+        var capSidPath = Path.Combine(sandboxHome, "cap_sid");
+        if (!File.Exists(capSidPath)) return (groupSid, null, null);
+
+        ISandboxDenyReadRefreshGateHandle? gate = null;
+        try
+        {
+            gate = await new GlobalDenyReadRefreshGate()
+                        .TryAcquireAsync(sandboxHome, WindowsSandboxBackendLimits.Default.DenyReadRefreshGateTimeout,
+                                         cancellationToken)
+                        .ConfigureAwait(false)
+                   ?? throw new TimeoutException(
+                       $"Timed out waiting to read capability SIDs under '{sandboxHome}'.");
+            var content = await File.ReadAllTextAsync(capSidPath, cancellationToken).ConfigureAwait(false);
+            var table   = JsonSerializer.Deserialize(content, WindowsSandboxJsonContext.Default.SandboxCapabilitySids);
+            if (table is null)
+            {
+                return (groupSid, null,
+                        new WorkspaceAclProblem(primaryWriteRoot, capSidPath,
+                                                WorkspaceAclProblemCategory.InspectionFailed, [], null, null,
+                                                "Capability SID table deserialized to null."));
+            }
+
+            return (groupSid, table, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                                      or TimeoutException)
+        {
+            var (canManage, probeError) = ProbeManagement(capSidPath);
+            return (groupSid, null,
+                    new WorkspaceAclProblem(primaryWriteRoot, capSidPath,
+                                            WorkspaceAclProblemCategory.InspectionFailed, [], canManage,
+                                            Win32Code(ex) ?? probeError, $"{ex.GetType().Name}: {ex.Message}"));
+        }
+        finally
+        {
+            gate?.Dispose();
         }
     }
 
@@ -57,8 +312,9 @@ public static class WorkspaceAclInheritance
     ///     </para>
     /// </remarks>
     public static Task<WorkspaceAclProblem?> InspectAsync(
-        WorkspaceDirectoryIdentity identity, CancellationToken cancellationToken) =>
-        Task.Run(() => InspectProblem(identity, false, cancellationToken), cancellationToken);
+        WorkspaceDirectoryIdentity identity, CancellationToken cancellationToken,
+        IReadOnlySet<string>?        requiredSids = null) =>
+        Task.Run(() => InspectProblem(identity, false, cancellationToken, null, requiredSids), cancellationToken);
 
     /// <summary>
     ///     <para>返回第一个缺少父目录继承权限的路径；null 只表示继承一致，不证明有效写权限。</para>
@@ -68,8 +324,9 @@ public static class WorkspaceAclInheritance
     ///     </para>
     /// </summary>
     public static Task<string?> FindMissingAsync(
-        WorkspaceDirectoryIdentity identity, CancellationToken cancellationToken) =>
-        Task.Run(() => Inspect(identity, false, cancellationToken), cancellationToken);
+        WorkspaceDirectoryIdentity identity, CancellationToken cancellationToken,
+        IReadOnlySet<string>?        requiredSids = null) =>
+        Task.Run(() => Inspect(identity, false, cancellationToken, requiredSids), cancellationToken);
 
     /// <summary>
     ///     <para>检查普通 helper 能否管理需要传播的既有对象，不申请提权或写入权限。</para>
@@ -112,10 +369,12 @@ public static class WorkspaceAclInheritance
         }, cancellationToken);
 
     // 兼容旧语义：错误原样抛出，只把失败点降级为路径字符串。
-    private static string? Inspect(WorkspaceDirectoryIdentity identity, bool management, CancellationToken token)
+    private static string? Inspect(
+        WorkspaceDirectoryIdentity identity, bool management, CancellationToken token,
+        IReadOnlySet<string>?        requiredSids = null)
     {
         var currentPath = identity.Path;
-        return Walk(identity, management, token, ref currentPath)?.Path;
+        return Walk(identity, management, token, ref currentPath, requiredSids)?.Path;
     }
 
     /// <summary>
@@ -124,12 +383,13 @@ public static class WorkspaceAclInheritance
     /// </summary>
     internal static WorkspaceAclProblem? InspectProblem(
         WorkspaceDirectoryIdentity identity, bool management, CancellationToken token,
-        Func<string, (bool? CanManage, int? Win32Error)>? probeManagement = null)
+        Func<string, (bool? CanManage, int? Win32Error)>? probeManagement = null,
+        IReadOnlySet<string>?                             requiredSids    = null)
     {
         var currentPath = identity.Path;
         try
         {
-            return Walk(identity, management, token, ref currentPath);
+            return Walk(identity, management, token, ref currentPath, requiredSids);
         }
         catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or IOException
                                       or InvalidDataException)
@@ -142,10 +402,12 @@ public static class WorkspaceAclInheritance
     }
 
     private static WorkspaceAclProblem? Walk(WorkspaceDirectoryIdentity identity, bool management,
-                                             CancellationToken          token,    ref string currentPath)
+                                             CancellationToken          token,    ref string currentPath,
+                                             IReadOnlySet<string>?      requiredSids = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows ACL inspection is required.");
+        if (!management && requiredSids is { Count: 0 }) return null;
         currentPath = identity.Path;
         identity.EnsureUnchanged();
         var pending = new Stack<string>();
@@ -188,14 +450,14 @@ public static class WorkspaceAclInheritance
                 var childRules = Rules(child);
                 if (management
                         ? !WorkspaceDirectoryAcl.CanChangeObjectPermissions(path)
-                        : HasMissingAllow(parentRules, childRules, isDirectory))
+                        : HasMissingAllow(parentRules, childRules, isDirectory, requiredSids))
                 {
 #if DEBUG
                     // 仅在失败点详记父子快照与差异；正常路径不产生逐 ACE 输出。
                     WorkspaceAclInheritanceDiagnostics
                        .LogInspectionFailure(management, directory, path, isDirectory, parentRules, childRules);
 #endif
-                    return ProblemAt(identity, management, path, isDirectory, parentRules, childRules);
+                    return ProblemAt(identity, management, path, isDirectory, parentRules, childRules, requiredSids);
                 }
 
                 if (isDirectory) pending.Push(path);
@@ -211,14 +473,16 @@ public static class WorkspaceAclInheritance
     // 失败点补一次只读管理探测：缺少继承权限与管理拒绝可并存于同一问题。
     private static WorkspaceAclProblem ProblemAt(
         WorkspaceDirectoryIdentity          identity,    bool management, string path, bool isDirectory,
-        IReadOnlyList<FileSystemAccessRule> parentRules, IReadOnlyList<FileSystemAccessRule> childRules)
+        IReadOnlyList<FileSystemAccessRule> parentRules, IReadOnlyList<FileSystemAccessRule> childRules,
+        IReadOnlySet<string>?               requiredSids = null)
     {
         var (canManage, win32Error) = ProbeManagement(path);
         return management
             ? new WorkspaceAclProblem(identity.Path, path, WorkspaceAclProblemCategory.ManagementDenied,
                                       [], canManage, win32Error ?? 5)
             : new WorkspaceAclProblem(identity.Path, path, WorkspaceAclProblemCategory.MissingInheritedAccess,
-                                      MissingAces(parentRules, childRules, isDirectory), canManage, win32Error);
+                                      MissingAces(parentRules, childRules, isDirectory, requiredSids),
+                                      canManage, win32Error);
     }
 
     // 只读探测 ACL 管理句柄：opened 才可管理，错误 5 表示被拒，其余无法判定。
@@ -250,13 +514,15 @@ public static class WorkspaceAclInheritance
     ///     </para>
     /// </summary>
     internal static bool HasMissingAllow(
-        IReadOnlyList<FileSystemAccessRule> parent, IReadOnlyList<FileSystemAccessRule> child, bool directory)
+        IReadOnlyList<FileSystemAccessRule> parent, IReadOnlyList<FileSystemAccessRule> child, bool directory,
+        IReadOnlySet<string>?               requiredSids = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows ACL inspection is required.");
         foreach (var rule in parent)
         {
             if (rule.AccessControlType != AccessControlType.Allow) continue;
+            if (requiredSids is not null && !requiredSids.Contains(rule.IdentityReference.Value)) continue;
             if (!IsInheritableToChild(rule, directory)) continue;
             if (!IsSatisfiedOnChild(rule, child, directory, out _, out _, out _, out _)) return true;
         }
@@ -272,7 +538,8 @@ public static class WorkspaceAclInheritance
     ///     </para>
     /// </summary>
     internal static IReadOnlyList<WorkspaceAclMissingAce> MissingAces(
-        IReadOnlyList<FileSystemAccessRule> parent, IReadOnlyList<FileSystemAccessRule> child, bool directory)
+        IReadOnlyList<FileSystemAccessRule> parent, IReadOnlyList<FileSystemAccessRule> child, bool directory,
+        IReadOnlySet<string>?               requiredSids = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows ACL inspection is required.");
@@ -280,6 +547,7 @@ public static class WorkspaceAclInheritance
         foreach (var rule in parent)
         {
             if (rule.AccessControlType != AccessControlType.Allow) continue;
+            if (requiredSids is not null && !requiredSids.Contains(rule.IdentityReference.Value)) continue;
             if (!IsInheritableToChild(rule, directory)) continue;
             if (IsSatisfiedOnChild(rule, child, directory,
                                    out var required, out var effective, out var containers, out var objects)) continue;

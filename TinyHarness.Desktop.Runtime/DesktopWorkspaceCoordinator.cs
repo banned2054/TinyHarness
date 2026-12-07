@@ -1,6 +1,8 @@
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Services.Runtime;
 
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
+
 namespace TinyHarness.Desktop.Runtime;
 
 /// <summary>
@@ -102,10 +104,11 @@ public sealed class DesktopWorkspaceOperationScope
 ///     <para>Injectable preparation and grant boundaries, both invoked only after explicit user consent.</para>
 /// </summary>
 public sealed record DesktopWorkspaceRepairServices(
-    Func<CancellationToken, Task<bool>> Prepare,
-    IWorkspaceAclGrant                  Grant,
-    Func<CancellationToken, Task>       Validate,
-    Action?                             ValidateScope = null);
+    Func<CancellationToken, Task<bool>>            Prepare,
+    IWorkspaceAclGrant                             Grant,
+    Func<CancellationToken, Task>                  Validate,
+    Action?                                        ValidateScope = null,
+    Func<CancellationToken, Task<WorkspaceAclProblem?>>? Diagnose = null);
 
 /// <summary>
 ///     <para>一次会话的权限问题与修复状态，不写入模型上下文或会话日志。</para>
@@ -177,22 +180,87 @@ public sealed class DesktopWorkspaceCoordinator : IAsyncDisposable
     ///     <para>仅接收后端结构化问题；附加写根只展示详情，不扩大当前工作区授权。</para>
     ///     <para>Accepts structured backend problems only; extra roots remain detail-only, never expanding workspace consent.</para>
     /// </summary>
-    public async ValueTask ReportAsync(WorkspaceAclProblem problem)
+    public async ValueTask ReportAsync(WorkspaceAclProblem problem, bool blocked = true)
     {
         DesktopWorkspaceRepairState state;
         lock (_sync)
         {
             if (_closing) return;
+            if (_state.NeedsElevation || _lease is not null) return;
             var repairable = SameRoot(problem.WriteRoot, _identity.Path) &&
                              problem.Category is WorkspaceAclProblemCategory.MissingInheritedAccess or
                                                  WorkspaceAclProblemCategory.ManagementDenied;
+            if (_state.Problem is not null && _state.CanRepair && !repairable) return;
+            var isRoot = SameRoot(problem.Path, problem.WriteRoot);
+            var message = (blocked, repairable, isRoot) switch
+            {
+                (true, true, _)      => "沙箱目录权限准备失败；可查看详情并显式修复。未启动该命令。",
+                (true, false, _)     => "沙箱写根检查失败；此问题仅提供详情，不自动扩展目录授权。",
+                (false, true, true)  => "检测到写根目录缺少沙箱权限；命令将继续运行，若写入受阻可查看详情并显式修复。",
+                (false, true, false) => "检测到部分既有子项未继承沙箱权限；命令将继续运行，若写入受阻可查看详情并显式修复。",
+                (false, false, true) => "检测到写根目录缺少权限；此问题仅提供详情，命令将继续运行。",
+                _                    => "检测到沙箱写根部分子项未继承权限；此问题仅提供详情，命令将继续运行。"
+            };
             state = _state = new DesktopWorkspaceRepairState(_state.Revision + 1, problem, "problem",
-                                                             repairable
-                                                                 ? "沙箱目录权限准备失败；可查看详情并显式修复。未启动该命令。"
-                                                                 : "沙箱写根检查失败；此问题仅提供详情，不自动扩展目录授权。", repairable);
+                                                             message, repairable);
         }
 
         await _changed(state).ConfigureAwait(false);
+    }
+
+    public bool CanDiagnose => _services.Diagnose is not null;
+
+    /// <summary>
+    ///     <para>按需对当前工作区执行完整子项继承诊断，发现问题时开放详情与修复入口。</para>
+    ///     <para>Runs on-demand full child-inheritance diagnosis for the current workspace and surfaces repair entry points on mismatch.</para>
+    /// </summary>
+    public Task DiagnoseAsync()
+    {
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_closing, this);
+            if (_services.Diagnose is null)
+                throw new InvalidOperationException("当前会话未配置工作区目录诊断服务。");
+            if (_state.NeedsElevation || _lease is not null)
+                throw new InvalidOperationException("请先确认或取消当前待处理的目录权限授权。");
+            if (_operation is { IsCompleted: false }) throw new InvalidOperationException("目录权限检查或修复正在进行。");
+            _identity.EnsureUnchanged();
+            _cancellation?.Dispose();
+            _cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            _operation    = Task.Run(() => DiagnoseCoreAsync(_cancellation.Token));
+            return _operation;
+        }
+    }
+
+    private async Task DiagnoseCoreAsync(CancellationToken token)
+    {
+        try
+        {
+            await SetStateAsync("diagnosing", "正在检查工作区目录权限…", false).ConfigureAwait(false);
+            var problem = await _services.Diagnose!(token).ConfigureAwait(false);
+            if (problem is not null)
+            {
+                await ReportAsync(problem, blocked : false).ConfigureAwait(false);
+                return;
+            }
+
+            DesktopWorkspaceRepairState state;
+            lock (_sync)
+            {
+                state = _state = new DesktopWorkspaceRepairState(_state.Revision + 1, null, "clean",
+                                                                 "工作区目录权限继承完整。", false);
+            }
+
+            await _changed(state).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            await SetStateAsync("idle", "已取消目录权限检查。", false).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            await SetStateAsync("problem", $"目录权限检查失败：{exception.Message}", false).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -409,24 +477,36 @@ public sealed class DesktopWorkspaceCoordinator : IAsyncDisposable
 ///     <para>在工具转换异常之前保留结构化 ACL 问题；失败仍原样交还工具层。</para>
 ///     <para>Retains structured ACL problems before tool exception conversion, rethrowing the original failure.</para>
 /// </summary>
-public sealed class DesktopWorkspaceBackend(IProcessExecutionBackend backend, DesktopWorkspaceCoordinator coordinator)
-    : IProcessExecutionBackend
+public sealed class DesktopWorkspaceBackend : IProcessExecutionBackend
 {
+    private readonly IProcessExecutionBackend    _backend;
+    private readonly DesktopWorkspaceCoordinator _coordinator;
+
+    public DesktopWorkspaceBackend(IProcessExecutionBackend backend, DesktopWorkspaceCoordinator coordinator)
+    {
+        _backend     = backend;
+        _coordinator = coordinator;
+        if (backend is IWorkspaceAclProblemNotifier notifier)
+        {
+            notifier.ReportAclProblem = problem => _coordinator.ReportAsync(problem, blocked : false);
+        }
+    }
+
     public async Task<ProcessExecutionResult> ExecuteAsync(
         PreparedProcessExecution execution, IProcessOutputCapture stdoutCapture, IProcessOutputCapture stderrCapture,
         CancellationToken        cancellationToken)
     {
         try
         {
-            return await backend.ExecuteAsync(execution, stdoutCapture, stderrCapture, cancellationToken)
-                                .ConfigureAwait(false);
+            return await _backend.ExecuteAsync(execution, stdoutCapture, stderrCapture, cancellationToken)
+                                 .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             for (var current = ex; current is not null; current = current.InnerException)
                 if (current is WorkspaceAclPreparationException acl)
                 {
-                    await coordinator.ReportAsync(acl.Problem).ConfigureAwait(false);
+                    await _coordinator.ReportAsync(acl.Problem, blocked : true).ConfigureAwait(false);
                     break;
                 }
 

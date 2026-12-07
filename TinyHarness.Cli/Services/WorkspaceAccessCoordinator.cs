@@ -514,6 +514,32 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
         }
     }
 
+    private void RecordPostRefreshAclAdvisory(WorkspaceAclProblem problem)
+    {
+        var directory = string.IsNullOrWhiteSpace(problem.WriteRoot) ? State.Identity.Path : problem.WriteRoot;
+        var isWorkspaceRoot = SameRoot(directory, State.Identity.Path);
+        var message         = WorkspaceAclPreparationException.DescribeAdvisory(problem);
+        lock (_cacheLock)
+        {
+            // 附加写根告警不清除当前工作区的准备缓存，避免后续每条命令都重新扫描主工作区。
+            if (isWorkspaceRoot)
+            {
+                _preparedIdentity       = null;
+                _preparedPolicyIdentity = null;
+            }
+
+            if (_pendingAclRepair is { } existing &&
+                SameRoot(existing.Directory, State.Identity.Path) &&
+                !isWorkspaceRoot)
+                return;
+            _pendingAclRepair = new PendingAclRepair(directory, "post-refresh-validation", message);
+        }
+    }
+
+    private static bool SameRoot(string left, string right) =>
+        string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+                      Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)), StringComparison.OrdinalIgnoreCase);
+
     private static string ComputeEffectivePolicyIdentity(
         string basePolicyIdentity, PreparedProcessExecution execution)
     {
@@ -527,28 +553,45 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
 
     private sealed record PendingAclRepair(string Directory, string Stage, string Reason);
 
-    private sealed class WorkspaceAclPreparingBackend(
-        IProcessExecutionBackend   inner,
-        WorkspaceAccessCoordinator coordinator) : IProcessExecutionBackend
+    private sealed class WorkspaceAclPreparingBackend : IProcessExecutionBackend
     {
+        private readonly IProcessExecutionBackend   _inner;
+        private readonly WorkspaceAccessCoordinator _coordinator;
+
+        public WorkspaceAclPreparingBackend(
+            IProcessExecutionBackend   inner,
+            WorkspaceAccessCoordinator coordinator)
+        {
+            _inner       = inner;
+            _coordinator = coordinator;
+            if (inner is IWorkspaceAclProblemNotifier notifier)
+            {
+                notifier.ReportAclProblem = problem =>
+                {
+                    _coordinator.RecordPostRefreshAclAdvisory(problem);
+                    return ValueTask.CompletedTask;
+                };
+            }
+        }
+
         public async Task<ProcessExecutionResult> ExecuteAsync(PreparedProcessExecution execution,
                                                                IProcessOutputCapture    stdoutCapture,
                                                                IProcessOutputCapture    stderrCapture,
                                                                CancellationToken        cancellationToken)
         {
             var effectivePolicyIdentity =
-                ComputeEffectivePolicyIdentity(coordinator.Policy.PolicyIdentity, execution);
-            await coordinator.EnsureWorkspaceWriteAclReadyAsync(effectivePolicyIdentity, cancellationToken)
-                             .ConfigureAwait(false);
+                ComputeEffectivePolicyIdentity(_coordinator.Policy.PolicyIdentity, execution);
+            await _coordinator.EnsureWorkspaceWriteAclReadyAsync(effectivePolicyIdentity, cancellationToken)
+                              .ConfigureAwait(false);
             try
             {
-                return await inner.ExecuteAsync(execution, stdoutCapture, stderrCapture, cancellationToken)
-                                  .ConfigureAwait(false);
+                return await _inner.ExecuteAsync(execution, stdoutCapture, stderrCapture, cancellationToken)
+                                   .ConfigureAwait(false);
             }
             catch (Exception ex) when (FindAclPreparationException(ex) is { } acl)
             {
                 // 刷新后复检发现 ACL 不一致时清除准备缓存并记录待修复项，供后续 /trust 修复。
-                coordinator.RecordPostRefreshAclFailure(acl);
+                _coordinator.RecordPostRefreshAclFailure(acl);
                 throw;
             }
         }

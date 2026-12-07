@@ -12,12 +12,17 @@ public sealed partial class SessionViewModel
 
     public RelayCommand ShowWorkspaceDetailsCommand { get; private set; } = null!;
     public RelayCommand CloseWorkspaceDetailsCommand { get; private set; } = null!;
+    public AsyncCommand DiagnoseWorkspaceCommand { get; private set; } = null!;
     public RelayCommand OpenWorkspaceRepairCommand { get; private set; } = null!;
     public AsyncCommand ConfirmWorkspaceRepairCommand { get; private set; } = null!;
     public AsyncCommand CancelWorkspaceRepairCommand { get; private set; } = null!;
     public bool HasWorkspaceProblem => _workspaceRepair?.Problem is not null;
+    public bool HasWorkspaceDiagnosticMessage => !HasWorkspaceProblem && !string.IsNullOrEmpty(WorkspaceRepairMessage);
+    public bool CanShowWorkspaceDiagnose => _runtime?.WorkspaceRepair?.CanDiagnose == true;
+    public bool CanDiagnoseWorkspace =>
+        !IsRunning && !IsWorkspaceRepairBusy && _workspaceRepair?.NeedsElevation != true && CanShowWorkspaceDiagnose;
     public bool CanRepairWorkspace => !IsRunning && _workspaceRepair?.CanRepair == true;
-    public bool IsWorkspaceRepairBusy => _workspaceRepair?.Phase is "preparing" or "elevating";
+    public bool IsWorkspaceRepairBusy => _workspaceRepair?.Phase is "preparing" or "elevating" or "diagnosing";
     public string WorkspaceRepairMessage => _factory.Redact(_workspaceRepair?.Message ?? string.Empty);
     public string WorkspaceRepairAction => _workspaceRepair?.NeedsElevation == true ? "确认额外 Windows 授权…" : "修复目录权限…";
 
@@ -54,6 +59,11 @@ public sealed partial class SessionViewModel
     {
         ShowWorkspaceDetailsCommand  = new RelayCommand(() => WorkspaceRepairDetailsOpen = true);
         CloseWorkspaceDetailsCommand = new RelayCommand(() => WorkspaceRepairDetailsOpen = false);
+        DiagnoseWorkspaceCommand = new AsyncCommand(async () =>
+        {
+            if (!CanDiagnoseWorkspace || _runtime?.WorkspaceRepair is not { } repair) return;
+            await repair.DiagnoseAsync();
+        }, ShowError);
         OpenWorkspaceRepairCommand = new RelayCommand(() =>
         {
             if (!CanRepairWorkspace || _workspaceRepair is null) return;
@@ -78,7 +88,15 @@ public sealed partial class SessionViewModel
     private void ApplyWorkspaceRepair(DesktopWorkspaceRepairState state)
     {
         _workspaceRepair = state;
+        NotifyWorkspaceRepairState();
+    }
+
+    internal void NotifyWorkspaceRepairState()
+    {
         OnPropertyChanged(nameof(HasWorkspaceProblem));
+        OnPropertyChanged(nameof(HasWorkspaceDiagnosticMessage));
+        OnPropertyChanged(nameof(CanShowWorkspaceDiagnose));
+        OnPropertyChanged(nameof(CanDiagnoseWorkspace));
         OnPropertyChanged(nameof(CanRepairWorkspace));
         OnPropertyChanged(nameof(IsWorkspaceRepairBusy));
         OnPropertyChanged(nameof(WorkspaceRepairMessage));

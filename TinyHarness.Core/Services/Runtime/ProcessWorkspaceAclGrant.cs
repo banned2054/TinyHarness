@@ -79,12 +79,17 @@ public sealed partial class ProcessWorkspaceAclGrant(
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows()) return true;
-        var consistent =
-            await WorkspaceAclInheritance.FindMissingAsync(identity, cancellationToken).ConfigureAwait(false) is null;
-        if (consistent && sandboxSettings is not null &&
-            await WorkspaceSandboxAclContext.HasPreparedRootAsync(sandboxSettings, identity, cancellationToken)
-                                            .ConfigureAwait(false))
-            return true;
+        if (sandboxSettings is not null)
+        {
+            var preparedSids = await WorkspaceSandboxAclContext
+                                    .TryGetPreparedRootSidsAsync(sandboxSettings, identity, cancellationToken)
+                                    .ConfigureAwait(false);
+            if (preparedSids is not null &&
+                await WorkspaceAclInheritance.FindMissingAsync(identity, cancellationToken, preparedSids)
+                                             .ConfigureAwait(false) is null)
+                return true;
+        }
+
         return WorkspaceDirectoryAcl.CanChangePermissions(identity) &&
                await WorkspaceAclInheritance.CanManageAsync(identity, cancellationToken).ConfigureAwait(false);
     }
@@ -97,9 +102,11 @@ public sealed partial class ProcessWorkspaceAclGrant(
         identity.EnsureUnchanged();
         if (!OperatingSystem.IsWindows() || sandboxSettings is null) return false;
         using var pinned = WorkspaceDirectoryAcl.Pin(identity);
-        return await WorkspaceSandboxAclContext.HasPreparedRootAsync(sandboxSettings, identity, cancellationToken)
-                                               .ConfigureAwait(false) &&
-               await WorkspaceAclInheritance.FindMissingAsync(identity, cancellationToken)
+        var preparedSids = await WorkspaceSandboxAclContext
+                                .TryGetPreparedRootSidsAsync(sandboxSettings, identity, cancellationToken)
+                                .ConfigureAwait(false);
+        return preparedSids is not null &&
+               await WorkspaceAclInheritance.FindMissingAsync(identity, cancellationToken, preparedSids)
                                             .ConfigureAwait(false) is null;
     }
 
@@ -125,13 +132,15 @@ public sealed partial class ProcessWorkspaceAclGrant(
                                                       .ConfigureAwait(false);
         // 宿主侧核对走带门重载：此刻 CaptureAsync 的门已释放，方法内自取门读表，避免读到
         // 另一端门内整表写回的中间态（共享冲突/半 JSON/陈旧映射 → 误报 mapping changed）。
-        await sandbox.ValidateAsync(identity, cancellationToken, new GlobalDenyReadRefreshGate())
-                     .ConfigureAwait(false);
+        var grantSids = await sandbox.ValidateAsync(identity, cancellationToken, new GlobalDenyReadRefreshGate())
+                                     .ConfigureAwait(false);
+        var requiredSids = new HashSet<string>(grantSids, StringComparer.OrdinalIgnoreCase);
         await WorkspaceSandboxAclRepair.RunAsync(
                                                  () => WorkspaceDirectoryAcl.GrantSandboxWritePermissions(identity,
-                                                          [sandbox.SandboxGroupSid, sandbox.WorkspaceCapabilitySid]),
+                                                          grantSids),
                                                  () => WorkspaceDirectoryAcl.ReapplyInheritance(identity),
-                                                 token => WorkspaceAclInheritance.FindMissingAsync(identity, token),
+                                                 token => WorkspaceAclInheritance.FindMissingAsync(identity, token,
+                                                      requiredSids),
                                                  cancellationToken).ConfigureAwait(false);
         if (!await IsReadyAsync(identity, cancellationToken).ConfigureAwait(false))
             throw new InvalidOperationException("Workspace ACL preparation did not establish sandbox readiness.");
@@ -419,16 +428,15 @@ public sealed partial class ProcessWorkspaceAclGrant(
                 ValidateProtectedPaths(request.Directory, [sandbox.SandboxHome]);
                 // 提权 helper 侧读表不取跨进程门（调用无门重载）：跨完整性级别互斥体访问权限未经
                 // 验证；撕裂读后果为授权判定 Failed（fail-closed，可重试）。
-                await sandbox.ValidateAsync(request.Directory, deadline.Token).ConfigureAwait(false);
+                var grantSids = await sandbox.ValidateAsync(request.Directory, deadline.Token)
+                                             .ConfigureAwait(false);
+                var requiredSids = new HashSet<string>(grantSids, StringComparer.OrdinalIgnoreCase);
                 await WorkspaceSandboxAclRepair.RunAsync(() =>
                                                          {
                                                              stage = "root-grant";
                                                              WorkspaceDirectoryAcl
                                                                 .GrantSandboxWritePermissions(request.Directory,
-                                                                 [
-                                                                     sandbox.SandboxGroupSid,
-                                                                     sandbox.WorkspaceCapabilitySid
-                                                                 ]);
+                                                                 grantSids);
                                                              WorkspaceDirectoryAcl
                                                                 .GrantChangePermissions(request.Directory,
                                                                           request.CallerSid);
@@ -443,7 +451,8 @@ public sealed partial class ProcessWorkspaceAclGrant(
                                                          {
                                                              stage = "inheritance-verification";
                                                              return WorkspaceAclInheritance
-                                                                .FindMissingAsync(request.Directory, cancellation);
+                                                                .FindMissingAsync(request.Directory, cancellation,
+                                                                                  requiredSids);
                                                          },
                                                          deadline.Token).ConfigureAwait(false);
             }

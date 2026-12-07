@@ -109,7 +109,7 @@ public sealed record WindowsSandboxBackendLimits
 ///         whenever evidence is missing.
 ///     </para>
 /// </remarks>
-public sealed class WindowsSandboxBackend : IProcessExecutionBackend
+public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspaceAclProblemNotifier
 {
     private const ulong MaximumRunnerTimeoutMilliseconds = 4_294_967_294;
 
@@ -226,6 +226,18 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
     private readonly Func<SandboxSetupPayload, CancellationToken, Task> _validateWriteAcls;
 
     private readonly Func<SandboxSetupPayload, CancellationToken, Task> _validateReadRootReadiness;
+
+    /// <summary>
+    ///     <para>非阻断写 ACL 检查发现问题时的通知回调；未设置时仅写诊断日志。</para>
+    ///     <para>Notification callback when non-blocking write-ACL inspection finds a problem; logs only when unset.</para>
+    /// </summary>
+    Func<WorkspaceAclProblem, ValueTask>? IWorkspaceAclProblemNotifier.ReportAclProblem { get; set; }
+
+    internal Func<WorkspaceAclProblem, ValueTask>? ReportAclProblem
+    {
+        get => ((IWorkspaceAclProblemNotifier)this).ReportAclProblem;
+        set => ((IWorkspaceAclProblemNotifier)this).ReportAclProblem = value;
+    }
 
     /// <summary>
     ///     <para>
@@ -369,7 +381,9 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend
         _limits = limits ?? WindowsSandboxBackendLimits.Default;
         // NUL 设备 ACE 是机器级共享状态；默认测试注入空操作，避免修改宿主 ACL。
         _allowNullDeviceAccess = allowNullDeviceAccess ?? SandboxNullDeviceAcl.AllowCapabilitySid;
-        _validateWriteAcls = validateWriteAcls ?? WorkspaceAclInheritance.ValidateAsync;
+        _validateWriteAcls = validateWriteAcls ??
+                             ((payload, token) =>
+                                 WorkspaceAclInheritance.ValidateAdvisoryAsync(payload, ReportAclProblem, token));
         // 读根就绪门与写校验同形注入：生产默认走真实 DACL 就绪判定，测试可整体替换。
         _validateReadRootReadiness = validateReadRootReadiness ?? SandboxReadRootReadiness.ValidateAsync;
         // 槽位池与 spawn 前槽位契约校验按 home 与槽位形态注入：生产默认有界池 + 真实契约校验。

@@ -117,7 +117,7 @@ internal sealed record WorkspaceSandboxAclContext(
     ///         (fail-closed, retryable). Host-side validation must use the gated overload.
     ///     </para>
     /// </summary>
-    internal Task ValidateAsync(WorkspaceDirectoryIdentity identity, CancellationToken token)
+    internal Task<IReadOnlyList<string>> ValidateAsync(WorkspaceDirectoryIdentity identity, CancellationToken token)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows sandbox SIDs are required.");
         WorkspaceDirectoryIdentity.Capture(SandboxHome);
@@ -144,8 +144,9 @@ internal sealed record WorkspaceSandboxAclContext(
     ///         grant, and a torn read is never used as authorization evidence.
     ///     </para>
     /// </summary>
-    internal async Task ValidateAsync(WorkspaceDirectoryIdentity identity, CancellationToken token,
-                                      ISandboxDenyReadRefreshGate denyReadRefreshGate)
+    internal async Task<IReadOnlyList<string>> ValidateAsync(
+        WorkspaceDirectoryIdentity identity, CancellationToken token,
+        ISandboxDenyReadRefreshGate  denyReadRefreshGate)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows sandbox SIDs are required.");
         WorkspaceDirectoryIdentity.Capture(SandboxHome);
@@ -154,10 +155,7 @@ internal sealed record WorkspaceSandboxAclContext(
             throw new InvalidDataException("The sandbox SID table may not be a link.");
         // 表存在才拿门：缺失时无门内写者可言，直接走既有读缺失异常；超时 fail-closed 拒绝授予。
         if (!File.Exists(path))
-        {
-            await ValidateTableAsync(identity, path, token).ConfigureAwait(false);
-            return;
-        }
+            return await ValidateTableAsync(identity, path, token).ConfigureAwait(false);
 
         ISandboxDenyReadRefreshGateHandle? gate = null;
         try
@@ -172,7 +170,7 @@ internal sealed record WorkspaceSandboxAclContext(
                                                 "the trusted mapping is never validated against a table read mid-write. " +
                                                 "Retry once the concurrent refresh completes.",
                                                 new TimeoutException("The deny-read refresh gate acquisition timed out."));
-            await ValidateTableAsync(identity, path, token).ConfigureAwait(false);
+            return await ValidateTableAsync(identity, path, token).ConfigureAwait(false);
         }
         finally
         {
@@ -181,13 +179,13 @@ internal sealed record WorkspaceSandboxAclContext(
     }
 
     /// <summary>
-    ///     <para>读取并核对一张已定位的 SID 表；是否持门由调用方决定，本方法只做纯读与映射核对。</para>
+    ///     <para>读取并核对一张已定位的 SID 表，并从同一次读取返回完整待授 SID 列表。</para>
     ///     <para>
-    ///         Reads and validates one located SID table; whether the gate is held is the caller's
-    ///         decision — this method only performs the pure read and mapping validation.
+    ///         Reads and validates one located SID table and returns the full grant-SID list from that single read.
     ///     </para>
     /// </summary>
-    private async Task ValidateTableAsync(WorkspaceDirectoryIdentity identity, string path, CancellationToken token)
+    private async Task<IReadOnlyList<string>> ValidateTableAsync(
+        WorkspaceDirectoryIdentity identity, string path, CancellationToken token)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows sandbox SIDs are required.");
         var sids = JsonSerializer.Deserialize(await File.ReadAllTextAsync(path, token).ConfigureAwait(false),
@@ -197,6 +195,16 @@ internal sealed record WorkspaceSandboxAclContext(
             (SecurityIdentifier)
             new NTAccount(Environment.MachineName, "TinyHarnessUsers").Translate(typeof(SecurityIdentifier));
         ValidateMapping(group.Value, sids?.WorkspaceByCwd?.GetValueOrDefault(key));
+        var result = new List<string> { SandboxGroupSid, WorkspaceCapabilitySid };
+        if (sids?.WritableRootByPath is not null &&
+            sids.WritableRootByPath.TryGetValue(key, out var writableCapability) &&
+            !string.IsNullOrWhiteSpace(writableCapability) &&
+            !result.Contains(writableCapability, StringComparer.OrdinalIgnoreCase))
+        {
+            result.Add(writableCapability);
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -230,13 +238,19 @@ internal sealed record WorkspaceSandboxAclContext(
     /// </summary>
     internal static async Task<bool> HasPreparedRootAsync(
         WindowsSandboxSettings settings, WorkspaceDirectoryIdentity identity, CancellationToken token,
+        ISandboxDenyReadRefreshGate? denyReadRefreshGate = null) =>
+        await TryGetPreparedRootSidsAsync(settings, identity, token, denyReadRefreshGate).ConfigureAwait(false) is
+            not null;
+
+    internal static async Task<IReadOnlySet<string>?> TryGetPreparedRootSidsAsync(
+        WindowsSandboxSettings settings, WorkspaceDirectoryIdentity identity, CancellationToken token,
         ISandboxDenyReadRefreshGate? denyReadRefreshGate = null)
     {
-        if (!OperatingSystem.IsWindows()) return false;
+        if (!OperatingSystem.IsWindows()) return null;
         var home = WindowsSandboxComponents.ResolveSandboxHome(settings.SandboxHome, settings.AllowTcpLoopback);
         var path = Path.Combine(home, "cap_sid");
         // 表缺失直接判未准备：无门内写者可言，不拿门。
-        if (!File.Exists(path)) return false;
+        if (!File.Exists(path)) return null;
         ISandboxDenyReadRefreshGateHandle? gate = null;
         try
         {
@@ -253,23 +267,30 @@ internal sealed record WorkspaceSandboxAclContext(
             var json = await File.ReadAllTextAsync(path, token).ConfigureAwait(false);
             var sids = JsonSerializer.Deserialize(json, WorkspaceAclJsonContext.Default.SandboxCapabilitySids);
             var key  = Path.GetFullPath(identity.Path).Replace('\\', '/').ToLowerInvariant();
-            if (sids?.WorkspaceByCwd is null || !sids.WorkspaceByCwd.TryGetValue(key, out var capability)) return false;
+            if (sids?.WorkspaceByCwd is null || !sids.WorkspaceByCwd.TryGetValue(key, out var capability)) return null;
             var group = (SecurityIdentifier)new NTAccount(Environment.MachineName, "TinyHarnessUsers")
                .Translate(typeof(SecurityIdentifier));
             var rules = new DirectoryInfo(identity.Path).GetAccessControl(AccessControlSections.Access)
                                                        .GetAccessRules(true, true, typeof(SecurityIdentifier))
                                                        .Cast<FileSystemAccessRule>().ToArray();
-            foreach (var sid in new[] { group.Value, capability })
+            var prepared = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { group.Value, capability };
+            if (sids.WritableRootByPath is not null &&
+                sids.WritableRootByPath.TryGetValue(key, out var writableCapability) &&
+                !string.IsNullOrWhiteSpace(writableCapability))
+            {
+                prepared.Add(writableCapability);
+            }
+            foreach (var sid in prepared)
             {
                 var found = false;
                 foreach (var rule in rules)
                     if (rule.IdentityReference.Value == sid && rule.AccessControlType == AccessControlType.Allow &&
                         HasRequiredWriteFlags(rule))
                         found = true;
-                if (!found) return false;
+                if (!found) return null;
             }
 
-            return true;
+            return prepared;
         }
         finally
         {

@@ -363,7 +363,7 @@ public sealed partial class SessionViewModel : ObservableObject
             OnPropertyChanged(nameof(CanChangeModel));
             OnPropertyChanged(nameof(CanConfirmPermissionMigration));
             OnPropertyChanged(nameof(ComposerSendHint));
-            OnPropertyChanged(nameof(CanRepairWorkspace));
+            NotifyWorkspaceRepairState();
             OnPropertyChanged(nameof(CanArchive));
             OnPropertyChanged(nameof(CanDeleteArchived));
             OpenWorkspaceRepairCommand.RaiseCanExecuteChanged();
@@ -497,6 +497,7 @@ public sealed partial class SessionViewModel : ObservableObject
             if (ReferenceEquals(_runtime, runtime)) _runtime = null;
             OnPropertyChanged(nameof(CanConfigure));
             OnPropertyChanged(nameof(CanChangeModel));
+            NotifyWorkspaceRepairState();
             OnPropertyChanged(nameof(InspectionPending));
             OnPropertyChanged(nameof(PermissionMigrationPending));
             NotifyModelSelection();
@@ -1141,6 +1142,7 @@ public sealed partial class SessionViewModel : ObservableObject
                     _openingCancellation = null;
                     OnPropertyChanged(nameof(CanConfigure));
                     OnPropertyChanged(nameof(CanChooseWorkspace));
+                    NotifyWorkspaceRepairState();
                 }
             }
 

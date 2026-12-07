@@ -1,5 +1,8 @@
 using NUnit.Framework;
+using TinyHarness.Core.Models.Runtime;
+using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Desktop.Runtime;
 
 namespace TinyHarness.Desktop.Tests;
@@ -47,6 +50,217 @@ public sealed class DesktopWorkspaceCoordinatorTests
         {
             Directory.Delete(root, true);
         }
+    }
+
+    [Test]
+    public async Task ReportAsync_NonBlocking_KeepsRepairEntryWithAdvisoryMessage()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "tinyharness-coordinator-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var identity    = WorkspaceDirectoryIdentity.Capture(root);
+            var scope       = new DesktopWorkspaceOperationScope();
+            var states      = new List<DesktopWorkspaceRepairState>();
+            var coordinator = new DesktopWorkspaceCoordinator(identity,
+                                                              new DesktopWorkspaceRepairServices(_ =>
+                                                                      Task.FromResult(true), new ThrowingGrant(),
+                                                                  _ => Task.CompletedTask),
+                                                              state =>
+                                                              {
+                                                                  states.Add(state);
+                                                                  return ValueTask.CompletedTask;
+                                                              }, scope);
+            var problem = new WorkspaceAclProblem(root, Path.Combine(root, "obj", "item.txt"),
+                                                  WorkspaceAclProblemCategory.MissingInheritedAccess,
+                                                  [new WorkspaceAclMissingAce("S-1-5-21-1-2-3-1001", 0x1301BF, 0, 0, 0)],
+                                                  false, 5);
+            await coordinator.ReportAsync(problem, blocked : false);
+
+            Assert.That(states, Has.Count.EqualTo(1));
+            Assert.That(states[0].CanRepair, Is.True);
+            Assert.That(states[0].Problem, Is.SameAs(problem));
+            Assert.That(states[0].Message, Does.Contain("命令将继续运行"));
+
+            // 后续附加写根的不可修复告警不得覆盖当前工作区的可修复入口。
+            var extraProblem = new WorkspaceAclProblem(Path.Combine(Path.GetTempPath(), "extra-write-root"),
+                                                       Path.Combine(Path.GetTempPath(), "extra-write-root", "a.txt"),
+                                                       WorkspaceAclProblemCategory.MissingInheritedAccess, [], false, 5);
+            await coordinator.ReportAsync(extraProblem, blocked : false);
+            Assert.That(coordinator.State.CanRepair, Is.True);
+            Assert.That(coordinator.State.Problem, Is.SameAs(problem));
+            await coordinator.DisposeAsync();
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Test]
+    public async Task DesktopWorkspaceBackend_ForwardsNotifierThroughAuthorizedReadCoordinator()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "tinyharness-coordinator-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var identity = WorkspaceDirectoryIdentity.Capture(root);
+            var scope    = new DesktopWorkspaceOperationScope();
+            var states   = new List<DesktopWorkspaceRepairState>();
+            var coordinator = new DesktopWorkspaceCoordinator(identity,
+                                                              new DesktopWorkspaceRepairServices(_ =>
+                                                                      Task.FromResult(true), new ThrowingGrant(),
+                                                                  _ => Task.CompletedTask),
+                                                              state =>
+                                                              {
+                                                                  states.Add(state);
+                                                                  return ValueTask.CompletedTask;
+                                                              }, scope);
+            var components = new WindowsSandboxComponents
+            {
+                SetupExecutablePath  = "setup.exe",
+                RunnerExecutablePath = "runner.exe",
+                SandboxHome          = Path.Combine(root, "home")
+            };
+            var policy = new SandboxIsolationPolicy
+            {
+                Kind                = SandboxPolicyKind.WorkspaceWrite,
+                WorkspaceRoot       = root,
+                SpawnProfile        = new SandboxPermissionProfile
+                {
+                    FileSystem = new SandboxFileSystemRestriction { Entries = [] },
+                    Network    = "restricted"
+                },
+                EffectiveReadRoots  = [root],
+                EffectiveWriteRoots = [root],
+                DenyWritePaths      = [],
+                TempWriteRoots      = [],
+                DenyReadPaths       = []
+            };
+            var innerStub   = new NotifyingStubBackend();
+            var authorized  = new AuthorizedReadCoordinator(innerStub, components, policy);
+            var desktopBack = new DesktopWorkspaceBackend(authorized, coordinator);
+
+            var problem = new WorkspaceAclProblem(root, Path.Combine(root, "obj", "item.txt"),
+                                                  WorkspaceAclProblemCategory.MissingInheritedAccess,
+                                                  [new WorkspaceAclMissingAce("S-1-5-21-1-2-3-1001", 0x1301BF, 0, 0, 0)],
+                                                  false, 5);
+            innerStub.ProblemToReport = problem;
+            var execution = new PreparedProcessExecution("cmd", [], root, 30, false, null);
+            await desktopBack.ExecuteAsync(execution, new NullOutputCapture(), new NullOutputCapture(),
+                                           CancellationToken.None);
+
+            Assert.That(states, Has.Count.EqualTo(1));
+            Assert.That(states[0].CanRepair, Is.True);
+            Assert.That(states[0].Problem, Is.SameAs(problem));
+            Assert.That(states[0].Message, Does.Contain("命令将继续运行"));
+            await coordinator.DisposeAsync();
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Test]
+    public async Task DiagnoseAsync_SurfacesProblemAndCleanStateOnDemand()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "tinyharness-coordinator-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var identity = WorkspaceDirectoryIdentity.Capture(root);
+            var scope    = new DesktopWorkspaceOperationScope();
+            WorkspaceAclProblem? nextProblem = new WorkspaceAclProblem(
+                root, Path.Combine(root, "obj", "item.txt"),
+                WorkspaceAclProblemCategory.MissingInheritedAccess,
+                [new WorkspaceAclMissingAce("S-1-5-21-1-2-3-1001", 0x1301BF, 0, 0, 0)],
+                false, 5);
+            var coordinator = new DesktopWorkspaceCoordinator(identity,
+                                                              new DesktopWorkspaceRepairServices(_ =>
+                                                                      Task.FromResult(true), new ThrowingGrant(),
+                                                                  _ => Task.CompletedTask, null,
+                                                                  _ => Task.FromResult<WorkspaceAclProblem?>(nextProblem)),
+                                                              _ => ValueTask.CompletedTask, scope);
+
+            Assert.That(coordinator.CanDiagnose, Is.True);
+            await coordinator.DiagnoseAsync();
+            Assert.That(coordinator.State.CanRepair, Is.True);
+            Assert.That(coordinator.State.Problem, Is.SameAs(nextProblem));
+
+            nextProblem = null;
+            await coordinator.DiagnoseAsync();
+            Assert.That(coordinator.State.CanRepair, Is.False);
+            Assert.That(coordinator.State.Problem, Is.Null);
+            Assert.That(coordinator.State.Message, Is.EqualTo("工作区目录权限继承完整。"));
+            await coordinator.DisposeAsync();
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Test]
+    public async Task DiagnoseAsync_RejectsWhileElevationConsentIsPendingAndKeepsLeaseIntact()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "tinyharness-coordinator-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var identity = WorkspaceDirectoryIdentity.Capture(root);
+            var scope    = new DesktopWorkspaceOperationScope();
+            var coordinator = new DesktopWorkspaceCoordinator(identity,
+                                                              new DesktopWorkspaceRepairServices(_ =>
+                                                                      Task.FromResult(false), new ThrowingGrant(),
+                                                                  _ => Task.CompletedTask, null,
+                                                                  _ => Task.FromResult<WorkspaceAclProblem?>(null)),
+                                                              _ => ValueTask.CompletedTask, scope);
+            var problem = new WorkspaceAclProblem(root, Path.Combine(root, "obj", "item.txt"),
+                                                  WorkspaceAclProblemCategory.MissingInheritedAccess,
+                                                  [new WorkspaceAclMissingAce("S-1-5-21-1-2-3-1001", 0x1301BF, 0, 0, 0)],
+                                                  false, 5);
+            await coordinator.ReportAsync(problem, blocked : false);
+            await coordinator.RepairAsync(coordinator.State.Revision, elevation : false);
+            Assert.That(coordinator.State.NeedsElevation, Is.True);
+
+            Assert.Throws<InvalidOperationException>(() => coordinator.DiagnoseAsync());
+            Assert.That(coordinator.State.NeedsElevation, Is.True);
+            Assert.That(coordinator.State.Problem, Is.SameAs(problem));
+
+            await coordinator.CancelAsync();
+            using var runAfterCancel = scope.EnterRun(root);
+            await coordinator.DisposeAsync();
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    private sealed class NotifyingStubBackend : IProcessExecutionBackend, IWorkspaceAclProblemNotifier
+    {
+        public Func<WorkspaceAclProblem, ValueTask>? ReportAclProblem { get; set; }
+        public WorkspaceAclProblem?                  ProblemToReport  { get; set; }
+
+        public async Task<ProcessExecutionResult> ExecuteAsync(
+            PreparedProcessExecution execution, IProcessOutputCapture stdoutCapture, IProcessOutputCapture stderrCapture,
+            CancellationToken        cancellationToken)
+        {
+            if (ProblemToReport is not null && ReportAclProblem is not null)
+                await ReportAclProblem(ProblemToReport).ConfigureAwait(false);
+            return new ProcessExecutionResult(0, false, null);
+        }
+    }
+
+    private sealed class NullOutputCapture : IProcessOutputCapture
+    {
+        public ValueTask AppendAsync(ReadOnlyMemory<char> chunk, CancellationToken cancellationToken) =>
+            ValueTask.CompletedTask;
+
+        public CapturedProcessOutput Complete() => new(string.Empty, false, 0, null);
+
+        public void Discard() { }
     }
 
     [Test]
