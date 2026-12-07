@@ -648,6 +648,7 @@ public sealed class DesktopBlankConversationTests
 
         model.NewSessionCommand.Execute(null);
         var next = model.SelectedSession!;
+        await next.DefaultModelRefreshCompletion.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.That(next.PermissionMode, Is.EqualTo(SessionApprovalMode.HumanApproval));
         next.TogglePermissionMenuCommand.Execute(null);
         next.PermissionOptions.Single(option => option.Label == "请求批准").SelectCommand.Execute(null);

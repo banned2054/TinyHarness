@@ -33,7 +33,17 @@ public sealed partial class SessionViewModel
     public RelayCommand                             TogglePermissionMenuCommand { get; private set; } = null!;
     public RelayCommand                             ToggleWorkspaceMenuCommand { get; private set; } = null!;
     public ObservableCollection<ComposerModelGroup> ModelGroups { get; } = [];
-    public ObservableCollection<ComposerMenuOption> PermissionOptions { get; } = [];
+    public  ObservableCollection<ComposerMenuOption> PermissionOptions { get; } = [];
+    private Task?                                    _defaultModelRefreshTask;
+
+    /// <summary>
+    ///     <para>最近一次默认配置刷新任务的观察缝；未触发时返回已完成的任务，供测试等待后台刷新结束。</para>
+    ///     <para>
+    ///         Observation seam for the latest default-config refresh task; returns a completed task when idle so
+    ///         tests can await background completion.
+    ///     </para>
+    /// </summary>
+    internal Task DefaultModelRefreshCompletion => _defaultModelRefreshTask ?? Task.CompletedTask;
     public ObservableCollection<ComposerMenuOption> ProjectMenuOptions { get; } = [];
     public ObservableCollection<ComposerMenuOption> VisibleProjectMenuOptions { get; } = [];
     public IReadOnlyList<ComposerMenuOption>        EffortOptions { get; private set; } = [];
@@ -366,7 +376,14 @@ public sealed partial class SessionViewModel
     ///         late results cannot replace an explicit choice or established session.
     ///     </para>
     /// </summary>
-    public async Task RefreshDefaultModelAsync()
+    public Task RefreshDefaultModelAsync()
+    {
+        var task = RefreshDefaultModelCoreAsync();
+        _defaultModelRefreshTask = task;
+        return task;
+    }
+
+    private async Task RefreshDefaultModelCoreAsync()
     {
         var revision = ++_defaultModelRevision;
         if (!CanChooseWorkspace || SelectedModel is not null) return;
