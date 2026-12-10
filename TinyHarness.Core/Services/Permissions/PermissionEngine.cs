@@ -6,6 +6,7 @@ using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Core.Services.Permissions;
 
@@ -735,6 +736,26 @@ public sealed class PermissionEngine
 
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
+
+    /// <summary>
+    ///     <para>
+    ///         审批卡展示并经用户批准的宿主直接调用目标身份：冻结的可执行文件路径、文件身份、内容摘要，
+    ///         以及工作区与工作目录的最终路径及目录身份。「仅批准本次」与「批准并保存规则」共用这一份结果。
+    ///     </para>
+    ///     <para>
+    ///         The host direct-invocation target identity displayed on the approval card and approved by the
+    ///         user: the frozen executable path, file identity and content digest, plus the canonical workspace
+    ///         and working-directory paths with the directory identity. "Approve once" and "approve and save
+    ///         rule" share this one result.
+    ///     </para>
+    /// </summary>
+    internal sealed record ApprovedHostTarget(
+        string              ResolvedExecutable,
+        SandboxFileIdentity ExecutableIdentity,
+        string              ExecutableSha256,
+        string              WorkspaceFinalPath,
+        string              WorkingDirectoryFinalPath,
+        SandboxFileIdentity WorkingDirectoryIdentity);
 
     /// <summary>
     ///     <para>绑定当前引擎、冻结计划及授权修订的一次性派发凭据。</para>

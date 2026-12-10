@@ -516,6 +516,345 @@ public sealed class PersistentCommandRuleService
                                                    entries);
     }
 
+    /// <summary>
+    ///     <para>从通过硬限制检查的宿主直接调用构造「保存为持久规则」提案，并在审批前冻结目标可执行文件与目录身份。</para>
+    ///     <para>
+    ///         Builds a persistent-rule proposal from a host direct invocation after hard-limit checks, freezing
+    ///         the target executable identity and canonical directory paths before confirmation.
+    ///     </para>
+    /// </summary>
+    public async Task<PersistentCommandRuleProposal> PrepareProposalFromHostDirectCallAsync(
+        string workspaceRoot, PreparedProcessExecution execution,
+        PersistentCommandRuleMatchKind match, string source, CancellationToken cancellationToken) =>
+        await PrepareProposalFromHostDirectCallCoreAsync(workspaceRoot, execution, match, source, cancellationToken,
+                                                         null, null).ConfigureAwait(false);
+
+    /// <summary>
+    ///     <para>
+    ///         同上，并复用审批卡已解析冻结的目标身份：卡片展示的目标与保存规则绑定的目标必须是同一个，
+    ///         两者任一漂移即拒绝。
+    ///     </para>
+    ///     <para>
+    ///         As above while reusing the target identity already resolved and frozen for the approval card: the
+    ///         displayed target and the one bound into the saved rule must be identical, and drift in either is
+    ///         refused.
+    ///     </para>
+    /// </summary>
+    internal async Task<PersistentCommandRuleProposal> PrepareProposalFromHostDirectCallAsync(
+        string workspaceRoot, PreparedProcessExecution execution,
+        PersistentCommandRuleMatchKind match, string source, CancellationToken cancellationToken,
+        PermissionEngine.ApprovedHostTarget approvedTarget) =>
+        await PrepareProposalFromHostDirectCallCoreAsync(workspaceRoot, execution, match, source, cancellationToken,
+                                                         approvedTarget, null).ConfigureAwait(false);
+
+    private async Task<PersistentCommandRuleProposal> PrepareProposalFromHostDirectCallCoreAsync(
+        string workspaceRoot, PreparedProcessExecution execution,
+        PersistentCommandRuleMatchKind match, string source, CancellationToken cancellationToken,
+        PermissionEngine.ApprovedHostTarget? approvedTarget,
+        PersistentCommandExecutableResolver.ReadAdmissionCheck? readAllowed)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
+        ArgumentNullException.ThrowIfNull(execution);
+
+        if (execution.RawCmdCommand is not null)
+            throw new InvalidDataException("Shell-mode invocations cannot be saved as persistent host rules.");
+
+        var fullWorkspace  = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
+        var fullWorkingDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(execution.WorkingDirectory));
+        if (!Workspace.IsInside(fullWorkspace, fullWorkingDir))
+            throw new InvalidDataException("Working directory must be inside the workspace root.");
+
+        var workspaceIdentity = ResolveWorkspaceIdentity(fullWorkspace)
+                             ?? throw new InvalidDataException($"Workspace root '{fullWorkspace}' object identity could not be verified.");
+        var workspaceFinal = workspaceIdentity.FinalPath;
+
+        // 审批卡已解析并冻结目标时复用同一份结果：卡片展示的目标与保存规则绑定的目标必须是同一个。
+        ResolvedCommandExecutable liveExec;
+        string                    workingDirFinal;
+        if (approvedTarget is { } approved)
+        {
+            workingDirFinal = approved.WorkingDirectoryFinalPath;
+            if (!string.Equals(workspaceFinal, approved.WorkspaceFinalPath, PathComparison) ||
+                !string.Equals(workingDirFinal, ResolveDirectoryFinalPath(fullWorkingDir), PathComparison))
+                throw new InvalidDataException("Workspace or working directory changed since the approval card was rendered; re-issue the command.");
+            if (!Workspace.IsInside(workspaceFinal, workingDirFinal))
+                throw new InvalidDataException("Working directory final path escapes the workspace root.");
+
+            liveExec = new ResolvedCommandExecutable(approved.ResolvedExecutable, approved.ExecutableIdentity,
+                                                      approved.ExecutableSha256);
+        }
+        else
+        {
+            workingDirFinal = ResolveDirectoryFinalPath(fullWorkingDir)
+                           ?? throw new InvalidDataException($"Working directory '{fullWorkingDir}' does not exist.");
+            if (!Workspace.IsInside(workspaceFinal, workingDirFinal))
+                throw new InvalidDataException("Working directory final path escapes the workspace root.");
+
+            var rawExecutable = !string.IsNullOrWhiteSpace(execution.ResolvedExecutable)
+                ? execution.ResolvedExecutable
+                : execution.Executable;
+            if (!PersistentCommandExecutableResolver.TryResolve(rawExecutable, workingDirFinal, readAllowed,
+                                                                out var resolvedExec, out var error) ||
+                resolvedExec is null)
+                throw new InvalidDataException(error ?? "Executable could not be verified for a persistent host rule.");
+            liveExec = resolvedExec;
+        }
+
+        if (execution.ExecutableIdentity is { } frozenIdentity &&
+            !string.IsNullOrWhiteSpace(execution.ExecutableSha256) &&
+            !PersistentCommandExecutableResolver.Matches(liveExec, frozenIdentity, execution.ExecutableSha256))
+            throw new InvalidDataException("Target executable changed since the invocation was prepared; re-issue and review the command.");
+
+        var relativeWorkingDir = string.Equals(fullWorkingDir, fullWorkspace, PathComparison)
+            ? "."
+            : Path.GetRelativePath(fullWorkspace, fullWorkingDir).Replace('\\', '/');
+
+        var loaded = await LoadAsync(cancellationToken).ConfigureAwait(false);
+        if (!loaded.IsValid)
+            throw new InvalidDataException($"Cannot save a rule while '{_rulesFilePath}' is invalid: {loaded.FileError}");
+
+        var candidate = PersistentCommandRuleStore.NormalizeRule(new PersistentCommandRule
+        {
+            Id               = GenerateRuleId(liveExec.Path, execution.Arguments, loaded.Entries.Select(e => e.Rule.Id)),
+            Enabled          = true,
+            Decision         = PersistentCommandRule.AllowDecision,
+            ExecutionScope   = PersistentCommandRule.HostScope,
+            WorkspaceRoot    = fullWorkspace,
+            WorkingDirectory = relativeWorkingDir,
+            Executable       = liveExec.Path,
+            Match            = match,
+            Arguments        = execution.Arguments.ToArray()
+        });
+
+        // 若已存在同范围规则则改为确认/启用该规则，避免重复条目。
+        var existing = loaded.Entries.FirstOrDefault(e =>
+            string.Equals(e.Rule.WorkspaceRoot, candidate.WorkspaceRoot, PathComparison)       &&
+            string.Equals(e.Rule.WorkingDirectory, candidate.WorkingDirectory, PathComparison) &&
+            string.Equals(e.Rule.Executable, candidate.Executable, PathComparison)             &&
+            e.Rule.Match == candidate.Match                                                    &&
+            e.Rule.Arguments.SequenceEqual(candidate.Arguments, StringComparer.Ordinal));
+
+        if (existing is not null)
+        {
+            var action = existing.Rule.Enabled
+                ? PersistentCommandRuleAction.Confirm
+                : PersistentCommandRuleAction.Enable;
+            return await PrepareProposalCoreAsync(action, existing.Rule.Id, null, loaded.FileRevision, source,
+                                                  cancellationToken, approvedTarget, readAllowed, workspaceIdentity)
+                        .ConfigureAwait(false);
+        }
+
+        return await PrepareProposalCoreAsync(PersistentCommandRuleAction.Create, candidate.Id, candidate,
+                                              loaded.FileRevision, source, cancellationToken, approvedTarget, readAllowed,
+                                              workspaceIdentity)
+           .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         基于当前规则文件构造结构化变更提案，包含归一化前后状态、基线修订、差异行、宿主风险说明，
+    ///         以及在审批前冻结的目标可执行文件身份、内容哈希与工作区/工作目录最终路径。
+    ///     </para>
+    ///     <para>
+    ///         Builds a structured rule-change proposal against the current rules file, including normalized
+    ///         before/after states, baseline revision, diff lines, host risk facts, and the frozen executable
+    ///         identity, content digest, and canonical workspace/working-directory paths captured before confirmation.
+    ///     </para>
+    /// </summary>
+    public async Task<PersistentCommandRuleProposal> PrepareProposalAsync(
+        PersistentCommandRuleAction action,
+        string                      ruleId,
+        PersistentCommandRule?      candidate,
+        string?                     expectedFileRevision,
+        string                      source,
+        CancellationToken           cancellationToken) =>
+        await PrepareProposalCoreAsync(action, ruleId, candidate, expectedFileRevision, source, cancellationToken,
+                                       null, null).ConfigureAwait(false);
+
+    /// <summary>
+    ///     <para>
+    ///         同上，并把读取准入判定下传到目标解析：解析器对实际打开句柄的最终落点判定通过后才读内容，
+    ///         使审批前的边界检查与将要读取的对象一致。
+    ///     </para>
+    ///     <para>
+    ///         As above while pushing the read-admission check down to target resolution: the resolver verifies
+    ///         the final landing of the actual opened handle before reading content, so the pre-approval boundary
+    ///         check applies to the object that would be read.
+    ///     </para>
+    /// </summary>
+    public async Task<PersistentCommandRuleProposal> PrepareProposalAsync(
+        PersistentCommandRuleAction action,
+        string                      ruleId,
+        PersistentCommandRule?      candidate,
+        string?                     expectedFileRevision,
+        string                      source,
+        PersistentCommandExecutableResolver.ReadAdmissionCheck readAllowed,
+        CancellationToken           cancellationToken) =>
+        await PrepareProposalCoreAsync(action, ruleId, candidate, expectedFileRevision, source, cancellationToken,
+                                       null, readAllowed).ConfigureAwait(false);
+
+    /// <summary>
+    ///     <para>
+    ///         构造变更提案，并在已给出审批卡冻结目标时复用它而不重新读取：卡片展示的目标、
+    ///         保存进规则的目标与首次派发复核的目标必须是同一份已批准结果。
+    ///     </para>
+    ///     <para>
+    ///         Builds the proposal and, when an approval-card frozen target is supplied, reuses it without
+    ///         re-reading: the displayed target, the target saved into the rule, and the one the first dispatch
+    ///         rechecks must all be the same approved result.
+    ///     </para>
+    /// </summary>
+    private async Task<PersistentCommandRuleProposal> PrepareProposalCoreAsync(
+        PersistentCommandRuleAction action,
+        string                      ruleId,
+        PersistentCommandRule?      candidate,
+        string?                     expectedFileRevision,
+        string                      source,
+        CancellationToken           cancellationToken,
+        PermissionEngine.ApprovedHostTarget? approvedTarget,
+        PersistentCommandExecutableResolver.ReadAdmissionCheck? readAllowed,
+        SandboxFileIdentity? expectedWorkspaceIdentity = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ruleId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(source);
+
+        var loaded = await LoadAsync(cancellationToken).ConfigureAwait(false);
+        if (!loaded.IsValid)
+            throw new InvalidDataException($"Cannot modify command rules while '{_rulesFilePath}' is invalid: {loaded.FileError}");
+
+        if (!string.IsNullOrWhiteSpace(expectedFileRevision) &&
+            !string.Equals(expectedFileRevision, loaded.FileRevision, StringComparison.Ordinal))
+            throw new InvalidDataException("Command rules changed since they were last loaded; reload and review the latest revision before retrying.");
+
+        var existingEntry = loaded.Entries.FirstOrDefault(e => string.Equals(e.Rule.Id, ruleId, StringComparison.Ordinal));
+        var before        = existingEntry?.Rule;
+        PersistentCommandRule? after;
+
+        switch (action)
+        {
+            case PersistentCommandRuleAction.Create :
+                if (before is not null)
+                    throw new InvalidDataException($"Command rule '{ruleId}' already exists.");
+                if (candidate is null)
+                    throw new InvalidDataException("Rule definition is required to create a command rule.");
+                after = NormalizeForProposal(candidate with { Id = ruleId }, readAllowed);
+                break;
+
+            case PersistentCommandRuleAction.Update :
+                if (before is null)
+                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                if (candidate is null)
+                    throw new InvalidDataException("Rule definition is required to update a command rule.");
+                after = NormalizeForProposal(candidate with { Id = ruleId }, readAllowed);
+                break;
+
+            case PersistentCommandRuleAction.Enable :
+                if (before is null)
+                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                after = NormalizeForProposal(before with { Enabled = true }, readAllowed);
+                break;
+
+            case PersistentCommandRuleAction.Confirm :
+                if (before is null)
+                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                if (!before.Enabled)
+                    throw new InvalidDataException($"Command rule '{ruleId}' is disabled; enable it instead of confirming.");
+                after = NormalizeForProposal(before, readAllowed);
+                break;
+
+            case PersistentCommandRuleAction.Disable :
+                if (before is null)
+                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                after = before with { Enabled = false };
+                break;
+
+            case PersistentCommandRuleAction.Delete :
+                if (before is null)
+                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                after = null;
+                break;
+
+            default :
+                throw new InvalidDataException($"Unsupported command rule action '{action}'.");
+        }
+
+        SandboxFileIdentity? frozenExecIdentity      = null;
+        string?              frozenExecSha256        = null;
+        string?              frozenWorkspaceFinal    = null;
+        SandboxFileIdentity? frozenWorkspaceIdentity = null;
+        string?              frozenWorkingDirFinal   = null;
+        SandboxFileIdentity? frozenWorkingDirIdentity = null;
+
+        // 审批展示前冻结可执行文件、工作区根和工作目录的身份，提交时在锁内逐项复核。
+        // 已给出审批卡冻结目标时不再重新解析：卡片展示的就是保存与首次派发复核的同一目标。
+        if (after is { Enabled: true })
+        {
+            frozenWorkspaceIdentity = ResolveWorkspaceIdentity(after.WorkspaceRoot)
+                                   ?? throw new InvalidDataException($"Workspace root '{after.WorkspaceRoot}' object identity could not be verified.");
+            frozenWorkspaceFinal = frozenWorkspaceIdentity.FinalPath;
+            if (expectedWorkspaceIdentity is not null &&
+                !PersistentCommandExecutableResolver.MatchesIdentity(frozenWorkspaceIdentity, expectedWorkspaceIdentity))
+                throw new InvalidDataException("Workspace root identity changed while preparing the rule; re-issue the command.");
+
+            if (approvedTarget is { } approved)
+            {
+                // 审批卡目标必须与规则定义的规范化范围一致；任一不符即视为目标漂移。
+                var normalizedCandidate = PersistentCommandRuleStore.NormalizeRule(after);
+                if (!string.Equals(normalizedCandidate.Executable, approved.ResolvedExecutable, PathComparison))
+                    throw new InvalidDataException("Rule executable differs from the approval-card target; reload and review the proposal.");
+
+                frozenWorkingDirFinal    = approved.WorkingDirectoryFinalPath;
+                frozenWorkingDirIdentity = approved.WorkingDirectoryIdentity;
+                var combinedApprovedDir  = Path.GetFullPath(Path.Combine(normalizedCandidate.WorkspaceRoot,
+                                                                         normalizedCandidate.WorkingDirectory));
+                var liveApprovedDir = ResolveDirectoryIdentity(combinedApprovedDir);
+                if (!string.Equals(frozenWorkspaceFinal, approved.WorkspaceFinalPath, PathComparison) ||
+                    liveApprovedDir is null ||
+                    !PersistentCommandExecutableResolver.MatchesIdentity(liveApprovedDir, approved.WorkingDirectoryIdentity) ||
+                    !Workspace.IsInside(frozenWorkspaceFinal, frozenWorkingDirFinal))
+                    throw new InvalidDataException("Rule workspace or working directory differs from the approval-card target; reload and review the proposal.");
+
+                frozenExecIdentity = approved.ExecutableIdentity;
+                frozenExecSha256   = approved.ExecutableSha256;
+                after              = normalizedCandidate;
+            }
+            else
+            {
+                if (!PersistentCommandExecutableResolver.TryResolveAbsolute(after.Executable, readAllowed,
+                                                                            out var resolvedExec, out var execError) ||
+                    resolvedExec is null)
+                    throw new InvalidDataException(execError ?? $"Executable '{after.Executable}' could not be verified.");
+
+                var combinedWorkingDir = Path.GetFullPath(Path.Combine(after.WorkspaceRoot, after.WorkingDirectory));
+                frozenWorkingDirIdentity = ResolveDirectoryIdentity(combinedWorkingDir)
+                                        ?? throw new InvalidDataException($"Working directory '{combinedWorkingDir}' does not exist.");
+                frozenWorkingDirFinal = frozenWorkingDirIdentity.FinalPath;
+                if (!Workspace.IsInside(frozenWorkspaceFinal, frozenWorkingDirFinal))
+                    throw new InvalidDataException($"Working directory '{after.WorkingDirectory}' resolves outside workspace '{after.WorkspaceRoot}'.");
+
+                frozenExecIdentity = resolvedExec.Identity;
+                frozenExecSha256   = resolvedExec.Sha256;
+                after              = after with { Executable = resolvedExec.Path };
+            }
+        }
+
+        var afterRevision        = after is null ? null : PersistentCommandRuleStore.ComputeRuleRevision(after);
+        var requiresConfirmation = action is PersistentCommandRuleAction.Create or PersistentCommandRuleAction.Enable or PersistentCommandRuleAction.Confirm ||
+                                   (action == PersistentCommandRuleAction.Update && after is { Enabled: true });
+
+        var diffLines = BuildDiffLines(action, before, after);
+        var riskFacts = BuildRiskFacts(action, after, frozenExecSha256, frozenWorkspaceFinal, frozenWorkingDirFinal);
+
+        return new PersistentCommandRuleProposal(action, ruleId, loaded.FileRevision, before, after, afterRevision,
+                                                 requiresConfirmation, source, diffLines, riskFacts,
+                                                 frozenExecIdentity, frozenExecSha256,
+                                                 frozenWorkspaceFinal, frozenWorkingDirFinal,
+                                                 frozenWorkingDirIdentity)
+        {
+            FrozenWorkspaceIdentity = frozenWorkspaceIdentity
+        };
+    }
+
 
     private bool IsPendingRevocation(string confirmationId) =>
         PendingRevokedConfirmationsByConfig.TryGetValue(_userConfigPath, out var set) &&
@@ -753,6 +1092,52 @@ public sealed class PersistentCommandRuleService
         return entry;
     }
 
+    /// <summary>
+    ///     <para>
+    ///         提案阶段的规则归一化：只做纯路径操作，绝不打开或读取目标文件。裸命令名与相对路径先经
+    ///         词法/PATH 查找得到候选路径，并让候选落点先过读取准入；内容身份与哈希只在后续唯一一次
+    ///         受准入约束的解析中进行。
+    ///     </para>
+    ///     <para>
+    ///         Proposal-stage rule normalization: pure path work only, never opening or reading the target. Bare
+    ///         command names and relative paths first resolve to a candidate path lexically/through PATH, and the
+    ///         candidate landing passes read admission; content identity and hashing happen only in the single
+    ///         later admission-constrained resolution.
+    ///     </para>
+    /// </summary>
+    private static PersistentCommandRule NormalizeForProposal(
+        PersistentCommandRule rule, PersistentCommandExecutableResolver.ReadAdmissionCheck? readAllowed)
+    {
+        var executable = rule.Executable?.Trim() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(executable) && !Path.IsPathFullyQualified(executable))
+        {
+            string? workingDirectory;
+            try
+            {
+                workingDirectory = Path.GetFullPath(Path.Combine(
+                                                       string.IsNullOrWhiteSpace(rule.WorkspaceRoot) ? "." : rule.WorkspaceRoot,
+                                                       string.IsNullOrWhiteSpace(rule.WorkingDirectory) ? "." : rule.WorkingDirectory));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                throw new InvalidDataException($"Rule '{rule.Id}' working directory is invalid: {ex.Message}", ex);
+            }
+
+            if (!PersistentCommandExecutableResolver.TryResolveCandidatePath(
+                    executable, workingDirectory, out var candidatePath, out var execError) ||
+                candidatePath is null)
+                throw new InvalidDataException(execError ?? $"Executable '{executable}' could not be resolved.");
+
+            if (readAllowed is not null && !readAllowed(candidatePath))
+                throw new InvalidDataException(
+                    $"Executable '{candidatePath}' is outside the targets readable before approval.");
+
+            rule = rule with { Executable = candidatePath };
+        }
+
+        return PersistentCommandRuleStore.NormalizeRule(rule);
+    }
+
     private static bool ArgumentsMatch(
         PersistentCommandRuleMatchKind match,
         IReadOnlyList<string>          ruleArgs,
@@ -848,6 +1233,97 @@ public sealed class PersistentCommandRuleService
 
         return SandboxFinalPathResolver.TryResolveDirectoryIdentity(full);
     }
+
+    private static string GenerateRuleId(string executablePath, IReadOnlyList<string> arguments, IEnumerable<string> existingIds)
+    {
+        var taken = new HashSet<string>(existingIds, StringComparer.Ordinal);
+        var stem  = SanitizeIdSegment(Path.GetFileNameWithoutExtension(executablePath));
+        var sub   = arguments.Count > 0 ? SanitizeIdSegment(arguments[0]) : string.Empty;
+        var baseId = string.IsNullOrEmpty(sub) ? $"host-{stem}" : $"host-{stem}-{sub}";
+        if (baseId.Length > 64) baseId = baseId[..64].TrimEnd('-');
+        if (taken.Add(baseId)) return baseId;
+
+        for (var i = 2; i < 10_000; i++)
+        {
+            var candidate = $"{baseId}-{i}";
+            if (taken.Add(candidate)) return candidate;
+        }
+
+        return $"host-{Guid.NewGuid():N}";
+    }
+
+    private static string SanitizeIdSegment(string raw)
+    {
+        var chars = raw.ToLowerInvariant()
+                       .Select(ch => char.IsAsciiLetterOrDigit(ch) ? ch : '-')
+                       .ToArray();
+        var collapsed = string.Join('-', new string(chars).Split('-', StringSplitOptions.RemoveEmptyEntries));
+        return string.IsNullOrEmpty(collapsed) ? "cmd" : collapsed;
+    }
+
+    private static IReadOnlyList<string> BuildDiffLines(
+        PersistentCommandRuleAction action, PersistentCommandRule? before, PersistentCommandRule? after)
+    {
+        var lines = new List<string> { $"操作：{FormatAction(action)} 规则 '{after?.Id ?? before?.Id}'" };
+        if (before is not null)
+        {
+            lines.Add($"- 原状态：enabled={before.Enabled}, match={PersistentCommandRuleStore.MatchToString(before.Match)}");
+            lines.Add($"- 原工作区：{before.WorkspaceRoot} (cwd: {before.WorkingDirectory})");
+            lines.Add($"- 原程序：{before.Executable}");
+            lines.Add($"- 原参数：{PersistentCommandRuleStore.FormatArgumentsJson(before.Arguments)}");
+        }
+
+        if (after is not null)
+        {
+            lines.Add($"+ 新状态：enabled={after.Enabled}, match={PersistentCommandRuleStore.MatchToString(after.Match)}");
+            lines.Add($"+ 新工作区：{after.WorkspaceRoot} (cwd: {after.WorkingDirectory})");
+            lines.Add($"+ 新程序：{after.Executable}");
+            lines.Add($"+ 新参数：{PersistentCommandRuleStore.FormatArgumentsJson(after.Arguments)}");
+        }
+
+        return lines;
+    }
+
+    private static IReadOnlyList<string> BuildRiskFacts(
+        PersistentCommandRuleAction action, PersistentCommandRule? after,
+        string? frozenExecSha256, string? frozenWorkspaceFinal, string? frozenWorkingDirFinal)
+    {
+        if (after is null || !after.Enabled)
+            return ["此操作将撤销或停用该规则的持久宿主授权；生效中的旧凭据在派发前复核时失效。"];
+
+        var facts = new List<string>
+        {
+            "宿主执行边界：HostProcess 以当前 TinyHarness 进程身份直接运行，无 OS 沙箱隔离，也无额外 UAC 提权。",
+            "实际授权范围：允许该命令在宿主运行时，也意味着允许其构建任务、测试代码及子进程在宿主执行。",
+            $"绑定范围：workspace={frozenWorkspaceFinal ?? after.WorkspaceRoot}，workingDirectory={frozenWorkingDirFinal ?? after.WorkingDirectory}，executable={after.Executable}。"
+        };
+        if (!string.IsNullOrWhiteSpace(frozenExecSha256))
+            facts.Add($"程序摘要：{frozenExecSha256}（程序被替换、原地改写或路径变更后需重新确认）。");
+        if (after.Match == PersistentCommandRuleMatchKind.Prefix)
+            facts.Add("匹配方式（prefix）：按参数项前缀匹配，允许在已确认参数之后追加任意额外参数。");
+        else
+            facts.Add("匹配方式（exact）：仅匹配完整且逐项一致的参数数组。");
+
+        return facts;
+    }
+
+    private static string FormatAction(PersistentCommandRuleAction action) => action switch
+    {
+        PersistentCommandRuleAction.Create  => "新增",
+        PersistentCommandRuleAction.Update  => "修改",
+        PersistentCommandRuleAction.Enable  => "启用",
+        PersistentCommandRuleAction.Disable => "停用",
+        PersistentCommandRuleAction.Delete  => "删除",
+        PersistentCommandRuleAction.Confirm => "确认",
+        _ => action.ToString()
+    };
+
+    private static string BuildAuditSummary(
+        PersistentCommandRuleAction action, string ruleId, string? revision, string? confirmationId,
+        string source, PersistentCommandRuleStatus? status) =>
+        $"command-rule {action.ToString().ToLowerInvariant()} id={ruleId} " +
+        $"revision={revision ?? "none"} confirmation={confirmationId ?? "none"} " +
+        $"source={source} status={status?.ToString().ToLowerInvariant() ?? "deleted"}";
 
     private static StringComparison PathComparison =>
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
