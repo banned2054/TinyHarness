@@ -86,11 +86,22 @@ internal static class AtomicFileReplacement
     ///     <para>可选的目标存在性判断；为 <see langword="null" /> 时默认使用 <see cref="File.Exists(string?)" />。</para>
     ///     <para>Optional destination existence check; defaults to <see cref="File.Exists(string?)" /> when <see langword="null" />.</para>
     /// </param>
+    /// <param name="validateBeforeAttemptAsync">
+    ///     <para>每次替换尝试前等待的可选校验，早于同步路径与基线检查。</para>
+    ///     <para>Optional awaited validation on each attempt, followed by synchronous path and baseline checks.</para>
+    /// </param>
+    /// <param name="commitAttemptAsync">
+    ///     <para>可选的单次提交协调回调，覆盖同步基线检查与替换，不覆盖异步校验或重试等待。</para>
+    ///     <para>Optional coordination for one commit attempt, covering synchronous baseline checks and replacement, and excluding async validation and retry delays.</para>
+    /// </param>
     internal static Task CommitAsync(
         string tempPath, string destinationPath, CancellationToken cancellationToken,
-        Action? beforeAttempt = null, Func<string, bool>? destinationExists = null) =>
+        Action? beforeAttempt = null, Func<string, bool>? destinationExists = null,
+        Func<CancellationToken, Task>? validateBeforeAttemptAsync = null,
+        Func<Action, CancellationToken, Task>? commitAttemptAsync = null) =>
         CommitAsync(tempPath, destinationPath, DefaultRetryTimeoutMs, DefaultRetryDelayMs,
-                    cancellationToken, beforeAttempt, destinationExists, ReplaceOrMove);
+                    cancellationToken, beforeAttempt, destinationExists, ReplaceOrMove, validateBeforeAttemptAsync,
+                    commitAttemptAsync);
 
     /// <summary>
     ///     <para>带显式重试参数与提交委托的内部重载，供确定性单元测试验证各类 HRESULT 重试与取消行为。</para>
@@ -102,7 +113,8 @@ internal static class AtomicFileReplacement
     internal static async Task CommitAsync(
         string tempPath, string destinationPath, int retryTimeoutMs, int retryDelayMs,
         CancellationToken cancellationToken, Action? beforeAttempt, Func<string, bool>? destinationExists,
-        Action<string, string, bool> commitAction)
+        Action<string, string, bool> commitAction, Func<CancellationToken, Task>? validateBeforeAttemptAsync = null,
+        Func<Action, CancellationToken, Task>? commitAttemptAsync = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tempPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
@@ -115,13 +127,30 @@ internal static class AtomicFileReplacement
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            beforeAttempt?.Invoke();
+            if (validateBeforeAttemptAsync is not null)
+            {
+                await validateBeforeAttemptAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            var replacing = false;
+            void Attempt()
+            {
+                beforeAttempt?.Invoke();
+                cancellationToken.ThrowIfCancellationRequested();
+                replacing = true;
+                commitAction(tempPath, destinationPath, checkExists(destinationPath));
+            }
+
             try
             {
-                commitAction(tempPath, destinationPath, checkExists(destinationPath));
+                if (commitAttemptAsync is null)
+                    Attempt();
+                else
+                    await commitAttemptAsync(Attempt, cancellationToken).ConfigureAwait(false);
+
                 return;
             }
-            catch (IOException ex) when (IsTransientCommitFailure(ex) && Environment.TickCount64 < deadline)
+            catch (IOException ex) when (replacing && IsTransientCommitFailure(ex) && Environment.TickCount64 < deadline)
             {
                 // 仅重试不会破坏源/目标原名的瞬时冲突（32/33/1175）；1176/1177 与权限错误立即上抛。
                 await Task.Delay(retryDelayMs, cancellationToken).ConfigureAwait(false);

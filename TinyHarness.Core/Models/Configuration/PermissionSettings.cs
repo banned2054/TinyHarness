@@ -72,6 +72,19 @@ public sealed record PermissionSettings
 
     /// <summary>
     ///     <para>
+    ///         可信用户设置中保存的持久宿主命令规则确认记录；每条记录把规则 ID、归一化修订、
+    ///         工作区根、工作目录及可执行文件身份绑定。缺失或与规则文件不一致时规则处于待确认态。
+    ///     </para>
+    ///     <para>
+    ///         Persistent host command rule confirmation records stored in trusted user settings; each record
+    ///         binds the rule ID and normalized revision to the workspace root, working directory and executable identities.
+    ///         Missing or mismatched records keep the rule pending confirmation.
+    ///     </para>
+    /// </summary>
+    public IReadOnlyList<PersistentCommandRuleConfirmation>? CommandRuleConfirmations { get; init; }
+
+    /// <summary>
+    ///     <para>
     ///         校验两种形状：当前形状要求已定义的审批模式；旧形状沿用"菜单互异且含默认值"规则；
     ///         指定审批模型时必须同时提供供应商和模型。
     ///     </para>
@@ -108,6 +121,50 @@ public sealed record PermissionSettings
             if (string.IsNullOrWhiteSpace(confirmation.ScopeRevision))
                 throw new
                     InvalidDataException("A standing-trust confirmation must carry the confirmed scope revision.");
+        }
+
+        if (CommandRuleConfirmations is { Count: > 0 } ruleConfirmations)
+        {
+            var seenRuleIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in ruleConfirmations)
+            {
+                if (string.IsNullOrWhiteSpace(item.RuleId))
+                    throw new InvalidDataException("A command-rule confirmation must carry its ruleId.");
+                if (!seenRuleIds.Add(item.RuleId))
+                    throw new InvalidDataException($"Duplicate command-rule confirmation for '{item.RuleId}'.");
+                if (string.IsNullOrWhiteSpace(item.RuleRevision))
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its ruleRevision.");
+                if (item.ConfirmedUtc == default)
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its confirmation time.");
+                if (string.IsNullOrWhiteSpace(item.ExecutableFinalPath))
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its executableFinalPath.");
+                if (string.IsNullOrWhiteSpace(item.ExecutableSha256))
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its executableSha256.");
+                if (string.IsNullOrWhiteSpace(item.WorkspaceFinalPath))
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its workspaceFinalPath.");
+                if (string.IsNullOrWhiteSpace(item.WorkingDirectoryFinalPath))
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its workingDirectoryFinalPath.");
+                if (item.WorkspaceIdentity is null &&
+                    (item.WorkspaceVolumeSerialNumber.HasValue ||
+                     item.WorkspaceFileIndexHigh.HasValue ||
+                     item.WorkspaceFileIndexLow.HasValue))
+                    throw new
+                        InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry either all or none of its workspace-root identity fields.");
+                // 目录身份必须三项齐全或三项全缺：半套记录无法可靠比较，按无效记录拒绝。
+                var directoryIdentityParts = new[]
+                {
+                    item.WorkingDirectoryVolumeSerialNumber.HasValue,
+                    item.WorkingDirectoryFileIndexHigh.HasValue,
+                    item.WorkingDirectoryFileIndexLow.HasValue
+                };
+                if (directoryIdentityParts.Any(present => present) && directoryIdentityParts.Any(present => !present))
+                    throw new
+                        InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry either all or none of its working-directory identity fields.");
+                if (string.IsNullOrWhiteSpace(item.ConfirmationId))
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its confirmationId.");
+                if (string.IsNullOrWhiteSpace(item.Source))
+                    throw new InvalidDataException($"Command-rule confirmation '{item.RuleId}' must carry its source.");
+            }
         }
     }
 }

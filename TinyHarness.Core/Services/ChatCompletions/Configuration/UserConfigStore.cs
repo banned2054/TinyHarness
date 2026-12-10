@@ -66,6 +66,7 @@ public static class UserConfigStore
     {
         if (!settings.TryGetPropertyValue("permissions", out var node)) return null;
         if (node is not JsonObject value) throw new InvalidDataException("settings.permissions must be an object.");
+        ValidatePermissionObjectKeys(value, "settings.permissions", filePath);
 
         var hasLegacy = value.ContainsKey("defaultMode") || value.ContainsKey("composerModes");
         if (hasLegacy && value.ContainsKey("defaultApprovalMode"))
@@ -113,7 +114,8 @@ public static class UserConfigStore
             ReviewerProfile           = value["reviewerProfile"]?.GetValue<string>(),
             ReviewerModel             = value["reviewerModel"]?.GetValue<string>(),
             PendingMigration          = true,
-            StandingTrustConfirmation = BindStandingTrustConfirmation(value, filePath)
+            StandingTrustConfirmation = BindStandingTrustConfirmation(value, filePath),
+            CommandRuleConfirmations  = BindCommandRuleConfirmations(value, filePath)
         };
         result.Validate();
         return result with
@@ -144,7 +146,8 @@ public static class UserConfigStore
             UseCurrentModel           = value["useCurrentModel"]?.GetValue<bool>() ?? true,
             ReviewerProfile           = value["reviewerProfile"]?.GetValue<string>(),
             ReviewerModel             = value["reviewerModel"]?.GetValue<string>(),
-            StandingTrustConfirmation = BindStandingTrustConfirmation(value, filePath)
+            StandingTrustConfirmation = BindStandingTrustConfirmation(value, filePath),
+            CommandRuleConfirmations  = BindCommandRuleConfirmations(value, filePath)
         };
         result.Validate();
         return result;
@@ -180,6 +183,110 @@ public static class UserConfigStore
                          ?? throw new
                                 InvalidDataException($"User config field 'settings.permissions.standingTrust.scopeRevision' in '{filePath}' is required.");
         return new StandingTrustConfirmation(confirmedUtc, scopeRevision);
+    }
+
+    private static IReadOnlyList<PersistentCommandRuleConfirmation>? BindCommandRuleConfirmations(
+        JsonObject value, string filePath)
+    {
+        if (value["commandRuleConfirmations"] is null) return null;
+        if (value["commandRuleConfirmations"] is not JsonArray array)
+            throw new
+                InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations' in '{filePath}' must be an array.");
+
+        var list = new List<PersistentCommandRuleConfirmation>(array.Count);
+        for (var i = 0; i < array.Count; i++)
+        {
+            if (array[i] is not JsonObject node)
+                throw new
+                    InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}]' in '{filePath}' must be an object.");
+
+            ValidatePermissionObjectKeys(node, $"settings.permissions.commandRuleConfirmations[{i}]", filePath);
+
+            var ruleId = ReadString(node, "ruleId", filePath)
+                      ?? throw new
+                             InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].ruleId' in '{filePath}' is required.");
+            var ruleRevision = ReadString(node, "ruleRevision", filePath)
+                            ?? throw new
+                                   InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].ruleRevision' in '{filePath}' is required.");
+            var confirmedText = ReadString(node, "confirmedUtc", filePath)
+                             ?? throw new
+                                    InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].confirmedUtc' in '{filePath}' is required.");
+            if (!DateTimeOffset.TryParse(confirmedText, CultureInfo.InvariantCulture,
+                                         DateTimeStyles.RoundtripKind, out var confirmedUtc))
+                throw new
+                    InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].confirmedUtc' in '{filePath}' must be an RFC 3339 timestamp.");
+
+            var execPath = ReadString(node, "executableFinalPath", filePath)
+                        ?? throw new
+                               InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].executableFinalPath' in '{filePath}' is required.");
+            var volumeSerial = ReadUInt32(node, "executableVolumeSerialNumber", filePath,
+                                          $"settings.permissions.commandRuleConfirmations[{i}].executableVolumeSerialNumber");
+            var indexHigh = ReadUInt32(node, "executableFileIndexHigh", filePath,
+                                       $"settings.permissions.commandRuleConfirmations[{i}].executableFileIndexHigh");
+            var indexLow = ReadUInt32(node, "executableFileIndexLow", filePath,
+                                      $"settings.permissions.commandRuleConfirmations[{i}].executableFileIndexLow");
+            var execSha256 = ReadString(node, "executableSha256", filePath)
+                          ?? throw new
+                                 InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].executableSha256' in '{filePath}' is required.");
+            var workspacePath = ReadString(node, "workspaceFinalPath", filePath)
+                             ?? throw new
+                                    InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].workspaceFinalPath' in '{filePath}' is required.");
+            var workingDirPath = ReadString(node, "workingDirectoryFinalPath", filePath)
+                              ?? throw new
+                                     InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].workingDirectoryFinalPath' in '{filePath}' is required.");
+            var confirmationId = ReadString(node, "confirmationId", filePath)
+                              ?? throw new
+                                     InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].confirmationId' in '{filePath}' is required.");
+            var source = ReadString(node, "source", filePath)
+                      ?? throw new
+                             InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations[{i}].source' in '{filePath}' is required.");
+
+            list.Add(new PersistentCommandRuleConfirmation(ruleId, ruleRevision, confirmedUtc, execPath,
+                                                           volumeSerial, indexHigh, indexLow, execSha256,
+                                                           workspacePath, workingDirPath, confirmationId, source)
+            {
+                // 目录身份可选：旧记录没有该字段时保持未绑定（不参与匹配），不因此拒绝整份配置。
+                WorkspaceVolumeSerialNumber        = ReadOptionalUInt32(node, "workspaceVolumeSerialNumber", filePath),
+                WorkspaceFileIndexHigh             = ReadOptionalUInt32(node, "workspaceFileIndexHigh", filePath),
+                WorkspaceFileIndexLow              = ReadOptionalUInt32(node, "workspaceFileIndexLow", filePath),
+                WorkingDirectoryVolumeSerialNumber = ReadOptionalUInt32(node, "workingDirectoryVolumeSerialNumber", filePath),
+                WorkingDirectoryFileIndexHigh      = ReadOptionalUInt32(node, "workingDirectoryFileIndexHigh", filePath),
+                WorkingDirectoryFileIndexLow       = ReadOptionalUInt32(node, "workingDirectoryFileIndexLow", filePath)
+            });
+        }
+
+        return list.Count == 0 ? null : list;
+    }
+
+    private static void ValidatePermissionObjectKeys(JsonObject node, string fieldPath, string filePath)
+    {
+        try
+        {
+            // JsonNode 延迟构建属性字典；这里只转换解析对象在构建字典时报告的重复键。
+            _ = node.Count;
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' contains a duplicate JSON key.", ex);
+        }
+    }
+
+    private static uint ReadUInt32(JsonObject node, string property, string filePath, string fieldPath)
+    {
+        if (!node.TryGetPropertyValue(property, out var raw) || raw is not JsonValue value ||
+            !value.TryGetValue<uint>(out var parsed))
+            throw new
+                InvalidDataException($"User config field '{fieldPath}' in '{filePath}' must be an unsigned 32-bit integer.");
+        return parsed;
+    }
+
+    private static uint? ReadOptionalUInt32(JsonObject node, string property, string filePath)
+    {
+        if (!node.TryGetPropertyValue(property, out var raw) || raw is null) return null;
+        if (raw is not JsonValue value || !value.TryGetValue<uint>(out var parsed))
+            throw new
+                InvalidDataException($"User config field 'settings.permissions.commandRuleConfirmations.{property}' in '{filePath}' must be an unsigned 32-bit integer.");
+        return parsed;
     }
 
     /// <summary>
@@ -244,14 +351,58 @@ public static class UserConfigStore
     ///         error). Malformed content throws with the file path included.
     ///     </para>
     /// </summary>
-    public static async Task<UserConfig> LoadAsync(string filePath, CancellationToken cancellationToken)
-    {
-        if (!File.Exists(filePath)) return new UserConfig();
+    public static Task<UserConfig> LoadAsync(string filePath, CancellationToken cancellationToken) =>
+        LoadAsync(filePath, cancellationToken, strictFileAccess : false);
 
-        var json = await File.ReadAllTextAsync(filePath, cancellationToken).ConfigureAwait(false);
-        var root = JsonNode.Parse(json) as JsonObject
+    /// <summary>
+    ///     <para>严格模式下，只有明确缺失的目标文件视为空配置；父目录或读取错误直接传播。</para>
+    ///     <para>In strict mode, only a definitively missing target file yields an empty config; directory and read errors propagate.</para>
+    /// </summary>
+    internal static async Task<UserConfig> LoadAsync(
+        string filePath, CancellationToken cancellationToken, bool strictFileAccess) =>
+        (await LoadSnapshotAsync(filePath, cancellationToken, strictFileAccess).ConfigureAwait(false)).Config;
+
+    internal readonly record struct ConfigSnapshot(UserConfig Config, byte[]? Bytes);
+
+    internal static async Task<ConfigSnapshot> LoadSnapshotAsync(
+        string filePath, CancellationToken cancellationToken, bool strictFileAccess)
+    {
+        var bytes = await ReadConfigBytesAsync(filePath, cancellationToken, strictFileAccess).ConfigureAwait(false);
+        if (bytes is null) return new ConfigSnapshot(new UserConfig(), null);
+
+        using var reader = new StreamReader(new MemoryStream(bytes));
+        var root = JsonNode.Parse(reader.ReadToEnd()) as JsonObject
                 ?? throw new InvalidDataException($"User config '{filePath}' must contain a JSON object.");
-        return Bind(root, filePath);
+        return new ConfigSnapshot(Bind(root, filePath), bytes);
+    }
+
+    private static async Task<byte[]?> ReadConfigBytesAsync(
+        string filePath, CancellationToken cancellationToken, bool strictFileAccess)
+    {
+        if (strictFileAccess)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if ((File.GetAttributes(filePath) & FileAttributes.Directory) != 0)
+                    throw new InvalidDataException($"User config path '{filePath}' is a directory, not a file.");
+            }
+            catch (FileNotFoundException)
+            {
+                // 复核父目录，避免某些文件系统把路径缺失也报告为目标文件缺失。
+                var parentDirectory = Path.GetDirectoryName(Path.GetFullPath(filePath));
+                if (parentDirectory is null || (File.GetAttributes(parentDirectory) & FileAttributes.Directory) == 0)
+                    throw new DirectoryNotFoundException($"User config parent directory for '{filePath}' could not be verified.");
+
+                return null;
+            }
+        }
+        else if (!File.Exists(filePath))
+        {
+            return null;
+        }
+
+        return await File.ReadAllBytesAsync(filePath, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -287,8 +438,21 @@ public static class UserConfigStore
     ///         processes, waiting honors cancellation, and a timeout throws an IOException naming the lock path.
     ///     </para>
     /// </remarks>
-    public static async Task SaveAsync(string            filePath, UserConfig config, UserConfig? expectedBaseline,
-                                       CancellationToken cancellationToken)
+    public static Task SaveAsync(string filePath, UserConfig config, UserConfig? expectedBaseline,
+                                 CancellationToken cancellationToken) =>
+        SaveCoreAsync(filePath, config, expectedBaseline, null, null, null, cancellationToken, null);
+
+    internal static Task SaveWithActivationCheckAsync(
+        string filePath, UserConfig config, ConfigSnapshot expectedSnapshot,
+        Func<CancellationToken, Task> validateBeforeReplaceAsync, Action verifyRuleBaseline,
+        CancellationToken cancellationToken, Func<Action, CancellationToken, Task>? commitConfirmationAsync = null) =>
+        SaveCoreAsync(filePath, config, null, expectedSnapshot, validateBeforeReplaceAsync, verifyRuleBaseline,
+                      cancellationToken, commitConfirmationAsync);
+
+    private static async Task SaveCoreAsync(
+        string filePath, UserConfig config, UserConfig? expectedBaseline, ConfigSnapshot? expectedSnapshot,
+        Func<CancellationToken, Task>? validateBeforeReplaceAsync, Action? verifyRuleBaseline,
+        CancellationToken cancellationToken, Func<Action, CancellationToken, Task>? commitConfirmationAsync)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         ArgumentNullException.ThrowIfNull(config);
@@ -300,6 +464,9 @@ public static class UserConfigStore
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
         await using var saveLock = await OpenSaveLockAsync(filePath, cancellationToken).ConfigureAwait(false);
+        if (expectedSnapshot is { } snapshot)
+            await VerifyConfigSnapshotAsync(filePath, snapshot, cancellationToken).ConfigureAwait(false);
+
         if (expectedBaseline is not null)
         {
             var current = await LoadAsync(filePath, cancellationToken).ConfigureAwait(false);
@@ -313,7 +480,12 @@ public static class UserConfigStore
         try
         {
             await File.WriteAllTextAsync(tempPath, content, cancellationToken).ConfigureAwait(false);
-            await AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken).ConfigureAwait(false);
+            await AtomicFileReplacement.CommitAsync(
+                tempPath, filePath, cancellationToken,
+                beforeAttempt: expectedSnapshot is null ? null : VerifyActivationBaselines,
+                validateBeforeAttemptAsync: expectedSnapshot is null ? null : ValidateActivationAttemptAsync,
+                commitAttemptAsync: commitConfirmationAsync)
+                                       .ConfigureAwait(false);
         }
         catch
         {
@@ -328,6 +500,48 @@ public static class UserConfigStore
 
             throw;
         }
+
+        async Task ValidateActivationAttemptAsync(CancellationToken token)
+        {
+            await VerifyConfigSnapshotAsync(filePath, expectedSnapshot!.Value, token).ConfigureAwait(false);
+            // 组合守卫读取正式配置，不获取保存锁，也不读取尚未提交的临时配置。
+            await validateBeforeReplaceAsync!(token).ConfigureAwait(false);
+        }
+
+        void VerifyActivationBaselines()
+        {
+            verifyRuleBaseline!();
+            VerifyConfigSnapshotBeforeReplacement(filePath, expectedSnapshot!.Value);
+        }
+    }
+
+    internal static async Task VerifyConfigSnapshotAsync(
+        string filePath, ConfigSnapshot expectedSnapshot, CancellationToken cancellationToken)
+    {
+        var current = await ReadConfigBytesAsync(filePath, cancellationToken, strictFileAccess: true)
+                           .ConfigureAwait(false);
+        VerifyConfigSnapshot(filePath, expectedSnapshot, current);
+    }
+
+    internal static void VerifyConfigSnapshotBeforeReplacement(string filePath, ConfigSnapshot expectedSnapshot)
+    {
+        byte[]? current;
+        try
+        {
+            current = File.ReadAllBytes(filePath);
+        }
+        catch (FileNotFoundException)
+        {
+            current = null;
+        }
+        VerifyConfigSnapshot(filePath, expectedSnapshot, current);
+    }
+
+    private static void VerifyConfigSnapshot(string filePath, ConfigSnapshot expectedSnapshot, byte[]? current)
+    {
+        if ((current is null) != (expectedSnapshot.Bytes is null) ||
+            !current.AsSpan().SequenceEqual(expectedSnapshot.Bytes))
+            throw new InvalidDataException($"User config '{filePath}' changed before rule activation; reload it and retry.");
     }
 
     /// <summary>
@@ -337,7 +551,7 @@ public static class UserConfigStore
     ///         naming the lock path on timeout.
     ///     </para>
     /// </summary>
-    private static async Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
+    internal static async Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
     {
         var lockPath = filePath                + SaveLockSuffix;
         var deadline = Environment.TickCount64 + SaveLockTimeoutMs;
@@ -480,6 +694,44 @@ public static class UserConfigStore
                         ["confirmedUtc"]  = standingTrust.ConfirmedUtc.ToString("O", CultureInfo.InvariantCulture),
                         ["scopeRevision"] = standingTrust.ScopeRevision
                     };
+                if (permissions.CommandRuleConfirmations is { Count: > 0 } ruleConfirmations)
+                {
+                    var confirmationArray = new JsonArray();
+                    foreach (var item in ruleConfirmations)
+                    {
+                        var confirmationNode = new JsonObject
+                        {
+                            ["ruleId"]                       = item.RuleId,
+                            ["ruleRevision"]                 = item.RuleRevision,
+                            ["confirmedUtc"]                 = item.ConfirmedUtc.ToString("O", CultureInfo.InvariantCulture),
+                            ["executableFinalPath"]          = item.ExecutableFinalPath,
+                            ["executableVolumeSerialNumber"] = item.ExecutableVolumeSerialNumber,
+                            ["executableFileIndexHigh"]      = item.ExecutableFileIndexHigh,
+                            ["executableFileIndexLow"]       = item.ExecutableFileIndexLow,
+                            ["executableSha256"]             = item.ExecutableSha256,
+                            ["workspaceFinalPath"]           = item.WorkspaceFinalPath,
+                            ["workingDirectoryFinalPath"]    = item.WorkingDirectoryFinalPath,
+                            ["confirmationId"]               = item.ConfirmationId,
+                            ["source"]                       = item.Source
+                        };
+                        // 目录身份只在已绑定时写出；未绑定的记录保持旧形状（读取端同样不参与匹配）。
+                        if (item.WorkspaceIdentity is { } workspaceIdentity)
+                        {
+                            confirmationNode["workspaceVolumeSerialNumber"] = workspaceIdentity.VolumeSerialNumber;
+                            confirmationNode["workspaceFileIndexHigh"]      = workspaceIdentity.FileIndexHigh;
+                            confirmationNode["workspaceFileIndexLow"]       = workspaceIdentity.FileIndexLow;
+                        }
+                        if (item.WorkingDirectoryVolumeSerialNumber is { } dirVolume)
+                            confirmationNode["workingDirectoryVolumeSerialNumber"] = dirVolume;
+                        if (item.WorkingDirectoryFileIndexHigh is { } dirIndexHigh)
+                            confirmationNode["workingDirectoryFileIndexHigh"] = dirIndexHigh;
+                        if (item.WorkingDirectoryFileIndexLow is { } dirIndexLow)
+                            confirmationNode["workingDirectoryFileIndexLow"] = dirIndexLow;
+                        confirmationArray.Add((JsonNode?)confirmationNode);
+                    }
+
+                    permissionsNode["commandRuleConfirmations"] = confirmationArray;
+                }
                 settingsNode["permissions"] = permissionsNode;
             }
 

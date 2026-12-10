@@ -17,20 +17,47 @@ public class AtomicFileReplacementTests
     {
         if (!OperatingSystem.IsWindows()) return;
 
-        var beforeAttempts = 0;
-        var attempts       = 0;
+        var asyncValidations = 0;
+        var beforeAttempts   = 0;
+        var attempts         = 0;
+        var coordinating     = false;
 
         await AtomicFileReplacement.CommitAsync("source.tmp", "target.json", retryTimeoutMs : 1000, retryDelayMs : 5,
                                                 CancellationToken.None,
-                                                beforeAttempt : () => beforeAttempts++,
+                                                beforeAttempt : () =>
+                                                {
+                                                    Assert.That(coordinating, Is.True);
+                                                    beforeAttempts++;
+                                                    Assert.That(asyncValidations, Is.EqualTo(beforeAttempts));
+                                                },
                                                 destinationExists : _ => true,
                                                 commitAction : (_, _, exists) =>
                                                 {
+                                                    Assert.That(coordinating, Is.True);
                                                     Assert.That(exists, Is.True);
                                                     attempts++;
                                                     if (attempts < 3)
                                                         throw new IOException("无法删除要被替换的文件。",
                                                                               AtomicFileReplacement.UnableToRemoveReplacedHResult);
+                                                },
+                                                validateBeforeAttemptAsync : async _ =>
+                                                {
+                                                    Assert.That(coordinating, Is.False);
+                                                    await Task.Yield();
+                                                    asyncValidations++;
+                                                },
+                                                commitAttemptAsync : (attempt, _) =>
+                                                {
+                                                    coordinating = true;
+                                                    try
+                                                    {
+                                                        attempt();
+                                                        return Task.CompletedTask;
+                                                    }
+                                                    finally
+                                                    {
+                                                        coordinating = false;
+                                                    }
                                                 });
 
         Assert.That(attempts, Is.EqualTo(3));
