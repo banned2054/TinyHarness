@@ -855,6 +855,848 @@ public sealed class PersistentCommandRuleService
         };
     }
 
+    /// <summary>
+    ///     <para>
+    ///         在跨进程锁内复读规则文件并校验基线修订与冻结目标身份，按安全顺序提交规则 JSON 与可信确认记录，
+    ///         并写入授权变更审计；若两步提交发生部分失败，明确报告实际已提交状态。
+    ///     </para>
+    ///     <para>
+    ///         Re-reads the rules file under the cross-process lock, verifies both the baseline revision and frozen
+    ///         target identities, commits the rules JSON and trusted confirmations in fail-closed order, writes an
+    ///         audit record, and reports the actual partial state if the second step fails.
+    ///     </para>
+    /// </summary>
+    public Task<PersistentCommandRuleCommitResult> CommitProposalAsync(
+        PersistentCommandRuleProposal proposal, CancellationToken cancellationToken) =>
+        CommitProposalCoreAsync(proposal, cancellationToken, null);
+
+    /// <summary>
+    ///     <para>提交聊天中已确认的提案，取锁后及每次替换规则文件或可信确认前重新校验派发守卫。</para>
+    ///     <para>Commits a confirmed chat proposal, rechecking dispatch guards after locking and before each rules or confirmation replacement.</para>
+    /// </summary>
+    internal Task<PersistentCommandRuleCommitResult> CommitProposalAsync(
+        PersistentCommandRuleProposal proposal, CancellationToken cancellationToken,
+        Func<CancellationToken, Task> validateBeforeCommitAsync,
+        Func<Action, CancellationToken, Task>? commitConfirmationAsync = null) =>
+        CommitProposalCoreAsync(proposal, cancellationToken, null, validateBeforeCommitAsync, commitConfirmationAsync);
+
+    /// <summary>
+    ///     <para>
+    ///         在调用方已持有跨进程规则锁时提交提案：不再重复取锁，避免同一进程内自锁死等。
+    ///         其余校验与提交顺序与 <see cref="CommitProposalAsync" /> 完全一致。
+    ///     </para>
+    ///     <para>
+    ///         Commits the proposal while the caller already holds the cross-process rule lock: no second lock
+    ///         acquisition, so the same process never deadlocks on itself. All other checks and the commit order
+    ///         match <see cref="CommitProposalAsync" />.
+    ///     </para>
+    /// </summary>
+    public Task<PersistentCommandRuleCommitResult> CommitProposalLockedAsync(
+        PersistentCommandRuleProposal proposal, CancellationToken cancellationToken) =>
+        CommitProposalCoreAsync(proposal, cancellationToken, AlreadyHeldLock.Instance);
+
+    /// <summary>
+    ///     <para>持锁提交「批准并保存」，每次尝试替换规则文件或可信确认前重新校验派发守卫。</para>
+    ///     <para>Commits approve-and-save under the caller's lock, rechecking dispatch guards before replacing rules or confirmations.</para>
+    /// </summary>
+    internal Task<PersistentCommandRuleCommitResult> CommitProposalLockedAsync(
+        PersistentCommandRuleProposal proposal, CancellationToken cancellationToken,
+        Func<CancellationToken, Task> validateBeforeCommitAsync,
+        Func<Action, CancellationToken, Task>? commitConfirmationAsync = null) =>
+        CommitProposalCoreAsync(proposal, cancellationToken, AlreadyHeldLock.Instance, validateBeforeCommitAsync,
+                                commitConfirmationAsync);
+
+    private async Task<PersistentCommandRuleCommitResult> CommitProposalCoreAsync(
+        PersistentCommandRuleProposal proposal, CancellationToken cancellationToken, IDisposable? heldLockSentinel,
+        Func<CancellationToken, Task>? validateBeforeCommitAsync = null,
+        Func<Action, CancellationToken, Task>? commitConfirmationAsync = null)
+    {
+        ArgumentNullException.ThrowIfNull(proposal);
+
+        await using var fileLock = heldLockSentinel is null
+            ? await PersistentCommandRuleStore.OpenLockAsync(_rulesFilePath, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (fileLock is not null && validateBeforeCommitAsync is not null)
+            await validateBeforeCommitAsync(cancellationToken).ConfigureAwait(false);
+
+        var initialRawHash  = PersistentCommandRuleStore.ReadRawFileHash(_rulesFilePath);
+        var currentSet      = await PersistentCommandRuleStore.LoadAsync(_rulesFilePath, cancellationToken).ConfigureAwait(false);
+        var currentRevision = PersistentCommandRuleStore.ComputeFileRevision(currentSet);
+        if (!string.Equals(currentRevision, proposal.ExpectedFileRevision, StringComparison.Ordinal))
+            throw new InvalidDataException("Command rules changed before this proposal was committed; reload and confirm the updated diff.");
+
+        var updatedRules = currentSet.Rules.ToList();
+        var existingIdx  = updatedRules.FindIndex(r => string.Equals(r.Id, proposal.RuleId, StringComparison.Ordinal));
+
+        PersistentCommandRule?             committedRule   = null;
+        PersistentCommandRuleConfirmation? newConfirmation = null;
+
+        switch (proposal.Action)
+        {
+            case PersistentCommandRuleAction.Create :
+                if (existingIdx >= 0)
+                    throw new InvalidDataException($"Command rule '{proposal.RuleId}' already exists.");
+                committedRule = PersistentCommandRuleStore.NormalizeRule(proposal.After
+                    ?? throw new InvalidDataException("Missing target rule for create proposal."));
+                updatedRules.Add(committedRule);
+                break;
+
+            case PersistentCommandRuleAction.Update :
+            case PersistentCommandRuleAction.Enable :
+            case PersistentCommandRuleAction.Confirm :
+                if (existingIdx < 0)
+                    throw new InvalidDataException($"Command rule '{proposal.RuleId}' no longer exists.");
+                committedRule = PersistentCommandRuleStore.NormalizeRule(proposal.After
+                    ?? throw new InvalidDataException("Missing target rule for update proposal."));
+                updatedRules[existingIdx] = committedRule;
+                break;
+
+            case PersistentCommandRuleAction.Disable :
+                if (existingIdx < 0)
+                    throw new InvalidDataException($"Command rule '{proposal.RuleId}' no longer exists.");
+                committedRule             = updatedRules[existingIdx] with { Enabled = false };
+                updatedRules[existingIdx] = committedRule;
+                break;
+
+            case PersistentCommandRuleAction.Delete :
+                if (existingIdx < 0)
+                    throw new InvalidDataException($"Command rule '{proposal.RuleId}' no longer exists.");
+                updatedRules.RemoveAt(existingIdx);
+                break;
+
+            default :
+                throw new InvalidDataException($"Unsupported command rule action '{proposal.Action}'.");
+        }
+
+        var (ledger, ledgerError) = await PersistentCommandRuleStore.ReadRevocationLedgerStateAsync(
+            _rulesFilePath, cancellationToken).ConfigureAwait(false);
+        if (ledger is null)
+            throw new InvalidDataException($"Cannot change a command rule while its revocation ledger is unreadable: {ledgerError}");
+
+        var previousRule = existingIdx < 0 ? null : currentSet.Rules[existingIdx];
+        var activeRevision = GetActiveRevision(committedRule);
+        var ledgerChange = ledger.PlanRuleChange(proposal.RuleId, activeRevision,
+                                                 revoke: activeRevision is null ||
+                                                         (previousRule is not null &&
+                                                          GetActiveRevision(previousRule) != activeRevision));
+
+        if (committedRule is { Enabled: true })
+        {
+            if (proposal.FrozenExecutableIdentity is not { } expectedExecIdentity ||
+                string.IsNullOrWhiteSpace(proposal.FrozenExecutableSha256)        ||
+                proposal.FrozenWorkspaceIdentity is not { } expectedWorkspaceIdentity ||
+                string.IsNullOrWhiteSpace(proposal.FrozenWorkspaceFinalPath)      ||
+                string.IsNullOrWhiteSpace(proposal.FrozenWorkingDirectoryFinalPath) ||
+                proposal.FrozenWorkingDirectoryIdentity is not { } expectedDirIdentity)
+                throw new InvalidDataException("Proposal is missing frozen target identities; reload and review the proposal before committing.");
+
+            // 先按最终落点与文件身份核对，再在已锁定句柄上读内容：身份不符时绝不读取内容。
+            if (!PersistentCommandExecutableResolver.TryOpenAndVerifyLocked(
+                    committedRule.Executable, expectedExecIdentity, proposal.FrozenExecutableSha256,
+                    out var verifiedExecutableHandle, out var execError))
+                throw new InvalidDataException(execError
+                                            ?? "Target executable changed after confirmation; reload and review the updated executable before saving.");
+
+            using (verifiedExecutableHandle)
+            {
+                VerifyProposalWorkspaceIdentity(committedRule.WorkspaceRoot, expectedWorkspaceIdentity);
+                var workspaceFinal = expectedWorkspaceIdentity.FinalPath;
+                if (!string.Equals(workspaceFinal, proposal.FrozenWorkspaceFinalPath, PathComparison))
+                    throw new InvalidDataException("Workspace root does not match the confirmed proposal.");
+
+                // 工作目录同样按冻结的目录身份复核：仅比较路径会漏掉「同路径替换目录」。
+                var combinedWorkingDir = Path.GetFullPath(Path.Combine(committedRule.WorkspaceRoot, committedRule.WorkingDirectory));
+                var workingDirIdentity = ResolveDirectoryIdentity(combinedWorkingDir)
+                                      ?? throw new InvalidDataException($"Working directory '{combinedWorkingDir}' does not exist.");
+                if (!string.Equals(workingDirIdentity.FinalPath, proposal.FrozenWorkingDirectoryFinalPath, PathComparison) ||
+                    !PersistentCommandExecutableResolver.MatchesIdentity(workingDirIdentity, expectedDirIdentity)     ||
+                    !Workspace.IsInside(workspaceFinal, workingDirIdentity.FinalPath))
+                    throw new InvalidDataException("Working directory changed after confirmation; reload and review the updated working directory before saving.");
+
+                var workingDirFinal = workingDirIdentity.FinalPath;
+                var revision        = PersistentCommandRuleStore.ComputeRuleRevision(committedRule);
+                var confirmationId  = ledger.CreateConfirmationId(ledgerChange.After.Generation);
+                newConfirmation = new PersistentCommandRuleConfirmation(committedRule.Id,
+                                                                        revision,
+                                                                        _clock.GetUtcNow(),
+                                                                        expectedExecIdentity.FinalPath,
+                                                                        expectedExecIdentity.VolumeSerialNumber,
+                                                                        expectedExecIdentity.FileIndexHigh,
+                                                                        expectedExecIdentity.FileIndexLow,
+                                                                        proposal.FrozenExecutableSha256,
+                                                                        workspaceFinal,
+                                                                        workingDirFinal,
+                                                                        confirmationId,
+                                                                        proposal.Source)
+                {
+                    WorkspaceVolumeSerialNumber        = expectedWorkspaceIdentity.VolumeSerialNumber,
+                    WorkspaceFileIndexHigh             = expectedWorkspaceIdentity.FileIndexHigh,
+                    WorkspaceFileIndexLow              = expectedWorkspaceIdentity.FileIndexLow,
+                    WorkingDirectoryVolumeSerialNumber = workingDirIdentity.VolumeSerialNumber,
+                    WorkingDirectoryFileIndexHigh      = workingDirIdentity.FileIndexHigh,
+                    WorkingDirectoryFileIndexLow       = workingDirIdentity.FileIndexLow
+                };
+            }
+        }
+
+        var nextSet = PersistentCommandRuleStore.NormalizeRuleSet(
+            new PersistentCommandRuleSet(PersistentCommandRule.CurrentVersion, updatedRules));
+
+        if (newConfirmation is null)
+        {
+            await CommitRevokingProposalLockedAsync(proposal, nextSet, initialRawHash, ledgerChange,
+                                                     validateBeforeCommitAsync, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            await CommitActivationLockedAsync(proposal, previousRule, committedRule!, nextSet, newConfirmation,
+                                              initialRawHash, ledgerChange, validateBeforeCommitAsync,
+                                              commitConfirmationAsync, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var nextFileRevision  = PersistentCommandRuleStore.ComputeFileRevision(nextSet);
+        var committedRevision = committedRule is null
+            ? null
+            : PersistentCommandRuleStore.ComputeRuleRevision(committedRule);
+        PersistentCommandRuleStatus? resultingStatus = proposal.Action switch
+        {
+            PersistentCommandRuleAction.Delete  => null,
+            PersistentCommandRuleAction.Disable => PersistentCommandRuleStatus.Disabled,
+            _ => committedRule is { Enabled: true }
+                ? PersistentCommandRuleStatus.Active
+                : PersistentCommandRuleStatus.Disabled
+        };
+
+        var auditWarning = await TryAppendAuditLockedAsync(
+            proposal.Action.ToString().ToLowerInvariant(), proposal.RuleId,
+            committedRevision, nextFileRevision, newConfirmation?.ConfirmationId,
+            proposal.Source, resultingStatus?.ToString().ToLowerInvariant() ?? "deleted",
+            null, cancellationToken).ConfigureAwait(false);
+
+        var auditSummary = BuildAuditSummary(proposal.Action, proposal.RuleId, committedRevision,
+                                             newConfirmation?.ConfirmationId, proposal.Source, resultingStatus);
+        return new PersistentCommandRuleCommitResult(proposal.RuleId, proposal.Action, committedRevision,
+                                                     nextFileRevision, resultingStatus, auditSummary,
+                                                     newConfirmation?.ConfirmationId, auditWarning);
+    }
+
+    private async Task CommitActivationLockedAsync(
+        PersistentCommandRuleProposal proposal, PersistentCommandRule? previousRule, PersistentCommandRule rule,
+        PersistentCommandRuleSet nextSet, PersistentCommandRuleConfirmation confirmation, string initialRawHash,
+        PersistentCommandRuleStore.RuleRevocationChange ledgerChange,
+        Func<CancellationToken, Task>? validateBeforeCommitAsync,
+        Func<Action, CancellationToken, Task>? commitConfirmationAsync, CancellationToken cancellationToken)
+    {
+        var configSnapshot = await UserConfigStore.LoadSnapshotAsync(_userConfigPath, cancellationToken,
+                                                                    strictFileAccess: true).ConfigureAwait(false);
+        var confirmations = configSnapshot.Config.Settings?.Permissions?.CommandRuleConfirmations ?? [];
+        var previousConfirmations = confirmations.Where(c => string.Equals(c.RuleId, rule.Id, StringComparison.Ordinal))
+                                                 .ToArray();
+        var previousRevision = previousRule is { Enabled: true }
+            ? PersistentCommandRuleStore.ComputeRuleRevision(previousRule)
+            : null;
+        var nextFileRevision = PersistentCommandRuleStore.ComputeFileRevision(nextSet);
+        var definitionChanged = !string.Equals(nextFileRevision, proposal.ExpectedFileRevision, StringComparison.Ordinal);
+        var replaceGuardFailed = false;
+
+        async Task ValidateDispatchAsync(CancellationToken token)
+        {
+            if (validateBeforeCommitAsync is null) return;
+            try
+            {
+                await validateBeforeCommitAsync(token).ConfigureAwait(false);
+            }
+            catch
+            {
+                replaceGuardFailed = true;
+                throw;
+            }
+        }
+
+        async Task PublishConfirmationAsync(Action commit, CancellationToken token)
+        {
+            var attempted = false;
+            try
+            {
+                await commitConfirmationAsync!(() =>
+                {
+                    attempted = true;
+                    commit();
+                }, token).ConfigureAwait(false);
+            }
+            catch when (!attempted)
+            {
+                replaceGuardFailed = true;
+                throw;
+            }
+        }
+
+        var activationRawHash = initialRawHash;
+        byte[]? originalDefinition = null;
+        string[] addedIds = [];
+        var originalActiveIds = previousConfirmations.Where(c => c.RuleRevision == previousRevision)
+                                                    .Select(c => c.ConfirmationId).ToArray();
+        if (definitionChanged)
+        {
+            await ValidateDispatchAsync(cancellationToken).ConfigureAwait(false);
+            EnsureCommitBaselineUnchanged(initialRawHash, proposal.ExpectedFileRevision);
+            if (initialRawHash != "missing")
+            {
+                originalDefinition = await File.ReadAllBytesAsync(_rulesFilePath, cancellationToken)
+                                               .ConfigureAwait(false);
+                var originalHash = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(originalDefinition));
+                if (!string.Equals(originalHash, initialRawHash, StringComparison.Ordinal))
+                    throw new InvalidDataException("Command rules file was modified externally before atomic replacement; reload and review the latest edits.");
+            }
+
+            // 定义替换后旧确认不得借恢复原文件重新生效，也不得命中恰好相同的历史修订。
+            var stagedPath = _rulesFilePath + ".tmp-" + Guid.NewGuid().ToString("N");
+            var ledgerStaged = false;
+            try
+            {
+                await PersistentCommandRuleStore.WriteLockedAsync(stagedPath, nextSet, cancellationToken)
+                                                .ConfigureAwait(false);
+                activationRawHash = PersistentCommandRuleStore.ReadRawFileHash(stagedPath);
+                addedIds = await PersistentCommandRuleStore.RecordRuleRevocationsLockedAsync(
+                    _rulesFilePath, [ledgerChange], previousConfirmations.Select(c => c.ConfirmationId), cancellationToken)
+                    .ConfigureAwait(false);
+                ledgerStaged = true;
+                await AtomicFileReplacement.CommitAsync(
+                    stagedPath, _rulesFilePath, cancellationToken,
+                    beforeAttempt: () =>
+                    {
+                        VerifyBaselineBeforeAtomicReplace(initialRawHash, proposal.ExpectedFileRevision);
+                        VerifyProposalWorkspaceIdentity(rule.WorkspaceRoot, confirmation.WorkspaceIdentity!);
+                        UserConfigStore.VerifyConfigSnapshotBeforeReplacement(_userConfigPath, configSnapshot);
+                        EnsureConfirmationCanBePublished(confirmation);
+                    },
+                    destinationExists: _ => initialRawHash != "missing",
+                    validateBeforeAttemptAsync: ValidateDispatchAsync).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (replaceGuardFailed || ex is OperationCanceledException or InvalidDataException)
+            {
+                // 已知替换未发生时，仅恢复仍对应原定义且由这次写入的撤销；历史失效的确认仍保持撤销。
+                var rollbackIds = addedIds.Intersect(originalActiveIds, StringComparer.Ordinal).ToArray();
+                if (ledgerStaged)
+                    await TryRestoreUnchangedActivationBaselineAsync(proposal, configSnapshot, initialRawHash,
+                                                                     ledgerChange, rollbackIds)
+                        .ConfigureAwait(false);
+                throw;
+            }
+            finally
+            {
+                await TryCleanActivationTempAsync(proposal.RuleId, stagedPath, proposal.ExpectedFileRevision,
+                                                  proposal.Source).ConfigureAwait(false);
+            }
+        }
+        else if (ledgerChange.Before != ledgerChange.After)
+        {
+            await ValidateDispatchAsync(cancellationToken).ConfigureAwait(false);
+            EnsureCommitBaselineUnchanged(initialRawHash, proposal.ExpectedFileRevision);
+            await PersistentCommandRuleStore.RecordRuleRevocationsLockedAsync(_rulesFilePath, [ledgerChange], [],
+                                                                              cancellationToken).ConfigureAwait(false);
+        }
+
+        try
+        {
+            var updatedConfirmations = confirmations.Where(c => !string.Equals(c.RuleId, rule.Id, StringComparison.Ordinal))
+                                                    .ToList();
+            updatedConfirmations.Add(confirmation);
+            var updatedConfig = WithCommandRuleConfirmations(configSnapshot.Config, updatedConfirmations);
+            await UserConfigStore.SaveWithActivationCheckAsync(
+                _userConfigPath, updatedConfig, configSnapshot, ValidateDispatchAsync,
+                () =>
+                {
+                    EnsureCommitBaselineUnchanged(activationRawHash, nextFileRevision);
+                    VerifyProposalWorkspaceIdentity(rule.WorkspaceRoot, confirmation.WorkspaceIdentity!);
+                    EnsureConfirmationCanBePublished(confirmation);
+                },
+                cancellationToken, commitConfirmationAsync is null ? null : PublishConfirmationAsync).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (replaceGuardFailed || ex is OperationCanceledException or InvalidDataException)
+        {
+            if (definitionChanged)
+            {
+                var rollbackIds = addedIds.Intersect(originalActiveIds, StringComparer.Ordinal).ToArray();
+                var (outcome, note) = await RestoreAbortedActivationAsync(proposal, configSnapshot, originalDefinition,
+                                                                         activationRawHash, nextFileRevision,
+                                                                         ledgerChange, rollbackIds)
+                                         .ConfigureAwait(false);
+                var auditWarning = await TryAppendAuditLockedAsync(
+                    proposal.Action.ToString().ToLowerInvariant(), rule.Id, confirmation.RuleRevision, nextFileRevision,
+                    null, proposal.Source, outcome, $"{ex.Message} {note}").ConfigureAwait(false);
+                ex.Data[ActivationInterruptionNoteKey] = auditWarning is null ? note : $"{note} Audit log warning: {auditWarning}.";
+            }
+            throw;
+        }
+        catch (Exception ex) when (definitionChanged &&
+                                   ex is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+        {
+            var auditWarning = await TryAppendAuditLockedAsync(
+                proposal.Action.ToString().ToLowerInvariant(), rule.Id, confirmation.RuleRevision, nextFileRevision,
+                null, proposal.Source, "definition-written-activation-failed", ex.Message).ConfigureAwait(false);
+            var auditSuffix = auditWarning is null ? string.Empty : $" Audit log warning: {auditWarning}.";
+            throw new IOException($"The rules file was written for '{rule.Id}', but trusted confirmation in " +
+                                  $"'{_userConfigPath}' did not complete: {ex.Message}. Reload both files " +
+                                  $"to inspect the current status.{auditSuffix}", ex);
+        }
+    }
+
+    private void EnsureConfirmationCanBePublished(PersistentCommandRuleConfirmation confirmation)
+    {
+        var (ledger, ledgerError) = PersistentCommandRuleStore.ReadRevocationLedgerState(_rulesFilePath);
+        if (ledger is null)
+            throw new InvalidDataException($"Cannot publish a command rule confirmation while its revocation ledger is unreadable: {ledgerError}");
+        if (!ledger.IsConfirmationCurrent(confirmation.ConfirmationId, confirmation.RuleId) ||
+            ledger.RuleStates.GetValueOrDefault(confirmation.RuleId)?.ActiveRevision != confirmation.RuleRevision)
+            throw new InvalidDataException("The revocation ledger no longer accepts this confirmation. Reload and confirm the rule again.");
+    }
+
+    private async Task<(string Outcome, string Note)> RestoreAbortedActivationAsync(
+        PersistentCommandRuleProposal proposal, UserConfigStore.ConfigSnapshot configSnapshot, byte[]? originalDefinition, string stagedHash,
+        string stagedRevision, PersistentCommandRuleStore.RuleRevocationChange ledgerChange, string[] rollbackIds)
+    {
+        var definitionRestored = false;
+        var tempPath = _rulesFilePath + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            await using var configLock = await UserConfigStore.OpenSaveLockAsync(_userConfigPath, CancellationToken.None)
+                                                             .ConfigureAwait(false);
+            if (originalDefinition is null)
+            {
+                VerifyRollbackBaselines();
+                File.Delete(_rulesFilePath);
+            }
+            else
+            {
+                await File.WriteAllBytesAsync(tempPath, originalDefinition, CancellationToken.None).ConfigureAwait(false);
+                await AtomicFileReplacement.CommitAsync(tempPath, _rulesFilePath, CancellationToken.None,
+                                                        beforeAttempt: VerifyRollbackBaselines,
+                                                        destinationExists: static _ => true).ConfigureAwait(false);
+            }
+            definitionRestored = true;
+
+            UserConfigStore.VerifyConfigSnapshotBeforeReplacement(_userConfigPath, configSnapshot);
+            var originalHash = originalDefinition is null
+                ? "missing"
+                : "sha256:" + Convert.ToHexStringLower(SHA256.HashData(originalDefinition));
+            EnsureCommitBaselineUnchanged(originalHash, proposal.ExpectedFileRevision);
+            await PersistentCommandRuleStore.RollbackRuleRevocationsLockedAsync(_rulesFilePath, [ledgerChange], rollbackIds)
+                                            .ConfigureAwait(false);
+            return ("activation-aborted-restored", "No new confirmation was published and the prior rule definition was restored.");
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+        {
+            return definitionRestored
+                ? ("activation-aborted-revocation-retained",
+                   $"No new confirmation was published. The original definition was restored, but the prior authorization could not be restored: {ex.Message}")
+                : ("activation-aborted-rollback-incomplete",
+                   $"No new confirmation was published. Restoring the original rules file could not be completed: {ex.Message} Reload the rules to inspect the current definition.");
+        }
+        finally
+        {
+            await TryCleanActivationTempAsync(proposal.RuleId, tempPath, stagedRevision, proposal.Source)
+                .ConfigureAwait(false);
+        }
+
+        void VerifyRollbackBaselines()
+        {
+            UserConfigStore.VerifyConfigSnapshotBeforeReplacement(_userConfigPath, configSnapshot);
+            EnsureCommitBaselineUnchanged(stagedHash, stagedRevision);
+        }
+    }
+
+    private async Task TryCleanActivationTempAsync(string ruleId, string tempPath, string revision, string source)
+    {
+        try
+        {
+            File.Delete(tempPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await TryAppendAuditLockedAsync("activate", ruleId, null, revision, null, source,
+                                            "activation-temp-cleanup-failed", ex.Message).ConfigureAwait(false);
+        }
+    }
+
+    private async Task TryRestoreUnchangedActivationBaselineAsync(
+        PersistentCommandRuleProposal proposal, UserConfigStore.ConfigSnapshot configSnapshot, string initialRawHash,
+        PersistentCommandRuleStore.RuleRevocationChange ledgerChange, string[] rollbackIds)
+    {
+        try
+        {
+            await using var configLock = await UserConfigStore.OpenSaveLockAsync(_userConfigPath, CancellationToken.None)
+                                                             .ConfigureAwait(false);
+            UserConfigStore.VerifyConfigSnapshotBeforeReplacement(_userConfigPath, configSnapshot);
+            EnsureCommitBaselineUnchanged(initialRawHash, proposal.ExpectedFileRevision);
+            await PersistentCommandRuleStore.RollbackRuleRevocationsLockedAsync(_rulesFilePath, [ledgerChange], rollbackIds)
+                                            .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            await TryAppendAuditLockedAsync(proposal.Action.ToString().ToLowerInvariant(), proposal.RuleId, null,
+                                            proposal.ExpectedFileRevision, null, proposal.Source,
+                                            "activation-aborted-revocation-retained", ex.Message).ConfigureAwait(false);
+        }
+    }
+
+    private const string ActivationInterruptionNoteKey = "TinyHarness.CommandRules.ActivationInterruption";
+
+    internal static string? GetActivationInterruptionNote(Exception exception) =>
+        exception.Data[ActivationInterruptionNoteKey] as string;
+
+    /// <summary>
+    ///     <para>持锁先写撤销账本，再替换规则文件并清理确认。仅在确定尚未替换时撤回本次新增的账本记录。</para>
+    ///     <para>
+    ///         Records revocations under the rule lock before replacing rules and cleaning settings. Rolls back
+    ///         only this attempt's new ledger entries when replacement is known not to have occurred.
+    ///     </para>
+    /// </summary>
+    private async Task CommitRevokingProposalLockedAsync(
+        PersistentCommandRuleProposal proposal, PersistentCommandRuleSet nextSet,
+        string initialRawHash, PersistentCommandRuleStore.RuleRevocationChange ledgerChange,
+        Func<CancellationToken, Task>? validateBeforeCommitAsync,
+        CancellationToken cancellationToken)
+    {
+        var currentRevision = proposal.ExpectedFileRevision;
+        var action          = proposal.Action.ToString().ToLowerInvariant();
+        var config          = await UserConfigStore.LoadAsync(_userConfigPath, cancellationToken, strictFileAccess : true)
+                                                   .ConfigureAwait(false);
+        var confirmationIds = (config.Settings?.Permissions?.CommandRuleConfirmations ?? [])
+                              .Where(c => string.Equals(c.RuleId, proposal.RuleId, StringComparison.Ordinal))
+                              .Select(c => c.ConfirmationId).ToArray();
+
+        if (validateBeforeCommitAsync is not null)
+            await validateBeforeCommitAsync(cancellationToken).ConfigureAwait(false);
+
+        EnsureCommitBaselineUnchanged(initialRawHash, currentRevision);
+        // 账本先于规则替换生效，进程中断或原 JSON 恢复时，旧确认也不会重新获得授权。
+        var addedIds = await PersistentCommandRuleStore.RecordRuleRevocationsLockedAsync(
+                               _rulesFilePath, [ledgerChange], confirmationIds, cancellationToken).ConfigureAwait(false);
+
+        var dispatchGuardFailed = false;
+        async Task ValidateBeforeReplaceAsync(CancellationToken token)
+        {
+            try
+            {
+                await validateBeforeCommitAsync!(token).ConfigureAwait(false);
+            }
+            catch
+            {
+                dispatchGuardFailed = true;
+                throw;
+            }
+        }
+
+        try
+        {
+            await PersistentCommandRuleStore.WriteLockedAsync(
+                _rulesFilePath, nextSet, cancellationToken,
+                beforeCommit : () => VerifyBaselineBeforeAtomicReplace(initialRawHash, currentRevision),
+                validateBeforeReplaceAsync : validateBeforeCommitAsync is null ? null : ValidateBeforeReplaceAsync)
+                                            .ConfigureAwait(false);
+        }
+        catch (Exception conflict) when (dispatchGuardFailed ||
+                                         conflict is InvalidDataException ||
+                                         (validateBeforeCommitAsync is not null && conflict is OperationCanceledException))
+        {
+            // 只处理已知未替换的失败，且仅撤回本次新增的撤销 ID。
+            try
+            {
+                await PersistentCommandRuleStore.RollbackRuleRevocationsLockedAsync(_rulesFilePath, [ledgerChange], addedIds)
+                                                .ConfigureAwait(false);
+                await TryAppendAuditLockedAsync(action, proposal.RuleId, null, currentRevision, null, proposal.Source,
+                                                "conflict-no-change", conflict.Message).ConfigureAwait(false);
+            }
+            catch (Exception rollbackError) when (rollbackError is InvalidDataException or IOException
+                                                                  or UnauthorizedAccessException)
+            {
+                await TryAppendAuditLockedAsync(action, proposal.RuleId, null, currentRevision, null, proposal.Source,
+                                                "conflict-revocation-retained", rollbackError.Message).ConfigureAwait(false);
+                // 派发守卫的原异常用于整轮延期或终止；回滚故障另报审计。
+                if (!dispatchGuardFailed && conflict is not OperationCanceledException)
+                    throw new IOException(
+                        $"A rules-file conflict prevented the change to '{proposal.RuleId}', and its ledger revocation " +
+                        $"could not be rolled back: {rollbackError.Message}. Review the rules and re-confirm if needed.",
+                        new AggregateException(conflict, rollbackError));
+            }
+
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await TryAppendAuditLockedAsync(action, proposal.RuleId, null, currentRevision, null, proposal.Source,
+                                            "partial-revoked-only", ex.Message).ConfigureAwait(false);
+            throw new IOException(
+                $"Prior confirmations for '{proposal.RuleId}' were revoked in the ledger, but updating " +
+                $"'{_rulesFilePath}' did not complete: {ex.Message}. Reload the rules before retrying.", ex);
+        }
+
+        if (confirmationIds.Length == 0) return;
+
+        try
+        {
+            await SyncConfirmationAsync(proposal.RuleId, null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            var writtenRevision = PersistentCommandRuleStore.ComputeFileRevision(nextSet);
+            await TryAppendAuditLockedAsync(action, proposal.RuleId, null, writtenRevision, null, proposal.Source,
+                                            "partial-confirmation-cleanup", ex.Message).ConfigureAwait(false);
+            throw new IOException(
+                $"The rules file was updated and prior confirmations for '{proposal.RuleId}' were revoked in the ledger, " +
+                $"but clearing them from '{_userConfigPath}' failed: {ex.Message}.", ex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>构造损坏规则文件重置提案，冻结当前错误与原始字节哈希，防止提交时误清空已修复文件。</para>
+    ///     <para>
+    ///         Builds a reset proposal for a corrupt rules file, freezing the observed error and raw file hash so
+    ///         a concurrent repair cannot be wiped by a stale reset.
+    ///     </para>
+    /// </summary>
+    public async Task<PersistentCommandRuleResetProposal> PrepareResetInvalidProposalAsync(
+        string source, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(source);
+
+        await using var fileLock = await PersistentCommandRuleStore.OpenLockAsync(_rulesFilePath, cancellationToken)
+                                                                   .ConfigureAwait(false);
+        var (rawHash, json) = await PersistentCommandRuleStore.ReadResetSnapshotAsync(_rulesFilePath, cancellationToken)
+                                                             .ConfigureAwait(false);
+        if (GetInvalidRulesError(json) is { } fileError)
+            return new PersistentCommandRuleResetProposal(_rulesFilePath, rawHash, fileError, source);
+
+        // 账本损坏与规则文件损坏是两件事：规则重置不能修账本，必须明确报告并给出正确入口。
+        var (ledger, ledgerError) = await PersistentCommandRuleStore.ReadRevocationLedgerStateAsync(
+            _rulesFilePath, cancellationToken).ConfigureAwait(false);
+        if (ledger is null)
+            throw new InvalidDataException(
+                $"The rules file itself is valid, but the revocation ledger is unusable: {ledgerError}. " +
+                "Resetting the rules file would not repair it. Repair the ledger explicitly with " +
+                "'tinyharness rules reset-revocation-ledger'. Every configuration sharing the ledger " +
+                "must confirm its rules again after repair.");
+
+        throw new InvalidDataException($"Rules file '{_rulesFilePath}' is currently valid and does not need to be reset.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在规则锁内清理当前配置的命令规则确认，再原子替换损坏账本，令所有共用配置的旧确认失效。
+    ///         清理失败时保留损坏账本。替换失败时保留已完成的清理并报告恢复进度。
+    ///     </para>
+    ///     <para>
+    ///         Under the rule lock, clears this configuration's rule confirmations, then atomically replaces the
+    ///         corrupt ledger to invalidate old confirmations in all sharing configurations. A cleanup failure
+    ///         keeps the corrupt ledger. A replacement failure leaves completed cleanup in place and reports progress.
+    ///     </para>
+    /// </summary>
+    public async Task<PersistentCommandRuleCommitResult> ResetRevocationLedgerAsync(
+        string source, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(source);
+
+        await using var fileLock = await PersistentCommandRuleStore.OpenLockAsync(_rulesFilePath, cancellationToken)
+                                                                   .ConfigureAwait(false);
+
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(_rulesFilePath);
+        var (ledger, ledgerError) = await PersistentCommandRuleStore.ReadRevocationLedgerStateAsync(
+            _rulesFilePath, cancellationToken).ConfigureAwait(false);
+        if (ledger is not null)
+            throw new InvalidDataException($"Revocation ledger '{ledgerPath}' is readable and does not need to be reset.");
+
+        const string action = "reset-revocation-ledger";
+        const string beforeCleanup = "aborted-ledger-unavailable";
+        const string cleanupFailed = "aborted-confirmations-still-present";
+        const string replacementFailed = "confirmations-revoked-ledger-replacement-failed";
+        var failureOutcome = beforeCleanup;
+        int revokedCount;
+        try
+        {
+            revokedCount = await PersistentCommandRuleStore.RepairRevocationLedgerLockedAsync(
+                _rulesFilePath, ClearCurrentConfigAsync, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException
+                                       or JsonException or OperationCanceledException)
+        {
+            var failureMessage = failureOutcome switch
+            {
+                cleanupFailed =>
+                    $"Could not revoke the trusted rule confirmations in '{_userConfigPath}' before repairing " +
+                    $"'{ledgerPath}'. The corrupt ledger was kept. {ex.Message}",
+                replacementFailed =>
+                    $"Trusted rule confirmations in '{_userConfigPath}' were cleared, but replacing the corrupt " +
+                    $"revocation ledger '{ledgerPath}' did not complete. {ex.Message}",
+                _ => $"Could not read revocation ledger '{ledgerPath}': {ex.Message}"
+            };
+            var failureAuditWarning = await TryAppendAuditLockedAsync(action, "*", null, string.Empty, null, source,
+                                                                     failureOutcome, failureMessage).ConfigureAwait(false);
+            if (failureAuditWarning is not null) failureMessage += $" Audit log warning: {failureAuditWarning}.";
+            if (ex is OperationCanceledException cancelled)
+                throw new OperationCanceledException(failureMessage, ex, cancelled.CancellationToken);
+            throw new IOException(failureMessage, ex);
+        }
+
+        var auditWarning = await TryAppendAuditLockedAsync(action, "*", null, string.Empty, null,
+                                                           source, "reset-ledger", ledgerError)
+                          .ConfigureAwait(false);
+        return new PersistentCommandRuleCommitResult(
+            "*", PersistentCommandRuleAction.Delete, null, string.Empty, null,
+            $"command-rule reset-revocation-ledger source={source} confirmationsRevoked={revokedCount} " +
+            $"previousError={ledgerError}",
+            null, auditWarning);
+
+        async Task<int> ClearCurrentConfigAsync(CancellationToken token)
+        {
+            failureOutcome = cleanupFailed;
+            var cleared = await ClearAllConfirmationsAsync(token, strictConfigAccess : true).ConfigureAwait(false);
+            failureOutcome = replacementFailed;
+            return cleared;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在锁内复核损坏快照并推进全局确认代次，再替换规则文件和清理当前配置。
+    ///         已证实替换未发生的并发冲突恢复原代次。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the corrupt snapshot and advances the global generation under the lock before replacing
+    ///         the rules and cleaning current settings. A proven pre-replacement conflict restores the prior generation.
+    ///     </para>
+    /// </summary>
+    public async Task<PersistentCommandRuleCommitResult> ResetInvalidFileAsync(
+        PersistentCommandRuleResetProposal proposal, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(proposal);
+        if (!string.Equals(proposal.FilePath, _rulesFilePath, PathComparison))
+            throw new InvalidDataException("This reset proposal belongs to a different rules file.");
+
+        await using var fileLock = await PersistentCommandRuleStore.OpenLockAsync(_rulesFilePath, cancellationToken)
+                                                                   .ConfigureAwait(false);
+
+        var (currentHash, json) = await PersistentCommandRuleStore.ReadResetSnapshotAsync(_rulesFilePath, cancellationToken)
+                                                                 .ConfigureAwait(false);
+        if (!string.Equals(currentHash, proposal.ObservedContentHash, StringComparison.Ordinal))
+            throw new InvalidDataException("Rules file changed before reset was executed; reload and verify whether the file is still invalid.");
+        if (GetInvalidRulesError(json) is null)
+            throw new InvalidDataException("Rules file is now valid; reset was aborted to preserve valid rules.");
+
+        var config = await UserConfigStore.LoadAsync(_userConfigPath, cancellationToken, strictFileAccess : true)
+                                          .ConfigureAwait(false);
+        var confirmations = config.Settings?.Permissions?.CommandRuleConfirmations ?? [];
+        var revocation = await PersistentCommandRuleStore.RevokeRuleSetLockedAsync(
+            _rulesFilePath, confirmations.Select(c => c.ConfirmationId), cancellationToken).ConfigureAwait(false);
+        var baselineChanged = false;
+
+        async Task ValidateBeforeResetAsync(CancellationToken token)
+        {
+            BeforeAtomicReplaceHookForTests?.Invoke();
+            var (liveHash, liveJson) = await PersistentCommandRuleStore.ReadResetSnapshotAsync(_rulesFilePath, token)
+                                                                      .ConfigureAwait(false);
+            if (string.Equals(liveHash, proposal.ObservedContentHash, StringComparison.Ordinal) &&
+                GetInvalidRulesError(liveJson) is not null)
+                return;
+
+            baselineChanged = true;
+            throw new InvalidDataException($"Reset was aborted to preserve concurrent edits to '{_rulesFilePath}'.");
+        }
+
+        try
+        {
+            await PersistentCommandRuleStore.WriteLockedAsync(
+                _rulesFilePath, PersistentCommandRuleSet.Empty, cancellationToken,
+                beforeCommit : cancellationToken.ThrowIfCancellationRequested,
+                validateBeforeReplaceAsync : ValidateBeforeResetAsync, requireExistingDestination : true)
+                                            .ConfigureAwait(false);
+        }
+        catch (InvalidDataException conflict) when (baselineChanged)
+        {
+            try
+            {
+                await PersistentCommandRuleStore.RollbackRuleSetRevocationLockedAsync(_rulesFilePath, revocation)
+                                                .ConfigureAwait(false);
+            }
+            catch (Exception rollbackError) when (rollbackError is InvalidDataException or IOException
+                                                                  or UnauthorizedAccessException)
+            {
+                await TryAppendAuditLockedAsync("reset-invalid", "*", null, string.Empty, null, proposal.Source,
+                                                "conflict-revocation-retained", rollbackError.Message).ConfigureAwait(false);
+                throw new IOException("Rules reset conflicted with an external edit and its ledger revocations " +
+                                      "could not be rolled back. Review the rules and re-confirm if needed.",
+                                      new AggregateException(conflict, rollbackError));
+            }
+
+            await TryAppendAuditLockedAsync("reset-invalid", "*", null, string.Empty, null, proposal.Source,
+                                            "conflict-no-change", conflict.Message).ConfigureAwait(false);
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            await TryAppendAuditLockedAsync("reset-invalid", "*", null, string.Empty, null, proposal.Source,
+                                            "cancelled-revocation-retained", ex.Message).ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await TryAppendAuditLockedAsync("reset-invalid", "*", null, string.Empty, null, proposal.Source,
+                                            "partial-revoked-only", ex.Message).ConfigureAwait(false);
+            throw new IOException(
+                $"Trusted rule confirmations were revoked in the ledger, but resetting '{_rulesFilePath}' failed: {ex.Message}.", ex);
+        }
+
+        var fileRevision = PersistentCommandRuleStore.ComputeFileRevision(PersistentCommandRuleSet.Empty);
+        if (confirmations.Count > 0)
+        {
+            try
+            {
+                await SaveConfirmationsListAsync(config, [], CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+            {
+                await TryAppendAuditLockedAsync("reset-invalid", "*", null, fileRevision, null, proposal.Source,
+                                                "partial-confirmation-cleanup", ex.Message).ConfigureAwait(false);
+                throw new IOException($"Rules were reset and confirmations revoked in the ledger, but cleaning " +
+                                      $"'{_userConfigPath}' failed: {ex.Message}.", ex);
+            }
+        }
+
+        var auditWarning = await TryAppendAuditLockedAsync("reset-invalid", "*", null, fileRevision, null,
+                                                           proposal.Source, "reset", null).ConfigureAwait(false);
+        return new PersistentCommandRuleCommitResult("*", PersistentCommandRuleAction.Delete, null, fileRevision,
+                                                     null, $"command-rule reset-invalid fileRevision={fileRevision} source={proposal.Source}",
+                                                     null, auditWarning);
+    }
+
+    private string? GetInvalidRulesError(string? json)
+    {
+        try
+        {
+            _ = PersistentCommandRuleStore.ParseRulesJson(json, _rulesFilePath);
+            return null;
+        }
+        catch (InvalidDataException ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    /// <summary>
+    ///     <para>标记调用方已持有规则锁的空哨兵，只为让提交核心区分是否重复取锁。</para>
+    ///     <para>An empty sentinel marking that the caller already holds the rule lock, so the commit core knows not to re-acquire it.</para>
+    /// </summary>
+    private sealed class AlreadyHeldLock : IDisposable
+    {
+        public static AlreadyHeldLock Instance { get; } = new();
+
+        public void Dispose()
+        {
+        }
+    }
 
     private bool IsPendingRevocation(string confirmationId) =>
         PendingRevokedConfirmationsByConfig.TryGetValue(_userConfigPath, out var set) &&
@@ -903,6 +1745,45 @@ public sealed class PersistentCommandRuleService
     private static string? GetActiveRevision(PersistentCommandRule? rule) =>
         rule is { Enabled: true } ? PersistentCommandRuleStore.ComputeRuleRevision(rule) : null;
 
+    private void EnsureCommitBaselineUnchanged(string expectedRawHash, string expectedFileRevision)
+    {
+        var liveRawHash = PersistentCommandRuleStore.ReadRawFileHash(_rulesFilePath);
+        if (!string.Equals(liveRawHash, expectedRawHash, StringComparison.Ordinal))
+            throw new InvalidDataException("Command rules file was modified externally before atomic replacement; reload and review the latest edits.");
+
+        var liveSet      = PersistentCommandRuleStore.LoadSync(_rulesFilePath);
+        var liveRevision = PersistentCommandRuleStore.ComputeFileRevision(liveSet);
+        if (!string.Equals(liveRevision, expectedFileRevision, StringComparison.Ordinal))
+            throw new InvalidDataException("Command rules baseline changed before atomic replacement; reload and review the latest edits.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         原子替换前的最终基线复核；仅供测试的钩子先于复核执行，使测试能在首次基线检查之后、
+    ///         替换之前插入并发手工编辑。
+    ///     </para>
+    ///     <para>
+    ///         The final baseline recheck before atomic replacement; the test-only hook runs before the recheck,
+    ///         letting tests insert a concurrent manual edit after the first baseline check and before the replace.
+    ///     </para>
+    /// </summary>
+    private void VerifyBaselineBeforeAtomicReplace(string expectedRawHash, string expectedFileRevision)
+    {
+        BeforeAtomicReplaceHookForTests?.Invoke();
+        EnsureCommitBaselineUnchanged(expectedRawHash, expectedFileRevision);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         持久化一批已观察到的撤销：先写跨进程账本，再清理可信设置。两步分别尝试，
+    ///         任一步失败都保留内存待撤集合并回报「尚未完全持久化」，不把进程内拒绝当作跨进程保证。
+    ///     </para>
+    ///     <para>
+    ///         Persists a batch of observed revocations: the cross-process ledger first, then the trusted settings.
+    ///         Both steps are attempted independently; any failure keeps the in-process pending set and reports that
+    ///         the revocation is not fully persisted, never treating in-process rejection as a cross-process promise.
+    ///     </para>
+    /// </summary>
     private async Task<string?> TryPersistObservedRevocationsLockedAsync(
         PersistentCommandRuleSet ruleSet, IReadOnlyList<PersistentCommandRuleConfirmation> confirmations,
         HashSet<string> ids, PersistentCommandRuleStore.RuleRevocationChange[] ruleChanges,
