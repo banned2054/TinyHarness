@@ -46,6 +46,12 @@ public sealed record ToolResult
     public int? ExitCode { get; init; }
 
     /// <summary>
+    ///     <para>进程后端确认启动失败。</para>
+    ///     <para>The process backend confirmed that launch failed.</para>
+    /// </summary>
+    internal bool ProcessLaunchFailed { get; init; }
+
+    /// <summary>
     ///     <para>进程工具是否因其执行时限而终止。</para>
     ///     <para>Whether a process tool was terminated by its execution timeout.</para>
     /// </summary>

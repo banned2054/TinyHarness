@@ -357,11 +357,12 @@ public sealed class ShellTool : ITool
                                                              ? command.CommandText
                                                              : null)
             {
+                UsesShellInterpreter = mode == "shell",
                 // 经对象初始化器赋值：兼容位置参数默认值与 init 属性两种契约形态。
                 NetworkAccessEnabled = requiresNetwork,
                 // R-identity：接入快照源的计划恒存冻结范围（Empty=冻结时无活动 grant）；
                 // 未接入快照源的计划不携带该字段，派发复核对二者区别对待。
-                GrantScope           = _activeCapabilities is null ? null : grantScope
+                GrantScope = _activeCapabilities is null ? null : grantScope
             }
         };
     }
@@ -403,7 +404,10 @@ public sealed class ShellTool : ITool
         {
             stdoutCapture.Discard();
             stderrCapture.Discard();
-            return Failed($"Failed to start executable '{plan.Executable}': {ex.Message}");
+            return Failed($"Failed to start executable '{plan.Executable}': {ex.Message}") with
+            {
+                ProcessLaunchFailed = true
+            };
         }
         catch (Exception)
         {
@@ -535,8 +539,9 @@ public sealed class ShellTool : ITool
         ValidateText(rawExecutable, "executable");
         var arguments = JsonArgs.OptionalStringArray(args, "arguments", MaximumArguments);
         ValidateArguments(arguments);
-        return new PreparedCommand(NormalizeExecutable(rawExecutable, workingDirectory), arguments,
-                                   null, null);
+        var normalized = NormalizeExecutable(rawExecutable, workingDirectory);
+        // 准备阶段不做宿主文件解析或哈希计算；持久规则匹配与目标身份冻结延后至权限引擎通过硬限制后的宿主路径。
+        return new PreparedCommand(normalized, arguments, null, null);
     }
 
     /// <summary>

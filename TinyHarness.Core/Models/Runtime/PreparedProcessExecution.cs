@@ -1,6 +1,7 @@
 namespace TinyHarness.Core.Models.Runtime;
 
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 /// <summary>
 ///     Prepare 阶段冻结的进程执行计划：直接启动的 executable、逐项 arguments、工作目录、
@@ -35,5 +36,50 @@ public sealed record PreparedProcessExecution(
     int                   TimeoutSeconds,
     bool                  WorkspaceExecutable,
     string?               RawCmdCommand,
-    bool                  NetworkAccessEnabled = false,
-    SandboxGrantScope?    GrantScope           = null);
+    bool                  NetworkAccessEnabled     = false,
+    SandboxGrantScope?    GrantScope               = null,
+    string?               ResolvedExecutable       = null,
+    SandboxFileIdentity?  ExecutableIdentity       = null,
+    string?               ExecutableSha256         = null,
+    string?               VerifiedWorkingDirectory = null,
+    SandboxFileIdentity?  WorkingDirectoryIdentity = null,
+    string?               VerifiedWorkspaceRoot    = null)
+{
+    // RawCmdCommand 只编码 cmd 的原始命令尾；其他 shell 模式同样经解释器执行。
+    internal bool UsesShellInterpreter { get; init; }
+
+    internal bool IsDirectInvocation => !UsesShellInterpreter && RawCmdCommand is null;
+}
+
+/// <summary>
+///     <para>
+///         宿主启动时绑定已复核的可执行文件和工作目录身份，持久规则额外绑定工作区根身份。
+///         <c>HostProcessBackend</c> 锁定并复核这些对象，直到进程启动。
+///     </para>
+///     <para>
+///         Binds the verified executable and working directory for one host launch, plus the workspace root
+///         for persistent rules. <c>HostProcessBackend</c> locks and verifies these objects through process start.
+///     </para>
+/// </summary>
+/// <param name="AllowInterpreters">
+///     <para>
+///         单次人工宿主审批绑定的启动目标允许解释器与脚本（审批绑定完整参数）；持久命令规则绑定的
+///         目标仍应用解释器准入排除。默认 false 保持持久规则语义。
+///     </para>
+///     <para>
+///         The launch target bound by a single human host approval allows interpreters and scripts (the
+///         approval binds the exact argument array), while a persistent-rule target keeps the interpreter
+///         admission exclusion. Defaults to false, preserving persistent-rule semantics.
+///     </para>
+/// </param>
+public sealed record HostProcessLaunchBinding(
+    string              ResolvedExecutable,
+    SandboxFileIdentity ExecutableIdentity,
+    string              ExecutableSha256,
+    string              WorkspaceFinalPath,
+    string              WorkingDirectoryFinalPath,
+    SandboxFileIdentity WorkingDirectoryIdentity,
+    bool                AllowInterpreters = false)
+{
+    internal SandboxFileIdentity? WorkspaceIdentity { get; init; }
+}

@@ -40,7 +40,9 @@ public sealed record SandboxFileIdentity(
 /// </remarks>
 internal static partial class SandboxFinalPathResolver
 {
+    private const uint ListDirectory      = 0x00000001;
     private const uint ReadAttributes     = 0x00000080;
+    private const uint ShareReadWrite     = 3;
     private const uint ShareReadWriteDel  = 7;
     private const uint OpenExisting       = 3;
     private const uint BackupSemantics    = 0x02000000;
@@ -155,13 +157,48 @@ internal static partial class SandboxFinalPathResolver
 
     /// <summary>
     ///     <para>
+    ///         从已打开的句柄读取最终落点与文件身份（拒绝目录）；不按路径重新打开，
+    ///         使调用方校验的就是随后读取内容的那一个对象。非 Windows 返回词法身份。
+    ///     </para>
+    ///     <para>
+    ///         Reads the final path and file identity from an already-open handle (rejecting directories)
+    ///         without reopening by path, so callers verify the very object they then read. Non-Windows returns
+    ///         a lexical identity.
+    ///     </para>
+    /// </summary>
+    internal static SandboxFileIdentity? TryReadFileIdentity(SafeFileHandle handle, string fallbackPath)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        if (!OperatingSystem.IsWindows())
+            return string.IsNullOrWhiteSpace(fallbackPath)
+                ? null
+                : new SandboxFileIdentity(Path.GetFullPath(fallbackPath), 0, 0, 0);
+
+        try
+        {
+            if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info)) return null;
+            if ((info.FileAttributes & AttributeDirectory) != 0) return null;
+
+            var finalPath = TryReadFinalPath(handle);
+            if (finalPath is null) return null;
+
+            return new SandboxFileIdentity(finalPath, info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
     ///         严格解析已有普通文件的最终落点与文件身份（拒绝目录）；打开或句柄解析失败返回 null，
     ///         调用方对必须存在的可执行组件不得回落词法路径。
     ///     </para>
     ///     <para>
     ///         Strictly resolves the final path and file identity of an existing regular file (rejecting
-    ///         directories); returns null on open or handle-resolution failure so callers never fall back
-    ///         to lexical paths for required executables.
+    ///         directories); returns null on open or handle-resolution failure so callers never fall back to
+    ///         lexical paths for required executables.
     ///     </para>
     /// </summary>
     internal static SandboxFileIdentity? TryResolveFileIdentity(string path)
@@ -187,6 +224,165 @@ internal static partial class SandboxFinalPathResolver
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         严格解析已有目录的最终落点与目录身份（拒绝普通文件）；打开或句柄解析失败返回 null。
+    ///     </para>
+    ///     <para>
+    ///         Strictly resolves the final path and identity of an existing directory (rejecting regular files);
+    ///         returns null when open or handle resolution fails.
+    ///     </para>
+    /// </summary>
+    internal static SandboxFileIdentity? TryResolveDirectoryIdentity(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+
+        if (!OperatingSystem.IsWindows())
+            return Directory.Exists(path)
+                ? new SandboxFileIdentity(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)), 0, 0, 0)
+                : null;
+
+        try
+        {
+            using var handle = CreateFileW(path, ReadAttributes, ShareReadWriteDel, IntPtr.Zero, OpenExisting,
+                                           BackupSemantics, IntPtr.Zero);
+            if (handle.IsInvalid) return null;
+            if (!GetFileInformationByHandle(handle, out var info)) return null;
+            if ((info.FileAttributes & AttributeDirectory) == 0) return null;
+
+            var finalPath = TryReadFinalPath(handle);
+            if (finalPath is null) return null;
+
+            return new SandboxFileIdentity(Path.TrimEndingDirectorySeparator(finalPath),
+                                           info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在进程启动前以禁止删除/重命名的共享模式打开目标工作目录并复核目录身份、最终路径及可选的工作区边界，
+    ///         返回持有的目录句柄供调用方在 <c>CreateProcess</c> 完成后释放。
+    ///     </para>
+    ///     <para>
+    ///         Opens the target working directory before process launch without delete sharing, verifies its
+    ///         directory identity, final path, and optional workspace boundary, and returns the held handle for the
+    ///         caller to dispose after <c>CreateProcess</c> completes.
+    ///     </para>
+    /// </summary>
+    internal static bool TryOpenAndVerifyDirectoryLocked(
+        string expectedFinalPath, SandboxFileIdentity expectedIdentity, string? expectedWorkspaceFinalPath,
+        out SafeFileHandle? lockedHandle, out string? error)
+    {
+        lockedHandle = null;
+        error        = null;
+
+        if (string.IsNullOrWhiteSpace(expectedFinalPath) || !Path.IsPathFullyQualified(expectedFinalPath))
+        {
+            error = $"Working directory '{expectedFinalPath}' is not a fully qualified path.";
+            return false;
+        }
+
+        var normalizedExpected = Path.TrimEndingDirectorySeparator(expectedFinalPath);
+        var pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            if (!Directory.Exists(normalizedExpected))
+            {
+                error = $"Working directory '{normalizedExpected}' does not exist before launch.";
+                return false;
+            }
+
+            var livePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(normalizedExpected));
+            if (!string.Equals(livePath, normalizedExpected, pathComparison))
+            {
+                error = $"Working directory '{normalizedExpected}' changed before process launch.";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedWorkspaceFinalPath) &&
+                !Workspace.IsInside(expectedWorkspaceFinalPath, livePath))
+            {
+                error = $"Working directory '{livePath}' escaped workspace '{expectedWorkspaceFinalPath}' before launch.";
+                return false;
+            }
+
+            return true;
+        }
+
+        SafeFileHandle? handle = null;
+        try
+        {
+            // 申请 FILE_LIST_DIRECTORY 且不授予 FILE_SHARE_DELETE，使 Windows 在句柄持有期间真正阻止目录被重命名或删除替换。
+            handle = CreateFileW(normalizedExpected, ListDirectory | ReadAttributes, ShareReadWrite, IntPtr.Zero,
+                                 OpenExisting, BackupSemantics, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                error = $"Working directory '{normalizedExpected}' could not be opened before process launch.";
+                return false;
+            }
+
+            if (!GetFileInformationByHandle(handle, out var info) ||
+                (info.FileAttributes & AttributeDirectory) == 0)
+            {
+                handle.Dispose();
+                error = $"Working directory '{normalizedExpected}' is no longer a valid directory before launch.";
+                return false;
+            }
+
+            var liveFinal = TryReadFinalPath(handle);
+            if (liveFinal is null)
+            {
+                handle.Dispose();
+                error = $"Could not resolve final path for working directory '{normalizedExpected}' before launch.";
+                return false;
+            }
+
+            var normalizedLive = Path.TrimEndingDirectorySeparator(liveFinal);
+            if (!string.Equals(normalizedLive, normalizedExpected, pathComparison) ||
+                !string.Equals(normalizedLive, Path.TrimEndingDirectorySeparator(expectedIdentity.FinalPath),
+                               pathComparison)                                      ||
+                info.VolumeSerialNumber != expectedIdentity.VolumeSerialNumber      ||
+                info.FileIndexHigh      != expectedIdentity.FileIndexHigh           ||
+                info.FileIndexLow       != expectedIdentity.FileIndexLow)
+            {
+                handle.Dispose();
+                error = $"Working directory '{normalizedExpected}' identity or final path changed before process launch.";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedWorkspaceFinalPath))
+            {
+                var liveWorkspaceFinal = TryGetFinalDirectoryPath(expectedWorkspaceFinalPath);
+                if (liveWorkspaceFinal is null ||
+                    !string.Equals(Path.TrimEndingDirectorySeparator(liveWorkspaceFinal),
+                                   Path.TrimEndingDirectorySeparator(expectedWorkspaceFinalPath), pathComparison) ||
+                    !Workspace.IsInside(liveWorkspaceFinal, normalizedLive))
+                {
+                    handle.Dispose();
+                    error = $"Working directory '{normalizedLive}' is no longer inside confirmed workspace '{expectedWorkspaceFinalPath}'.";
+                    return false;
+                }
+            }
+
+            lockedHandle = handle;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            handle?.Dispose();
+            error = $"Could not lock and verify working directory '{normalizedExpected}' before launch: {ex.Message}";
+            return false;
         }
     }
 
