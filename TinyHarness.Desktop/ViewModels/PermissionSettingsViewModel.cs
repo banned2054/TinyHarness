@@ -53,10 +53,18 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
                                                        exception => StandingTrustError = exception.Message);
         RevokeStandingTrustCommand = new AsyncCommand(RevokeStandingTrustAsync,
                                                       exception => StandingTrustError = exception.Message);
+        CommandRules = new CommandRulesSettingsViewModel(path, async () =>
+        {
+            var latest = await UserConfigStore.LoadAsync(_path, CancellationToken.None);
+            AcceptBaseline(latest);
+            ConfigSaved?.Invoke(latest);
+            await _refresh();
+        });
     }
 
     public ObservableCollection<PermissionModeRow>   Modes                       { get; } = [];
     public ObservableCollection<ApprovalModelChoice> Models                      { get; } = [];
+    public CommandRulesSettingsViewModel             CommandRules                { get; }
     public AsyncCommand                              SaveCommand                 { get; }
     public AsyncCommand                              ConfirmMigrationCommand     { get; }
     public AsyncCommand                              ConfirmStandingTrustCommand { get; }
@@ -202,6 +210,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
                 : string.Empty;
             HasAutoSaveError = false;
             _hasLoaded       = true;
+            await CommandRules.LoadAsync();
         }
         finally
         {
@@ -332,8 +341,9 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
             }
             : new PermissionSettings
             {
-                // 普通保存不解禁也不撤销：常设信任确认记录原样保留。
+                // 普通保存不解禁也不撤销：常设信任与持久命令规则确认记录均原样保留。
                 StandingTrustConfirmation = existing.StandingTrustConfirmation,
+                CommandRuleConfirmations  = existing.CommandRuleConfirmations,
                 DefaultApprovalMode       = DefaultMode.Mode,
                 UseCurrentModel           = UseCurrentModel,
                 ReviewerProfile           = ReviewerModel?.Profile,
@@ -377,8 +387,9 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
 
         var settings = new PermissionSettings
         {
-            // 迁移确认只重写旧形状字段；常设信任确认记录原样保留。
+            // 迁移确认只重写旧形状字段；常设信任与持久命令规则确认记录均原样保留。
             StandingTrustConfirmation = current.Settings?.Permissions?.StandingTrustConfirmation,
+            CommandRuleConfirmations  = current.Settings?.Permissions?.CommandRuleConfirmations,
             DefaultApprovalMode       = DefaultMode.Mode,
             UseCurrentModel           = UseCurrentModel,
             ReviewerProfile           = ReviewerModel?.Profile,

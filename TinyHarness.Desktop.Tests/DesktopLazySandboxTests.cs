@@ -9,10 +9,12 @@ using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
+using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Desktop.Runtime;
+using TinyHarness.Desktop.ViewModels;
 
 namespace TinyHarness.Desktop.Tests;
 
@@ -21,11 +23,15 @@ public sealed class DesktopLazySandboxTests
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public async Task ChatAndFileTools_DoNotInitializeSandbox(bool readFile)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public async Task ChatAndFileTools_DoNotInitializeSandbox(bool readFile, bool rulesPathIsFile)
     {
         using var fixture = await Fixture.CreateAsync();
+        const string blocker = "blocks the rules directory";
+        if (rulesPathIsFile) await File.WriteAllTextAsync(fixture.RulesDirectory, blocker);
         var       plans   = 0;
         var factory = fixture.Factory(new ScriptModel(readFile ? "read_file" : null, """{"path":"ordinary.txt"}"""),
                                       _ =>
@@ -34,15 +40,126 @@ public sealed class DesktopLazySandboxTests
                                           throw new InvalidOperationException("A chat must never plan the baseline.");
                                       });
         await using var session = await fixture.OpenAsync(factory);
-        var             run     = await session.SubmitAsync("hello").WaitAsync(Limit);
+        Assert.That(Directory.Exists(fixture.RulesDirectory), Is.False, "打开会话不物化规则目录。");
+
+        var run = await session.SubmitAsync("hello").WaitAsync(Limit);
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(run.Result.ToolExecutions, Is.EqualTo(readFile ? 1 : 0));
         Assert.That(plans, Is.Zero);
         Assert.That(Directory.Exists(fixture.SandboxHome), Is.False, "聊天不能创建沙箱运行目录。");
+        if (rulesPathIsFile)
+            Assert.That(await File.ReadAllTextAsync(fixture.RulesDirectory), Is.EqualTo(blocker));
         var persisted = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
         Assert.That(persisted!.Conversation!.Messages.Any(message => message.Role    == "User" &&
                                                                      message.Content == "hello"), Is.True);
+    }
+
+    [TestCase("workspace", true)]
+    [TestCase("workspace", false)]
+    [TestCase("host", true)]
+    [TestCase("host", false)]
+    public async Task RulesDirectoryFault_RefusesEitherScopeAndRetriesInTheOpenSession(
+        string scope, bool faultBeforeOpen)
+    {
+        using var fixture = await Fixture.CreateAsync();
+        const string blocker = "blocks the rules directory";
+        if (faultBeforeOpen) await File.WriteAllTextAsync(fixture.RulesDirectory, blocker);
+
+        var plans     = 0;
+        var approvals = 0;
+        var arguments = JsonNode.Parse(ShellArguments)!.AsObject();
+        arguments["executionScope"] = scope;
+        var factory = fixture.Factory(new ScriptModel("shell", arguments.ToJsonString(), roundsWithTools : 2), _ =>
+        {
+            plans++;
+            return null;
+        });
+        DesktopSession? opened = null;
+        await using var session = opened = await factory.OpenAsync(
+            new DesktopSessionRequest(fixture.Root) { PermissionMode = SessionApprovalMode.HumanApproval },
+            _ => ValueTask.CompletedTask, approval =>
+            {
+                if (approval is not null)
+                {
+                    approvals++;
+                    opened!.Approvals.Respond(approval.Id, ApprovalResolution.Denied("Unexpected approval"));
+                }
+
+                return ValueTask.CompletedTask;
+            }, default);
+        if (!faultBeforeOpen) await File.WriteAllTextAsync(fixture.RulesDirectory, blocker);
+
+        var failed = await session.SubmitAsync("try shell while the rules directory is broken").WaitAsync(Limit);
+        Assert.Multiple(() =>
+        {
+            Assert.That(failed.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(failed.Result.ToolExecutions, Is.Zero);
+            Assert.That(failed.Result.ToolCalls!.Single().PreparationError,
+                        Does.Contain("could not secure command rules directory").And.Contain(fixture.RulesDirectory));
+            Assert.That(plans, Is.Zero);
+            Assert.That(approvals, Is.Zero);
+        });
+        Assert.That(await File.ReadAllTextAsync(fixture.RulesDirectory), Is.EqualTo(blocker));
+        var editor = new CommandRulesSettingsViewModel(fixture.Config);
+        await editor.LoadAsync();
+        Assert.That(editor.FileError, Does.Contain(fixture.RulesDirectory));
+
+        File.Delete(fixture.RulesDirectory);
+        var retried = await session.SubmitAsync("retry after repairing the rules path").WaitAsync(Limit);
+        Assert.Multiple(() =>
+        {
+            Assert.That(Directory.Exists(fixture.RulesDirectory), Is.True);
+            Assert.That(plans, Is.EqualTo(1));
+            Assert.That(approvals, Is.Zero);
+            Assert.That(retried.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(retried.Result.ToolExecutions, Is.Zero);
+            Assert.That(retried.Result.ToolCalls!.Single().PreparationError,
+                        Does.Contain("setup executable was not found"));
+        });
+        await editor.LoadAsync();
+        Assert.That(editor.HasFileError, Is.False);
+    }
+
+    [TestCase("workspace")]
+    [TestCase("host")]
+    public async Task PreparedShell_RefusesARulesDirectoryReplacementDuringApproval(string scope)
+    {
+        using var fixture = await Fixture.CreateAsync();
+        await fixture.SeedSandboxComponentsAsync();
+
+        var args = new JsonObject
+        {
+            ["mode"] = "shell", ["shell"] = "cmd", ["command"] = "exit /b 31",
+            ["executionScope"] = scope, ["networkAccess"] = "enabled"
+        };
+        var factory = fixture.Factory(new ScriptModel("shell", args.ToJsonString()), _ => null);
+        var approvals = 0;
+        DesktopSession? opened = null;
+        await using var session = opened = await factory.OpenAsync(
+            new DesktopSessionRequest(fixture.Root) { PermissionMode = SessionApprovalMode.HumanApproval },
+            _ => ValueTask.CompletedTask, approve =>
+            {
+                if (approve is not null)
+                {
+                    approvals++;
+                    Directory.Move(fixture.RulesDirectory, fixture.RulesDirectory + ".previous");
+                    Directory.CreateDirectory(fixture.RulesDirectory);
+                    opened!.Approvals.Respond(approve.Id, ApprovalResolution.Granted(GrantScope.SingleOperation));
+                }
+
+                return ValueTask.CompletedTask;
+            }, default);
+
+        var run = await session.SubmitAsync("approve after replacing the rules directory").WaitAsync(Limit);
+        var persisted = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(approvals, Is.EqualTo(1));
+            Assert.That(persisted!.Conversation!.Messages.Single(message => message.Role == "Tool").Content,
+                        Does.Contain("could not secure command rules directory").And.Contain(fixture.RulesDirectory));
+        });
     }
 
     [TestCase(false, false)]
@@ -248,7 +365,8 @@ public sealed class DesktopLazySandboxTests
 
     private const string ShellArguments = """{"mode":"direct","executable":"unused-command","arguments":[]}""";
 
-    private sealed class ScriptModel(string? tool, string arguments, int toolCalls = 1) : IChatCompletionClient
+    private sealed class ScriptModel(string? tool, string arguments, int toolCalls = 1, int roundsWithTools = 1)
+        : IChatCompletionClient
     {
         private int _requests;
 
@@ -257,13 +375,14 @@ public sealed class DesktopLazySandboxTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             await Task.Yield();
-            if (Interlocked.Increment(ref _requests) == 1 && tool is not null)
+            var requestIndex = Interlocked.Increment(ref _requests) - 1;
+            if (tool is not null && requestIndex % 2 == 0 && requestIndex / 2 < roundsWithTools)
             {
                 for (var index = 0; index < toolCalls; index++)
                     yield return new ChatStreamEvent
                     {
                         Kind                 = ChatStreamEventKind.ToolCallDelta, ToolCallIndex = index,
-                        ToolCallId           = $"lazy-call-{index}",
+                        ToolCallId           = $"lazy-call-{requestIndex}-{index}",
                         ToolCallFunctionName = tool, ToolCallArgumentsDelta = arguments
                     };
                 yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" };
@@ -285,6 +404,7 @@ public sealed class DesktopLazySandboxTests
         public string Store       => Path.Combine(_parent, "sessions");
         public string Config      => Path.Combine(_parent, "user.json");
         public string SandboxHome => Path.Combine(_parent, "sandbox-home");
+        public string RulesDirectory => PersistentCommandRuleStore.GetRulesDirectory(Config);
 
         /// <summary>
         ///     <para>本次夹具唯一父目录名；用于在声明文件内容中定位本夹具，而不依赖临时目录的最终路径展开。</para>

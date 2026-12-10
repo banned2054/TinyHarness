@@ -78,5 +78,102 @@
         <Button Content="重试" Command="{Binding SaveCommand}" Classes="settings-secondary"
                 IsVisible="{Binding HasAutoSaveError}"
                 HorizontalAlignment="Right" Margin="0,12,0,0" />
+
+        <TextBlock Classes="settings-group-title" Text="持久宿主命令规则" Margin="0,24,0,10" />
+        <Border Classes="settings-group" DataContext="{Binding CommandRules}">
+            <StackPanel>
+                <Border Classes="settings-row">
+                    <StackPanel Spacing="8">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                            <TextBlock Classes="settings-card-title" Text="规则文件与状态" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Classes="settings-secondary" Content="重新加载"
+                                    Command="{Binding ReloadCommand}" />
+                        </Grid>
+                        <TextBlock Classes="settings-card-description" Text="{Binding RulesFilePath}" TextWrapping="Wrap" />
+                        <TextBlock Classes="settings-error" Text="{Binding FileError}"
+                                   IsVisible="{Binding HasFileError}" TextWrapping="Wrap" />
+                        <Button Classes="settings-danger-text" Content="重置损坏规则文件"
+                                Command="{Binding ResetInvalidCommand}" IsVisible="{Binding CanResetInvalidFile}"
+                                HorizontalAlignment="Left" />
+                        <TextBlock Classes="settings-card-description" Text="{Binding StatusNotice}"
+                                   IsVisible="{Binding HasStatusNotice}" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="settings-row" IsVisible="{Binding HasPendingProposal}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Classes="settings-card-title" Text="待确认的规则变更" />
+                        <TextBlock Text="{Binding PendingProposalText}" Classes="tool-mono" TextWrapping="Wrap" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Classes="settings-secondary" Content="确认并保存"
+                                    Command="{Binding ConfirmProposalCommand}" />
+                            <Button Classes="settings-danger-text" Content="取消"
+                                    Command="{Binding CancelProposalCommand}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <Border Classes="settings-row">
+                    <ItemsControl ItemsSource="{Binding Rules}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:CommandRuleItemViewModel">
+                                <Border Padding="0,8" BorderBrush="{DynamicResource SettingsRowBorderBrush}"
+                                        BorderThickness="0,0,0,1">
+                                    <StackPanel Spacing="4">
+                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                            <TextBlock FontWeight="SemiBold" Text="{Binding Id}" />
+                                            <TextBlock Grid.Column="1" Classes="settings-card-description"
+                                                       Text="{Binding StatusLabel}" />
+                                        </Grid>
+                                        <TextBlock Classes="tool-mono" Text="{Binding CommandSummary}" TextWrapping="Wrap" />
+                                        <TextBlock Classes="settings-card-description" Text="{Binding ScopeSummary}"
+                                                   TextWrapping="Wrap" />
+                                        <TextBlock Classes="settings-card-description" Text="{Binding MatchLabel}" />
+                                        <TextBlock Classes="settings-error" Text="{Binding Diagnostic}"
+                                                   IsVisible="{Binding HasDiagnostic}" TextWrapping="Wrap" />
+                                        <WrapPanel Orientation="Horizontal">
+                                            <Button Classes="settings-secondary" Content="确认生效"
+                                                    Command="{Binding ConfirmCommand}" IsVisible="{Binding CanConfirm}"
+                                                    Margin="0,4,8,0" />
+                                            <Button Classes="settings-secondary" Content="启用"
+                                                    Command="{Binding EnableCommand}" IsVisible="{Binding CanEnable}"
+                                                    Margin="0,4,8,0" />
+                                            <Button Classes="settings-secondary" Content="停用"
+                                                    Command="{Binding DisableCommand}" IsVisible="{Binding CanDisable}"
+                                                    Margin="0,4,8,0" />
+                                            <Button Classes="settings-secondary" Content="编辑"
+                                                    Command="{Binding EditCommand}" Margin="0,4,8,0" />
+                                            <Button Classes="settings-danger-text" Content="删除"
+                                                    Command="{Binding DeleteCommand}" Margin="0,4,0,0" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Border>
+
+                <Border Classes="settings-row last">
+                    <StackPanel Spacing="8">
+                        <TextBlock Classes="settings-card-title" Text="新增或编辑宿主规则" />
+                        <TextBox PlaceholderText="规则 ID（例如 example-dotnet-build）"
+                                 Text="{Binding EditorRuleId, Mode=TwoWay}" />
+                        <TextBox PlaceholderText="工作区绝对路径（例如 C:\Code\Example）"
+                                 Text="{Binding EditorWorkspaceRoot, Mode=TwoWay}" />
+                        <TextBox PlaceholderText="相对工作目录（默认 .）"
+                                 Text="{Binding EditorWorkingDirectory, Mode=TwoWay}" />
+                        <TextBox PlaceholderText="可执行文件绝对路径或 PATH 命令名（例如 dotnet）"
+                                 Text="{Binding EditorExecutable, Mode=TwoWay}" />
+                        <CheckBox Content="前缀匹配（prefix，允许追加额外参数；默认精确匹配 exact）"
+                                  IsChecked="{Binding EditorUsePrefixMatch, Mode=TwoWay}" />
+                        <TextBox PlaceholderText="参数列表（JSON 数组如 [&quot;build&quot;, &quot;&quot;] 或每行一个参数，留空表示无参数）"
+                                 AcceptsReturn="True" Height="72"
+                                 Text="{Binding EditorArgumentsText, Mode=TwoWay}" />
+                        <Button Classes="settings-secondary" Content="预览差异并确认"
+                                Command="{Binding PreviewSaveCommand}" HorizontalAlignment="Left" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Border>
     </StackPanel>
 </UserControl>
