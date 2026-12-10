@@ -1,12 +1,12 @@
 # TinyHarness.NET 计划入口
 
-更新日期：2026-12-06。
+更新日期：2026-12-11。
 
 项目当前处于预览阶段，已发布版本见[更新日志](Docs/CHANGELOG.md)。本页维护当前活动计划、后续方案和文档入口。
 
 ## 当前活动计划
 
-当前暂无进行中的阶段实施计划；下一项排期见下方「后续方案」。
+暂无正在实施的单项计划。
 
 ## 后续方案
 
@@ -18,6 +18,7 @@
 - 使用方式与已知限制：[英文 README](README.md)、[中文 README](Docs/README.md)。
 - 文档分类与导航：[中文 README 文档导航](Docs/README.md#documentation)。
 - 旧计划、设计与阶段记录：[Archive 索引](Docs/Archive/README.md)。
+- [持久命令规则计划](Docs/Archive/persistent-command-rules-plan.md) 于 2026-12-10 完成 Windows 宿主执行核心验收，覆盖 Desktop 保存与重启、CLI 复用、参数边界和删除撤销，2026-12-11 归档。真实沙箱与 ACL 验收边界见归档记录。
 - [沙箱运行时临时写根隔离与按契约校验（`runtime-tmp-v2`）](Docs/Archive/sandbox-runtime-temp-isolation-plan.md) 与 [V2 权限会话外部路径指令覆盖修复](Docs/Archive/v2-permission-instruction-coverage-fix-plan.md) 已于 2026-12-06 完成核心真机验收并归档（未单测的可选强杀 7B、Job 超时强杀、真实受管组代际刷新、8.3 短名与真实 Desktop GUI 边界保留于各文档）。
 - [Windows 沙箱可用性收口计划](Docs/Archive/windows-sandbox-readiness-plan.md) 与 [CLI 工作区 ACL 按需准备](Docs/Archive/cli-workspace-acl-preparation-plan.md) 已于 2026-11-25 完成实施与主闭环真机验收并归档（残留的受阻目录真实 UAC 与已删除旧路径真实簿记清理未真机实测，保留于归档边界记录）。
 - [会话存储治理与删除优化](Docs/Archive/session-storage-plan.md) 已于 2026-11-25 归档（S1–S5 实施、审查修复与离线／NativeAOT smoke 已于 2026-11-17 完成；真实用户 store 迁移、真实 GUI、双进程并发恢复与断电现场验收仍待授权，保留于归档边界记录）。

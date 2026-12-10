@@ -90,7 +90,7 @@ tinyharness chat
 Running `tinyharness` with no arguments also opens chat. Submitting a request sends conversation and tool context to your configured provider and may incur charges.
 
 - **Workspace trust & ACLs** — New CLI workspaces ask for trust; untrusted directories permit read-only tools only. Workspace ACLs are prepared on demand on the first writable sandbox Shell (without UAC on normal user directories); if blocked, repair explicitly via `/trust` while idle in CLI or **Repair sandbox directory permissions** in Desktop.
-- **Permissions & approvals** — Baseline allows ordinary reads, workspace edits, and sandboxed Shell; sensitive paths, out-of-workspace writes, network access, and extra write roots require approval; `executionScope=host` requires per-operation approval without OS isolation. See the [permission guide](Docs/Guides/permission-modes.md).
+- **Permissions & approvals** — The sandbox baseline allows ordinary reads, workspace edits, and sandboxed Shell. Sensitive paths, out-of-workspace writes, network access, and extra write roots require approval. Direct host commands use per-operation approval by default and can reuse a confirmed persistent rule for the current workspace. Host execution runs without OS isolation. See the [permission guide](Docs/Guides/permission-modes.md).
 - **Controls & switching** — Pass `--reasoning status|content` to display reasoning. While in chat, use `/new`, `/sessions`, `/switch`, `/models`, `/approval`, `/trust`, `/pause`, `/resume`, `/cancel`, `/work`, and `Ctrl+C`.
 
 ### Sessions, budgets, and integrations
@@ -103,7 +103,7 @@ tinyharness chat --session <session-id>
 
 Sessions default to `%LOCALAPPDATA%\tinyharness\sessions` (override with `settings.sessionStoreDirectory` or `TINYHARNESS_SESSION_STORE_DIR`). Older binaries may refuse logs from newer versions; session-store migration is explicit—close older clients and back up first (`tinyharness help session`, [backup & restore](Docs/Archive/session-storage-plan.md#54-备份恢复与回退)).
 
-Additional CLI groups (`provider`, `model`, `auth`, `config`, `mcp`, `sandbox`) are documented under `tinyharness help <command>`. See [budgets](Docs/Archive/task-control-design.md) and [project `AGENTS.md` rules](Docs/Archive/project-instructions-design.md) for defaults and scoping.
+Additional CLI groups (`provider`, `model`, `auth`, `config`, `mcp`, `sandbox`, `rules`) are documented under `tinyharness help <command>`. See [budgets](Docs/Archive/task-control-design.md) and [project `AGENTS.md` rules](Docs/Archive/project-instructions-design.md) for defaults and scoping.
 
 <a id="platform-status"></a>
 

@@ -90,7 +90,7 @@ tinyharness chat
 无参数运行 `tinyharness` 也会进入聊天。提交请求会将对话和相关工具内容发送到已配置的供应商，并可能产生费用。
 
 - **工作区信任与目录 ACL** — CLI 进入新目录时会询问是否信任，未信任目录仅允许只读工具。工作区 ACL 在首次执行可写沙箱 Shell 时按需准备（普通用户目录无需 UAC）；权限受阻时可在 CLI 空闲提示符执行 `/trust` 或在 Desktop 使用「修复沙箱目录权限…」显式修复。
-- **权限与审批** — 沙箱基线放行普通读取、工作区写入和沙箱内 Shell；敏感路径、越界写入、联网和额外写根需审批；宿主执行（`executionScope=host`）每次单独批准且无操作系统隔离。详见[权限与审批](Guides/permission-modes.md)。
+- **权限与审批** — 沙箱基线放行普通读取、工作区写入和沙箱内 Shell。敏感路径、越界写入、联网和额外写根需审批。宿主命令默认逐次审批，直接调用可复用当前工作区已确认的持久规则。宿主执行无操作系统隔离。详见[权限与审批](Guides/permission-modes.md)。
 - **思考展示与控制** — 用 `--reasoning status|content` 控制推理输出；聊天内支持 `/new`、`/sessions`、`/switch`、`/models`、`/approval`、`/trust`、`/pause`、`/resume`、`/cancel`、`/work` 与 `Ctrl+C`。
 
 ### 会话、预算与集成
@@ -103,7 +103,7 @@ tinyharness chat --session <session-id>
 
 会话默认保存在 `%LOCALAPPDATA%\tinyharness\sessions`（可用 `settings.sessionStoreDirectory` 或 `TINYHARNESS_SESSION_STORE_DIR` 覆盖）。旧版程序可能无法打开新版日志；会话存储迁移需手动触发，迁移前请关闭旧版并备份（见 `tinyharness help session` 及[备份、恢复与回退](Archive/session-storage-plan.md#54-备份恢复与回退)）。
 
-其余子命令组（`provider`、`model`、`auth`、`config`、`mcp`、`sandbox`）见 `tinyharness help <命令>`；默认运行预算与 `AGENTS.md` 作用域规则见[运行预算](Archive/task-control-design.md)和[项目规则](Archive/project-instructions-design.md)。
+其余子命令组（`provider`、`model`、`auth`、`config`、`mcp`、`sandbox`、`rules`）见 `tinyharness help <命令>`。默认运行预算与 `AGENTS.md` 作用域规则见[运行预算](Archive/task-control-design.md)和[项目规则](Archive/project-instructions-design.md)。
 
 <a id="platform-status"></a>
 
@@ -122,7 +122,7 @@ tinyharness chat --session <session-id>
 
 | 位置 | 内容 |
 | --- | --- |
-| 活动计划 | 当前无进行中的专项计划，详见 [PLAN.md](../PLAN.md) |
+| 当前计划和排期 | [PLAN.md](../PLAN.md) |
 | [Archive](Archive/README.md) | [历史总计划](Archive/PAST_PLAN.md)、设计与验收记录 |
 | Guides | [权限与审批](Guides/permission-modes.md)、[打包与发布](Guides/releasing.md)、[第三方声明](Guides/third-party-notices.md) |
 | [Templates](Templates/README.md) | 跨项目代码风格模板 |
