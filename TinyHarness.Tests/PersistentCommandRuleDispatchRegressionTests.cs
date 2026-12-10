@@ -648,6 +648,239 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
         }
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task TrustedConfigReplacement_SerializesWithAmendmentAcceptance(bool submissionFirst)
+    {
+        using var root = new TestTempDir();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var (_, configPath, _) = CreateRuleWorkspace(root);
+        var run = new SessionRun("run", "session", "turn");
+        using var control = new SessionRunControl(run, (_, _) => Task.CompletedTask, timeout.Token);
+        control.Ready();
+        var baseline = await UserConfigStore.LoadSnapshotAsync(configPath, timeout.Token, strictFileAccess: true);
+        var persistCanComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attemptReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? submission = null;
+        Task? save = null;
+        var validationCompleted = false;
+        try
+        {
+            if (submissionFirst)
+                submission = EnqueueAmendmentAsync(control, run, timeout.Token,
+                                                   () => persistCanComplete.Task.WaitAsync(timeout.Token));
+
+            save = UserConfigStore.SaveWithActivationCheckAsync(configPath, baseline.Config, baseline,
+                _ =>
+                {
+                    Assert.That(control.HasAmendments, Is.False);
+                    validationCompleted = true;
+                    return Task.CompletedTask;
+                },
+                () =>
+                {
+                    Assert.That(submissionFirst, Is.False);
+                    submission = EnqueueAmendmentAsync(control, run, timeout.Token, () =>
+                    {
+                        Assert.That(File.Exists(configPath), Is.True);
+                        return Task.CompletedTask;
+                    });
+                    Assert.That(submission.IsCompleted, Is.False);
+                },
+                timeout.Token,
+                async (replace, token) =>
+                {
+                    Assert.That(validationCompleted, Is.True);
+                    var commit = control.TryCommitBeforeAmendmentAsync(replace, token);
+                    attemptReached.SetResult();
+                    if (!await commit)
+                        throw new InvalidDataException("A user amendment invalidated the dispatch plan.");
+                });
+
+            await attemptReached.Task.WaitAsync(timeout.Token);
+            if (submissionFirst)
+            {
+                Assert.That(save.IsCompleted, Is.False);
+                Assert.That(File.Exists(configPath), Is.False);
+                persistCanComplete.SetResult();
+                var failure = await TestAssert.ThrowsAsync<InvalidDataException>(() => save);
+                Assert.That(failure.Message, Does.Contain("amendment invalidated"));
+            }
+            else
+            {
+                await save;
+            }
+
+            await submission!.WaitAsync(timeout.Token);
+            Assert.That(control.HasAmendments, Is.True);
+            Assert.That(File.Exists(configPath), Is.EqualTo(!submissionFirst));
+            Assert.That(Directory.EnumerateFiles(Path.GetDirectoryName(configPath)!, "*.tmp-*"), Is.Empty);
+        }
+        finally
+        {
+            persistCanComplete.TrySetResult();
+            if (save is not null) await save.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (submission is not null) await submission.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    [TestCase("ledger")]
+    [TestCase("instructions")]
+    [TestCase("audit cancellation")]
+    public async Task ApproveAndSave_StopsFirstLaunchButReportsAlreadyCommittedRule(string interruption)
+    {
+        using var root = new TestTempDir();
+        using var cancellation = new CancellationTokenSource();
+        var (workspace, configPath, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "target");
+        var backend = new RecordingBackend();
+        var tool = CreateGuardedShell(workspace, backend);
+        var model = ScriptTool("shell", HostDirectArguments(executable));
+        var sawPostCommitGuard = false;
+        var boundary = new DispatchInstructionBoundary(async token =>
+        {
+            if (!File.Exists(configPath)) return Unchanged;
+
+            sawPostCommitGuard = true;
+            var config = await UserConfigStore.LoadAsync(configPath, token);
+            var confirmation = config.Settings!.Permissions!.CommandRuleConfirmations!.Single();
+            if (interruption == "instructions")
+                return new InstructionBoundaryCheck(InstructionBoundaryStatus.Updated, null, "updated", null);
+            if (interruption == "ledger")
+                await PersistentCommandRuleStore.AppendRevocationsLockedAsync(rules.RulesFilePath,
+                                                                               [confirmation.ConfirmationId], token);
+            return Unchanged;
+        });
+        var approvalAudit = new RuleSaveRecorder((outcome, token) =>
+        {
+            if (interruption != "audit cancellation" || !outcome.Contains("saved persistent-rule", StringComparison.Ordinal))
+                return;
+            Assert.That(token.CanBeCanceled, Is.True);
+            Assert.That(File.Exists(configPath), Is.True);
+            cancellation.Cancel();
+            Assert.That(token.IsCancellationRequested, Is.True);
+            token.ThrowIfCancellationRequested();
+        });
+        var loop = CreateLoop(model, tool, CreateEngine(workspace, rules), new Approver(_ =>
+            ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact)), boundary,
+            recorder: approvalAudit);
+
+        var result = await loop.RunTurnAsync("system", "approve and save", cancellation.Token);
+
+        Assert.That(sawPostCommitGuard, Is.EqualTo(interruption != "audit cancellation"));
+        Assert.That(backend.Execution, Is.Null);
+        Assert.That(result.ToolExecutions, Is.EqualTo(1));
+        Assert.That(result.ToolCalls!.Single().State, Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
+        Assert.That(approvalAudit.Result?.Content, Does.Contain("was saved").And.Contain("command was not started"));
+        Assert.That(IsLocked(PersistentCommandRuleStore.GetLockFilePath(rules.RulesFilePath)), Is.False);
+        Assert.That(result.Status, Is.EqualTo(interruption switch
+        {
+            "instructions" => AgentStatus.Failed,
+            "audit cancellation" => AgentStatus.Cancelled,
+            _ => AgentStatus.Completed
+        }), result.Error);
+        var loaded = await rules.LoadAsync(CancellationToken.None);
+        Assert.That(loaded.Entries.Single().Status, Is.EqualTo(interruption == "ledger"
+            ? PersistentCommandRuleStatus.PendingConfirmation
+            : PersistentCommandRuleStatus.Active));
+    }
+
+    [TestCase("launch failure")]
+    [TestCase("nonzero exit")]
+    [TestCase("cancellation")]
+    public async Task ApproveAndSave_DistinguishesBackendLaunchFailureFromExecutionOutcome(string outcome)
+    {
+        using var root = new TestTempDir();
+        using var cancellation = new CancellationTokenSource();
+        var (workspace, configPath, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "approved target");
+        const string launchError = "Executable identity changed before process launch.";
+        var backend = new RecordingBackend(() =>
+        {
+            if (outcome == "launch failure")
+            {
+                Assert.That(File.Exists(configPath), Is.True);
+                throw new ProcessExecutionStartException(launchError, new InvalidDataException(launchError));
+            }
+
+            if (outcome != "cancellation") return;
+            cancellation.Cancel();
+            cancellation.Token.ThrowIfCancellationRequested();
+        }, exitCode: 23);
+        var tool = CreateGuardedShell(workspace, backend);
+        var model = ScriptTool("shell", HostDirectArguments(executable));
+        var recorder = new RuleSaveRecorder((_, _) => { });
+        var loop = CreateLoop(model, tool, CreateEngine(workspace, rules), new Approver(_ =>
+            ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact)), recorder: recorder);
+
+        var result = await loop.RunTurnAsync("system", "approve and save", cancellation.Token);
+
+        var restarted = new PersistentCommandRuleService(configPath);
+        var loaded = await restarted.LoadAsync(CancellationToken.None);
+        Assert.That(loaded.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.Active));
+        Assert.That(IsLocked(PersistentCommandRuleStore.GetLockFilePath(rules.RulesFilePath)), Is.False);
+        Assert.That(backend.Execution, Is.Not.Null);
+        Assert.That(backend.Binding, Is.Not.Null);
+        Assert.That(result.Status, Is.EqualTo(outcome == "cancellation" ? AgentStatus.Cancelled : AgentStatus.Completed),
+                    result.Error);
+        if (outcome == "cancellation")
+        {
+            Assert.That(recorder.Result, Is.Null);
+            return;
+        }
+
+        Assert.That(result.ToolExecutions, Is.EqualTo(1));
+        Assert.That(result.ToolCalls!.Single().State, Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
+        Assert.That(recorder.Result?.Succeeded, Is.False);
+        var toolResult = recorder.Result!;
+        Assert.That(LastToolMessage(model), Is.EqualTo(toolResult.Content));
+        Assert.That(toolResult.ProcessLaunchFailed, Is.EqualTo(outcome == "launch failure"));
+        if (outcome == "launch failure")
+        {
+            Assert.That(toolResult.Content, Does.Contain("was saved").And.Contain("command was not started")
+                                                .And.Contain("Failed to start executable").And.Contain(launchError));
+            Assert.That(toolResult.ExitCode, Is.Null);
+        }
+        else
+        {
+            Assert.That(toolResult.Content, Does.Not.Contain("command was not started"));
+            Assert.That(toolResult.ExitCode, Is.EqualTo(23));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DuplicateConfirmationJsonKeys_FallBackToOrdinaryApproval(bool duplicateEntryKey)
+    {
+        using var root = new TestTempDir();
+        var (workspace, configPath, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "target");
+        await SaveProbeRuleAsync(rules, workspace, executable);
+        var tool = CreateGuardedShell(workspace, new RecordingBackend());
+        var preparation = tool.Prepare(new ChatToolCall("shell-call", tool.Definition.Name, HostDirectArguments(executable)));
+        var engine = CreateEngine(workspace, rules);
+        Assert.That(engine.Evaluate(preparation).MatchedRuleId, Is.Not.Null);
+        var json = await File.ReadAllTextAsync(configPath);
+        var duplicate = duplicateEntryKey
+            ? json.Replace("\"ruleId\":", "\"ruleId\": \"duplicate\", \"ruleId\":", StringComparison.Ordinal)
+            : json.Replace("\"commandRuleConfirmations\":", "\"commandRuleConfirmations\": [], \"commandRuleConfirmations\":",
+                           StringComparison.Ordinal);
+        using var document = JsonDocument.Parse(duplicate);
+        Assert.That(duplicate, Is.Not.EqualTo(json));
+        await File.WriteAllTextAsync(configPath, duplicate);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
+            () => UserConfigStore.LoadAsync(configPath, CancellationToken.None));
+
+        Assert.That(error!.Message, Does.Contain(configPath).And.Contain("duplicate JSON key"));
+        Assert.That(error.Message, Does.Contain(duplicateEntryKey
+            ? "settings.permissions.commandRuleConfirmations[0]"
+            : "settings.permissions"));
+        Assert.That(engine.Evaluate(preparation).Decision, Is.EqualTo(PermissionDecision.Ask));
+        var loaded = await rules.LoadAsync(CancellationToken.None);
+        Assert.That(loaded.FileError, Does.Contain("duplicate JSON key"));
+    }
+
     private static InstructionBoundaryCheck Unchanged => new(InstructionBoundaryStatus.Unchanged, null, null, null);
 
     private static async Task EnqueueAmendmentAsync(
