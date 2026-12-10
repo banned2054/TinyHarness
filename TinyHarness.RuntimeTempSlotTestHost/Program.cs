@@ -4,51 +4,41 @@ namespace TinyHarness.RuntimeTempSlotTestHost;
 
 /// <summary>
 ///     <para>
-///         离线回归专用的测试宿主入口：分派生产接续进程命令与三个隐藏测试命令，命令之外只打印用法并返回 2。
+///         离线回归测试宿主入口：分派跨平台的命令规则权限求值，以及 Windows 上的生产接续进程与槽位测试命令。
 ///     </para>
 ///     <para>
-///         The offline-regression test host entry point: it dispatches the production continuation-process command and
-///         the three hidden test commands, and otherwise prints usage and returns 2.
+///         Entry point for offline regression tests. Dispatches cross-platform command-rule permission evaluation,
+///         plus the production continuation process and slot test commands on Windows.
 ///     </para>
 /// </summary>
-/// <remarks>
-///     <para>
-///         测试宿主复用 Core 的生产退出交接与接续进程实现，只把准备槽位、启动后台后代、交接后保持存活与重新
-///         分配槽位的测试命令移出发布 CLI；测试命令运行前不初始化 GUI、诊断日志或用户配置。
-///     </para>
-///     <para>
-///         The test host reuses Core's production shutdown hand-off and continuation-process implementation and only
-///         moves the test commands that prepare a slot, start a background descendant, stay alive after the hand-off,
-///         and re-allocate a slot out of the release CLI; running a test command never initializes a GUI, diagnostic
-///         logs, or user configuration.
-///     </para>
-/// </remarks>
 internal static class Program
 {
     /// <summary>
     ///     <para>
-    ///         分派测试宿主命令：接续进程命令直接交给生产实现，测试命令在正常返回前执行与生产宿主相同的
-    ///         槽位租约退出交接；保持存活的命令在交接落 report 后等待测试写入的 signal 文件再退出。
+    ///         权限求值使用显式指定的测试配置、工作区和 Shell 参数，输出判定后返回。接续进程命令交给生产实现。
+    ///         槽位测试命令在正常返回前执行生产租约交接；保持存活的命令写出报告后等待测试信号。
     ///     </para>
     ///     <para>
-    ///         Dispatches the test host commands: the continuation-process command goes straight to the production
-    ///         implementation, while the test commands perform the same slot-lease shutdown hand-off as a production
-    ///         host before returning normally; the stay-alive command writes its hand-off report and then waits for a
-    ///         test-owned signal file before exiting.
+    ///         Permission evaluation takes an explicit test config, workspace, and shell arguments, then prints the
+    ///         verdict and returns. The continuation command delegates to production code. Slot tests hand off leases
+    ///         as in production before returning normally. The stay-alive command reports the hand-off and waits for a signal.
     ///     </para>
     /// </summary>
     public static async Task<int> Main(string[] args)
     {
+        var command = args.FirstOrDefault();
+        if (command == PersistentCommandRuleTestCommand.Name)
+            return PersistentCommandRuleTestCommand.Run(args[1..]);
+
         if (!OperatingSystem.IsWindows())
         {
-            await Console.Error.WriteLineAsync("The runtime temp slot test host requires Windows.").ConfigureAwait(false);
+            await Console.Error.WriteLineAsync("Runtime temp slot commands require Windows.").ConfigureAwait(false);
             return 2;
         }
 
         if (SandboxRuntimeTempSlotReaper.IsCommandLine(args))
             return await SandboxRuntimeTempSlotReaper.RunCommandLineAsync(args, Console.Error).ConfigureAwait(false);
 
-        var command = args.FirstOrDefault();
         int exitCode;
         if (command is RuntimeTempSlotTestCommands.HostCommandName or
                        RuntimeTempSlotTestCommands.HostWithSignalCommandName)
@@ -61,7 +51,8 @@ internal static class Program
                                    $"Usage: {RuntimeTempSlotTestCommands.HostCommandName} <home> <reportPath> " +
                                    $"<seconds> | {RuntimeTempSlotTestCommands.HostWithSignalCommandName} <home> " +
                                    $"<reportPath> <seconds> <signalPath> | " +
-                                   $"{RuntimeTempSlotTestCommands.AcquireCommandName} <home> <reportPath>")
+                                   $"{RuntimeTempSlotTestCommands.AcquireCommandName} <home> <reportPath> | " +
+                                   PersistentCommandRuleTestCommand.Usage)
                          .ConfigureAwait(false);
             return 2;
         }
