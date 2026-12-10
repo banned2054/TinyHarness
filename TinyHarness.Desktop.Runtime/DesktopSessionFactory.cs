@@ -165,7 +165,7 @@ public sealed partial class DesktopSessionFactory
             throw new ArgumentOutOfRangeException(nameof(request), "The project-assignment state is invalid.");
         var root = Path.GetFullPath(request.WorkspaceRoot);
         if (!Directory.Exists(root)) throw new DirectoryNotFoundException(root);
-        var userPath = _userConfigPath ?? UserConfigStore.DefaultFilePath();
+        var userPath = Path.GetFullPath(_userConfigPath ?? UserConfigStore.DefaultFilePath());
         var user     = await UserConfigStore.LoadAsync(userPath, cancellationToken).ConfigureAwait(false);
         EnsurePermissionConfigConfirmed(user);
         // 常设信任三态只来自可信用户设置与显式确认记录；未确认时组合与引擎都按逐次审批消费。
@@ -208,14 +208,19 @@ public sealed partial class DesktopSessionFactory
         // （helper 会把缺失条目物化为目录，绝不能让信任文件被物化）；应用层保护按路径形态恒生效。
         var                       trustPath = Path.Combine(Path.GetDirectoryName(userPath)!, "workspace-trust.json");
         // C1 权限系统实例（实际路径）：组合期写根重叠校验与 grant 校验共用，底层不重新猜默认路径。
+        var commandRules            = new PersistentCommandRuleService(userPath);
+        var rulesDirectory          = commandRules.RulesDirectory;
         var provisionLeaseDirectory = GlobalDenyReadRefreshGate.DefaultProvisionLeaseDirectory;
-        var permissionSystemPaths   = new List<string> { userPath, trustPath, directory, provisionLeaseDirectory };
-        // 基线广泛读保护的 C1 宿主密钥路径：组合与授权指纹共用同一列表，守卫重算同一 deny 集。
+        var permissionSystemPaths   = new List<string>
+        {
+            userPath, trustPath, rulesDirectory, directory, provisionLeaseDirectory
+        };
+        // 规则目录的就绪和身份由进程准备与派发复核；可修复的目录状态不进入会话指纹。
         var                       baselineProtectedPaths = new List<string> { userPath };
         WindowsSandboxComponentResolution? resolvedSandboxComponents = null;
         if (sandboxSettings is { Enabled: true } settings)
         {
-            // 只派生应用层保护路径；组件检查、目录创建与顶层读根规划延迟到首次沙箱工具准备。
+            // 只派生应用层保护路径；组件检查与顶层读根规划延迟到首次沙箱工具准备。
             if (File.Exists(trustPath)) baselineProtectedPaths.Add(trustPath);
             resolvedSandboxComponents = WindowsSandboxComponentResolver.Resolve(settings, _appBaseDirectory);
             sandboxComponents = new WindowsSandboxComponents
@@ -238,7 +243,10 @@ public sealed partial class DesktopSessionFactory
         // 会话存储与沙箱组件）与可信附加根集中分类；保护根集合与 CLI 取超集（B7），
         // trust.json 尚未由 CLI 创建时按路径形态保护（将来落盘即受保护）。
         // 与 CLI 共用应用层宿主管理路径清单，常驻包缓存和工具目录继续按运行时根分类。
-        var permissionSystemRoots = new List<string> { userPath, trustPath, directory, provisionLeaseDirectory };
+        var permissionSystemRoots = new List<string>
+        {
+            userPath, trustPath, rulesDirectory, directory, provisionLeaseDirectory
+        };
         if (sandboxComponents is not null)
         {
             if (resolvedSandboxComponents?.Setup.CandidatePath is { } setupPath)
@@ -284,11 +292,15 @@ public sealed partial class DesktopSessionFactory
                                                standingNetworkEnabled : standingNetworkEnabled,
                                                resourcePolicy : resourcePolicy,
                                                grantRegistry : grants,
-                                               frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation);
+                                               frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation,
+                                               commandRules : commandRules);
         DesktopWorkspaceCoordinator? repair = null;
         if (sandboxComponents is not null && sandboxSettings is { } aclSandboxSettings)
         {
-            var grantProtected = new List<string> { userPath, directory, sandboxComponents.SandboxHome };
+            var grantProtected = new List<string>
+            {
+                userPath, rulesDirectory, directory, sandboxComponents.SandboxHome
+            };
             if (resolvedSandboxComponents?.Setup.CandidatePath is { } setupPath)
                 grantProtected.Add(setupPath);
             if (resolvedSandboxComponents?.Runner.CandidatePath is { } runnerPath)
@@ -324,11 +336,15 @@ public sealed partial class DesktopSessionFactory
                                                               () => TimeSpan.FromSeconds(permissionHost!
                                                                  .EffectiveModelTimeouts
                                                                  .ApprovalTimeoutSeconds));
-        // 定义可立即发给模型；真正的沙箱、能力快照和执行身份在首次 workspace Shell 准备时一起冻结。
-        ITool restrictedShell = sandboxConfigured
-            ? new DeferredShellTool(ShellTool.CreateDefinition(windowsRestrictedTokenSandbox : true), token =>
+        var hostShell = new ShellTool(workspace, config.DefaultToolTimeoutSeconds, secrets,
+                                      executionPolicy : ProcessExecutionPolicy.Host());
+        PermissionShellTool shellRouter;
+        if (sandboxSettings is { Enabled: true })
+        {
+            // 两个作用域共用就绪门。必须先组合包含规则目录保护的沙箱，才能冻结进程计划。
+            shellRouter = CreateDeferredSandboxShell(rulesDirectory, hostShell, (readyRulesDirectory, token) =>
             {
-                foreach (var writeRoot in sandboxSettings!.AdditionalWriteRoots)
+                foreach (var writeRoot in sandboxSettings.AdditionalWriteRoots)
                     SessionStorePaths.EnsureOutsideWorkspace(directory, writeRoot, "settings.sessionStoreDirectory");
                 SandboxBaselineReadProtection? baseline;
                 if (BaselineReadProtectionOverride is { } planner)
@@ -341,8 +357,8 @@ public sealed partial class DesktopSessionFactory
                     // 正常生产入口走顶层读根规划：只枚举 profile 直接子项一层，诊断事件由
                     // 规划器自带（baseline-top-level）；顶层枚举或簿记协调失败时准备失败
                     // （fail-closed），命令保持未启动。
-                    baseline = WindowsSandboxComposer.PlanBaselineReadProtectionTopLevel(baselineProtectedPaths,
-                                                                                         directory,
+                    string[] protectedReadPaths = [.. baselineProtectedPaths, readyRulesDirectory];
+                    baseline = WindowsSandboxComposer.PlanBaselineReadProtectionTopLevel(protectedReadPaths, directory,
                                                                                          sandboxSettings, token);
                 }
 
@@ -350,15 +366,20 @@ public sealed partial class DesktopSessionFactory
                 var sandbox = WindowsSandboxComposer.Compose(compositionSettings ?? sandboxSettings, root, secrets,
                                                              user.Settings?.Network, baseline, permissionSystemPaths,
                                                              _appBaseDirectory);
+                EnsureCommandRulesReadProtection(sandbox.Policy, readyRulesDirectory);
                 token.ThrowIfCancellationRequested();
                 var backend = repair is null ? sandbox.Backend : new DesktopWorkspaceBackend(sandbox.Backend, repair);
-                return CreateWorkspaceShellTool(workspace, config.DefaultToolTimeoutSeconds, backend, sandbox, grants,
-                                                permissionSystemPaths);
-            })
-            : CreateWorkspaceShellTool(workspace, config.DefaultToolTimeoutSeconds, new HostProcessBackend(secrets),
-                                       null, grants, permissionSystemPaths);
-        var hostShell = new ShellTool(workspace, config.DefaultToolTimeoutSeconds, secrets,
-                                      executionPolicy : ProcessExecutionPolicy.Host());
+                return CreateWorkspaceShellTool(workspace, config.DefaultToolTimeoutSeconds, backend, sandbox,
+                                                grants, permissionSystemPaths);
+            });
+        }
+        else
+        {
+            var restrictedShell = CreateWorkspaceShellTool(workspace, config.DefaultToolTimeoutSeconds,
+                                                          new HostProcessBackend(secrets), null, grants,
+                                                          permissionSystemPaths);
+            shellRouter = new PermissionShellTool(restrictedShell, hostShell);
+        }
         ITool[] toolSet =
         [
             new ListFilesTool(workspace, resourcePolicy : resourcePolicy),
@@ -366,7 +387,9 @@ public sealed partial class DesktopSessionFactory
             new ReadFileTool(workspace, resourcePolicy : resourcePolicy),
             new ApplyPatchTool(workspace, resourcePolicy),
             // 路由只按 executionScope：host 是显式 Level 3 申请，权限模式不再参与工具路由。
-            new PermissionShellTool(restrictedShell, hostShell)
+            shellRouter,
+            new ListCommandRulesTool(commandRules, root),
+            new ManageCommandRulesTool(commandRules, root)
         ];
         var tools = new ToolRegistry(toolSet.Select(tool => access.Guard(() => tool)));
         var options = new AgentOptions

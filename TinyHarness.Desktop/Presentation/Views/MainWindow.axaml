@@ -57,14 +57,26 @@
                                         Background="{DynamicResource PanelBackgroundBrush}" Padding="16"
                                         CornerRadius="{DynamicResource AppPanelCornerRadius}">
                                     <StackPanel Spacing="10">
-                                        <TextBlock Text="工具请求审批" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding ApprovalHeader}" FontWeight="SemiBold" />
                                         <ScrollViewer MaxHeight="200">
                                             <TextBlock Text="{Binding ApprovalText}" Classes="tool-mono" />
                                         </ScrollViewer>
                                         <WrapPanel Orientation="Horizontal">
-                                            <Button Content="本次操作允许" Command="{Binding AllowOnceCommand}"
+                                            <Button Content="仅批准本次" Command="{Binding AllowOnceCommand}"
                                                     CommandParameter="{Binding ApprovalId}"
-                                                    Margin="0,0,8,0" />
+                                                    IsVisible="{Binding IsNotRuleChange}" Margin="0,0,8,0" />
+                                            <Button Content="确认并保存规则变更"
+                                                    Command="{Binding AllowOnceCommand}"
+                                                    CommandParameter="{Binding ApprovalId}"
+                                                    IsVisible="{Binding IsRuleChangePrompt}" Margin="0,0,8,0" />
+                                            <Button Content="批准并保存规则（精确）"
+                                                    Command="{Binding AllowAndSaveExactRuleCommand}"
+                                                    CommandParameter="{Binding ApprovalId}"
+                                                    IsVisible="{Binding CanSavePersistentRule}" Margin="0,0,8,0" />
+                                            <Button Content="批准并保存规则（前缀，允许追加参数）"
+                                                    Command="{Binding AllowAndSavePrefixRuleCommand}"
+                                                    CommandParameter="{Binding ApprovalId}"
+                                                    IsVisible="{Binding CanSavePersistentRule}" Margin="0,0,8,0" />
                                             <Button Content="本次运行允许" Command="{Binding AllowTurnCommand}"
                                                     CommandParameter="{Binding ApprovalId}"
                                                     IsVisible="{Binding CanAllowTurn}" Margin="0,0,8,0" />

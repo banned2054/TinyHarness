@@ -116,6 +116,12 @@ public sealed partial class SessionViewModel : ObservableObject
         AllowOnceCommand =
             new RelayCommand<string>(id => Respond(id, ApprovalResolution.Granted(GrantScope.SingleOperation)),
                                      id => IsAllowedScope(id, GrantScope.SingleOperation));
+        AllowAndSaveExactRuleCommand =
+            new RelayCommand<string>(id => Respond(id, ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact)),
+                                     id => IsCurrentApproval(id) && CanSavePersistentRule);
+        AllowAndSavePrefixRuleCommand =
+            new RelayCommand<string>(id => Respond(id, ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Prefix)),
+                                     id => IsCurrentApproval(id) && CanSavePersistentRule);
         AllowTurnCommand = new RelayCommand<string>(id => Respond(id, ApprovalResolution.Granted(GrantScope.Turn)),
                                                     id => IsAllowedScope(id, GrantScope.Turn));
         AllowSessionCommand = new RelayCommand<string>(
@@ -264,6 +270,8 @@ public sealed partial class SessionViewModel : ObservableObject
     public RelayCommand                                    PauseCommand { get; }
     public RelayCommand                                    ResumeCommand { get; }
     public RelayCommand<string>                            AllowOnceCommand { get; }
+    public RelayCommand<string>                            AllowAndSaveExactRuleCommand { get; }
+    public RelayCommand<string>                            AllowAndSavePrefixRuleCommand { get; }
     public RelayCommand<string>                            AllowTurnCommand { get; }
     public RelayCommand<string>                            AllowSessionCommand { get; }
     public RelayCommand<string>                            DenyCommand { get; }
@@ -392,6 +400,22 @@ public sealed partial class SessionViewModel : ObservableObject
 
     public bool HasApproval => _approval is not null;
 
+    public bool CanSavePersistentRule => _approval is { CanSavePersistentRule: true };
+
+    /// <summary>
+    ///     <para>本次审批是否为持久规则变更：批准即提交持久变更，不再显示「仅批准本次」。</para>
+    ///     <para>Whether this approval is a persistent rule change: approving commits a durable change, so the per-call label is not shown.</para>
+    /// </summary>
+    public bool IsRuleChangePrompt => _approval is { IsRuleChange: true };
+
+    public bool IsNotRuleChange => !IsRuleChangePrompt;
+
+    /// <summary>
+    ///     <para>审批卡标题：规则变更使用独立标题，不把持久变更显示为普通工具审批。</para>
+    ///     <para>The approval card header: rule changes use a distinct title rather than a generic tool-approval label.</para>
+    /// </summary>
+    public string ApprovalHeader => IsRuleChangePrompt ? "确认持久命令规则变更" : "工具请求审批";
+
     public bool CanAllowTurn => _approval is { Level: not PermissionLevel.Level3 } approval &&
                                 approval.AllowedScopes.Contains(GrantScope.Turn);
 
@@ -403,11 +427,26 @@ public sealed partial class SessionViewModel : ObservableObject
     // 审批卡文本：Level 是展示/审计分类（D2），如实呈现执行等级；不构成授权来源。
     // 展示事实行（隔离声明、文件与网络权限、有效期、活动授权摘要）与 CLI 审批器同源一致。
     public string ApprovalText => _approval is { } approval
-        ? $"{approval.ReviewerNote}\n[{approval.Level}] {BackendIdentity(approval.Level)}\n{approval.ToolName}\n{approval.Summary}\n{approval.Arguments}\n{string.Join('\n', approval.TargetPaths)}\n{approval.ExecutionPolicy}" +
+        ? $"{approval.ReviewerNote}\n[{approval.Level}] {ApprovalBackendIdentity(approval)}\n{approval.ToolName}\n{approval.Summary}\n{approval.Arguments}\n{string.Join('\n', approval.TargetPaths)}\n{approval.ExecutionPolicy}" +
           (approval.DisplayNotes is { } notes && notes.Count > 0
               ? "\n" + string.Join('\n', notes)
               : string.Empty)
         : string.Empty;
+
+    /// <summary>
+    ///     <para>
+    ///         审批卡正文的后端行：持久规则变更不是命令执行，如实标注为受信宿主的规则变更确认，
+    ///         不套用宿主进程执行后端措辞。
+    ///     </para>
+    ///     <para>
+    ///         The backend line of the approval card: a persistent rule change is not a command execution, so it
+    ///         is labeled as a trusted-host rule-change confirmation instead of host-process execution wording.
+    ///     </para>
+    /// </summary>
+    private static string ApprovalBackendIdentity(DesktopApproval approval) =>
+        approval.IsRuleChange
+            ? "类型：持久命令规则变更（批准即写入规则，不是一次命令授权）"
+            : BackendIdentity(approval.Level);
 
     /// <summary>
     ///     <para>更新会话侧栏置顶状态；未建立会话不参与置顶。</para>
@@ -876,6 +915,10 @@ public sealed partial class SessionViewModel : ObservableObject
         {
             _approval = approval;
             OnPropertyChanged(nameof(HasApproval));
+            OnPropertyChanged(nameof(CanSavePersistentRule));
+            OnPropertyChanged(nameof(IsRuleChangePrompt));
+            OnPropertyChanged(nameof(IsNotRuleChange));
+            OnPropertyChanged(nameof(ApprovalHeader));
             OnPropertyChanged(nameof(CanAllowTurn));
             OnPropertyChanged(nameof(CanAllowSession));
             OnPropertyChanged(nameof(ApprovalId));

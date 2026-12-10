@@ -21,9 +21,11 @@ public sealed record DesktopApproval(
     string?                   ExecutionPolicy,
     PermissionLevel           Level,
     IReadOnlyList<GrantScope> AllowedScopes,
-    string?                   ReviewerNote = null,
-    AiReviewResult?           Review       = null,
-    IReadOnlyList<string>?    DisplayNotes = null);
+    string?                   ReviewerNote          = null,
+    AiReviewResult?           Review                = null,
+    IReadOnlyList<string>?    DisplayNotes          = null,
+    bool                      CanSavePersistentRule = false,
+    bool                      IsRuleChange          = false);
 
 /// <summary>
 ///     <para>将 Core 审批等待交给桌面；取消或过期的裁决不能批准下一次调用。</para>
@@ -55,7 +57,9 @@ public sealed class DesktopApprovalProvider(
                                           request.AllowedScopes,
                                           request.ReviewerNote is { } note ? redact(note) : null,
                                           request.Review,
-                                          request.DisplayNotes?.Select(redact).ToArray());
+                                          request.DisplayNotes?.Select(redact).ToArray(),
+                                          request.CanSavePersistentRule,
+                                          request.IsRuleChange);
         var completion =
             new TaskCompletionSource<ApprovalResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
