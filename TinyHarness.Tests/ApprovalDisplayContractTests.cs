@@ -157,8 +157,11 @@ public class ApprovalDisplayContractTests
                 "network: not sandboxed — follows the host account's actual network permissions"));
             Assert.That(lines.Any(line => line.Contains("sandbox network stays restricted")), Is.False,
                         "宿主申请档不得输出沙箱网络行。");
-            Assert.That(lines[3], Is.EqualTo("validity: allow once (this attempt only)"));
-            Assert.That(lines[4], Is.EqualTo("active grants: (none)"));
+            // 宿主风险声明：授权宿主构建/测试命令同时允许其构建任务、测试代码与子进程在宿主运行。
+            Assert.That(lines.Any(line => line.StartsWith("host risk:", StringComparison.Ordinal)), Is.True);
+            // 尾部两行固定为有效期与活动授权摘要，不受中间声明行数量影响。
+            Assert.That(lines[^2], Is.EqualTo("validity: allow once (this attempt only)"));
+            Assert.That(lines[^1], Is.EqualTo("active grants: (none)"));
         });
     }
 

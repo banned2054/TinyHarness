@@ -25,9 +25,25 @@ namespace TinyHarness.Core.Models.Permissions;
 ///     </para>
 /// </remarks>
 public sealed record ApprovalRequest(
-    ToolPreparation          Preparation,
-    PermissionLevel          Level,
+    ToolPreparation           Preparation,
+    PermissionLevel           Level,
     IReadOnlyList<GrantScope> AllowedScopes,
-    string?                  ReviewerNote,
-    AiReviewResult?          Review,
-    IReadOnlyList<string>?   DisplayNotes = null);
+    string?                   ReviewerNote,
+    AiReviewResult?           Review,
+    IReadOnlyList<string>?    DisplayNotes          = null,
+    bool                      RequireHumanApproval  = false,
+    bool                      CanSavePersistentRule = false)
+{
+    /// <summary>
+    ///     <para>
+    ///         本次请求是一次持久规则变更（<c>permission.rules_write</c>）：批准即提交持久变更，
+    ///         不是「仅批准本次调用」。宿主据此使用独立的确认文案与动作，隐藏按次范围的选项。
+    ///     </para>
+    ///     <para>
+    ///         This request is a persistent rule change (<c>permission.rules_write</c>): approving commits a
+    ///         persistent change rather than approving only this call. Hosts use a distinct confirmation label and
+    ///         action and hide per-call scope options accordingly.
+    ///     </para>
+    /// </summary>
+    public bool IsRuleChange => Preparation.Capability == "permission.rules.write";
+}

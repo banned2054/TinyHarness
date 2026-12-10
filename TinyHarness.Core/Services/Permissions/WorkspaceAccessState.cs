@@ -1,4 +1,5 @@
 using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Tools;
@@ -32,8 +33,7 @@ public sealed class WorkspaceAccessState(WorkspaceDirectoryIdentity identity)
     /// </summary>
     public ITool Guard(Func<ITool> source) => new GuardedTool(this, source);
 
-    // internal：派发前复核（FrozenCapabilityScopeReader）需穿透守卫包装读取冻结的进程计划；
-    // 仅可见性放宽，无行为变化。
+    // 派发复核读取内层冻结计划；实际执行仍通过守卫。
     internal sealed class GuardedTool(WorkspaceAccessState state, Func<ITool> source) : ITool
     {
         public ToolDefinition Definition => source().Definition;
@@ -54,18 +54,44 @@ public sealed class WorkspaceAccessState(WorkspaceDirectoryIdentity identity)
         public Task<ToolResult> ExecuteAsync(ToolPreparation preparation, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (preparation.ExecutionPlan is not GuardedPlan plan || plan.Owner != this ||
-                plan.Revision                                                   != state.Revision)
+            var plan = ValidateExecutionPlan(preparation);
+            return plan.Tool.ExecuteAsync(WithOuterCoverage(preparation, plan.Preparation), cancellationToken);
+        }
+
+        internal Task<ToolResult> ExecuteConfirmedProposalAsync(
+            ToolPreparation preparation, PersistentCommandRuleProposal proposal,
+            Func<CancellationToken, Task> validateBeforeCommitAsync, CancellationToken cancellationToken,
+            Func<Action, CancellationToken, Task>? commitConfirmationAsync)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var plan = ValidateExecutionPlan(preparation);
+
+            async Task ValidateGuardedProposalAsync(CancellationToken token)
+            {
+                await validateBeforeCommitAsync(token).ConfigureAwait(false);
+                ValidateExecutionPlan(preparation);
+            }
+
+            return ManageCommandRulesTool.DispatchConfirmedProposalAsync(
+                plan.Tool, WithOuterCoverage(preparation, plan.Preparation), proposal,
+                ValidateGuardedProposalAsync, cancellationToken, commitConfirmationAsync);
+        }
+
+        internal GuardedPlan ValidateExecutionPlan(ToolPreparation preparation)
+        {
+            if (preparation.ExecutionPlan is not GuardedPlan plan ||
+                plan.Owner != this ||
+                plan.Revision != state.Revision)
                 throw new InvalidOperationException("Workspace access changed; prepare and authorize the tool again.");
             if (state.IsReadOnly && !ToolCapabilities.IsReadOnly(plan.Preparation.Capability))
                 throw new
                     InvalidOperationException("This workspace is read-only. Use the host /trust command to change access.");
             state.Identity.EnsureUnchanged();
-            var inner = preparation.Coverage is { } coverage
-                ? plan.Preparation.WithInstructionCoverage(coverage)
-                : plan.Preparation;
-            return plan.Tool.ExecuteAsync(inner, cancellationToken);
+            return plan;
         }
+
+        private static ToolPreparation WithOuterCoverage(ToolPreparation outer, ToolPreparation inner) =>
+            outer.Coverage is { } coverage ? inner.WithInstructionCoverage(coverage) : inner;
 
         private ToolPreparation Bind(ITool tool, ChatToolCall call) => Bind(tool, tool.Prepare(call));
 

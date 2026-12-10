@@ -32,13 +32,22 @@ public enum ApprovalResolutionKind
 ///     </para>
 /// </summary>
 public sealed record ApprovalResolution(
-    ApprovalResolutionKind Kind,
-    GrantScope?            Scope,
-    string?                Reason)
+    ApprovalResolutionKind          Kind,
+    GrantScope?                     Scope,
+    string?                         Reason,
+    PersistentCommandRuleMatchKind? SavePersistentRuleMatch = null)
 {
     /// <summary>创建带授权范围的批准结论。Creates a granted resolution with the approved scope.</summary>
     public static ApprovalResolution Granted(GrantScope scope) =>
         new(ApprovalResolutionKind.Granted, scope, null);
+
+    /// <summary>
+    ///     <para>创建批准本次并保存为持久宿主规则的结论。</para>
+    ///     <para>Creates a resolution that approves this invocation and saves it as a persistent host rule.</para>
+    /// </summary>
+    public static ApprovalResolution GrantedAndSaveRule(
+        PersistentCommandRuleMatchKind match = PersistentCommandRuleMatchKind.Exact) =>
+        new(ApprovalResolutionKind.Granted, GrantScope.SingleOperation, null, match);
 
     /// <summary>创建带理由的拒绝结论。Creates a denied resolution with a reason.</summary>
     public static ApprovalResolution Denied(string reason) =>

@@ -22,7 +22,8 @@ public static class ToolCapabilities
         "filesystem.list",
         "filesystem.search",
         "filesystem.read",
-        "session.work"
+        "session.work",
+        "permission.rules.read"
     };
 
     /// <summary>

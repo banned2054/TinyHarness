@@ -34,10 +34,11 @@ public sealed class PermissionShellTool(ITool restricted, ITool host) : ITool
                     "when the sandbox is unavailable the whole command fails instead of falling back to the host. " +
                     "'host' is an explicit Level 3 request to run the command directly as the TinyHarness process " +
                     "with no OS sandbox isolation; it is not an administrator elevation and grants nothing beyond " +
-                    "the host process's own permissions, and it always requires a single-operation approval "       +
-                    "bound to this exact call. "                                                                    +
-                    "Use 'host' only to rerun a specific command that failed at a sandbox boundary "                +
-                    "(for example writing to a protected path such as .git), "                                      +
+                    "the host process's own permissions. By default it requires a single-operation approval bound "   +
+                    "to this exact call, unless it matches a confirmed persistent host command rule for this "      +
+                    "workspace (mode='direct' only). "                                                              +
+                    "Use 'host' for commands matching an active workspace rule, or to rerun a specific command "    +
+                    "that failed at a sandbox boundary (for example writing to a protected path such as .git), "    +
                     "after confirming earlier steps left no uncertain side effects; never use it to bypass a refusal."
             };
             // 沙箱网络申请：全网访问而非窄授权；host 作用域无沙箱隔离，参数被忽略。

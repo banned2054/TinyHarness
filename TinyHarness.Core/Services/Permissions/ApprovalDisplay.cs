@@ -1,6 +1,7 @@
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Core.Services.Permissions;
 
@@ -35,13 +36,37 @@ public static class ApprovalDisplay
         ToolPreparation           preparation,
         PermissionLevel           level,
         IReadOnlyList<GrantScope> allowedScopes,
-        IReadOnlyList<Grant>      activeGrants)
+        IReadOnlyList<Grant>      activeGrants,
+        string?                   workspaceRoot           = null,
+        bool                      canSavePersistentRule   = false,
+        string?                   verifiedExecutablePath  = null,
+        string?                   verifiedExecutableSha256 = null,
+        PersistentCommandRuleProposal? ruleWriteProposal = null)
     {
         ArgumentNullException.ThrowIfNull(preparation);
         ArgumentNullException.ThrowIfNull(allowedScopes);
         ArgumentNullException.ThrowIfNull(activeGrants);
 
         var lines            = new List<string>(8);
+        if (preparation.Capability == "permission.rules.write")
+        {
+            lines.Add("backend: trusted host rule service (requires explicit human confirmation; AI auto-approval bypassed)");
+            // 差异只能来自授权阶段构建的冻结提案：计划内没有提案说明目标未通过边界检查或无法核实。
+            var proposal = ruleWriteProposal ?? FrozenCapabilityScopeReader.TryGetRuleProposal(preparation);
+            if (proposal is null)
+                lines.Add("diff: unavailable — the rule target could not be verified against the resource boundary; " +
+                          "no change will be committed.");
+            else
+            {
+                foreach (var diff in proposal.DiffLines) lines.Add(diff);
+                foreach (var fact in proposal.RiskFacts) lines.Add(fact);
+            }
+
+            lines.Add("validity: confirms this one persistent rule change (this frozen rule revision will be written; " +
+                      "the approved command itself is not a one-time grant)");
+            return lines;
+        }
+
         var isHostRequest    = preparation.RequestedBackend == ProcessExecutionBackendKind.Host;
         var isProcessExecute = preparation.Capability       == "process.execute";
         // 后端三分展示（H1）：沙箱命令、显式宿主申请与文件工具各自如实；文件工具运行在宿主
@@ -64,6 +89,22 @@ public static class ApprovalDisplay
             // 显式宿主申请（M1）：路由层清除沙箱网络标志，文件与网络权限如实按宿主账户展示。
             lines.Add("file permissions: the host account's actual file permissions (no OS sandbox)");
             lines.Add("network: not sandboxed — follows the host account's actual network permissions");
+            lines.Add("host risk: granting a host build/test command also permits its build tasks, test code, and child processes to run on the host.");
+            if (!string.IsNullOrWhiteSpace(workspaceRoot))
+                lines.Add($"workspace: {workspaceRoot}");
+            if (FrozenCapabilityScopeReader.TryGetProcessPlan(preparation) is { } hostPlan)
+            {
+                var displayExec = verifiedExecutablePath ?? hostPlan.ResolvedExecutable ?? hostPlan.Executable;
+                var displaySha  = verifiedExecutableSha256 ?? hostPlan.ExecutableSha256;
+                lines.Add($"executable: {displayExec}");
+                if (!string.IsNullOrWhiteSpace(displaySha))
+                    lines.Add($"executable sha256: {displaySha}");
+                lines.Add($"arguments: {PersistentCommandRuleStore.FormatArgumentsJson(hostPlan.Arguments)}");
+                lines.Add($"working directory: {hostPlan.WorkingDirectory}");
+            }
+
+            if (canSavePersistentRule)
+                lines.Add("persistent rule options: exact matches this exact argument array only; prefix allows appending arbitrary additional arguments.");
         }
         else
         {

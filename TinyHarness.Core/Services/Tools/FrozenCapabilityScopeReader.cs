@@ -1,3 +1,4 @@
+using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
@@ -49,25 +50,48 @@ public static class FrozenCapabilityScopeReader
     {
         ArgumentNullException.ThrowIfNull(preparation);
 
-        var plan = UnwrapProcessPlan(preparation.ExecutionPlan);
+        var plan = UnwrapPlan<PreparedProcessExecution>(preparation.ExecutionPlan);
         return plan?.GrantScope is { } scope && !scope.IsEmpty
             ? new FrozenCapabilityScope(scope.ReadRoots, scope.WriteRoots, scope.MetadataWritePaths)
             : null;
     }
 
     /// <summary>
-    ///     <para>穿透包装计划定位冻结的进程执行计划；未知形态返回 null。</para>
-    ///     <para>Unwraps wrapper plans to the frozen process-execution plan; unknown shapes yield null.</para>
+    ///     <para>提取冻结的持久命令规则变更提案（穿透包装计划）；非规则变更调用返回 null。</para>
+    ///     <para>Extracts the frozen persistent-command-rule proposal (unwrapping wrapper plans), or null otherwise.</para>
     /// </summary>
-    private static PreparedProcessExecution? UnwrapProcessPlan(object? executionPlan)
+    public static PersistentCommandRuleProposal? TryGetRuleProposal(ToolPreparation preparation)
+    {
+        ArgumentNullException.ThrowIfNull(preparation);
+        return UnwrapPlan<PersistentCommandRuleProposal>(preparation.ExecutionPlan);
+    }
+
+    internal static ManageCommandRulesTool.PreparedRuleChange? TryGetRuleChange(ToolPreparation preparation) =>
+        UnwrapPlan<ManageCommandRulesTool.PreparedRuleChange>(preparation.ExecutionPlan);
+
+    /// <summary>
+    ///     <para>提取冻结的进程执行计划（穿透包装计划）；不是进程调用时返回 null。</para>
+    ///     <para>Extracts the frozen process-execution plan (unwrapping wrapper plans), or null for non-process calls.</para>
+    /// </summary>
+    public static PreparedProcessExecution? TryGetProcessPlan(ToolPreparation preparation)
+    {
+        ArgumentNullException.ThrowIfNull(preparation);
+        return UnwrapPlan<PreparedProcessExecution>(preparation.ExecutionPlan);
+    }
+
+    /// <summary>
+    ///     <para>穿透已知包装读取冻结计划；执行时仍由所属工具校验包装。</para>
+    ///     <para>Reads a frozen plan through known wrappers, whose owners still validate them at execution.</para>
+    /// </summary>
+    private static T? UnwrapPlan<T>(object? executionPlan) where T : class
     {
         var current = executionPlan;
         for (var depth = 0; depth < 8 && current is not null; depth++)
         {
             switch (current)
             {
-                case PreparedProcessExecution process:
-                    return process;
+                case T plan:
+                    return plan;
                 case PermissionShellTool.Plan routed:
                     current = routed.Preparation.ExecutionPlan;
                     break;

@@ -1,3 +1,5 @@
+using TinyHarness.Core.Models.Runtime;
+
 namespace TinyHarness.Core.Models.Permissions;
 
 /// <summary>
@@ -12,10 +14,15 @@ namespace TinyHarness.Core.Models.Permissions;
 ///     </para>
 /// </summary>
 public sealed record PermissionEvaluation(
-    PermissionDecision     Decision,
-    PermissionLevel        Level,
-    IReadOnlyList<string>  MissingCapabilities,
-    string                 Reason)
+    PermissionDecision        Decision,
+    PermissionLevel           Level,
+    IReadOnlyList<string>     MissingCapabilities,
+    string                    Reason,
+    string?                   MatchedRuleId         = null,
+    string?                   MatchedRuleRevision   = null,
+    string?                   MatchedConfirmationId = null,
+    string?                   AuthorizationSource   = null,
+    HostProcessLaunchBinding? LaunchBinding         = null)
 {
     /// <summary>
     ///     <para>创建带原因的拒绝结论；缺失能力默认为空。</para>
@@ -29,8 +36,19 @@ public sealed record PermissionEvaluation(
     ///     <para>创建放行结论。</para>
     ///     <para>Creates an allow verdict.</para>
     /// </summary>
-    public static PermissionEvaluation Allow(PermissionLevel level, string reason) =>
-        new(PermissionDecision.Allow, level, [], reason);
+    public static PermissionEvaluation Allow(PermissionLevel level, string reason,
+                                             HostProcessLaunchBinding? launchBinding = null) =>
+        new(PermissionDecision.Allow, level, [], reason, LaunchBinding: launchBinding);
+
+    /// <summary>
+    ///     <para>创建由已确认持久命令规则放行的结论。</para>
+    ///     <para>Creates an allow verdict backed by a confirmed persistent command rule.</para>
+    /// </summary>
+    public static PermissionEvaluation AllowByRule(
+        PermissionLevel level, string ruleId, string ruleRevision, string confirmationId, string reason,
+        HostProcessLaunchBinding? launchBinding = null) =>
+        new(PermissionDecision.Allow, level, [], reason, ruleId, ruleRevision, confirmationId, "persistent-rule",
+            launchBinding);
 
     /// <summary>
     ///     <para>创建需审批结论。</para>

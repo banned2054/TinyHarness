@@ -25,8 +25,8 @@ public sealed class AiRoutedApprovalProvider(
     public async Task<ApprovalResolution> PromptAsync(ApprovalRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (mode() != SessionApprovalMode.AIAutoReview) return await human.PromptAsync(request, cancellationToken)
-                                                                     .ConfigureAwait(false);
+        if (request.RequireHumanApproval || mode() != SessionApprovalMode.AIAutoReview)
+            return await human.PromptAsync(request, cancellationToken).ConfigureAwait(false);
 
         var outcome = await reviewer.ReviewAsync(request, context(), cancellationToken).ConfigureAwait(false);
         if (outcome.Failure is { } failure)

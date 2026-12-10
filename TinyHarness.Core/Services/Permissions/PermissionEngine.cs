@@ -7,6 +7,7 @@ using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
+using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Core.Services.Permissions;
 
@@ -55,11 +56,13 @@ public sealed class PermissionEngine
         new HashSet<string>(StringComparer.Ordinal)
         {
             "filesystem.list", "filesystem.search", "filesystem.read", "filesystem.write",
-            "process.execute", "session.work"
+            "process.execute", "session.work",
+            "permission.rules.read", "permission.rules.write"
         };
 
-    private static readonly IReadOnlyList<string> HostExecutionMissing = ["host-execution"];
-    private static readonly IReadOnlyList<string> NetworkAccessMissing = ["network-access"];
+    private static readonly IReadOnlyList<string> HostExecutionMissing   = ["host-execution"];
+    private static readonly IReadOnlyList<string> NetworkAccessMissing   = ["network-access"];
+    private static readonly IReadOnlyList<string> CommandRuleWriteMissing = ["command-rule-write"];
     private readonly        TimeProvider          _clock;
     private readonly        HashSet<string>       _deniedFingerprints = new(StringComparer.Ordinal);
     private readonly        List<PermissionRule>  _deniedRules        = [];
@@ -149,7 +152,8 @@ public sealed class PermissionEngine
                             IResourceAccessPolicy?                         resourcePolicy = null,
                             GrantRegistry?                                 grantRegistry = null,
                             TimeProvider?                                  clock = null,
-                            Func<ToolPreparation, FrozenCapabilityScope?>? frozenScopeReader = null)
+                            Func<ToolPreparation, FrozenCapabilityScope?>? frozenScopeReader = null,
+                            PersistentCommandRuleService?                  commandRules = null)
     {
         if (string.IsNullOrWhiteSpace(workspaceRoot))
             throw new ArgumentException("A workspace root is required.", nameof(workspaceRoot));
@@ -164,9 +168,22 @@ public sealed class PermissionEngine
         Grants                       = grantRegistry  ?? new GrantRegistry(clock);
         _clock                       = clock          ?? TimeProvider.System;
         _frozenScopeReader           = frozenScopeReader;
+        CommandRules                 = commandRules;
     }
 
     internal long AuthorizationRevision => Interlocked.Read(ref _authorizationRevision);
+
+    /// <summary>
+    ///     <para>本引擎绑定的工作区根目录。</para>
+    ///     <para>The workspace root bound to this engine.</para>
+    /// </summary>
+    public string WorkspaceRoot => _workspaceRoot;
+
+    /// <summary>
+    ///     <para>可选的持久宿主命令规则服务；为 null 时不启用持久命令规则匹配。</para>
+    ///     <para>Optional persistent host command rules service; null disables persistent rule matching.</para>
+    /// </summary>
+    public PersistentCommandRuleService? CommandRules { get; }
 
     /// <summary>
     ///     <para>本引擎使用的授权登记表；宿主通过它撤销授权并读取授权事件。</para>
@@ -253,8 +270,22 @@ public sealed class PermissionEngine
         if (classification.Level == PermissionLevel.Level1)
             return PermissionEvaluation.Allow(PermissionLevel.Level1, "Sandbox baseline operation.");
 
+        // 达到 Level 3 宿主审批点后，检查当前工作区已确认的持久命令规则（mode=direct）。
+        if (classification.Level == PermissionLevel.Level3         &&
+            preparation.Capability == "process.execute"            &&
+            preparation.RequestedBackend == ProcessExecutionBackendKind.Host &&
+            CommandRules is not null                               &&
+            FrozenCapabilityScopeReader.TryGetProcessPlan(preparation) is { IsDirectInvocation: true } hostPlan &&
+            CommandRules.TryMatchHostDirect(_workspaceRoot, hostPlan) is { } matchedRule)
+            return PermissionEvaluation.AllowByRule(PermissionLevel.Level3, matchedRule.Rule.Id,
+                                                    matchedRule.RuleRevision,
+                                                    matchedRule.Confirmation.ConfirmationId,
+                                                    $"Authorized by persistent command rule '{matchedRule.Rule.Id}' ({matchedRule.RuleRevision}).");
+
         // Level2/Level3 先尝试活动授权，再进入审批。
-        if (Grants.Peek(preparation, _clock.GetUtcNow()) is { } grant)
+        if (preparation.Capability != "permission.rules.write" &&
+            !RequiresApprovedHostTarget(preparation) &&
+            Grants.Peek(preparation, _clock.GetUtcNow()) is { } grant)
             return PermissionEvaluation.Allow(classification.Level,
                                               $"Authorized by grant {grant.GrantId} ({grant.Scope}).");
 
@@ -278,6 +309,36 @@ public sealed class PermissionEngine
     public Grant? ConsumeGrant(ToolPreparation preparation) => Grants.Consume(preparation, _clock.GetUtcNow());
 
     /// <summary>
+    ///     <para>判断显式 Host 请求是否需要绑定目标身份，冻结为 shell 模式时无需该绑定。</para>
+    ///     <para>Requires a target identity for explicit host requests unless the frozen plan declares shell mode.</para>
+    /// </summary>
+    internal static bool RequiresApprovedHostTarget(ToolPreparation preparation) =>
+        preparation.Capability == "process.execute" &&
+        preparation.RequestedBackend == ProcessExecutionBackendKind.Host &&
+        FrozenCapabilityScopeReader.TryGetProcessPlan(preparation) is not { IsDirectInvocation: false };
+
+    /// <summary>
+    ///     <para>
+    ///         授权前判断一个候选目标能否在不额外审批的前提下读取（例如为展示提案解析可执行文件）：
+    ///         仅当资源分类不是权限系统保护或已知敏感位置时为 true。未分类 fail-closed 返回 false。
+    ///     </para>
+    ///     <para>
+    ///         Decides before authorization whether a candidate target may be read without extra approval
+    ///         (for example resolving an executable to display a proposal): true only when the resource class
+    ///         is neither permission-system protected nor a known sensitive location. Unclassified targets
+    ///         fail closed to false.
+    ///     </para>
+    /// </summary>
+    internal bool IsReadAllowedWithoutApproval(string absolutePath)
+    {
+        if (string.IsNullOrWhiteSpace(absolutePath)) return false;
+        var classification = _resourcePolicy.Classify("filesystem.read", absolutePath);
+        return classification is not null &&
+               classification.Class is not (ResourceClass.PermissionSystemProtected
+                                            or ResourceClass.SensitiveLocation);
+    }
+
+    /// <summary>
     ///     <para>
     ///         复核硬限制、拒绝记忆、资源分类与当前活动授权；
     ///         任一失效即拒绝执行，调用方不得自动重放。
@@ -296,10 +357,25 @@ public sealed class PermissionEngine
     ///     <para>Consumes one dispatch credential and rechecks its plan, authorization revision and active grant.</para>
     /// </summary>
     internal PermissionEvaluation RevalidateForDispatch(
-        ToolPreparation preparation, ActiveCapabilitySnapshot? currentSnapshot, DispatchAuthorization? authorization)
+        ToolPreparation preparation, ActiveCapabilitySnapshot? currentSnapshot, DispatchAuthorization? authorization,
+        bool ruleLockHeld = false)
     {
         if (authorization is null || !authorization.TryUse(this, preparation, AuthorizationRevision))
             return PermissionEvaluation.Deny("Authorization invalidated before dispatch; re-issue the call.");
+        return RevalidateCore(preparation, currentSnapshot, authorization, ruleLockHeld);
+    }
+
+    /// <summary>
+    ///     <para>持久规则提交前复核已消费的人工批准。此处复核单次批准，不尝试匹配或重新加载规则。</para>
+    ///     <para>Rechecks a consumed human approval before committing a rule, without matching or reloading rules.</para>
+    /// </summary>
+    internal PermissionEvaluation RevalidateConsumedRuleChangeApproval(
+        ToolPreparation preparation, ActiveCapabilitySnapshot? currentSnapshot, DispatchAuthorization? authorization)
+    {
+        if (authorization is not { SingleOperationApproved: true, MatchedRuleId: null } ||
+            !authorization.IsConsumedFor(this, preparation, AuthorizationRevision))
+            return PermissionEvaluation.Deny("Authorization invalidated before saving the rule; re-issue the call.");
+
         return RevalidateCore(preparation, currentSnapshot, authorization);
     }
 
@@ -309,15 +385,71 @@ public sealed class PermissionEngine
     /// </summary>
     internal DispatchAuthorization CreateDispatchAuthorization(
         ToolPreparation preparation, long revision, string? grantId = null, bool singleOperationApproved = false,
-        DateTimeOffset? expiresUtc = null) =>
-        new(this, preparation, revision, grantId, singleOperationApproved, expiresUtc);
+        DateTimeOffset? expiresUtc = null, string? matchedRuleId = null, string? matchedRuleRevision = null,
+        string? matchedConfirmationId = null) =>
+        new(this, preparation, revision, grantId, singleOperationApproved, expiresUtc, matchedRuleId,
+            matchedRuleRevision, matchedConfirmationId);
+
+    /// <summary>
+    ///     <para>
+    ///         派发阶段「批准并保存」提交成功后，把本轮单次凭据换成绑定新规则确认的规则派发凭据，
+    ///         使启动前复核与跨进程规则锁覆盖首次执行。换绑沿用原批准的授权修订：原批准若已失效，
+    ///         新凭据同样失效，不得借换绑刷新授权。
+    ///     </para>
+    ///     <para>
+    ///         After a successful "approve and save" commit at dispatch, replaces the round's single-operation
+    ///         credential with a rule-dispatch credential bound to the new confirmation so the pre-start recheck
+    ///         and the cross-process rule lock cover the first execution. The rebind keeps the original approval's
+    ///         revision: an already-invalidated approval yields an equally invalid credential, never a refreshed one.
+    ///     </para>
+    /// </summary>
+    internal DispatchAuthorization RebindToRuleDispatch(
+        DispatchAuthorization previous, ToolPreparation preparation, PersistentCommandRuleCommitResult commit)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        return new DispatchAuthorization(this, preparation, previous.AuthorizationRevision, null, false, null,
+                                         matchedRuleId: commit.RuleId,
+                                         matchedRuleRevision: commit.RuleRevision,
+                                         matchedConfirmationId: commit.ConfirmationId);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         为已完成人工确认的规则变更建立仅可派发一次的凭据，并绑定审批卡展示的冻结提案：
+    ///         执行阶段只能提交这份被确认的内容，目标在确认后漂移即提交失败。
+    ///     </para>
+    ///     <para>
+    ///         Creates a single-dispatch credential for a human-confirmed rule change and binds the frozen
+    ///         proposal shown on the approval card: execution may commit only that confirmed content, and a
+    ///         target drifting after confirmation fails the commit.
+    ///     </para>
+    /// </summary>
+    internal DispatchAuthorization CreateConfirmedRuleWriteDispatchAuthorization(
+        ToolPreparation preparation, long revision, PersistentCommandRuleProposal confirmedProposal) =>
+        new(this, preparation, revision, null, true, null, confirmedRuleProposal: confirmedProposal);
+
+    /// <summary>
+    ///     <para>
+    ///         为已完成人工宿主审批的冻结计划建立仅可派发一次的凭据，并绑定审批卡展示的已验证目标身份，
+    ///         使「仅批准本次」与「批准并保存规则」共用同一份解析结果，启动时按卡片所示身份复核。
+    ///     </para>
+    ///     <para>
+    ///         Creates a single-dispatch credential for a frozen plan approved as a host operation and binds the
+    ///         verified target identity shown on the approval card, so "approve once" and "approve and save rule"
+    ///         share one resolution result and the launch re-verifies the identity the card displayed.
+    ///     </para>
+    /// </summary>
+    internal DispatchAuthorization CreateApprovedHostDispatchAuthorization(
+        ToolPreparation preparation, long revision, ApprovedHostTarget target) =>
+        new(this, preparation, revision, null, true, null, target: target);
 
     /// <summary>
     ///     <para>复核共同的安全限制、冻结范围以及基线或显式授权。</para>
     ///     <para>Rechecks shared safety restrictions, frozen scope, and baseline or explicit authority.</para>
     /// </summary>
     private PermissionEvaluation RevalidateCore(
-        ToolPreparation preparation, ActiveCapabilitySnapshot? currentSnapshot, DispatchAuthorization? authorization)
+        ToolPreparation preparation, ActiveCapabilitySnapshot? currentSnapshot, DispatchAuthorization? authorization,
+        bool ruleLockHeld = false)
     {
         // 授权后仍可能变化的安全状态：worker/只读工作区、NeedsInspection 与拒绝记忆。
         if ((_denyNonReadOnlyCapabilities || _workspaceReadOnly?.Invoke() == true) &&
@@ -355,8 +487,69 @@ public sealed class PermissionEngine
                                                  classification.Level);
         }
 
+        if (authorization?.MatchedRuleId is { } matchedRuleId)
+        {
+            if (CommandRules is null                                                                  ||
+                preparation.Capability != "process.execute"                                           ||
+                preparation.RequestedBackend != ProcessExecutionBackendKind.Host                      ||
+                FrozenCapabilityScopeReader.TryGetProcessPlan(preparation) is not { IsDirectInvocation: true } hostPlan ||
+                CommandRules.TryMatchHostDirect(_workspaceRoot, hostPlan, matchedRuleId,
+                                                authorization.MatchedRuleRevision,
+                                                authorization.MatchedConfirmationId,
+                                                ruleLockHeld) is not { } matched ||
+                matched.Confirmation.WorkspaceIdentity is not { } workspaceIdentity)
+                return PermissionEvaluation.Deny("Persistent command rule was revoked, modified, or invalidated before dispatch.",
+                                                 classification.Level);
+
+            var launchBinding = new HostProcessLaunchBinding(matched.ResolvedExecutablePath,
+                                                             matched.ExecutableIdentity,
+                                                             matched.ExecutableSha256,
+                                                             matched.WorkspaceFinalPath,
+                                                             matched.WorkingDirectoryFinalPath,
+                                                             matched.WorkingDirectoryIdentity)
+            {
+                WorkspaceIdentity = workspaceIdentity
+            };
+            return PermissionEvaluation.AllowByRule(classification.Level, matchedRuleId,
+                                                    authorization.MatchedRuleRevision ?? string.Empty,
+                                                    authorization.MatchedConfirmationId ?? string.Empty,
+                                                    $"Revalidated against persistent command rule '{matchedRuleId}'.",
+                                                    launchBinding);
+        }
+
         if (authorization?.GrantId is { } expectedGrantId && grant?.GrantId != expectedGrantId)
             return PermissionEvaluation.Deny("Authorization revoked or expired before dispatch.", classification.Level);
+
+        // 单次宿主直接调用只能凭授权时冻结的目标身份派发。
+        if (authorization is not null && RequiresApprovedHostTarget(preparation))
+        {
+            if (authorization.ApprovedHostTarget is not { } approvedTarget ||
+                FrozenCapabilityScopeReader.TryGetProcessPlan(preparation) is not { IsDirectInvocation: true })
+                return PermissionEvaluation.Deny("Host direct execution requires a verified, approved target.",
+                                                 classification.Level);
+
+            var launchBinding = new HostProcessLaunchBinding(approvedTarget.ResolvedExecutable,
+                                                             approvedTarget.ExecutableIdentity,
+                                                             approvedTarget.ExecutableSha256,
+                                                             approvedTarget.WorkspaceFinalPath,
+                                                             approvedTarget.WorkingDirectoryFinalPath,
+                                                             approvedTarget.WorkingDirectoryIdentity,
+                                                             AllowInterpreters: true);
+            return PermissionEvaluation.Allow(classification.Level, "Revalidated against the approved host target.",
+                                              launchBinding);
+        }
+
+        // 派发凭据已绑定完整准备计划，规则提交还必须使用该凭据中冻结的确认提案。
+        if (preparation.Capability == "permission.rules.write")
+        {
+            if (authorization?.ConfirmedRuleProposal is not { } confirmedRuleProposal ||
+                FrozenCapabilityScopeReader.TryGetRuleChange(preparation) is not { } preparedChange ||
+                !preparedChange.Matches(confirmedRuleProposal))
+                return PermissionEvaluation.Deny("The confirmed rule proposal no longer matches the prepared rule change.",
+                                                 classification.Level);
+            return PermissionEvaluation.Allow(classification.Level, "Revalidated against the confirmed rule proposal.");
+        }
+
         if (classification.Level != PermissionLevel.Level1 &&
             grant is null                                  && authorization?.SingleOperationApproved != true)
             return PermissionEvaluation.Deny("No valid authorization remains for this operation.",
@@ -588,6 +781,14 @@ public sealed class PermissionEngine
             return (null, PermissionLevel.Level1, null, Array.Empty<string>());
         }
 
+        if (preparation.Capability == "permission.rules.read")
+            return (null, PermissionLevel.Level1, null, Array.Empty<string>());
+
+        if (preparation.Capability == "permission.rules.write")
+            return (null, PermissionLevel.Level3,
+                    "Modifying persistent command rules requires explicit human confirmation.",
+                    CommandRuleWriteMissing);
+
         // 未知能力 fail closed：一律审批，不按文件路径分类放行。
         if (!KnownCapabilities.Contains(preparation.Capability))
             return (null, PermissionLevel.None,
@@ -757,6 +958,19 @@ public sealed class PermissionEngine
         string              WorkingDirectoryFinalPath,
         SandboxFileIdentity WorkingDirectoryIdentity);
 
+/// <summary>
+    ///     <para>
+    ///         经人工确认、但延后到派发阶段才写入的持久规则保存意图：本轮审批通过最终守卫后由派发边界
+    ///         原子提交；本轮被补充或指令变化废弃时不会写入。
+    ///     </para>
+    ///     <para>
+    ///         A human-confirmed persistent-rule save intent deferred to the dispatch stage: committed atomically by
+    ///         the dispatch boundary once the round passes the final guards, and never written when the round is
+    ///         discarded by an amendment or an instruction change.
+    ///     </para>
+    /// </summary>
+    internal sealed record PendingRuleSave(PersistentCommandRuleProposal Proposal);
+
     /// <summary>
     ///     <para>绑定当前引擎、冻结计划及授权修订的一次性派发凭据。</para>
     ///     <para>A single-dispatch credential bound to one engine, frozen plan and authorization revision.</para>
@@ -767,17 +981,56 @@ public sealed class PermissionEngine
         long             revision,
         string?          grantId,
         bool             singleOperationApproved,
-        DateTimeOffset?  expiresUtc)
+        DateTimeOffset?  expiresUtc,
+        string?          matchedRuleId         = null,
+        string?          matchedRuleRevision   = null,
+        string?          matchedConfirmationId = null,
+        ApprovedHostTarget? target             = null,
+        PersistentCommandRuleProposal? confirmedRuleProposal = null)
     {
         private  int     _used;
         internal string? GrantId                 { get; } = grantId;
         internal bool    SingleOperationApproved { get; } = singleOperationApproved;
 
+        /// <summary>
+        ///     <para>签发该凭据时的授权修订；换绑必须沿用，不得刷新。</para>
+        ///     <para>The authorization revision captured when this credential was issued; rebinding must carry it forward, never refresh it.</para>
+        /// </summary>
+        internal long AuthorizationRevision => revision;
+        internal string? MatchedRuleId           { get; } = matchedRuleId;
+        internal string? MatchedRuleRevision     { get; } = matchedRuleRevision;
+        internal string? MatchedConfirmationId   { get; } = matchedConfirmationId;
+        internal ApprovedHostTarget? ApprovedHostTarget { get; } = target;
+
+        /// <summary>
+        ///     <para>
+        ///         延后到派发阶段的持久规则保存意图；由授权阶段写入一次，派发边界消费并置空。
+        ///         为空表示本次不保存规则。
+        ///     </para>
+        ///     <para>
+        ///         The persistent-rule save intent deferred to dispatch; written once at authorization and consumed
+        ///         (and cleared) by the dispatch boundary. Null means this call saves no rule.
+        ///     </para>
+        /// </summary>
+        internal PendingRuleSave? PendingRuleSave { get; set; }
+
+        /// <summary>
+        ///     <para>人工确认并冻结的规则变更提案；执行阶段只能提交这份内容。</para>
+        ///     <para>The human-confirmed frozen rule-change proposal; execution may commit only this content.</para>
+        /// </summary>
+        internal PersistentCommandRuleProposal? ConfirmedRuleProposal { get; } = confirmedRuleProposal;
+
         internal bool TryUse(PermissionEngine currentEngine, ToolPreparation currentPreparation,
                              long currentRevision) =>
+            Matches(currentEngine, currentPreparation, currentRevision) && Interlocked.Exchange(ref _used, 1) == 0;
+
+        internal bool IsConsumedFor(PermissionEngine currentEngine, ToolPreparation currentPreparation,
+                                    long currentRevision) =>
+            Volatile.Read(ref _used) != 0 && Matches(currentEngine, currentPreparation, currentRevision);
+
+        private bool Matches(PermissionEngine currentEngine, ToolPreparation currentPreparation, long currentRevision) =>
             ReferenceEquals(engine, currentEngine) && ReferenceEquals(preparation, currentPreparation) &&
-            revision == currentRevision && (expiresUtc is null || expiresUtc > engine._clock.GetUtcNow()) &&
-            Interlocked.Exchange(ref _used, 1) == 0;
+            revision == currentRevision && (expiresUtc is null || expiresUtc > engine._clock.GetUtcNow());
     }
 
     /// <summary>
