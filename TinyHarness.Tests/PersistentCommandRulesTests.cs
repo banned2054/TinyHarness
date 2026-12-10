@@ -1866,6 +1866,858 @@ public sealed class PersistentCommandRulesTests
                                   CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
+    // ---- 第四轮复审：首次读取受准入 / 跨进程撤销账本 ----
+
+    [Test]
+    public async Task ModelProposal_FirstContentRead_HappensOnlyAfterReadAdmission()
+    {
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var rule = new PersistentCommandRule
+        {
+            Id               = "admission-first-read-rule",
+            Enabled          = true,
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = ".",
+            Executable       = _probeExe,
+            Match            = PersistentCommandRuleMatchKind.Exact,
+            Arguments        = ["--version"]
+        };
+
+        // 在真实内容读取边界取证：删除是否成功（读取共享本来允许删除）不能证明未读，
+        // 内容哈希对应哪一次内容才能。准入回调里原地改写目标内容，然后比较提案冻结的哈希：
+        // 「先问后读」得到改写后的哈希，「先读后问」得到改写前的哈希。
+        var targetPath   = Path.Combine(_root, "admission-probe.exe");
+        var original     = await File.ReadAllBytesAsync(_probeExe);
+        var replacement  = original.Concat([(byte)0x5A, (byte)0xA5, (byte)0x00]).ToArray();
+        var originalHash = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(original));
+        var replacedHash = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(replacement));
+        Assert.That(originalHash, Is.Not.EqualTo(replacedHash), "两次内容必须产生不同哈希，探针才有判别力。");
+        await File.WriteAllBytesAsync(targetPath, original);
+
+        var sawTarget = false;
+        var proposal = await service.PrepareProposalAsync(
+            PersistentCommandRuleAction.Create, rule.Id, rule with { Executable = targetPath }, null,
+            "cli-rules",
+            finalPath =>
+            {
+                sawTarget = true;
+                // 同一路径原地改写（保持文件身份不变）：此后从已打开句柄读到的就是新内容。
+                using var writer = new FileStream(finalPath, FileMode.Open, FileAccess.Write,
+                                                  FileShare.ReadWrite | FileShare.Delete);
+                writer.SetLength(0);
+                writer.Write(replacement);
+                writer.Flush();
+                return true;
+            }, CancellationToken.None);
+
+        Assert.That(sawTarget, Is.True, "准入必须对被读取的目标被问到。");
+        Assert.That(proposal.FrozenExecutableSha256, Is.EqualTo(replacedHash),
+                    "冻结哈希必须对应准入之后读取的内容；等于改写前的哈希就说明内容在准入之前已被读取。");
+        Assert.That(proposal.FrozenExecutableSha256, Is.Not.EqualTo(originalHash));
+
+        // 准入拒绝时不得产生提案；目标内容保持准入回调写入后的状态，证明回调先于任何内容结论。
+        var denyObserved = false;
+        _ = Assert.ThrowsAsync<InvalidDataException>(
+            () => service.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id,
+                                               rule with { Executable = targetPath }, null, "cli-rules",
+                                               _ =>
+                                               {
+                                                   denyObserved = true;
+                                                   return false;
+                                               }, CancellationToken.None));
+        Assert.That(denyObserved, Is.True);
+        Assert.That(await File.ReadAllBytesAsync(targetPath), Is.EqualTo(replacement));
+
+        // 所有被问到的目标都是最终落点，且允许路径可正常冻结哈希。
+        var allowChecks = new List<string>();
+        var allowed = await service.PrepareProposalAsync(
+            PersistentCommandRuleAction.Create, rule.Id, rule with { Executable = targetPath }, null,
+            "cli-rules",
+            finalPath =>
+            {
+                allowChecks.Add(finalPath);
+                return true;
+            }, CancellationToken.None);
+        Assert.That(allowChecks, Is.Not.Empty);
+        Assert.That(allowed.FrozenExecutableSha256, Is.EqualTo(replacedHash));
+    }
+
+    [Test]
+    public async Task ModelProposal_BareCommandName_ResolvesToAbsolutePath_UnderAdmission()
+    {
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        if (!PersistentCommandExecutableResolver.TryResolve("dotnet", _workspaceA, out var dotnetExec, out _) ||
+            dotnetExec is null)
+            Assert.Ignore("dotnet executable is not resolvable on PATH.");
+
+        var rule = new PersistentCommandRule
+        {
+            Id               = "bare-name-rule",
+            Enabled          = true,
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = ".",
+            Executable       = "dotnet",
+            Match            = PersistentCommandRuleMatchKind.Exact,
+            Arguments        = ["--version"]
+        };
+        var proposal = await service.PrepareProposalAsync(
+            PersistentCommandRuleAction.Create, rule.Id, rule, null, "cli-rules",
+            _ => true, CancellationToken.None);
+
+        Assert.That(proposal.After, Is.Not.Null);
+        Assert.That(Path.IsPathFullyQualified(proposal.After!.Executable), Is.True,
+                    "裸命令名必须在提案构建时解析为绝对路径。");
+        Assert.That(proposal.After.Executable, Does.EndWith("dotnet.exe").IgnoreCase);
+    }
+
+    [Test]
+    public async Task ObservedDriftRevocation_StopsOldConfirmationEvenAfterOriginalDirectoryIsRestored()
+    {
+        var service  = new PersistentCommandRuleService(_userConfigPath);
+        var subOrig  = _subDirA + "-orig";
+        var rule = new PersistentCommandRule
+        {
+            Id               = "ledger-rule",
+            Enabled          = true,
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = "sub",
+            Executable       = _probeExe,
+            Match            = PersistentCommandRuleMatchKind.Exact,
+            Arguments        = ["--version"]
+        };
+        var proposal = await service.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id, rule, null,
+                                                          "cli-rules", CancellationToken.None);
+        var commit = await service.CommitProposalAsync(proposal, CancellationToken.None);
+        Assert.That(commit.ConfirmationId, Is.Not.Null);
+
+        // 保存真实确认（含真实文件身份、目录身份与正确修订），后面原样写回；
+        // 用零身份或占位哈希构造的「旧确认」即使不读账本也会被拒绝，无法证明账本起作用。
+        var configAfterCommit = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        var realConfirmation  = configAfterCommit.Settings?.Permissions?.CommandRuleConfirmations
+                                                 ?.Single(c => c.ConfirmationId == commit.ConfirmationId)
+                            ?? throw new InvalidOperationException("Committed confirmation is missing from trusted settings.");
+        Assert.That(realConfirmation.WorkingDirectoryFileIndexLow, Is.Not.Null,
+                    "真实确认必须冻结工作目录身份，恢复原对象后才有命中可能。");
+
+        // 目录暂时缺失在各平台都会触发撤销，同卷改名保留原目录对象。
+        Directory.Move(_subDirA, subOrig);
+        var drifted = await service.LoadAsync(CancellationToken.None);
+        Assert.That(drifted.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.PendingConfirmation));
+
+        // 跨进程账本必须记录该确认 ID（配置写入之外的第二道跨进程证据）。
+        var (ledgerIds, ledgerError) = PersistentCommandRuleStore.ReadRevocationLedger(service.RulesFilePath);
+        Assert.That(ledgerError, Is.Null, ledgerError ?? string.Empty);
+        Assert.That(ledgerIds, Does.Contain(realConfirmation.ConfirmationId),
+                    "撤销必须写入跨进程账本，否则其它进程无法得知该确认已失效。");
+
+        // 恢复原目录对象和原确认；接下来由独立进程先执行同步权限求值。
+        Directory.Move(subOrig, _subDirA);
+        await WriteConfirmationsForTestAsync(realConfirmation);
+
+        var configBeforeProbe = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(configBeforeProbe.Settings?.Permissions?.CommandRuleConfirmations,
+                    Is.EqualTo(new[] { realConfirmation }));
+
+        var call = CreateHostDirectCall(_probeExe, ["--version"], "sub");
+        var cancellationToken = TestContext.CurrentContext.CancellationToken;
+        var blocked = await EvaluateInSeparateProcessAsync(call, cancellationToken);
+        Assert.That(blocked, Is.EqualTo("decision=Ask level=Level3 confirmation="),
+                    "跨进程权限求值必须在旧确认仍落盘时由账本挡住授权。");
+
+        var configAfterProbe = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(configAfterProbe.Settings?.Permissions?.CommandRuleConfirmations, Is.Null,
+                    "同步求值观察到账本后应清理配置中的残留确认。");
+
+        // 用第二个独立进程证明原确认与原目录仍能匹配。第一个进程已清理配置，需写回同一条确认。
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(service.RulesFilePath);
+        var savedLedgerPath = ledgerPath + ".saved";
+        File.Move(ledgerPath, savedLedgerPath);
+        try
+        {
+            await WriteConfirmationsForTestAsync(realConfirmation);
+            var allowed = await EvaluateInSeparateProcessAsync(call, cancellationToken);
+            Assert.That(allowed,
+                        Is.EqualTo($"decision=Allow level=Level3 confirmation={realConfirmation.ConfirmationId}"));
+        }
+        finally
+        {
+            File.Move(savedLedgerPath, ledgerPath);
+        }
+    }
+
+    /// <summary>
+    ///     <para>启动独立测试宿主，返回同步权限求值结果；超时或取消时回收子进程。</para>
+    ///     <para>Runs synchronous permission evaluation in a separate test host and reaps it on timeout or cancellation.</para>
+    /// </summary>
+    private async Task<string> EvaluateInSeparateProcessAsync(ChatToolCall call, CancellationToken cancellationToken)
+    {
+        var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+        var start = new ProcessStartInfo(File.Exists(host) ? host! : "dotnet")
+        {
+            WorkingDirectory       = _workspaceA,
+            RedirectStandardInput  = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError  = true,
+            UseShellExecute        = false,
+            CreateNoWindow         = true
+        };
+        start.ArgumentList.Add("exec");
+        start.ArgumentList.Add(typeof(PersistentCommandRuleTestCommand).Assembly.Location);
+        start.ArgumentList.Add(PersistentCommandRuleTestCommand.Name);
+        start.ArgumentList.Add(_userConfigPath);
+        start.ArgumentList.Add(_workspaceA);
+        start.ArgumentList.Add(call.ArgumentsJson);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("The permission probe did not start.");
+        var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+        var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+        try
+        {
+            process.StandardInput.Close();
+            await Task.WhenAll(process.WaitForExitAsync(timeout.Token), stdout, stderr).WaitAsync(timeout.Token);
+        }
+        catch (Exception error)
+        {
+            try
+            {
+                try
+                {
+                    if (!process.HasExited) process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException) when (process.HasExited)
+                {
+                    // 子进程可能在取消与终止之间自行退出。
+                }
+
+                using var reapTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await process.WaitForExitAsync(reapTimeout.Token);
+            }
+            catch (Exception cleanupError)
+            {
+                throw new AggregateException($"Failed to reap permission probe {process.Id} for '{_root}'.",
+                                             error, cleanupError);
+            }
+
+            if (error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                throw new TimeoutException($"Permission probe {process.Id} timed out for '{_root}'.", error);
+            throw;
+        }
+
+        var output = (await stdout).Trim();
+        Assert.That(process.ExitCode, Is.Zero, $"Permission probe for '{_root}': {output}{Environment.NewLine}{await stderr}");
+        return output;
+    }
+
+    /// <summary>
+    ///     <para>测试辅助：把指定确认写回可信设置，模拟外部恢复或未清理的配置残留。</para>
+    ///     <para>Test helper: writes the given confirmations back into trusted settings, simulating external restoration or leftover config.</para>
+    /// </summary>
+    private async Task WriteConfirmationsForTestAsync(params PersistentCommandRuleConfirmation[] items)
+    {
+        var current = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        var settings = (current.Settings ?? new UserConfigSettings()) with
+        {
+            Permissions = (current.Settings?.Permissions ?? new PermissionSettings()) with
+            {
+                CommandRuleConfirmations = items
+            }
+        };
+        await UserConfigStore.SaveAsync(_userConfigPath, current with { Settings = settings }, current,
+                                        CancellationToken.None);
+    }
+
+    [Test]
+    public async Task CorruptRevocationLedger_DisablesMatching_AndHasExplicitRepairEntry()
+    {
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var rule = new PersistentCommandRule
+        {
+            Id               = "corrupt-ledger-rule",
+            Enabled          = true,
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = ".",
+            Executable       = _probeExe,
+            Match            = PersistentCommandRuleMatchKind.Exact,
+            Arguments        = ["--version"]
+        };
+        var proposal = await service.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id, rule, null,
+                                                          "cli-rules", CancellationToken.None);
+        await service.CommitProposalAsync(proposal, CancellationToken.None);
+
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(service.RulesFilePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(ledgerPath)!);
+        await File.WriteAllTextAsync(ledgerPath, "{ not an array");
+
+        // 账本不可读即禁用全部规则匹配（fail-closed），且错误如实指向账本而非规则文件。
+        var loaded = await service.LoadAsync(CancellationToken.None);
+        Assert.That(loaded.IsValid, Is.False);
+        Assert.That(loaded.FileError, Does.Contain("Revocation ledger").IgnoreCase);
+        var (shell, engine) = CreateShellAndEngine(_workspaceA, service);
+        Assert.That(engine.Evaluate(shell.Prepare(CreateHostDirectCall(_probeExe, ["--version"]))).Decision,
+                    Is.EqualTo(PermissionDecision.Ask));
+
+        // 规则重置不能修账本：必须明确拒绝并指出这是另一类损坏。
+        var resetError = await Assert.CatchAsync<InvalidDataException>(
+            () => service.PrepareResetInvalidProposalAsync("cli-rules", CancellationToken.None));
+        var resetMessage = resetError!.Message;
+        Assert.That(resetMessage, Does.Contain("rules file itself is valid").IgnoreCase);
+        Assert.That(resetMessage, Does.Contain("revocation ledger").IgnoreCase);
+
+        // 修复入口先清理当前配置中的确认，再建立新的共享确认代次。
+        var repair = await service.ResetRevocationLedgerAsync("cli-rules", CancellationToken.None);
+        AssertRepairedLedger(service.RulesFilePath);
+
+        // 核心断言先行：修复前配置里仍有完整有效的旧确认，修复后不得让这条确认重新变为 Active。
+        var repaired = await service.LoadAsync(CancellationToken.None);
+        Assert.That(repaired.IsValid, Is.True);
+        Assert.That(repaired.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.PendingConfirmation),
+                    "修复后规则必须保持待确认，由用户重新确认后才恢复生效。");
+        Assert.That(repaired.Entries.Single().Confirmation, Is.Null);
+
+        var configAfterRepair = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(configAfterRepair.Settings?.Permissions?.CommandRuleConfirmations, Is.Null,
+                    "修复账本前须清空当前可信设置中的确认。");
+        Assert.That(repair.AuditSummary, Does.Contain("confirmationsRevoked=1"));
+        Assert.That(engine.Evaluate(shell.Prepare(CreateHostDirectCall(_probeExe, ["--version"]))).Decision,
+                    Is.EqualTo(PermissionDecision.Ask));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task RepairSharedLedger_BlocksOtherConfigsStoredConfirmationUntilReconfirmed(bool loadAsync)
+    {
+        var firstService = new PersistentCommandRuleService(_userConfigPath);
+        var secondConfigPath = Path.Combine(_userConfigDir, "other-user.json");
+        var secondService = new PersistentCommandRuleService(secondConfigPath);
+        Assert.That(secondService.RulesFilePath, Is.EqualTo(firstService.RulesFilePath));
+
+        var executable = Path.Combine(_root, "shared-ledger-probe.exe");
+        await File.WriteAllBytesAsync(executable, [0x4D, 0x5A, 0x01, 0x02]);
+        var rule = new PersistentCommandRule
+        {
+            Id               = "shared-ledger-rule",
+            Enabled          = true,
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = ".",
+            Executable       = executable,
+            Match            = PersistentCommandRuleMatchKind.Exact,
+            Arguments        = ["--version"]
+        };
+        var create = await firstService.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id, rule, null,
+                                                             "test", CancellationToken.None);
+        var firstCommit = await firstService.CommitProposalAsync(create, CancellationToken.None);
+        var confirm = await secondService.PrepareProposalAsync(PersistentCommandRuleAction.Confirm, rule.Id, null, null,
+                                                               "test", CancellationToken.None);
+        var secondCommit = await secondService.CommitProposalAsync(confirm, CancellationToken.None);
+        Assert.That(firstCommit.ConfirmationId, Is.Not.Null);
+        Assert.That(secondCommit.ConfirmationId, Is.Not.Null.And.Not.EqualTo(firstCommit.ConfirmationId));
+
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(firstService.RulesFilePath);
+        await File.WriteAllTextAsync(ledgerPath, """["unrelated-revocation"]""");
+
+        var call = CreateHostDirectCall(executable, ["--version"]);
+        var (shell, engine) = CreateShellAndEngine(_workspaceA, secondService);
+        var before = engine.Evaluate(shell.Prepare(call));
+        Assert.That(before.Decision, Is.EqualTo(PermissionDecision.Allow));
+        Assert.That(before.MatchedConfirmationId, Is.EqualTo(secondCommit.ConfirmationId));
+
+        // 模拟撤销已写入共享账本，但第二份可信配置还保留对应记录。
+        var secondSnapshot = await File.ReadAllTextAsync(secondConfigPath);
+        var rulesSnapshot = await File.ReadAllTextAsync(firstService.RulesFilePath);
+        await using (await firstService.AcquireExecutionLockAsync(CancellationToken.None))
+        {
+            var revoked = await PersistentCommandRuleStore.AppendRevocationsLockedAsync(
+                firstService.RulesFilePath, [secondCommit.ConfirmationId!], CancellationToken.None);
+            Assert.That(revoked, Does.Contain(secondCommit.ConfirmationId));
+        }
+
+        const string corruptLedger = "{ invalid";
+        await File.WriteAllTextAsync(ledgerPath, corruptLedger);
+        await firstService.ResetRevocationLedgerAsync("test", CancellationToken.None);
+        var firstConfig = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(firstConfig.Settings?.Permissions?.CommandRuleConfirmations, Is.Null);
+        Assert.That(await File.ReadAllTextAsync(firstService.RulesFilePath), Is.EqualTo(rulesSnapshot));
+        Assert.That(await File.ReadAllTextAsync(secondConfigPath), Is.EqualTo(secondSnapshot));
+        var secondConfig = await UserConfigStore.LoadAsync(secondConfigPath, CancellationToken.None);
+        Assert.That(secondConfig.Settings?.Permissions?.CommandRuleConfirmations?.Single().ConfirmationId,
+                    Is.EqualTo(secondCommit.ConfirmationId));
+
+        var restartedService = new PersistentCommandRuleService(secondConfigPath);
+        // 同步用例让实际权限匹配先读取第二份配置，避免先由异步加载清理残留记录。
+        PersistentCommandRuleLoadResult? loaded = null;
+        if (loadAsync)
+        {
+            // 旧确认若进入目标身份检查，会把临时缺失误记为新观察到的身份漂移。
+            var unavailablePath = executable + ".unavailable";
+            File.Move(executable, unavailablePath);
+            try
+            {
+                loaded = await restartedService.LoadAsync(CancellationToken.None);
+            }
+            finally
+            {
+                File.Move(unavailablePath, executable);
+            }
+        }
+
+        var (restartedShell, restartedEngine) = CreateShellAndEngine(_workspaceA, restartedService);
+        var blocked = restartedEngine.Evaluate(restartedShell.Prepare(call));
+        Assert.That(blocked.Decision, Is.EqualTo(PermissionDecision.Ask));
+        Assert.That(blocked.Level, Is.EqualTo(PermissionLevel.Level3));
+        Assert.That(blocked.MatchedConfirmationId, Is.Null);
+
+        loaded ??= restartedService.LoadSync();
+        Assert.That(loaded.IsValid, Is.True, loaded.FileError);
+        var entry = loaded.Entries.Single();
+        Assert.That(entry.Status, Is.EqualTo(PersistentCommandRuleStatus.PendingConfirmation));
+        Assert.That(entry.Confirmation, Is.Null);
+        Assert.That(await File.ReadAllTextAsync(secondConfigPath), Is.EqualTo(secondSnapshot));
+
+        var repairedLedger = AssertRepairedLedger(firstService.RulesFilePath);
+        var reconfirm = await restartedService.PrepareProposalAsync(PersistentCommandRuleAction.Confirm, rule.Id, null,
+                                                                    loaded.FileRevision, "test", CancellationToken.None);
+        var reconfirmed = await restartedService.CommitProposalAsync(reconfirm, CancellationToken.None);
+        Assert.That(reconfirmed.ConfirmationId, Is.Not.Null.And.Not.EqualTo(secondCommit.ConfirmationId));
+        Assert.That(repairedLedger.IsConfirmationCurrent(reconfirmed.ConfirmationId!), Is.True);
+
+        var (freshShell, freshEngine) = CreateShellAndEngine(_workspaceA, new PersistentCommandRuleService(secondConfigPath));
+        var after = freshEngine.Evaluate(freshShell.Prepare(call));
+        Assert.That(after.Decision, Is.EqualTo(PermissionDecision.Allow));
+        Assert.That(after.MatchedRuleId, Is.EqualTo(rule.Id));
+        Assert.That(after.MatchedConfirmationId, Is.EqualTo(reconfirmed.ConfirmationId));
+    }
+
+    [TestCase("disable-enable")]
+    [TestCase("delete-restore")]
+    [TestCase("update-restore")]
+    [TestCase("update-publication-blocked")]
+    [TestCase("manual-edit-restore")]
+    [TestCase("reset-invalid-restore")]
+    [TestCase("reset-invalid-legacy-restore")]
+    [TestCase("reset-invalid-legacy-conflict")]
+    public async Task SharedRuleRevocation_InvalidatesOldConfirmationWithoutLoadingIntermediateState(string change)
+    {
+        var token = CancellationToken.None;
+        var first = new PersistentCommandRuleService(_userConfigPath);
+        var secondPath = Path.Combine(_userConfigDir, "other-user.json");
+        var second = new PersistentCommandRuleService(secondPath);
+        var observer = new PersistentCommandRuleService(Path.Combine(_userConfigDir, "observer.json"));
+        var executable = Path.Combine(_root, "shared-revocation.exe");
+        await File.WriteAllBytesAsync(executable, [0x4D, 0x5A, 0x07, 0x08], token);
+        var target = new PersistentCommandRule
+        {
+            Id            = "shared-target",
+            WorkspaceRoot = _workspaceA,
+            Executable    = executable,
+            Arguments     = ["--version"]
+        };
+        var other = target with { Id = "shared-other", Arguments = ["--info"] };
+        await CommitAsync(first, PersistentCommandRuleAction.Create, target.Id, target);
+        var oldTarget = await CommitAsync(second, PersistentCommandRuleAction.Confirm, target.Id);
+        await CommitAsync(first, PersistentCommandRuleAction.Create, other.Id, other);
+        var oldOther = await CommitAsync(second, PersistentCommandRuleAction.Confirm, other.Id);
+        Assert.That(second.LoadSync().Entries.Select(entry => entry.Confirmation?.ConfirmationId),
+                    Is.EquivalentTo(new[] { oldTarget.ConfirmationId, oldOther.ConfirmationId }));
+
+        var originalRules = await File.ReadAllTextAsync(first.RulesFilePath, token);
+        var originalOtherConfig = await File.ReadAllTextAsync(secondPath, token);
+        var legacyReset = change is "reset-invalid-legacy-restore" or "reset-invalid-legacy-conflict";
+        var resetConflict = change == "reset-invalid-legacy-conflict";
+        switch (change)
+        {
+            case "disable-enable" :
+                await CommitAsync(first, PersistentCommandRuleAction.Disable, target.Id);
+                await CommitAsync(first, PersistentCommandRuleAction.Enable, target.Id);
+                break;
+
+            case "delete-restore" :
+                await CommitAsync(observer, PersistentCommandRuleAction.Delete, target.Id);
+                await File.WriteAllTextAsync(first.RulesFilePath, originalRules, token);
+                break;
+
+            case "update-restore" :
+                await CommitAsync(first, PersistentCommandRuleAction.Update, target.Id, target with { Arguments = ["--help"] });
+                await CommitAsync(first, PersistentCommandRuleAction.Update, target.Id, target);
+                break;
+
+            case "update-publication-blocked" :
+                var update = await first.PrepareProposalAsync(PersistentCommandRuleAction.Update, target.Id,
+                                                              target with { Arguments = ["--help"] }, null, "test", token);
+                var blocked = new InvalidOperationException("Synthetic interruption before publishing the confirmation.");
+                var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    first.CommitProposalAsync(update, token, static _ => Task.CompletedTask,
+                                              (_, _) => Task.FromException(blocked)));
+                Assert.That(failure, Is.SameAs(blocked));
+                Assert.That(await File.ReadAllTextAsync(first.RulesFilePath, token), Is.EqualTo(originalRules));
+                break;
+
+            case "manual-edit-restore" :
+                var edited = originalRules.Replace("\"--version\"", "\"--help\"", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(first.RulesFilePath, edited, token);
+                Assert.That((await observer.LoadAsync(token)).IsValid, Is.True);
+                await File.WriteAllTextAsync(first.RulesFilePath, originalRules, token);
+                break;
+
+            case "reset-invalid-restore" :
+            case "reset-invalid-legacy-restore" :
+            case "reset-invalid-legacy-conflict" :
+                if (legacyReset)
+                {
+                    var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(first.RulesFilePath);
+                    await File.WriteAllTextAsync(ledgerPath, """["previous-revocation"]""", token);
+                    var originalLedger = PersistentCommandRuleStore.ReadRevocationLedgerState(first.RulesFilePath).Ledger!;
+                    Assert.That(originalLedger.Generation, Is.Null);
+                    Assert.That(originalLedger.RuleStates, Is.Empty);
+                    await UserConfigStore.SaveAsync(observer.UserConfigPath, new UserConfig(), token);
+                    var observedConfig = await UserConfigStore.LoadAsync(observer.UserConfigPath, token);
+                    Assert.That(observedConfig.Settings?.Permissions?.CommandRuleConfirmations, Is.Null);
+                    Assert.That(second.LoadSync().Entries.Select(entry => entry.Confirmation?.ConfirmationId),
+                                Is.EquivalentTo(new[] { oldTarget.ConfirmationId, oldOther.ConfirmationId }));
+                }
+
+                await File.WriteAllTextAsync(first.RulesFilePath, "{ invalid", token);
+                var reset = await observer.PrepareResetInvalidProposalAsync("test", token);
+                if (resetConflict)
+                {
+                    observer.BeforeAtomicReplaceHookForTests = () => File.WriteAllText(first.RulesFilePath, originalRules);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => observer.ResetInvalidFileAsync(reset, token));
+                    Assert.That(await File.ReadAllTextAsync(first.RulesFilePath, token), Is.EqualTo(originalRules));
+                    var rolledBack = PersistentCommandRuleStore.ReadRevocationLedgerState(first.RulesFilePath).Ledger!;
+                    Assert.That(rolledBack.Generation, Is.Null);
+                    Assert.That(rolledBack.Ids, Is.EquivalentTo(new[] { "previous-revocation" }));
+                }
+                else
+                {
+                    await observer.ResetInvalidFileAsync(reset, token);
+                    Assert.That(PersistentCommandRuleStore.LoadSync(first.RulesFilePath).Rules, Is.Empty);
+                    var revoked = PersistentCommandRuleStore.ReadRevocationLedgerState(first.RulesFilePath).Ledger!;
+                    Assert.That(revoked.Generation, Is.Not.Null);
+                    if (legacyReset)
+                        Assert.That(revoked.Ids, Is.EquivalentTo(new[] { "previous-revocation" }));
+                    await File.WriteAllTextAsync(first.RulesFilePath, originalRules, token);
+                }
+                break;
+        }
+
+        Assert.That(await File.ReadAllTextAsync(secondPath, token), Is.EqualTo(originalOtherConfig));
+        var restarted = new PersistentCommandRuleService(secondPath);
+        var (shell, engine) = CreateShellAndEngine(_workspaceA, restarted);
+        var targetCall = shell.Prepare(CreateHostDirectCall(executable, ["--version"]));
+        var otherCall = shell.Prepare(CreateHostDirectCall(executable, ["--info"]));
+        var otherResult = engine.Evaluate(otherCall);
+        if (change is "reset-invalid-restore" or "reset-invalid-legacy-restore")
+            Assert.That(otherResult.Decision, Is.EqualTo(PermissionDecision.Ask));
+        else
+            Assert.That(otherResult.MatchedConfirmationId, Is.EqualTo(oldOther.ConfirmationId).And.Not.Null);
+
+        if (change == "update-publication-blocked" || resetConflict)
+        {
+            Assert.That(engine.Evaluate(targetCall).MatchedConfirmationId, Is.EqualTo(oldTarget.ConfirmationId));
+            return;
+        }
+
+        Assert.That(engine.Evaluate(targetCall).Decision, Is.EqualTo(PermissionDecision.Ask));
+        var reconfirmed = await CommitAsync(restarted, PersistentCommandRuleAction.Confirm, target.Id);
+        Assert.That(reconfirmed.ConfirmationId, Is.Not.EqualTo(oldTarget.ConfirmationId).And.Not.Null);
+        Assert.That(engine.Evaluate(targetCall).MatchedConfirmationId, Is.EqualTo(reconfirmed.ConfirmationId));
+
+        async Task<PersistentCommandRuleCommitResult> CommitAsync(
+            PersistentCommandRuleService service, PersistentCommandRuleAction action, string id, PersistentCommandRule? rule = null)
+        {
+            var proposal = await service.PrepareProposalAsync(action, id, rule, null, "test", token);
+            return await service.CommitProposalAsync(proposal, token);
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Load_PersistsIdentityDriftObservedOnEitherPassBeforeUnlocking(bool loadAsync)
+    {
+        var token = CancellationToken.None;
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var secondDirectory = Path.Combine(_workspaceA, "second");
+        Directory.CreateDirectory(secondDirectory);
+        var executable = Path.Combine(_root, "identity-probe.exe");
+        await File.WriteAllBytesAsync(executable, [0x4D, 0x5A, 0x09, 0x0A], token);
+        var first = new PersistentCommandRule
+        {
+            Id               = "first-drift",
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = "sub",
+            Executable       = executable,
+            Arguments        = ["--version"]
+        };
+        var second = first with { Id = "second-drift", WorkingDirectory = "second" };
+        var firstId = await ConfirmAsync(first);
+        var secondId = await ConfirmAsync(second);
+        var originalConfig = await File.ReadAllTextAsync(_userConfigPath, token);
+        Assert.That(service.LoadSync().Entries.Select(entry => entry.Confirmation?.ConfirmationId),
+                    Is.EquivalentTo(new[] { firstId, secondId }));
+
+        var firstMoved = _subDirA + "-moved";
+        var secondMoved = secondDirectory + "-moved";
+        var reevaluations = 0;
+        Directory.Move(_subDirA, firstMoved);
+        service.BeforeRuleReevaluationForTests = () =>
+        {
+            reevaluations++;
+            var (ids, error) = PersistentCommandRuleStore.ReadRevocationLedger(service.RulesFilePath);
+            Assert.That(error, Is.Null);
+            Assert.That(ids, Is.EquivalentTo(new[] { firstId }));
+            Directory.Move(secondDirectory, secondMoved);
+        };
+
+        var loaded = loadAsync ? await service.LoadAsync(token) : service.LoadSync();
+        Assert.That(loaded.IsValid, Is.True, loaded.FileError);
+        Assert.That(reevaluations, Is.EqualTo(1));
+        Assert.That(loaded.Entries.Select(entry => entry.Status), Is.All.EqualTo(PersistentCommandRuleStatus.PendingConfirmation));
+        Assert.That(PersistentCommandRuleStore.ReadRevocationLedger(service.RulesFilePath).Ids,
+                    Is.EquivalentTo(new[] { firstId, secondId }));
+        var cleared = await UserConfigStore.LoadAsync(_userConfigPath, token);
+        Assert.That(cleared.Settings?.Permissions?.CommandRuleConfirmations, Is.Null);
+
+        Directory.Move(firstMoved, _subDirA);
+        Directory.Move(secondMoved, secondDirectory);
+        await File.WriteAllTextAsync(_userConfigPath, originalConfig, token);
+        var restarted = new PersistentCommandRuleService(_userConfigPath);
+        var restored = await restarted.LoadAsync(token);
+        Assert.That(restored.Entries.Select(entry => entry.Status), Is.All.EqualTo(PersistentCommandRuleStatus.PendingConfirmation));
+
+        async Task<string> ConfirmAsync(PersistentCommandRule rule)
+        {
+            var proposal = await service.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id, rule, null,
+                                                              "test", token);
+            var committed = await service.CommitProposalAsync(proposal, token);
+            return committed.ConfirmationId!;
+        }
+    }
+
+    [Test]
+    public async Task ResetRevocationLedger_WhenLedgerPathIsADirectory_PreservesConfirmationsUntilManualRepair()
+    {
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var rule = new PersistentCommandRule
+        {
+            Id               = "ledger-directory-rule",
+            Enabled          = true,
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = ".",
+            Executable       = _probeExe,
+            Match            = PersistentCommandRuleMatchKind.Exact,
+            Arguments        = ["--version"]
+        };
+        var proposal = await service.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id, rule, null,
+                                                          "cli-rules", CancellationToken.None);
+        await service.CommitProposalAsync(proposal, CancellationToken.None);
+        var before = await service.LoadAsync(CancellationToken.None);
+        Assert.That(before.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.Active));
+        var configBefore = await File.ReadAllTextAsync(_userConfigPath);
+
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(service.RulesFilePath);
+        var originalLedger = Path.Combine(_root, "original-ledger.json");
+        File.Move(ledgerPath, originalLedger);
+        Directory.CreateDirectory(ledgerPath);
+        const string savedFileName = "preserve.txt";
+        await File.WriteAllTextAsync(Path.Combine(ledgerPath, savedFileName), "keep this data");
+
+        var error = await Assert.CatchAsync<IOException>(
+            () => service.ResetRevocationLedgerAsync("cli-rules", CancellationToken.None));
+        Assert.That(await File.ReadAllTextAsync(_userConfigPath), Is.EqualTo(configBefore));
+        Assert.That(Directory.Exists(ledgerPath), Is.True);
+        Assert.That(await File.ReadAllTextAsync(Path.Combine(ledgerPath, savedFileName)), Is.EqualTo("keep this data"));
+        Assert.That(error!.Message, Does.Contain(ledgerPath)
+                                        .And.Contain("Close all TinyHarness CLI and Desktop instances before changing this path.")
+                                        .And.Contain("Inspect the directory and move it intact to a different path")
+                                        .And.Contain("zero-byte regular file at the original path")
+                                        .And.Contain("'[]' would skip the repair")
+                                        .And.Contain("Keep all other instances closed until"));
+
+        var io = new FakeCliConsole(interactive: false);
+        var context = new CommandContext
+        {
+            Io               = io,
+            Credentials      = new FakeCredentialStore(),
+            UserConfigPath   = _userConfigPath,
+            WorkingDirectory = _workspaceA
+        };
+        var listCode = await RulesCommand.ExecuteAsync(context, CommandLine.Parse(["rules", "list"]),
+                                                       CancellationToken.None);
+        Assert.That(listCode, Is.EqualTo(1));
+        Assert.That(io.Output, Does.Contain(error.Message));
+
+        var movedDirectory = Path.Combine(_root, "moved-ledger-directory");
+        Directory.Move(ledgerPath, movedDirectory);
+        var reset = CommandLine.Parse(["rules", "reset-revocation-ledger", "--yes"]);
+        Assert.That(await RulesCommand.ExecuteAsync(context, reset, CancellationToken.None), Is.Zero, io.Output);
+        Assert.That(io.Output, Does.Contain("Revocation ledger is readable; nothing to repair."));
+        Assert.That(await File.ReadAllTextAsync(_userConfigPath), Is.EqualTo(configBefore));
+
+        await File.WriteAllBytesAsync(ledgerPath, []);
+        var blocked = await service.LoadAsync(CancellationToken.None);
+        Assert.That(blocked.FailureKind, Is.EqualTo(PersistentCommandRuleLoadFailureKind.RevocationLedgerUnreadable));
+        Assert.That(await RulesCommand.ExecuteAsync(context, reset, CancellationToken.None), Is.Zero, io.Output);
+        Assert.That(io.Output, Does.Contain("Revocation ledger repaired."));
+        AssertRepairedLedger(service.RulesFilePath);
+        Assert.That(File.Exists(originalLedger), Is.True);
+        Assert.That(await File.ReadAllTextAsync(Path.Combine(movedDirectory, savedFileName)), Is.EqualTo("keep this data"));
+
+        var repaired = await service.LoadAsync(CancellationToken.None);
+        Assert.That(repaired.IsValid, Is.True);
+        Assert.That(repaired.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.PendingConfirmation));
+        var config = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(config.Settings?.Permissions?.CommandRuleConfirmations, Is.Null);
+    }
+
+    [Test]
+    public async Task ResetRevocationLedger_WhenTrustedConfigPathIsADirectory_KeepsLedgerAndBlocksRestoredConfirmation()
+    {
+        const string corruptLedger = "{ not an array";
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var call = CreateHostDirectCall(_probeExe, ["--version"]);
+        var (shell, engine) = CreateShellAndEngine(_workspaceA, service);
+        var prepared = shell.Prepare(call);
+        var proposal = await service.PrepareProposalFromHostDirectCallAsync(
+            _workspaceA, FrozenCapabilityScopeReader.TryGetProcessPlan(prepared)!, PersistentCommandRuleMatchKind.Exact,
+            "approval-prompt", CancellationToken.None);
+        var commit = await service.CommitProposalAsync(proposal, CancellationToken.None);
+        var before = engine.Evaluate(prepared);
+        Assert.That(before.Decision, Is.EqualTo(PermissionDecision.Allow));
+        Assert.That(before.MatchedConfirmationId, Is.EqualTo(commit.ConfirmationId).And.Not.Null);
+
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(service.RulesFilePath);
+        await File.WriteAllTextAsync(ledgerPath, corruptLedger);
+
+        // File.Exists 会把目录视作文件缺失。先移走原配置，修复结束后把同一个文件移回。
+        var savedConfigPath = _userConfigPath + ".saved";
+        File.Move(_userConfigPath, savedConfigPath);
+        try
+        {
+            Directory.CreateDirectory(_userConfigPath);
+            Assert.That(File.Exists(_userConfigPath), Is.False);
+            _ = await Assert.CatchAsync<IOException>(
+                () => service.ResetRevocationLedgerAsync("cli-rules", CancellationToken.None));
+        }
+        finally
+        {
+            if (Directory.Exists(_userConfigPath)) Directory.Delete(_userConfigPath);
+            File.Move(savedConfigPath, _userConfigPath);
+        }
+
+        Assert.That(File.Exists(ledgerPath), Is.True, "可信配置不可读时必须保留账本。");
+        Assert.That(await File.ReadAllTextAsync(ledgerPath), Is.EqualTo(corruptLedger));
+        var config = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(config.Settings?.Permissions?.CommandRuleConfirmations?.Single().ConfirmationId,
+                    Is.EqualTo(commit.ConfirmationId));
+
+        var restoredService = new PersistentCommandRuleService(_userConfigPath);
+        var (restoredShell, restoredEngine) = CreateShellAndEngine(_workspaceA, restoredService);
+        var blocked = restoredEngine.Evaluate(restoredShell.Prepare(call));
+        Assert.That(blocked.Decision, Is.EqualTo(PermissionDecision.Ask));
+        Assert.That(blocked.Level, Is.EqualTo(PermissionLevel.Level3));
+        Assert.That(blocked.MatchedConfirmationId, Is.Null);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         修复损坏账本时若无法撤销可信确认（配置不可写），必须保留账本并继续禁用匹配，
+    ///         不能删除唯一的撤销证据。
+    ///     </para>
+    ///     <para>
+    ///         When trust revocation fails (unwritable config) during a corrupt-ledger repair, the ledger must be
+    ///         kept and matching must stay disabled; the only revocation evidence is never dropped.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task ResetRevocationLedger_WhenRevocationFails_KeepsLedgerAndStaysFailClosed()
+    {
+        const string corruptLedger = "{ not an array";
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var rule = new PersistentCommandRule
+        {
+            Id               = "ledger-repair-blocks-on-revocation",
+            Enabled          = true,
+            WorkspaceRoot    = _workspaceA,
+            WorkingDirectory = ".",
+            Executable       = _probeExe,
+            Match            = PersistentCommandRuleMatchKind.Exact,
+            Arguments        = ["--version"]
+        };
+        var proposal = await service.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id, rule, null,
+                                                          "cli-rules", CancellationToken.None);
+        var commit = await service.CommitProposalAsync(proposal, CancellationToken.None);
+
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(service.RulesFilePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(ledgerPath)!);
+        await File.WriteAllTextAsync(ledgerPath, corruptLedger);
+
+        // 让可信设置保存失败：配置文件设为只读时原子替换会被拒绝，撤销无法落盘。
+        File.SetAttributes(_userConfigPath, FileAttributes.ReadOnly);
+        try
+        {
+            var error = await Assert.CatchAsync<IOException>(
+                () => service.ResetRevocationLedgerAsync("cli-rules", CancellationToken.None));
+            Assert.That(error!.Message, Does.Contain("kept").IgnoreCase);
+            Assert.That(await File.ReadAllTextAsync(ledgerPath), Is.EqualTo(corruptLedger));
+
+            var stillFailClosed = await service.LoadAsync(CancellationToken.None);
+            Assert.That(stillFailClosed.IsValid, Is.False);
+            Assert.That(stillFailClosed.FileError, Does.Contain("Revocation ledger").IgnoreCase);
+        }
+        finally
+        {
+            File.SetAttributes(_userConfigPath, FileAttributes.Normal);
+        }
+
+        var config = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(config.Settings?.Permissions?.CommandRuleConfirmations?.Single().ConfirmationId,
+                    Is.EqualTo(commit.ConfirmationId));
+        Assert.That(await File.ReadAllTextAsync(service.AuditFilePath),
+                    Does.Contain("\"outcome\":\"aborted-confirmations-still-present\""));
+    }
+
+    [Test]
+    [Platform("Win")]
+    public async Task ResetRevocationLedger_WhenReplacementFails_ReportsCompletedConfigCleanup()
+    {
+        const string corruptLedger = "{ invalid ledger";
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var (shell, engine) = CreateShellAndEngine(_workspaceA, service);
+        var prepared = shell.Prepare(CreateHostDirectCall(_probeExe, ["--version"]));
+        var plan = FrozenCapabilityScopeReader.TryGetProcessPlan(prepared)!;
+        var proposal = await service.PrepareProposalFromHostDirectCallAsync(
+            _workspaceA, plan, PersistentCommandRuleMatchKind.Exact, "test", CancellationToken.None);
+        await service.CommitProposalAsync(proposal, CancellationToken.None);
+        Assert.That(engine.Evaluate(prepared).Decision, Is.EqualTo(PermissionDecision.Allow));
+
+        var ledgerPath = PersistentCommandRuleStore.GetRevocationLedgerPath(service.RulesFilePath);
+        await File.WriteAllTextAsync(ledgerPath, corruptLedger);
+        // 读共享允许识别损坏内容，但拒绝替换时所需的删除共享。
+        using (File.Open(ledgerPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var error = await Assert.CatchAsync<IOException>(
+                () => service.ResetRevocationLedgerAsync("test", CancellationToken.None));
+            Assert.That(error!.Message, Does.Contain("were cleared")
+                                            .And.Contain("replacing the corrupt revocation ledger")
+                                            .And.Contain("did not complete"));
+        }
+
+        var config = await UserConfigStore.LoadAsync(_userConfigPath, CancellationToken.None);
+        Assert.That(config.Settings?.Permissions?.CommandRuleConfirmations, Is.Null);
+        Assert.That(await File.ReadAllTextAsync(ledgerPath), Is.EqualTo(corruptLedger));
+        Assert.That(await File.ReadAllTextAsync(service.AuditFilePath),
+                    Does.Contain("\"outcome\":\"confirmations-revoked-ledger-replacement-failed\""));
+        Assert.That(service.LoadSync().FailureKind, Is.EqualTo(PersistentCommandRuleLoadFailureKind.RevocationLedgerUnreadable));
+        Assert.That(engine.Evaluate(prepared).Decision, Is.EqualTo(PermissionDecision.Ask));
+
+        var retry = await service.ResetRevocationLedgerAsync("test", CancellationToken.None);
+        Assert.That(retry.AuditSummary, Does.Contain("confirmationsRevoked=0"));
+        AssertRepairedLedger(service.RulesFilePath);
+        Assert.That(service.LoadSync().Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.PendingConfirmation));
+    }
+
     private static PersistentCommandRuleStore.RevocationLedger AssertRepairedLedger(string rulesPath)
     {
         var (ledger, error) = PersistentCommandRuleStore.ReadRevocationLedgerState(rulesPath);
