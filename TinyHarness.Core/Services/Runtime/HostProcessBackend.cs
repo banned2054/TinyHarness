@@ -1,6 +1,9 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using Microsoft.Win32.SafeHandles;
 using TinyHarness.Core.Models.Runtime;
+using TinyHarness.Core.Services.Permissions;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Core.Services.Runtime;
 
@@ -13,11 +16,12 @@ namespace TinyHarness.Core.Services.Runtime;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         取消后丢弃输出；清理使用独立宽限。
+///         启动前观察到取消时跳过启动。进程启动后取消会丢弃输出，清理使用独立宽限。
 ///         无法确认进程树回收时抛出 <see cref="ToolExecutionUncertainException" />，不返回已确认结果。
 ///     </para>
 ///     <para>
-///         Output is discarded on cancellation; cleanup uses an independent grace period.
+///         Cancellation observed before launch skips process startup. Cancellation after launch discards output,
+///         and cleanup uses an independent grace period.
 ///         Unconfirmed process-tree reclamation throws <see cref="ToolExecutionUncertainException" />
 ///         instead of returning a confirmed result.
 ///     </para>
@@ -50,13 +54,92 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
                  timeoutSource.Token);
         using var        captureSource = new CancellationTokenSource();
         ProcessExecution processExecution;
+        FileStream?      verifiedExecutableLock = null;
+        SafeFileHandle?  verifiedDirectoryLock  = null;
+        SafeFileHandle?  verifiedWorkspaceLock  = null;
         try
         {
-            processExecution = ProcessExecution.Start(BuildStartInfo(execution), execution.RawCmdCommand);
+            var binding = HostProcessDispatchLock.CurrentBinding;
+            if (binding is not null && !execution.IsDirectInvocation)
+            {
+                const string message = "Shell-mode commands cannot run with a direct host launch binding.";
+                throw new ProcessExecutionStartException(message, new InvalidDataException(message));
+            }
+
+            var resolvedExecutable = binding?.ResolvedExecutable ?? execution.ResolvedExecutable;
+            var expectedExecIdentity = binding?.ExecutableIdentity ?? execution.ExecutableIdentity;
+            var expectedExecSha256 = binding?.ExecutableSha256 ?? execution.ExecutableSha256;
+
+            // 对带有冻结文件身份与哈希的宿主直接调用，启动前以 FileShare.Read 锁定并复核目标，
+            // 持有句柄直到进程启动完成，封闭复核到 CreateProcess 之间的替换/原地改写窗口。
+            if (execution.IsDirectInvocation                    &&
+                !string.IsNullOrWhiteSpace(resolvedExecutable)   &&
+                expectedExecIdentity is { } expectedIdentity     &&
+                !string.IsNullOrWhiteSpace(expectedExecSha256))
+            {
+                if (!PersistentCommandExecutableResolver.TryOpenAndVerifyLocked(
+                        resolvedExecutable, expectedIdentity, expectedExecSha256,
+                        out verifiedExecutableLock, out var verifyError,
+                        allowInterpreters: binding?.AllowInterpreters == true))
+                {
+                    var message = verifyError
+                               ?? $"Executable '{resolvedExecutable}' failed launch-time verification.";
+                    throw new ProcessExecutionStartException(message, new InvalidDataException(message));
+                }
+            }
+
+            var verifiedWorkingDir = binding?.WorkingDirectoryFinalPath ?? execution.VerifiedWorkingDirectory;
+            var expectedDirIdentity = binding?.WorkingDirectoryIdentity ?? execution.WorkingDirectoryIdentity;
+            var expectedWorkspaceRoot = binding?.WorkspaceFinalPath ?? execution.VerifiedWorkspaceRoot;
+
+            if (binding?.WorkspaceIdentity is { } workspaceIdentity)
+            {
+                if (!SandboxFinalPathResolver.TryOpenAndVerifyDirectoryLocked(
+                        binding.WorkspaceFinalPath, workspaceIdentity, null,
+                        out verifiedWorkspaceLock, out var workspaceVerifyError) ||
+                    verifiedWorkspaceLock is null)
+                {
+                    var message = $"Workspace root '{binding.WorkspaceFinalPath}' failed launch-time identity verification.";
+                    throw new ProcessExecutionStartException(message, new InvalidDataException(workspaceVerifyError ?? message));
+                }
+            }
+
+            // 对带有冻结工作目录身份的宿主直接调用，启动前锁定目录句柄并复核最终路径、身份与工作区边界，
+            // 持有句柄直到进程启动完成，并将验证后的最终路径传给 CreateProcess。
+            if (execution.IsDirectInvocation                   &&
+                !string.IsNullOrWhiteSpace(verifiedWorkingDir) &&
+                expectedDirIdentity is { } dirIdentity)
+            {
+                if (!SandboxFinalPathResolver.TryOpenAndVerifyDirectoryLocked(
+                        verifiedWorkingDir, dirIdentity, expectedWorkspaceRoot,
+                        out verifiedDirectoryLock, out var dirVerifyError))
+                {
+                    var message = dirVerifyError
+                               ?? $"Working directory '{verifiedWorkingDir}' failed launch-time verification.";
+                    throw new ProcessExecutionStartException(message, new InvalidDataException(message));
+                }
+            }
+
+            var startInfo = BuildStartInfo(execution, binding);
+            // 同步复核与参数准备期间可能收到取消，必须在真正启动前再检查调用方的令牌。
+            cancellationToken.ThrowIfCancellationRequested();
+            processExecution = ProcessExecution.Start(startInfo, execution.RawCmdCommand);
+        }
+        catch (ProcessExecutionStartException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
         {
             throw new ProcessExecutionStartException(ex.Message, ex);
+        }
+        finally
+        {
+            verifiedDirectoryLock?.Dispose();
+            verifiedWorkspaceLock?.Dispose();
+            verifiedExecutableLock?.Dispose();
+            // 规则派发锁只持有到启动阶段结束，避免在子进程运行期间阻塞规则管理操作。
+            HostProcessDispatchLock.ReleaseAfterStart();
         }
 
         using (processExecution)
@@ -113,12 +196,12 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
         }
     }
 
-    private ProcessStartInfo BuildStartInfo(PreparedProcessExecution execution)
+    private ProcessStartInfo BuildStartInfo(PreparedProcessExecution execution, HostProcessLaunchBinding? binding)
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName               = execution.Executable,
-            WorkingDirectory       = execution.WorkingDirectory,
+            FileName               = binding?.ResolvedExecutable ?? execution.ResolvedExecutable ?? execution.Executable,
+            WorkingDirectory       = binding?.WorkingDirectoryFinalPath ?? execution.VerifiedWorkingDirectory ?? execution.WorkingDirectory,
             UseShellExecute        = false,
             RedirectStandardOutput = true,
             RedirectStandardError  = true,
