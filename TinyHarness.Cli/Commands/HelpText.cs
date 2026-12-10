@@ -38,6 +38,7 @@ internal static class HelpText
           tinyharness session store backup --directory <abs> --output <abs backup dir>
           tinyharness session store verify --backup <abs backup dir>
           tinyharness session store restore --directory <abs> --backup <abs> --yes
+          tinyharness rules list | add | edit | enable | disable | delete | confirm
           tinyharness help [<command>]
 
         Management commands are never sent to the model. To prompt with text that starts
@@ -410,6 +411,28 @@ internal static class HelpText
         applied to the newly restored file.
         """;
 
+    public const string Rules = """
+        Usage:
+          tinyharness rules list
+          tinyharness rules add <id> --executable <path-or-name> [--workspace <abs>] [--cwd <rel>] [--match exact|prefix] [--yes] [-- <args...>]
+          tinyharness rules edit <id> [--workspace <abs>] [--executable <path-or-name>] [--cwd <rel>] [--match exact|prefix] [--enabled true|false] [--yes] [-- <args...>]
+          tinyharness rules enable <id> [--yes]
+          tinyharness rules disable <id>
+          tinyharness rules delete <id>
+          tinyharness rules confirm <id> [--yes]
+          tinyharness rules reset-invalid [--yes]
+          tinyharness rules reset-revocation-ledger [--yes]
+
+        Manages persistent host command rules stored under <user-config-dir>/rules/default.rules.json.
+        Rules apply only to shell mode=direct with executionScope=host inside the bound workspace.
+        Create, enable, confirm, and scope-widening edits require explicit confirmation and bind the
+        rule revision plus verified executable file identity in trusted user settings.
+        reset-revocation-ledger clears rule confirmations in the selected configuration, then
+        atomically replaces the corrupt ledger with a new confirmation generation under the rule
+        lock. Every configuration sharing the ledger must confirm its rules again. Rule definitions
+        are preserved. If clearing confirmations fails, the corrupt ledger keeps matching disabled.
+        """;
+
     /// <summary>
     ///     <para>判断是否为已知 help 主题。</para>
     ///     <para>Whether a name is a known help topic.</para>
@@ -431,6 +454,7 @@ internal static class HelpText
             "sandbox"  => true,
             "session"  => true,
             "session-store" => true,
+            "rules"    => true,
             "help"     => true,
             _          => false
         };
@@ -457,6 +481,7 @@ internal static class HelpText
             "sandbox"  => Sandbox,
             "session"  => Session,
             "session-store" => SessionStore,
+            "rules"    => Rules,
             _          => Overview
         };
     }

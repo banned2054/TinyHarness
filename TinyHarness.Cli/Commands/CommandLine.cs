@@ -69,6 +69,8 @@ internal static class CommandLine
 
         if (IsCommand(first, "session")) return ParseSessionArgs(args[1..]);
 
+        if (IsCommand(first, "rules")) return ParseRulesArgs(args[1..]);
+
         if (string.Equals(first, "--reasoning", StringComparison.Ordinal) ||
             string.Equals(first, "--config", StringComparison.Ordinal))
             return ParsePromptArgs(args, false);
@@ -78,6 +80,137 @@ internal static class CommandLine
 
         // 无动词调用也接受展示选项。
         return ParsePromptArgs(args, false);
+    }
+
+    /// <summary>
+    ///     <para>解析 rules 子命令：list / add / edit / enable / disable / delete / confirm / reset-invalid / reset-revocation-ledger。</para>
+    ///     <para>
+    ///         Parses rules subcommands: list, add, edit, enable, disable, delete, confirm, reset-invalid, and
+    ///         reset-revocation-ledger.
+    ///     </para>
+    /// </summary>
+    private static CliOptions ParseRulesArgs(string[] args)
+    {
+        var usage = HelpText.Rules;
+        if (args.Length == 0)
+            throw new CliUsageException(
+                "rules requires a subcommand: list, add, edit, enable, disable, delete, confirm, reset-invalid, or reset-revocation-ledger.",
+                usage);
+        if (IsHelpFlag(args[0])) return new CliOptions { Kind = CliCommandKind.Help, HelpTopic = "rules" };
+
+        var subcommand = args[0].ToLowerInvariant();
+        switch (subcommand)
+        {
+            case "list" :
+                if (args.Length > 1)
+                    throw new CliUsageException($"Unknown argument '{args[1]}' for rules list.", usage);
+                return new CliOptions { Kind = CliCommandKind.Rules, Subcommand = "list" };
+
+            case "reset-invalid" :
+            case "reset-revocation-ledger" :
+            {
+                var assumeYes = false;
+                for (var i = 1; i < args.Length; i++)
+                {
+                    if (args[i] == "--yes") assumeYes = true;
+                    else throw new CliUsageException($"Unknown argument '{args[i]}' for rules {subcommand}.", usage);
+                }
+
+                return new CliOptions { Kind = CliCommandKind.Rules, Subcommand = subcommand, AssumeYes = assumeYes };
+            }
+
+            case "enable" :
+            case "disable" :
+            case "delete" :
+            case "confirm" :
+            {
+                if (args.Length < 2 || args[1].StartsWith('-'))
+                    throw new CliUsageException($"rules {subcommand} requires <id>.", usage);
+                var id        = args[1];
+                var assumeYes = false;
+                for (var i = 2; i < args.Length; i++)
+                {
+                    if (args[i] == "--yes") assumeYes = true;
+                    else throw new CliUsageException($"Unknown argument '{args[i]}' for rules {subcommand}.", usage);
+                }
+
+                return new CliOptions
+                {
+                    Kind       = CliCommandKind.Rules,
+                    Subcommand = subcommand,
+                    Primary    = id,
+                    AssumeYes  = assumeYes
+                };
+            }
+
+            case "add" :
+            case "edit" :
+            {
+                if (args.Length < 2 || args[1].StartsWith('-'))
+                    throw new CliUsageException($"rules {subcommand} requires <id>.", usage);
+                var     id         = args[1];
+                string? workspace  = null, cwd = null, executable = null, match = null;
+                bool?   enabled    = null;
+                var     assumeYes  = false;
+                string[]? ruleArgs = null;
+
+                for (var i = 2; i < args.Length; i++)
+                {
+                    if (args[i] == "--")
+                    {
+                        ruleArgs = args[(i + 1)..];
+                        break;
+                    }
+
+                    switch (args[i])
+                    {
+                        case "--workspace" :
+                            if (i + 1 >= args.Length) throw new CliUsageException("--workspace requires a path.", usage);
+                            workspace = args[++i];
+                            break;
+                        case "--cwd" :
+                            if (i + 1 >= args.Length) throw new CliUsageException("--cwd requires a relative directory.", usage);
+                            cwd = args[++i];
+                            break;
+                        case "--executable" :
+                            if (i + 1 >= args.Length) throw new CliUsageException("--executable requires a path or command name.", usage);
+                            executable = args[++i];
+                            break;
+                        case "--match" :
+                            if (i + 1 >= args.Length) throw new CliUsageException("--match requires 'exact' or 'prefix'.", usage);
+                            match = args[++i];
+                            break;
+                        case "--enabled" :
+                            if (i + 1 >= args.Length || !bool.TryParse(args[++i], out var parsedEnabled))
+                                throw new CliUsageException("--enabled requires 'true' or 'false'.", usage);
+                            enabled = parsedEnabled;
+                            break;
+                        case "--yes" :
+                            assumeYes = true;
+                            break;
+                        default :
+                            throw new CliUsageException($"Unknown option '{args[i]}' for rules {subcommand}.", usage);
+                    }
+                }
+
+                return new CliOptions
+                {
+                    Kind                 = CliCommandKind.Rules,
+                    Subcommand           = subcommand,
+                    Primary              = id,
+                    RuleWorkspace        = workspace,
+                    RuleWorkingDirectory = cwd,
+                    RuleExecutable       = executable,
+                    RuleMatch            = match,
+                    RuleEnabled          = enabled,
+                    RuleArguments        = ruleArgs,
+                    AssumeYes            = assumeYes
+                };
+            }
+
+            default :
+                throw new CliUsageException($"Unknown rules subcommand '{args[0]}'.", usage);
+        }
     }
 
     /// <summary>

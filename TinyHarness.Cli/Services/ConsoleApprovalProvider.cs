@@ -68,7 +68,11 @@ internal sealed class ConsoleApprovalProvider(
 
         var preparation = request.Preparation;
         await output.WriteLineAsync().ConfigureAwait(false);
-        await output.WriteLineAsync("! Agent requests a side effect:").ConfigureAwait(false);
+        // 规则变更批准即提交持久变更：使用独立标题与选项，不显示「仅批准本次」这类按次措辞。
+        await output.WriteLineAsync(request.IsRuleChange
+                                        ? "! Agent requests a persistent command-rule change:"
+                                        : "! Agent requests a side effect:")
+                    .ConfigureAwait(false);
         await output.WriteLineAsync($"  level: {DescribeLevel(request.Level)}").ConfigureAwait(false);
         if (preparation.RiskLevel == ToolRiskLevel.Elevated)
             await output
@@ -101,11 +105,24 @@ internal sealed class ConsoleApprovalProvider(
             await output.WriteLineAsync($"  reviewer: {TerminalDisplay.Format(note)}").ConfigureAwait(false);
 
         var scopes = request.AllowedScopes;
-        await output.WriteLineAsync(ScopeHelp(scopes)).ConfigureAwait(false);
-        await output.WriteLineAsync("  Turn/session approvals last for the remainder of this run/session only;")
-                    .ConfigureAwait(false);
-        await output.WriteLineAsync("  they never survive a restart and are not saved as reusable authority.")
-                    .ConfigureAwait(false);
+        if (request.IsRuleChange)
+        {
+            // 持久规则变更只有「确认并保存」与「拒绝」两个结论；按次措辞在这里会造成误解。
+            await output.WriteLineAsync("  This approval commits one persistent rule change; it is not a one-time command grant.")
+                        .ConfigureAwait(false);
+            await output.WriteLineAsync("  [y]es confirms and saves this exact rule change / [d]eny.").ConfigureAwait(false);
+        }
+        else
+        {
+            await output.WriteLineAsync(ScopeHelp(scopes, request.CanSavePersistentRule)).ConfigureAwait(false);
+            await output.WriteLineAsync("  Turn/session approvals last for the remainder of this run/session only;")
+                        .ConfigureAwait(false);
+            await output.WriteLineAsync("  they never survive a restart and are not saved as reusable authority.")
+                        .ConfigureAwait(false);
+            if (request.CanSavePersistentRule)
+                await output.WriteLineAsync("  [a] allows this call only; [r]/[p] approves this call AND saves a confirmed persistent host rule.")
+                            .ConfigureAwait(false);
+        }
         await output.WriteAsync("  choice: ").ConfigureAwait(false);
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
         var line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
@@ -113,6 +130,20 @@ internal sealed class ConsoleApprovalProvider(
             return ApprovalResolution.Unavailable("No interactive input available; the operation was not executed.");
 
         var choice = line.Trim().ToLowerInvariant();
+        if (request.IsRuleChange)
+        {
+            // 只接受明确的保存确认；once/allow once 这类按次措辞按未识别处理，避免误导为一次性授权。
+            if (choice is "y" or "yes") return ApprovalResolution.Granted(GrantScope.SingleOperation);
+            if (choice is "d" or "deny" or "n" or "no")
+                return ApprovalResolution.Denied("Denied by the user.");
+            return ApprovalResolution.Denied(
+                $"Unrecognized confirmation '{choice}' for a persistent rule change; treated as a denial.");
+        }
+
+        if (request.CanSavePersistentRule && choice is "r" or "rule" or "save")
+            return ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact);
+        if (request.CanSavePersistentRule && choice is "p" or "prefix")
+            return ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Prefix);
         if (choice is "t" or "turn" && scopes.Contains(GrantScope.Turn))
             return ApprovalResolution.Granted(GrantScope.Turn);
         if (choice is "s" or "session" && scopes.Contains(GrantScope.Session))
@@ -136,9 +167,14 @@ internal sealed class ConsoleApprovalProvider(
     };
 
     /// <summary>按可授权范围生成输入说明。</summary>
-    private static string ScopeHelp(IReadOnlyList<GrantScope> scopes)
+    private static string ScopeHelp(IReadOnlyList<GrantScope> scopes, bool canSavePersistentRule)
     {
         var parts = new List<string> { "[a]llow once" };
+        if (canSavePersistentRule)
+        {
+            parts.Add("[r]ule (approve + save exact host rule)");
+            parts.Add("[p]refix (approve + save prefix host rule; allows appended args)");
+        }
         if (scopes.Contains(GrantScope.Turn)) parts.Add("[t]urn (this run)");
         if (scopes.Contains(GrantScope.Session)) parts.Add("[s]ession (this running instance, explicit opt-in)");
         return "  " + string.Join(" / ", parts) + " / [d]eny.";

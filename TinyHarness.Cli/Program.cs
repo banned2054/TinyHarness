@@ -223,6 +223,8 @@ internal static class Program
                                                                           .ConfigureAwait(false),
             CliCommandKind.Session => await SessionCommand.ExecuteAsync(context, options, cts.Token)
                                                           .ConfigureAwait(false),
+            CliCommandKind.Rules => await RulesCommand.ExecuteAsync(context, options, cts.Token)
+                                                      .ConfigureAwait(false),
             _ => throw new InvalidOperationException($"Unhandled command '{options.Kind}'.")
         };
     }
@@ -1168,8 +1170,12 @@ internal static class Program
         var trustPath = Path.Combine(Path.GetDirectoryName(userConfigPath)!, "workspace-trust.json");
         IReadOnlyList<string> writeRoots = [config.WorkspaceRoot, .. settings?.AdditionalWriteRoots ?? []];
         // C1 权限系统实例（实际路径）：组合期写根重叠校验与 grant 校验共用，底层不重新猜默认路径。
+        var commandRules            = new PersistentCommandRuleService(userConfigPath);
         var provisionLeaseDirectory = GlobalDenyReadRefreshGate.DefaultProvisionLeaseDirectory;
-        var permissionSystemPaths   = new List<string> { trustPath, userConfigPath, provisionLeaseDirectory };
+        var permissionSystemPaths   = new List<string>
+        {
+            trustPath, userConfigPath, commandRules.RulesDirectory, provisionLeaseDirectory
+        };
         if (sessionStoreDirectory is not null) permissionSystemPaths.Add(sessionStoreDirectory);
         // OS ACL 保护集保持整 home 不收缩（与组合期完整性保护同层）；应用层 C1 分类集把 home
         // 使用共享的宿主管理路径保护敏感状态，保留常驻包缓存和工具目录的运行时分类。
@@ -1228,7 +1234,8 @@ internal static class Program
                                                standingNetworkEnabled : standingNetworkEnabled,
                                                resourcePolicy : resourcePolicy,
                                                grantRegistry : grants,
-                                               frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation);
+                                               frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation,
+                                               commandRules : commandRules);
 
         WindowsSandboxExecution?    sandbox = null;
         WorkspaceAccessCoordinator? access  = null;
@@ -1248,9 +1255,15 @@ internal static class Program
                                                     // fail-closed 校验的 C1 宿主密钥路径必然存在；
                                                     // 未信任工作区不进入本回调，组合保持为空
                                                     // （process.execute 走沙箱不可用 fail-closed）。
+                                                    var rulesDir = PersistentCommandRuleStore.EnsureRulesDirectoryReady(
+                                                        commandRules.RulesDirectory);
+                                                    var baselineSecretPaths = new List<string>
+                                                    {
+                                                        trustPath, userConfigPath, rulesDir
+                                                    };
                                                     var baselineReadProtection =
                                                         WindowsSandboxComposer.PlanBaselineReadProtectionTopLevel(
-                                                         [trustPath, userConfigPath],
+                                                         baselineSecretPaths,
                                                          sessionStoreDirectory,
                                                          settings,
                                                          cancellationToken);
@@ -1329,7 +1342,8 @@ internal static class Program
                                            standingNetworkEnabled : standingNetworkEnabled,
                                            resourcePolicy : resourcePolicy,
                                            grantRegistry : grants,
-                                           frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation);
+                                           frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation,
+                                           commandRules : commandRules);
         await access.BindSessionAsync(permissions, cancellationToken).ConfigureAwait(false);
         var executionPolicy = access.Policy;
 
@@ -1350,7 +1364,7 @@ internal static class Program
         // the sandbox OS boundary, and no boundary beyond that is widened.
         var workspace = new Workspace(config.WorkspaceRoot, true);
         var tools = BuildTools(workspace, config, apiKey, executionPolicy, sandbox?.Backend, knownSecrets, access,
-                               resourcePolicy, grants, sandbox);
+                               resourcePolicy, grants, sandbox, permissionSystemPaths, commandRules);
         var options = new AgentOptions
         {
             Model                     = config.Model,
@@ -1404,7 +1418,7 @@ internal static class Program
                                     standingNetworkEnabled, executionPolicy, model, tools,
                                     permissions, defaultApprovalMode, options,
                                     sessionStoreDirectory, access, sessionIndexUpdater, standingTrust,
-                                    compositionGuard);
+                                    compositionGuard, commandRules);
     }
 
     /// <summary>
@@ -1515,7 +1529,8 @@ internal static class Program
                                            ResourceAccessPolicy? resourcePolicy = null,
                                            IActiveCapabilitySource? activeCapabilities = null,
                                            WindowsSandboxExecution? sandbox = null,
-                                           IReadOnlyList<string>? permissionSystemPaths = null)
+                                           IReadOnlyList<string>? permissionSystemPaths = null,
+                                           PersistentCommandRuleService? commandRules = null)
     {
         var secrets = knownSecrets ?? SandboxCliComposition.KnownSecrets(config, apiKey);
         // 沙箱已组合：shell 槽位与 Desktop 同构（workspace 沙箱路由 + host 显式 L3 申请）；
@@ -1542,14 +1557,20 @@ internal static class Program
                             executionPolicy?.Backend == ProcessExecutionBackendKind.WindowsSandbox
                                 ? activeCapabilities
                                 : null);
-        ITool[] tools =
-        [
+        var tools = new List<ITool>
+        {
             new ListFilesTool(workspace, resourcePolicy : resourcePolicy),
             new SearchTextTool(workspace, resourcePolicy : resourcePolicy),
             new ReadFileTool(workspace, resourcePolicy : resourcePolicy),
             new ApplyPatchTool(workspace, resourcePolicy),
             shell
-        ];
+        };
+        if (commandRules is not null)
+        {
+            tools.Add(new ListCommandRulesTool(commandRules, workspace.Root));
+            tools.Add(new ManageCommandRulesTool(commandRules, workspace.Root));
+        }
+
         return new ToolRegistry(access is null
                                     ? tools
                                     : tools.Select(tool => access.State.Guard(() => tool)));
@@ -1581,7 +1602,8 @@ internal static class Program
                                                standingNetworkEnabled : composition.StandingNetworkEnabled,
                                                resourcePolicy : resourcePolicy,
                                                grantRegistry : grants,
-                                               frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation);
+                                               frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation,
+                                               commandRules : composition.CommandRules);
         // 与 Desktop 同构（DesktopSessionFactory 同一形态）：外部路径在 Prepare 放开词法拒绝，
         // 越界读/敏感读/越界写到达引擎的 L1 基线与 L2 审批，授权仍由引擎与沙箱 OS 边界决定。
         // Same shape as Desktop (DesktopSessionFactory): external paths remove Prepare's lexical
@@ -1596,7 +1618,8 @@ internal static class Program
                                resourcePolicy : resourcePolicy,
                                activeCapabilities : grants,
                                sandbox : composition.Sandbox,
-                               permissionSystemPaths : composition.PermissionSystemPaths);
+                               permissionSystemPaths : composition.PermissionSystemPaths,
+                               commandRules : composition.CommandRules);
         return new ChatExecutionStack(permissions, tools, grants, resourcePolicy);
     }
 
@@ -1978,7 +2001,8 @@ internal static class Program
         WorkspaceAccessCoordinator          Access,
         SessionIndexUpdater?                SessionIndexUpdater,
         StandingTrustState                  StandingTrust    = StandingTrustState.None,
-        PermissionCompositionGuard?         CompositionGuard = null);
+        PermissionCompositionGuard?         CompositionGuard = null,
+        PersistentCommandRuleService?       CommandRules     = null);
 
     internal sealed record ChatExecutionStack(
         PermissionEngine     Permissions,

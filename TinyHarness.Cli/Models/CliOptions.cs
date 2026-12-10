@@ -18,6 +18,7 @@ internal enum CliCommandKind
     Doctor,
     Sandbox,
     Session,
+    Rules,
     Help,
     ProcessSmokeChild
 }
@@ -121,4 +122,11 @@ internal sealed record CliOptions
     ///     The --sidebar-preferences value of session store migrate (absolute desktop sidebar preferences file path).
     /// </summary>
     public string? StoreSidebarPreferencesPath { get; init; }
+
+    public string?                RuleWorkspace        { get; init; }
+    public string?                RuleWorkingDirectory { get; init; }
+    public string?                RuleExecutable       { get; init; }
+    public string?                RuleMatch            { get; init; }
+    public bool?                  RuleEnabled          { get; init; }
+    public IReadOnlyList<string>? RuleArguments        { get; init; }
 }
