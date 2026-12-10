@@ -90,6 +90,538 @@ public static class PersistentCommandRuleStore
     }
 
     /// <summary>
+    ///     <para>
+    ///         返回规则目录内跨进程撤销账本路径（<c>rules/revoked-confirmations.json</c>）。账本记录已观察到
+    ///         但可能尚未从可信设置中删除的确认 ID，使任何进程都不再接受这些确认。
+    ///     </para>
+    ///     <para>
+    ///         Returns the cross-process revocation ledger path (<c>rules/revoked-confirmations.json</c>) inside the
+    ///         rules directory. The ledger records confirmation IDs observed as invalid that may not yet be removed
+    ///         from trusted settings, so no process accepts them again.
+    ///     </para>
+    /// </summary>
+    public static string GetRevocationLedgerPath(string rulesFilePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(rulesFilePath);
+        var directory = Path.GetDirectoryName(Path.GetFullPath(rulesFilePath))
+                     ?? throw new InvalidDataException($"Could not determine rules directory from '{rulesFilePath}'.");
+        return Path.Combine(directory, RevocationLedgerFileName);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         读取撤销账本中的显式确认 ID；无法安全读取或账本含全局确认代次时返回空集与错误。
+    ///     </para>
+    ///     <para>
+    ///         Reads explicit confirmation IDs. An unsafe read or a global generation yields an empty set and an error.
+    ///     </para>
+    /// </summary>
+    public static (IReadOnlySet<string> Ids, string? Error) ReadRevocationLedger(string rulesFilePath) =>
+        ReadRevocationLedger(rulesFilePath, out _);
+
+    internal static (IReadOnlySet<string> Ids, string? Error) ReadRevocationLedger(
+        string rulesFilePath, out bool pathIsDirectory)
+    {
+        var (ledger, error) = ReadRevocationLedgerState(rulesFilePath, out pathIsDirectory);
+        if (ledger?.Generation is not null)
+            error = $"Revocation ledger '{GetRevocationLedgerPath(rulesFilePath)}' requires generation-aware confirmation checks.";
+        return error is null && ledger is not null
+            ? (ledger.Ids, null)
+            : (new HashSet<string>(StringComparer.Ordinal), error);
+    }
+
+    /// <summary>
+    ///     <para>读取当前账本及其确认代次。损坏或不安全的路径返回错误及空账本引用。</para>
+    ///     <para>Reads the ledger and its confirmation generation. A corrupt or unsafe path returns an error and no ledger.</para>
+    /// </summary>
+    internal static (RevocationLedger? Ledger, string? Error) ReadRevocationLedgerState(string rulesFilePath) =>
+        ReadRevocationLedgerState(rulesFilePath, out _);
+
+    internal static (RevocationLedger? Ledger, string? Error) ReadRevocationLedgerState(
+        string rulesFilePath, out bool pathIsDirectory)
+    {
+        var ledgerPath = GetRevocationLedgerPath(rulesFilePath);
+        pathIsDirectory = false;
+        try
+        {
+            var json = ValidateRevocationLedgerPath(ledgerPath, out pathIsDirectory)
+                ? File.ReadAllText(ledgerPath, RevocationEncoding)
+                : null;
+            return (ParseRevocationLedger(json, ledgerPath), null);
+        }
+        catch (Exception ex) when (IsRevocationLedgerReadFailure(ex))
+        {
+            return (null, $"Could not read revocation ledger '{ledgerPath}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>异步读取账本与确认代次，读取或校验失败时返回错误。</para>
+    ///     <para>Reads the ledger and its confirmation generation asynchronously, reporting read or validation errors.</para>
+    /// </summary>
+    internal static async Task<(RevocationLedger? Ledger, string? Error)> ReadRevocationLedgerStateAsync(
+        string rulesFilePath, CancellationToken cancellationToken)
+    {
+        var ledgerPath = GetRevocationLedgerPath(rulesFilePath);
+        try
+        {
+            return (await ReadRevocationLedgerFileAsync(ledgerPath, cancellationToken).ConfigureAwait(false), null);
+        }
+        catch (Exception ex) when (IsRevocationLedgerReadFailure(ex))
+        {
+            return (null, $"Could not read revocation ledger '{ledgerPath}': {ex.Message}");
+        }
+    }
+
+    private static bool IsRevocationLedgerReadFailure(Exception ex) =>
+        ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
+           or ArgumentException or NotSupportedException;
+
+    private static bool ValidateRevocationLedgerPath(string ledgerPath, out bool pathIsDirectory)
+    {
+        pathIsDirectory = false;
+        ValidateContainerSafety(ledgerPath);
+        // 只有明确缺失才按旧格式空账本处理。
+        if (ReadAttributesIfPresent(ledgerPath) is not { } attributes) return false;
+
+        if ((attributes & FileAttributes.Directory) != 0)
+        {
+            pathIsDirectory = true;
+            throw new IOException(
+                $"Revocation ledger path '{ledgerPath}' is occupied by a directory. " +
+                "Close all TinyHarness CLI and Desktop instances before changing this path. " +
+                "Inspect the directory and move it intact to a different path. " +
+                "Create a zero-byte regular file at the original path. Writing '[]' would skip the repair. " +
+                "Run 'tinyharness rules reset-revocation-ledger' for the same user configuration. " +
+                "Keep all other instances closed until the command reports 'Revocation ledger repaired.'");
+        }
+
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException($"Revocation ledger '{ledgerPath}' cannot be a reparse point.");
+
+        return true;
+    }
+
+    private static async Task<RevocationLedger> ReadRevocationLedgerFileAsync(
+        string ledgerPath, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var json = ValidateRevocationLedgerPath(ledgerPath, out _)
+            ? await File.ReadAllTextAsync(ledgerPath, RevocationEncoding, cancellationToken).ConfigureAwait(false)
+            : null;
+        return ParseRevocationLedger(json, ledgerPath);
+    }
+
+    private static RevocationLedger ParseRevocationLedger(string? json, string ledgerPath)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        if (json is null) return new RevocationLedger(null, ids);
+
+        try
+        {
+            using var document = JsonDocument.Parse(json, RevocationJsonOptions);
+            var array = document.RootElement;
+            Guid? generation = null;
+            var ruleStates = new Dictionary<string, RuleRevocationState>(StringComparer.Ordinal);
+            if (array.ValueKind == JsonValueKind.Object)
+            {
+                var hasRuleStates = array.TryGetProperty("ruleStates", out var states);
+                if (array.GetPropertyCount() != (hasRuleStates ? 3 : 2) ||
+                    !array.TryGetProperty("generation", out var value) ||
+                    !array.TryGetProperty("revokedConfirmationIds", out var revokedIds))
+                    throw new JsonException("Expected a generation and a revokedConfirmationIds array.");
+
+                generation = ParseGeneration(value, allowNull: hasRuleStates);
+                if (hasRuleStates)
+                {
+                    if (states.ValueKind != JsonValueKind.Object || states.GetPropertyCount() == 0)
+                        throw new JsonException("Expected a non-empty ruleStates object.");
+                    foreach (var item in states.EnumerateObject())
+                    {
+                        ValidateRuleId(item.Name);
+                        var state = item.Value;
+                        if (state.ValueKind != JsonValueKind.Object ||
+                            state.GetPropertyCount() != 2 ||
+                            !state.TryGetProperty("generation", out var ruleGeneration) ||
+                            !state.TryGetProperty("activeRevision", out var activeRevision) ||
+                            activeRevision.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                            throw new JsonException("Expected a rule generation and an activeRevision.");
+
+                        var revision = activeRevision.GetString();
+                        var scope = ParseGeneration(ruleGeneration, allowNull: true);
+                        if (revision is null ? scope is null :
+                            revision.Length != 71 ||
+                            !revision.StartsWith("sha256:", StringComparison.Ordinal) ||
+                            !revision.Skip(7).All(char.IsAsciiHexDigitLower))
+                            throw new JsonException("Invalid rule revocation state.");
+                        ruleStates.Add(item.Name, new RuleRevocationState(scope, revision));
+                    }
+                }
+                array = revokedIds;
+            }
+
+            if (array.ValueKind != JsonValueKind.Array)
+                throw new JsonException("Expected an array of revoked confirmation IDs.");
+
+            foreach (var item in array.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                    throw new JsonException("Revoked confirmation IDs must be strings.");
+
+                var id = item.GetString()!;
+                if (generation is not null && string.IsNullOrWhiteSpace(id))
+                    throw new JsonException("Revoked confirmation IDs must be non-empty.");
+                if (id.Length > 0) ids.Add(id);
+            }
+
+            return new RevocationLedger(generation, ids, ruleStates);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or InvalidDataException)
+        {
+            throw new JsonException($"Revocation ledger '{ledgerPath}' is invalid: {ex.Message}", ex);
+        }
+    }
+
+    private static Guid? ParseGeneration(JsonElement value, bool allowNull)
+    {
+        if (allowNull && value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind == JsonValueKind.String &&
+            Guid.TryParseExact(value.GetString(), "N", out var generation) &&
+            generation != Guid.Empty)
+            return generation;
+
+        throw new JsonException("Expected a non-empty generation GUID.");
+    }
+
+    internal sealed record RuleRevocationState(Guid? Generation, string? ActiveRevision);
+
+    internal sealed record RuleRevocationChange(
+        string RuleId, Guid? LedgerGeneration, RuleRevocationState? Before, RuleRevocationState After);
+
+    /// <summary>
+    ///     <para>账本快照，校验确认 ID 的全局代次、规则代次和显式撤销状态。</para>
+    ///     <para>A ledger snapshot that checks global and per-rule generations and explicit revocations.</para>
+    /// </summary>
+    internal sealed class RevocationLedger(
+        Guid? generation, HashSet<string> ids, Dictionary<string, RuleRevocationState>? ruleStates = null)
+    {
+        private const string ConfirmationIdPrefix = "ledger:";
+        private const string RuleGenerationPrefix = "rule:";
+
+        private readonly string? _generationPrefix = generation is { } value
+            ? $"{ConfirmationIdPrefix}{value:N}:"
+            : null;
+
+        public Guid? Generation { get; } = generation;
+        public HashSet<string> Ids { get; } = ids;
+        public Dictionary<string, RuleRevocationState> RuleStates { get; } = ruleStates ?? new(StringComparer.Ordinal);
+
+        public RuleRevocationChange PlanRuleChange(string ruleId, string? activeRevision, bool revoke)
+        {
+            ValidateRuleId(ruleId);
+            RuleStates.TryGetValue(ruleId, out var before);
+            var advance = revoke || (before is not null && before.ActiveRevision != activeRevision);
+            var after = new RuleRevocationState(advance ? Guid.NewGuid() : before?.Generation, activeRevision);
+            return new RuleRevocationChange(ruleId, Generation, before, after);
+        }
+
+        /// <summary>
+        ///     <para>生成绑定当前全局与规则代次的确认 ID；尚未分配的代次不写入 ID。</para>
+        ///     <para>Creates a confirmation ID bound to the current global and rule generations, omitting unassigned generations.</para>
+        /// </summary>
+        public string CreateConfirmationId(Guid? ruleGeneration = null) =>
+            _generationPrefix + GetRulePrefix(ruleGeneration) + Guid.NewGuid().ToString("N");
+
+        /// <summary>
+        ///     <para>确认 ID 须属于当前全局与规则代次，且未被账本显式撤销。</para>
+        ///     <para>A confirmation ID must match the current global and rule generations and be absent from the revocation set.</para>
+        /// </summary>
+        public bool IsConfirmationCurrent(string confirmationId, string? ruleId = null)
+        {
+            if (string.IsNullOrWhiteSpace(confirmationId) || Ids.Contains(confirmationId)) return false;
+            if (_generationPrefix is not null && !confirmationId.StartsWith(_generationPrefix, StringComparison.Ordinal))
+                return false;
+            if (_generationPrefix is null && confirmationId.StartsWith(ConfirmationIdPrefix, StringComparison.Ordinal))
+                return false;
+
+            var suffix = confirmationId.AsSpan(_generationPrefix?.Length ?? 0);
+            var ruleGeneration = ruleId is null ? null : RuleStates.GetValueOrDefault(ruleId)?.Generation;
+            var rulePrefix = GetRulePrefix(ruleGeneration);
+            if (rulePrefix is not null)
+            {
+                if (!suffix.StartsWith(rulePrefix, StringComparison.Ordinal)) return false;
+                suffix = suffix[rulePrefix.Length..];
+            }
+            else if (suffix.StartsWith(RuleGenerationPrefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return (_generationPrefix is null && rulePrefix is null) ||
+                   (Guid.TryParseExact(suffix, "N", out var id) && id != Guid.Empty);
+        }
+
+        private static string? GetRulePrefix(Guid? ruleGeneration) =>
+            ruleGeneration is { } scope ? $"{RuleGenerationPrefix}{scope:N}:" : null;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在已持有规则锁的前提下把撤销 ID 合并写入账本（同目录原子替换）；返回写后账本内容。
+    ///         写入失败时抛出，由调用方决定 fail-closed 与报告方式。
+    ///     </para>
+    ///     <para>
+    ///         Merges revocation IDs into the ledger while the caller holds the rule lock (same-directory atomic
+    ///         replacement) and returns the resulting ledger. Failures propagate so the caller can fail closed and
+    ///         report them.
+    ///     </para>
+    /// </summary>
+    public static async Task<IReadOnlySet<string>> AppendRevocationsLockedAsync(
+        string rulesFilePath, IEnumerable<string> confirmationIds, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(rulesFilePath);
+        ArgumentNullException.ThrowIfNull(confirmationIds);
+
+        var ledger = await ReadRevocationLedgerForUpdateAsync(rulesFilePath, cancellationToken).ConfigureAwait(false);
+        foreach (var id in confirmationIds)
+            if (!string.IsNullOrWhiteSpace(id)) ledger.Ids.Add(id);
+
+        await WriteRevocationLedgerLockedAsync(rulesFilePath, ledger, cancellationToken).ConfigureAwait(false);
+        return ledger.Ids;
+    }
+
+    /// <summary>
+    ///     <para>持锁记录本次提交的撤销，返回本次新增的 ID，供明确的替换前冲突撤回。</para>
+    ///     <para>
+    ///         Records commit revocations under the rule lock and returns only new IDs for rollback on a
+    ///         proven pre-replacement conflict.
+    ///     </para>
+    /// </summary>
+    internal static Task<string[]> RecordCommitRevocationsLockedAsync(
+        string rulesFilePath, string[] confirmationIds, CancellationToken cancellationToken) =>
+        confirmationIds.Length == 0 ? Task.FromResult(Array.Empty<string>()) :
+            RecordRuleRevocationsLockedAsync(rulesFilePath, [], confirmationIds, cancellationToken);
+
+    /// <summary>
+    ///     <para>持锁校验规则代次基线，并原子持久化规则代次与显式撤销 ID。</para>
+    ///     <para>Checks rule-generation baselines under the lock and atomically persists generations and explicit revocation IDs.</para>
+    /// </summary>
+    internal static async Task<string[]> RecordRuleRevocationsLockedAsync(
+        string rulesFilePath, IReadOnlyList<RuleRevocationChange> changes,
+        IEnumerable<string> confirmationIds, CancellationToken cancellationToken)
+    {
+        var ledger = await ReadRevocationLedgerForUpdateAsync(rulesFilePath, cancellationToken).ConfigureAwait(false);
+        var changed = false;
+        foreach (var change in changes)
+        {
+            VerifyRuleRevocationState(ledger, change, change.Before);
+            if (change.Before == change.After) continue;
+
+            ledger.RuleStates[change.RuleId] = change.After;
+            changed = true;
+        }
+
+        var added = confirmationIds.Where(id => !string.IsNullOrWhiteSpace(id) && ledger.Ids.Add(id)).ToArray();
+        if (changed || added.Length > 0)
+            await WriteRevocationLedgerLockedAsync(rulesFilePath, ledger, cancellationToken).ConfigureAwait(false);
+        return added;
+    }
+
+    /// <summary>
+    ///     <para>持锁复核并恢复本次变更前的规则代次，仅移除调用方确认可撤回的新增 ID。</para>
+    ///     <para>Verifies and restores prior rule generations under the lock, removing only newly added IDs the caller can roll back.</para>
+    /// </summary>
+    internal static async Task RollbackRuleRevocationsLockedAsync(
+        string rulesFilePath, IReadOnlyList<RuleRevocationChange> changes, IReadOnlyCollection<string> addedIds)
+    {
+        if (changes.All(change => change.Before == change.After) && addedIds.Count == 0) return;
+
+        var ledger = await ReadRevocationLedgerForUpdateAsync(rulesFilePath, CancellationToken.None).ConfigureAwait(false);
+        foreach (var change in changes)
+        {
+            VerifyRuleRevocationState(ledger, change, change.After);
+            if (change.Before is null)
+                ledger.RuleStates.Remove(change.RuleId);
+            else
+                ledger.RuleStates[change.RuleId] = change.Before;
+        }
+
+        ledger.Ids.ExceptWith(addedIds);
+        await WriteRevocationLedgerLockedAsync(rulesFilePath, ledger, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static void VerifyRuleRevocationState(
+        RevocationLedger ledger, RuleRevocationChange change, RuleRevocationState? expected)
+    {
+        if (ledger.Generation != change.LedgerGeneration || ledger.RuleStates.GetValueOrDefault(change.RuleId) != expected)
+            throw new InvalidDataException($"The revocation ledger changed for rule '{change.RuleId}'. Reload and review the current rule.");
+    }
+
+    /// <summary>
+    ///     <para>持锁撤回本次提交新写入的撤销 ID。仅在确定规则文件尚未被替换时调用。</para>
+    ///     <para>
+    ///         Rolls back IDs added by the current commit under the rule lock, only after proving
+    ///         the rules file was never replaced.
+    ///     </para>
+    /// </summary>
+    internal static Task RollbackRevocationsLockedAsync(string rulesFilePath, IReadOnlyCollection<string> addedIds) =>
+        RollbackRuleRevocationsLockedAsync(rulesFilePath, [], addedIds);
+
+    internal sealed record RuleSetRevocation(Guid? PreviousGeneration, Guid Generation, string[] AddedIds);
+
+    /// <summary>
+    ///     <para>持锁推进全局代次，撤销待重置规则集的全部确认，包含尚未登记规则代次的旧确认。</para>
+    ///     <para>Advances the global generation under the lock, revoking every confirmation for the rules being reset, including legacy confirmations.</para>
+    /// </summary>
+    internal static async Task<RuleSetRevocation> RevokeRuleSetLockedAsync(
+        string rulesFilePath, IEnumerable<string> confirmationIds, CancellationToken cancellationToken)
+    {
+        var (ledger, error) = await ReadRevocationLedgerStateAsync(rulesFilePath, cancellationToken).ConfigureAwait(false);
+        if (ledger is null)
+            throw new InvalidDataException("Cannot reset the command rules file while its revocation ledger is unreadable: " +
+                                           $"{error} Repair it first with 'tinyharness rules reset-revocation-ledger'.");
+
+        // 旧数组容许空白条目，但它们从未代表有效确认。
+        ledger.Ids.RemoveWhere(string.IsNullOrWhiteSpace);
+        var added = confirmationIds.Where(id => !string.IsNullOrWhiteSpace(id) && ledger.Ids.Add(id)).ToArray();
+        var generation = Guid.NewGuid();
+        var updated = new RevocationLedger(generation, ledger.Ids, ledger.RuleStates);
+        await WriteRevocationLedgerLockedAsync(rulesFilePath, updated, cancellationToken).ConfigureAwait(false);
+        return new RuleSetRevocation(ledger.Generation, generation, added);
+    }
+
+    /// <summary>
+    ///     <para>持锁撤回本次规则集撤销，仅在规则替换已证实未发生时调用。</para>
+    ///     <para>Restores the prior global generation under the lock after a proven pre-replacement conflict.</para>
+    /// </summary>
+    internal static async Task RollbackRuleSetRevocationLockedAsync(string rulesFilePath, RuleSetRevocation revocation)
+    {
+        var ledger = await ReadRevocationLedgerForUpdateAsync(rulesFilePath, CancellationToken.None).ConfigureAwait(false);
+        if (ledger.Generation != revocation.Generation)
+            throw new InvalidDataException("The revocation ledger generation changed before the rules reset could be rolled back.");
+
+        ledger.Ids.ExceptWith(revocation.AddedIds);
+        var restored = new RevocationLedger(revocation.PreviousGeneration, ledger.Ids, ledger.RuleStates);
+        await WriteRevocationLedgerLockedAsync(rulesFilePath, restored, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         持有规则锁时先清理当前可信配置，再原子替换损坏账本，启用新的确认代次。
+    ///         仅已读取但无法解析的文件可修复；清理失败时保留损坏账本。
+    ///     </para>
+    ///     <para>
+    ///         Under the rule lock, clears the current trusted config before atomically replacing the corrupt ledger
+    ///         and establishing a new confirmation generation. Repair requires readable but invalid content.
+    ///         A cleanup failure preserves the corrupt ledger.
+    ///     </para>
+    /// </summary>
+    internal static async Task<int> RepairRevocationLedgerLockedAsync(
+        string rulesFilePath, Func<CancellationToken, Task<int>> clearConfirmationsAsync, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(clearConfirmationsAsync);
+        var ledgerPath = GetRevocationLedgerPath(rulesFilePath);
+        await EnsureCorruptLedgerAsync(ledgerPath, cancellationToken).ConfigureAwait(false);
+        var revokedCount = await clearConfirmationsAsync(cancellationToken).ConfigureAwait(false);
+
+        var ledger = new RevocationLedger(Guid.NewGuid(), new HashSet<string>(StringComparer.Ordinal));
+        await WriteRevocationLedgerLockedAsync(rulesFilePath, ledger, cancellationToken,
+                                               token => EnsureCorruptLedgerAsync(ledgerPath, token)).ConfigureAwait(false);
+        return revokedCount;
+    }
+
+    private static async Task EnsureCorruptLedgerAsync(string ledgerPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ReadRevocationLedgerFileAsync(ledgerPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is JsonException or DecoderFallbackException)
+        {
+            return;
+        }
+
+        throw new InvalidDataException($"Revocation ledger '{ledgerPath}' is readable and does not need to be reset.");
+    }
+
+    private static async Task<RevocationLedger> ReadRevocationLedgerForUpdateAsync(
+        string rulesFilePath, CancellationToken cancellationToken)
+    {
+        var ledgerPath = GetRevocationLedgerPath(rulesFilePath);
+        try
+        {
+            return await ReadRevocationLedgerFileAsync(ledgerPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsRevocationLedgerReadFailure(ex))
+        {
+            throw new InvalidDataException($"Revocation ledger '{ledgerPath}' is unreadable: {ex.Message}", ex);
+        }
+    }
+
+    private static async Task WriteRevocationLedgerLockedAsync(
+        string rulesFilePath, RevocationLedger ledger, CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? validateBeforeReplaceAsync = null)
+    {
+        var ledgerPath = GetRevocationLedgerPath(rulesFilePath);
+        ValidateContainerSafety(ledgerPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(ledgerPath)!);
+
+        var array = BuildStringArray(ledger.Ids.OrderBy(id => id, StringComparer.Ordinal).ToArray());
+        JsonNode root;
+        if (ledger.RuleStates.Count > 0)
+        {
+            var states = new JsonObject();
+            foreach (var (ruleId, state) in ledger.RuleStates.OrderBy(item => item.Key, StringComparer.Ordinal))
+            {
+                states[ruleId] = new JsonObject
+                {
+                    ["generation"]     = state.Generation?.ToString("N"),
+                    ["activeRevision"] = state.ActiveRevision
+                };
+            }
+
+            root = new JsonObject
+            {
+                ["generation"]             = ledger.Generation?.ToString("N"),
+                ["revokedConfirmationIds"] = array,
+                ["ruleStates"]             = states
+            };
+        }
+        else
+        {
+            root = ledger.Generation is { } generation
+                ? new JsonObject { ["generation"] = generation.ToString("N"), ["revokedConfirmationIds"] = array }
+                : array;
+        }
+
+        var content  = root.ToJsonString(IndentedJsonOptions) + Environment.NewLine;
+        var tempPath = ledgerPath + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, content, cancellationToken).ConfigureAwait(false);
+            // 同目录覆盖重命名不能先移走目标。缺失路径会被读取方视为旧格式空账本。
+            await AtomicFileReplacement.CommitAsync(
+                tempPath, ledgerPath, AtomicFileReplacement.DefaultRetryTimeoutMs,
+                AtomicFileReplacement.DefaultRetryDelayMs, cancellationToken, beforeAttempt: null,
+                destinationExists: path => ValidateRevocationLedgerPath(path, out _),
+                commitAction: static (source, destination, exists) => File.Move(source, destination, overwrite: exists),
+                validateBeforeAttemptAsync: validateBeforeReplaceAsync).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+            catch (IOException)
+            {
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
     ///     <para>以带转义的 JSON 数组格式展示参数列表，避免含逗号参数与多参数混淆。</para>
     ///     <para>Formats an argument list as an escaped JSON array so embedded commas cannot be confused with separate items.</para>
     /// </summary>
