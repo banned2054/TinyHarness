@@ -9,6 +9,12 @@ public sealed partial class AgentLoop
 {
     private readonly SessionRunControl? _control;
 
+    private async Task CommitRuleConfirmationAsync(Action commit, CancellationToken cancellationToken)
+    {
+        if (!await _control!.TryCommitBeforeAmendmentAsync(commit, cancellationToken).ConfigureAwait(false))
+            throw FinalDispatchBlockedException.ForAmendment();
+    }
+
     private async Task WaitForControlAsync(CancellationToken cancellationToken)
     {
         if (_control is null) return;

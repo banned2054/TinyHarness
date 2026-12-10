@@ -210,6 +210,27 @@ internal sealed class SessionRunControl : IDisposable
         }
     }
 
+    /// <summary>
+    ///     <para>与补充输入的持久化和受理串行提交；已有待处理补充时拒绝提交。</para>
+    ///     <para>Serializes a commit with durable amendment acceptance; rejects it when an amendment is pending.</para>
+    /// </summary>
+    internal async Task<bool> TryCommitBeforeAmendmentAsync(Action commit, CancellationToken cancellationToken)
+    {
+        await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (HasAmendments) return false;
+
+            commit();
+            return true;
+        }
+        finally
+        {
+            _submissionGate.Release();
+        }
+    }
+
     internal IReadOnlyList<RunAmendment> Drain()
     {
         lock (_gate)

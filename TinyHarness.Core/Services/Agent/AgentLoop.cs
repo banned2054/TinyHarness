@@ -126,6 +126,8 @@ public sealed partial class AgentLoop
     /// </remarks>
     private readonly List<ToolCallRecord> _toolCallRecords = [];
 
+
+
     private readonly ToolRegistry _tools;
     private          RunBudget?   _budget;
 
@@ -759,8 +761,8 @@ public sealed partial class AgentLoop
                         throw;
                     }
 
-                    // 暂停、检查点、ToolStarted 回调与启动诊断都可能异步让出；最后一次核对放在这些等待之后，
-                    // 使核对与真实启动之间只剩同步操作。失配时整轮未启动的调用保持已知未执行。
+                    // 检查点、ToolStarted 回调和诊断之后复核。持久规则派发及提案提交在取得规则锁后再复核，
+                    // 失配时将本轮剩余调用标记为未启动。
                     if (_instructionBoundary is not null)
                         await _instructionBoundary.RecordDecisionAsync("tool-start", "reset-deferrals",
                                                                        instructionDeferralsSinceExecution, steps,
@@ -769,46 +771,106 @@ public sealed partial class AgentLoop
                     var dispatchCalls = authorized.Skip(dispatchIndex)
                                                   .Select(candidate => candidate.RoundCall)
                                                   .ToArray();
-                    InstructionBoundaryCheck? finalInstructionCheck = null;
-                    string?                   compositionBlock      = null;
+                    var dispatchPreparations = dispatchCalls.Select(call => call.Preparation!).ToArray();
+                    async Task CheckFinalDispatchAsync(CancellationToken token)
+                    {
+                        try
+                        {
+                            await EnsureFinalDispatchAsync(dispatchPreparations, token).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not FinalDispatchBlockedException and not OperationCanceledException)
+                        {
+                            throw new FinalDispatchBlockedException($"Final dispatch validation failed: {ex.Message}",
+                                                                    innerException: ex);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            foreach (var call in dispatchCalls)
+                                MarkRecordState(roundRecords, call.Call.Id, ToolCallExecutionState.KnownNotStarted);
+                            throw;
+                        }
+                    }
+
+                    void CountDispatch()
+                    {
+                        instructionDeferralsSinceExecution = 0;
+                        budget.ToolStarted();
+                        toolExecutions++;
+                    }
+
+                    ToolResult result;
                     try
                     {
-                        if (_instructionBoundary is not null)
-                            finalInstructionCheck =
-                                await _instructionBoundary
-                                     .RecheckBeforeDispatchAsync(dispatchCalls
-                                                                .Where(call => call.Preparation is not null)
-                                                                .Select(call => call.Preparation!)
-                                                                .ToArray(),
-                                                                 cancellationToken).ConfigureAwait(false);
-                        compositionBlock = _compositionGuardCheck?.Invoke();
+                        await CheckFinalDispatchAsync(cancellationToken).ConfigureAwait(false);
+                        result = await ExecutePreparedAsync(item.RoundCall.Tool!, item.RoundCall.Preparation!,
+                                                            item.Authorization.Dispatch, CheckFinalDispatchAsync,
+                                                            cancellationToken).ConfigureAwait(false);
                     }
-                    catch (Exception)
+                    catch (FinalDispatchBlockedException block)
                     {
-                        // 守卫检查本身失败时工具同样未启动，不得把记录留在未知结果。
-                        foreach (var call in dispatchCalls)
-                            MarkRecordState(roundRecords, call.Call.Id, ToolCallExecutionState.KnownNotStarted);
-                        throw;
-                    }
-
-                    if (finalInstructionCheck is { Status: not InstructionBoundaryStatus.Unchanged } ||
-                        compositionBlock is not null)
-                    {
-                        var reason = finalInstructionCheck switch
+                        var note = PersistentCommandRuleService.GetActivationInterruptionNote(block);
+                        var reason = note is null ? block.Message : $"{block.Message} {note}";
+                        string? persistenceWarning = null;
+                        if (block.CommittedResult is { } committed)
                         {
-                            { Status: InstructionBoundaryStatus.Updated } updated =>
-                                $"Not started because project instructions changed to revision {updated.NewRevision} after the dispatch checkpoint; the tool round was not started.",
-                            { Status: InstructionBoundaryStatus.Failed } failed =>
-                                "The tool was not started because project instructions could not be refreshed. " +
-                                failed.Error,
-                            _ => compositionBlock ??
-                                 "The tool was not started because the dispatch guard changed after the checkpoint."
-                        };
+                            // 工具调用已有已知的持久副作用，但该调用的宿主进程没有启动。
+                            CountDispatch();
+                            record.State = ToolCallExecutionState.ConfirmedResult;
+                            _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
+                                                             committed.Content));
+                            if (_recorder is not null)
+                                try
+                                {
+                                    await _recorder.RecordResultAsync(item.RoundCall.Preparation!, committed,
+                                                                      CancellationToken.None).ConfigureAwait(false);
+                                }
+                                catch (Exception ex)
+                                {
+                                    persistenceWarning = ex.Message;
+                                }
+                            await PublishEventAsync(HostEventKind.ToolFinished,
+                                                    new ToolExecutionOutcome(item.RoundCall.Preparation!, committed),
+                                                    CancellationToken.None).ConfigureAwait(false);
+                            reason = committed.Content;
+                            dispatchCalls = dispatchCalls[1..];
+                        }
 
                         foreach (var call in dispatchCalls)
                             MarkRecordState(roundRecords, call.Call.Id, ToolCallExecutionState.KnownNotStarted);
-                        AppendDeferredToolResults(dispatchCalls, reason);
-                        if (_instructionBoundary is not null && finalInstructionCheck is { } final)
+
+                        if (block.Cancelled)
+                        {
+                            AppendDeferredToolResults(dispatchCalls, "The run was cancelled before this call started.");
+                            await RecordNotStartedCallsAsync(roundRecords, dispatchCalls, CancellationToken.None)
+                               .ConfigureAwait(false);
+                            return await FinishAsync(new AgentResult
+                            {
+                                Status             = AgentStatus.Cancelled,
+                                Error              = reason,
+                                PersistenceWarning = persistenceWarning,
+                                Steps              = steps,
+                                ToolExecutions     = toolExecutions,
+                                Compactions        = compactions
+                            }).ConfigureAwait(false);
+                        }
+
+                        if (block.AmendmentPending)
+                        {
+                            if (note is null)
+                                await DeferForAmendmentAsync(dispatchCalls, roundRecords, cancellationToken)
+                                    .ConfigureAwait(false);
+                            else
+                            {
+                                await RecordDeferredCallsAsync(dispatchCalls, roundRecords, reason, cancellationToken)
+                                    .ConfigureAwait(false);
+                                await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false);
+                            }
+                            dispatchDeferred = true;
+                            break;
+                        }
+
+                        AppendDeferredToolResults(dispatchCalls, block.CommittedResult is null ? reason : block.Message);
+                        if (_instructionBoundary is not null && block.InstructionCheck is { } final)
                             await _instructionBoundary.RecordDecisionAsync("dispatch-final-recheck",
                                                                            final.Status ==
                                                                            InstructionBoundaryStatus.Failed
@@ -822,25 +884,22 @@ public sealed partial class AgentLoop
                         {
                             Status         = AgentStatus.Failed,
                             Error          = reason,
+                            PersistenceWarning = persistenceWarning,
                             Steps          = steps,
                             ToolExecutions = toolExecutions,
                             Compactions    = compactions
                         }).ConfigureAwait(false);
                     }
-
-                    // 首个真实启动构成新的安全推进边界；后续规则变化重新获得一次延期预算。
-                    instructionDeferralsSinceExecution = 0;
-                    budget.ToolStarted();
-                    toolExecutions++;
-                    ToolResult result;
-                    try
+                    catch (OperationCanceledException ex) when (
+                        PersistentCommandRuleService.GetActivationInterruptionNote(ex) is { } note)
                     {
-                        result = await ExecutePreparedAsync(item.RoundCall.Tool!, item.RoundCall.Preparation!,
-                                                            item.Authorization.Dispatch,
-                                                            cancellationToken);
+                        record.State = ToolCallExecutionState.KnownNotStarted;
+                        record.NotStartedReason = note;
+                        throw;
                     }
                     catch (ToolExecutionCanceledException ex)
                     {
+                        CountDispatch();
                         result       = ex.Result;
                         record.State = ToolCallExecutionState.UnknownResult;
                         _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
@@ -871,6 +930,14 @@ public sealed partial class AgentLoop
                             Compactions        = compactions
                         }).ConfigureAwait(false);
                     }
+                    catch
+                    {
+                        if (record.State == ToolCallExecutionState.UnknownResult) CountDispatch();
+                        throw;
+                    }
+
+                    // 未被最终守卫废弃的派发才计入执行预算并重置指令延期次数。
+                    CountDispatch();
 
                     // 副作用已发生，先保留结果再写审计，避免审计失败抹去结果或诱发重放。
                     _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
@@ -948,7 +1015,7 @@ public sealed partial class AgentLoop
                 Error          = ex.Message
             }).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
             return await FinishAsync(new AgentResult
             {
@@ -956,7 +1023,9 @@ public sealed partial class AgentLoop
                 Steps          = steps,
                 ToolExecutions = toolExecutions,
                 Compactions    = compactions,
-                Error          = "Run cancelled"
+                Error          = PersistentCommandRuleService.GetActivationInterruptionNote(ex) is { } note
+                    ? $"Run cancelled. {note}"
+                    : "Run cancelled"
             }).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -1400,6 +1469,45 @@ public sealed partial class AgentLoop
         $"Not executed: the round contains an invalid call '{invalid.Call.Id}' ({invalid.Call.FunctionName}) — " +
         $"{invalid.Error}";
 
+    private async Task EnsureFinalDispatchAsync(
+        IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_control?.HasAmendments == true)
+            throw FinalDispatchBlockedException.ForAmendment();
+
+        var instructionCheck = _instructionBoundary is null
+            ? (InstructionBoundaryCheck?)null
+            : await _instructionBoundary.RecheckBeforeDispatchAsync(preparations, cancellationToken)
+                                        .ConfigureAwait(false);
+        var compositionBlock = _compositionGuardCheck?.Invoke();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_control?.HasAmendments == true)
+            throw FinalDispatchBlockedException.ForAmendment();
+
+        if (instructionCheck is { Status: not InstructionBoundaryStatus.Unchanged } check)
+            throw new FinalDispatchBlockedException(check.Status == InstructionBoundaryStatus.Updated
+                ? $"Not started because project instructions changed to revision {check.NewRevision} after the dispatch checkpoint; the tool round was not started."
+                : "The tool was not started because project instructions could not be refreshed. " + check.Error,
+                check);
+        if (compositionBlock is not null)
+            throw new FinalDispatchBlockedException(compositionBlock);
+    }
+
+    private sealed class FinalDispatchBlockedException(
+        string reason, InstructionBoundaryCheck? instructionCheck = null, bool amendmentPending = false,
+        bool cancelled = false, Exception? innerException = null)
+        : Exception(reason, innerException)
+    {
+        public InstructionBoundaryCheck? InstructionCheck { get; } = instructionCheck;
+        public bool AmendmentPending { get; } = amendmentPending;
+        public bool Cancelled { get; } = cancelled;
+        public ToolResult? CommittedResult { get; set; }
+
+        public static FinalDispatchBlockedException ForAmendment() =>
+            new("A user amendment invalidated the dispatch plan.", amendmentPending: true);
+    }
+
     /// <summary>
     ///     <para>
     ///         执行已准备且获批的调用，将普通工具异常转换为模型可见的失败结果。
@@ -1424,35 +1532,406 @@ public sealed partial class AgentLoop
     /// </remarks>
     private async Task<ToolResult> ExecutePreparedAsync(
         ITool             tool, ToolPreparation preparation, PermissionEngine.DispatchAuthorization? authorization,
-        CancellationToken cancellationToken)
+        Func<CancellationToken, Task> checkFinalDispatch, CancellationToken cancellationToken)
     {
         // 冻结范围与当前能力必须一致；扩大或撤销后都不执行旧计划、不自动重放。
+        // 规则命中与「批准并保存」的首次执行都在跨进程规则锁内复核，并把锁传递到
+        // HostProcessBackend 直到进程完成启动。
         if (_permissions is { } permissions)
         {
-            var frozen = FrozenCapabilityScopeReader.FromPreparation(preparation);
-            var evaluation = permissions.RevalidateForDispatch(preparation,
-                                                               frozen is null ? null : permissions.Grants.Snapshot(),
-                                                               authorization);
-            if (evaluation.Decision == PermissionDecision.Deny)
+            var hasPendingRuleSave = authorization?.PendingRuleSave is not null;
+            if ((authorization?.MatchedRuleId is not null || hasPendingRuleSave) &&
+                permissions.CommandRules is { } ruleService)
+            {
+                FileStream startLock;
+                try
+                {
+                    startLock = await ruleService.AcquireExecutionLockAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+                {
+                    if (_control?.HasAmendments == true)
+                        throw FinalDispatchBlockedException.ForAmendment();
+
+                    return new ToolResult
+                    {
+                        Succeeded = false,
+                        Content   = $"Could not acquire command-rules lock before dispatch: {ex.Message}"
+                    };
+                }
+
+                await using (startLock)
+                {
+                    await checkFinalDispatch(cancellationToken).ConfigureAwait(false);
+
+                    // 先消费并复核「原批准」：授权修订、硬限制或拒绝记忆任一失效即拒绝，
+                    // 绝不把失效的旧凭据换成新凭据，也绝不落盘。
+                    var frozen = FrozenCapabilityScopeReader.FromPreparation(preparation);
+                    var approvedEvaluation = permissions.RevalidateForDispatch(
+                        preparation, frozen is null ? null : permissions.Grants.Snapshot(), authorization,
+                        ruleLockHeld: true);
+                    if (approvedEvaluation.Decision == PermissionDecision.Deny)
+                        return new ToolResult
+                        {
+                            Succeeded = false,
+                            Content   = approvedEvaluation.Reason
+                        };
+
+                    // 原批准仍然有效之后才提交其绑定的规则提案；换绑保留原凭据的授权修订。
+                    var (saveFailure, commit, saveAuditWarning) = await CommitPendingRuleSaveAsync(
+                                                            tool, preparation, authorization, permissions, ruleService,
+                                                            checkFinalDispatch, cancellationToken)
+                                                       .ConfigureAwait(false);
+                    if (saveFailure is not null) return saveFailure;
+
+                    if (commit is not null)
+                    {
+                        // 保存后的首次启动必须按新规则在锁内复核到启动，与既有规则命中同一条路径。
+                        // 确认落盘是规则提交点。审计之后重新检查首次启动，已完成的规则提交仍需如实回报。
+                        PermissionEvaluation ruleEvaluation;
+                        try
+                        {
+                            await checkFinalDispatch(cancellationToken).ConfigureAwait(false);
+                            authorization = permissions.RebindToRuleDispatch(authorization!, preparation, commit);
+                            ruleEvaluation = permissions.RevalidateForDispatch(
+                                preparation, frozen is null ? null : permissions.Grants.Snapshot(), authorization,
+                                ruleLockHeld: true);
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (_control?.HasAmendments == true)
+                                throw FinalDispatchBlockedException.ForAmendment();
+                        }
+                        catch (FinalDispatchBlockedException block)
+                        {
+                            block.CommittedResult = RuleSavedWithoutLaunch(commit, block.Message, saveAuditWarning);
+                            throw;
+                        }
+                        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+                        {
+                            const string reason = "The run was cancelled.";
+                            throw new FinalDispatchBlockedException(reason, cancelled: true, innerException: ex)
+                            {
+                                CommittedResult = RuleSavedWithoutLaunch(commit, reason, saveAuditWarning)
+                            };
+                        }
+
+                        if (permissions.AuthorizationRevision != authorization.AuthorizationRevision)
+                            return RuleSavedWithoutLaunch(commit, "Authorization invalidated before dispatch.", saveAuditWarning);
+                        if (ruleEvaluation.Decision == PermissionDecision.Deny)
+                            return RuleSavedWithoutLaunch(commit, ruleEvaluation.Reason, saveAuditWarning);
+
+                        using var ruleScope = HostProcessDispatchLock.Attach(startLock, ruleEvaluation.LaunchBinding);
+                        var result = await ExecuteToolAsync(tool, preparation, authorization, checkFinalDispatch,
+                                                            cancellationToken).ConfigureAwait(false);
+                        return result.ProcessLaunchFailed
+                            ? RuleSavedWithoutLaunch(commit, result.Content, saveAuditWarning, result)
+                            : WithRuleSaveAuditWarning(result, saveAuditWarning);
+                    }
+
+                    using var lockScope = HostProcessDispatchLock.Attach(startLock, approvedEvaluation.LaunchBinding);
+                    return await ExecuteToolAsync(tool, preparation, authorization, checkFinalDispatch,
+                                                  cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            var normalFrozen = FrozenCapabilityScopeReader.FromPreparation(preparation);
+            var normalEvaluation = permissions.RevalidateForDispatch(
+                preparation, normalFrozen is null ? null : permissions.Grants.Snapshot(), authorization);
+            if (normalEvaluation.Decision == PermissionDecision.Deny)
                 return new ToolResult
                 {
                     Succeeded = false,
-                    Content   = evaluation.Reason
+                    Content   = normalEvaluation.Reason
                 };
+
+            // 单次批准的人宿审批在派发复核时产生了绑定（卡片展示的可执行文件与目录身份）；
+            // 必须交给后端，使启动按卡片身份复核，而不是让裸命令在启动时重新解析。
+            if (normalEvaluation.LaunchBinding is not null)
+            {
+                using var approvedScope = HostProcessDispatchLock.Attach(null, normalEvaluation.LaunchBinding);
+                return await ExecuteToolAsync(tool, preparation, authorization, checkFinalDispatch, cancellationToken)
+                   .ConfigureAwait(false);
+            }
+        }
+
+        return await ExecuteToolAsync(tool, preparation, authorization, checkFinalDispatch, cancellationToken)
+           .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在最终派发守卫之后提交「批准并保存」的冻结规则提案：成功时把本轮凭据换成规则派发凭据，
+    ///         使启动前复核与跨进程规则锁覆盖首次执行，并记录审批结论与审计；失败时返回未执行结果。
+    ///     </para>
+    ///     <para>
+    ///         Commits the frozen "approve and save" rule proposal after the final dispatch guards: on success the
+    ///         round's credential becomes a rule-dispatch credential so the pre-start recheck and the
+    ///         cross-process rule lock cover the first execution, and the approval outcome plus audit are
+    ///         recorded; on failure a not-started result is returned.
+    ///     </para>
+    /// </summary>
+    private async Task<(ToolResult? Failure, PersistentCommandRuleCommitResult? Commit, string? AuditWarning)>
+        CommitPendingRuleSaveAsync(
+            ITool tool, ToolPreparation preparation, PermissionEngine.DispatchAuthorization? authorization,
+            PermissionEngine permissions, PersistentCommandRuleService ruleService,
+            Func<CancellationToken, Task> checkFinalDispatch, CancellationToken cancellationToken)
+    {
+        if (authorization?.PendingRuleSave is not { } pendingSave) return (null, null, null);
+        authorization.PendingRuleSave = null;
+        var guarded = tool as WorkspaceAccessState.GuardedTool;
+        var frozen = FrozenCapabilityScopeReader.FromPreparation(preparation);
+
+        async Task ValidateBeforeReplaceAsync(CancellationToken token)
+        {
+            // 原批准已在派发入口消费；替换重试沿用该凭据复核当前限制与拒绝条件。
+            await checkFinalDispatch(token).ConfigureAwait(false);
+            guarded?.ValidateExecutionPlan(preparation);
+            var evaluation = permissions.RevalidateConsumedRuleChangeApproval(
+                preparation, frozen is null ? null : permissions.Grants.Snapshot(), authorization);
+            token.ThrowIfCancellationRequested();
+            if (_control?.HasAmendments == true)
+                throw FinalDispatchBlockedException.ForAmendment();
+            if (evaluation.Decision == PermissionDecision.Deny)
+                throw new InvalidDataException(evaluation.Reason);
+        }
+
+        PersistentCommandRuleCommitResult commit;
+        try
+        {
+            guarded?.ValidateExecutionPlan(preparation);
+            if (_control?.HasAmendments == true)
+                throw FinalDispatchBlockedException.ForAmendment();
+            commit = await ruleService.CommitProposalLockedAsync(pendingSave.Proposal, cancellationToken,
+                                                                ValidateBeforeReplaceAsync,
+                                                                _control is null ? null : CommitRuleConfirmationAsync)
+                                      .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException
+                                      or InvalidOperationException)
+        {
+            var note = PersistentCommandRuleService.GetActivationInterruptionNote(ex);
+            return (new ToolResult
+            {
+                Succeeded = false,
+                Content   = $"Could not save persistent rule: {ex.Message}. The command was not started. {note}".TrimEnd()
+            }, null, null);
+        }
+
+        // 规则已经落盘：此后的审批记录与审计失败只能作为本次提交的告警，不能再报告为「保存失败」。
+        var warnings = new List<string>();
+        try
+        {
+            await RecordApprovalAsync(
+                                         preparation,
+                                         $"allow (single operation + saved persistent-rule {commit.RuleId} {commit.RuleRevision})",
+                                         cancellationToken)
+               .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(commit.AuditWarning))
+                await RecordApprovalAsync(preparation, $"rule audit warning: {commit.AuditWarning}", cancellationToken)
+                   .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            warnings.Add(ex.Message);
+        }
+
+        if (await TryRecordRuleSaveAuditAsync(commit, cancellationToken).ConfigureAwait(false) is { } auditWarning)
+            warnings.Add(auditWarning);
+
+        return (null, commit, warnings.Count == 0 ? null : string.Join("; ", warnings));
+    }
+
+    private static ToolResult RuleSavedWithoutLaunch(
+        PersistentCommandRuleCommitResult commit, string reason, string? auditWarning, ToolResult? result = null) =>
+        WithRuleSaveAuditWarning((result ?? new ToolResult()) with
+        {
+            Succeeded = false,
+            Content   = $"Persistent rule '{commit.RuleId}' was saved. The command was not started. {reason}"
+        }, auditWarning);
+
+    /// <summary>
+    ///     <para>
+    ///         执行已通过派发复核的工具调用：规则变更只提交审批卡展示并经人工确认的冻结提案，
+    ///         其余工具按冻结计划执行；副作用结果写入会话审计。
+    ///     </para>
+    ///     <para>
+    ///         Runs a tool call that passed dispatch revalidation: rule changes commit only the frozen proposal
+    ///         shown on the approval card and confirmed by the human, other tools run the frozen plan, and
+    ///         side-effect outcomes feed the session audit.
+    ///     </para>
+    /// </summary>
+    private async Task<ToolResult> ExecuteToolAsync(
+        ITool tool, ToolPreparation preparation, PermissionEngine.DispatchAuthorization? authorization,
+        Func<CancellationToken, Task> checkFinalDispatch, CancellationToken cancellationToken)
+    {
+        async Task ValidateRuleProposalDispatchAsync(CancellationToken token)
+        {
+            await checkFinalDispatch(token).ConfigureAwait(false);
+            // 派发入口已消费单次凭据；持锁复核沿用签发时的授权修订与当前拒绝条件。
+            if (_permissions is not { } permissions)
+                throw new InvalidDataException("Authorization invalidated before saving the rule; re-issue the call.");
+
+            var frozen = FrozenCapabilityScopeReader.FromPreparation(preparation);
+            var evaluation = permissions.RevalidateConsumedRuleChangeApproval(
+                preparation, frozen is null ? null : permissions.Grants.Snapshot(), authorization);
+            token.ThrowIfCancellationRequested();
+            if (_control?.HasAmendments == true)
+                throw FinalDispatchBlockedException.ForAmendment();
+            if (evaluation.Decision == PermissionDecision.Deny)
+                throw new InvalidDataException(evaluation.Reason);
         }
 
         try
         {
-            return await tool.ExecuteAsync(preparation, cancellationToken);
+            // 规则变更只能提交审批卡展示并经人工确认的冻结提案；未携带提案时不得在执行阶段重新解析目标，
+            // 否则会提交用户没看到的内容或读取未经边界检查的文件。
+            if (preparation.Capability == "permission.rules.write" && authorization?.ConfirmedRuleProposal is null)
+                return new ToolResult
+                {
+                    Succeeded = false,
+                    Content   = "The rule change was not executed: no verified, human-confirmed diff exists " +
+                                "for this call (the target could not be verified against the resource boundary). " +
+                                "Nothing was committed."
+                };
+
+            var result = authorization?.ConfirmedRuleProposal is { } confirmedProposal
+                ? await ManageCommandRulesTool.DispatchConfirmedProposalAsync(
+                        tool, preparation, confirmedProposal, ValidateRuleProposalDispatchAsync, cancellationToken,
+                        _control is null ? null : CommitRuleConfirmationAsync)
+                    .ConfigureAwait(false)
+                : await tool.ExecuteAsync(preparation, cancellationToken).ConfigureAwait(false);
+            if (result.Succeeded                                        &&
+                preparation.Capability == "permission.rules.write"      &&
+                _recorder is { } ruleAuditRecorder)
+            {
+                var summary = ExtractRuleAuditSummary(preparation, result.Content);
+                try
+                {
+                    await ruleAuditRecorder.RecordGrantEventsAsync(
+                        [
+                            GrantEventAudit.AuthorizationChanged(summary, DateTimeOffset.UtcNow, static reason => reason)
+                        ], cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception auditEx)
+                {
+                    // 规则本身已提交生效：分别报告提交成功与会话审计告警，不把已生效变更伪装成工具失败。
+                    result = new ToolResult
+                    {
+                        Succeeded = true,
+                        Content   = AppendSessionAuditWarning(result.Content, auditEx.Message)
+                    };
+                }
+            }
+
+            return result;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException and not ToolExecutionUncertainException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not ToolExecutionUncertainException
+                                      and not FinalDispatchBlockedException)
         {
             return new ToolResult
             {
                 Succeeded = false,
-                Content   = $"Tool '{preparation.ToolName}' failed: {ex.Message}"
+                Content   = $"Tool '{preparation.ToolName}' failed: {ex.Message} " +
+                            PersistentCommandRuleService.GetActivationInterruptionNote(ex)
             };
         }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在派发阶段记录「批准并保存」的实际提交结果：更新对应工具调用记录，并写入会话审计；
+    ///         审计失败不回滚已生效的规则，也不伪装成命令失败。
+    ///     </para>
+    ///     <para>
+    ///         Records the actual commit outcome of "approve and save" at the dispatch stage: updates the tool-call
+    ///         record and writes the session audit; an audit failure neither rolls back the effective rule nor
+    ///         masquerades as a command failure.
+    ///     </para>
+    /// </summary>
+    private async Task RecordApprovalAsync(
+        ToolPreparation preparation, string outcome, CancellationToken cancellationToken)
+    {
+        var record = _toolCallRecords.LastOrDefault(item =>
+            string.Equals(item.CallId, preparation.CallId, StringComparison.Ordinal));
+        if (record is not null) record.Approval = outcome;
+        if (_recorder is null) return;
+
+        // 只记录已有结论：不再为了日志重新求值。派发路径此刻可能正持有规则锁，
+        // 重新求值会再次加载并等待同一把锁，还会把已保存规则误记成 Ask。
+        await _recorder.RecordPermissionAsync(preparation, PermissionDecision.Allow, outcome, cancellationToken)
+                       .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>把「批准并保存」的规则提交写入会话授权变更审计；失败只作为告警记录，不改变执行结果。</para>
+    ///     <para>
+    ///         Writes the "approve and save" rule commit into the session authorization-changed audit; a failure is
+    ///         recorded as a warning only and never changes the execution outcome.
+    ///     </para>
+    /// </summary>
+    private async Task<string?> TryRecordRuleSaveAuditAsync(
+        PersistentCommandRuleCommitResult commit, CancellationToken cancellationToken)
+    {
+        if (_recorder is not { } ruleAuditRecorder) return null;
+        try
+        {
+            await ruleAuditRecorder.RecordGrantEventsAsync(
+                [
+                    GrantEventAudit.AuthorizationChanged(commit.AuditSummary, DateTimeOffset.UtcNow,
+                                                         static reason => reason)
+                ], cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            // 规则已生效：审计失败只作为本次提交的告警回报，不改变执行结果。
+            return ex.Message;
+        }
+    }
+
+    private static string ExtractRuleAuditSummary(ToolPreparation preparation, string resultContent)
+    {
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(resultContent) is System.Text.Json.Nodes.JsonObject obj &&
+                obj["auditSummary"]?.GetValue<string>() is { Length: > 0 } summary)
+                return summary;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+        }
+
+        return $"command-rule committed ({preparation.Summary})";
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         把本次「批准并保存」的审计告警附加到本次工具结果；无告警时原样返回。
+    /// </para>
+    ///     <para>
+    ///         Attaches this commit's "approve and save" audit warning to this tool result; returns the result
+    ///         unchanged when there is no warning.
+    ///     </para>
+    /// </summary>
+    private static ToolResult WithRuleSaveAuditWarning(ToolResult result, string? warning) =>
+        string.IsNullOrWhiteSpace(warning)
+            ? result
+            : result with { Content = AppendSessionAuditWarning(result.Content, warning) };
+
+    private static string AppendSessionAuditWarning(string resultContent, string warning)
+    {
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(resultContent) is System.Text.Json.Nodes.JsonObject obj)
+            {
+                obj["sessionAuditWarning"] = warning;
+                return obj.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+            }
+        }
+        catch (System.Text.Json.JsonException)
+        {
+        }
+
+        return $"{resultContent}\n[session audit warning: {warning}]";
     }
 
     /// <summary>

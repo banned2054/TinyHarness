@@ -2,10 +2,14 @@ using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Permissions;
+using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
+using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Core.Services.Agent;
 
@@ -19,11 +23,27 @@ public sealed partial class AgentLoop
     {
         var messages = _context.BuildModelView();
         if (_permissions?.SelectedApprovalMode is null) return messages;
+        var activeRulesText = string.Empty;
+        if (_permissions.CommandRules is { } ruleService)
+        {
+            var activeRules = ruleService.GetActiveForWorkspace(_permissions.WorkspaceRoot);
+            if (activeRules.Count > 0)
+            {
+                var summary = string.Join("; ", activeRules.Select(entry =>
+                    $"{entry.Rule.Id} ({PersistentCommandRuleStore.MatchToString(entry.Rule.Match)}: " +
+                    $"{entry.Rule.Executable} {string.Join(' ', entry.Rule.Arguments)} @ cwd={entry.Rule.WorkingDirectory})"));
+                activeRulesText = $" 当前工作区已生效的持久宿主命令规则（可直接用 mode=direct、executionScope=host 调用）：{summary}。";
+            }
+        }
+
         var notice = ChatMessage.System(
                                         $"当前审批模式：{_permissions.ApprovalMode.Label()}。{_permissions.ApprovalMode.Description()} " +
                                         "沙箱基线操作（工作区读写、读根、沙箱 Shell）自动执行；其余操作需审批。" +
                                         "权限机制只决定工具审批，不扩大用户的任务授权。项目外路径请明确提交；" +
-                                        "shell 的 executionScope=host 会以 TinyHarness 进程身份、无 OS 沙箱隔离地在宿主执行，始终需要单次审批，审批拒绝后不得绕过。" +
+                                        "shell 的 executionScope=host 会以 TinyHarness 进程身份、无 OS 沙箱隔离地在宿主执行，默认需要单次审批；" +
+                                        "仅当 mode=direct 调用命中当前工作区已确认的持久命令规则时可跳过逐次审批，审批拒绝后不得绕过。" +
+                                        "如需新增、修改、停用或删除持久命令规则，请使用 list_command_rules 与 manage_command_rules 工具提交结构化变更并交由人工确认。" +
+                                        activeRulesText +
                                         "workspace 命令对受保护路径（如 .git）报 Permission denied 等沙箱边界错误时，不要原样重试：" +
                                         "先确认此前步骤没有留下不确定的副作用；仅当用户已明确授权对应操作时，才改用 executionScope=host 重新提交该命令并等待审批；" +
                                         "用户已拒绝、撤销或收窄授权的操作不得再次申请，被拒绝的同一操作不会再次询问。");
@@ -64,6 +84,22 @@ public sealed partial class AgentLoop
         {
             case PermissionDecision.Allow :
             {
+                if (evaluation.MatchedRuleId is { } matchedRuleId)
+                {
+                    var ruleDispatch = _permissions.CreateDispatchAuthorization(
+                        preparation, revision,
+                        matchedRuleId: matchedRuleId,
+                        matchedRuleRevision: evaluation.MatchedRuleRevision,
+                        matchedConfirmationId: evaluation.MatchedConfirmationId);
+                    var ruleApproval = $"allow (persistent-rule {matchedRuleId} {evaluation.MatchedRuleRevision})";
+                    records[preparation.CallId].Approval = ruleApproval;
+                    await RecordPermissionAsync(preparation, evaluation, ruleApproval, cancellationToken)
+                       .ConfigureAwait(false);
+                    await PublishResolutionAsync(ApprovalResolution.Granted(GrantScope.SingleOperation),
+                                                 cancellationToken).ConfigureAwait(false);
+                    return new AuthorizationOutcome(true, string.Empty, ruleDispatch);
+                }
+
                 var grant = evaluation.Level == PermissionLevel.Level1 ? null : _permissions.ConsumeGrant(preparation);
                 if (evaluation.Level != PermissionLevel.Level1 && grant is null)
                     return await UnavailableAsync(preparation, evaluation, records,
@@ -100,13 +136,73 @@ public sealed partial class AgentLoop
                 var approvalProvider = _approver ??
                                        throw new
                                            InvalidOperationException("An approval provider is required when the permission engine returns Ask.");
-                var allowedScopes = GrantScopeOptions.AllowedForPreparation(evaluation.Level, preparation);
+                var allowedScopes        = GrantScopeOptions.AllowedForPreparation(evaluation.Level, preparation);
+                var requireHumanApproval = preparation.Capability == "permission.rules.write";
+
+                // 审批展示前（已通过全部硬限制并进入 Level 3 宿主审批点）预先解析并冻结宿主直接调用的目标身份，
+                // 使「仅批准本次」「批准并保存规则（exact/prefix）」共用同一份已验证目标，启动时按卡片所示身份复核。
+                // 候选可执行文件只在引擎判定该目标无需额外审批即可读取时才解析；受保护或已知敏感位置不会被读取。
+                PermissionEngine.ApprovedHostTarget? approvedHostTarget = null;
+                PersistentCommandRuleProposal? exactRuleProposal   = null;
+                PersistentCommandRuleProposal? prefixRuleProposal  = null;
+                PersistentCommandRuleProposal? ruleWriteProposal   = null;
+                if (PermissionEngine.RequiresApprovedHostTarget(preparation))
+                {
+                    if (FrozenCapabilityScopeReader.TryGetProcessPlan(preparation) is not
+                        { IsDirectInvocation: true } hostDirectPlan ||
+                        (approvedHostTarget = TryResolveApprovedHostTarget(hostDirectPlan)) is null)
+                        return await UnavailableAsync(preparation, evaluation, records,
+                                                      "the host direct invocation target could not be verified",
+                                                      cancellationToken).ConfigureAwait(false);
+
+                    if (_permissions.CommandRules is { } preRuleService)
+                    {
+                        try
+                        {
+                            exactRuleProposal = await preRuleService.PrepareProposalFromHostDirectCallAsync(
+                                _permissions.WorkspaceRoot, hostDirectPlan, PersistentCommandRuleMatchKind.Exact,
+                                "approval-prompt", cancellationToken, approvedHostTarget).ConfigureAwait(false);
+                            prefixRuleProposal = await preRuleService.PrepareProposalFromHostDirectCallAsync(
+                                _permissions.WorkspaceRoot, hostDirectPlan, PersistentCommandRuleMatchKind.Prefix,
+                                "approval-prompt", cancellationToken, approvedHostTarget).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+                        {
+                            exactRuleProposal  = null;
+                            prefixRuleProposal = null;
+                        }
+                    }
+                }
+                else if (requireHumanApproval)
+                {
+                    // 规则变更的差异在全部硬限制通过后才构建：受保护或敏感目标在读取前就被拒绝，
+                    // 审批卡展示的正是随后提交的冻结提案。
+                    if (_permissions.CommandRules is { } ruleWriteService)
+                        ruleWriteProposal = await TryBuildRuleWriteProposalAsync(preparation, ruleWriteService,
+                                                                                 cancellationToken).ConfigureAwait(false);
+                    // 没有可核实的冻结差异时不弹一张「可批准但提交必然失败」的卡：
+                    // 直接按通道不可用如实报告原因，规则保持原状态。
+                    if (ruleWriteProposal is null)
+                        return await UnavailableAsync(preparation, evaluation, records,
+                                                      "the rule change target could not be verified against the " +
+                                                      "resource boundary or the rules baseline; nothing was committed",
+                                                      cancellationToken).ConfigureAwait(false);
+                }
+
+                var canSavePersistentRule = exactRuleProposal is not null && prefixRuleProposal is not null;
                 var request = new ApprovalRequest(preparation, evaluation.Level,
                                                   allowedScopes, null, null,
                                                   ApprovalDisplay.DescribeLines(preparation, evaluation.Level,
                                                                                     allowedScopes,
                                                                                     _permissions.Grants
-                                                                                       .SnapshotGrants()));
+                                                                                       .SnapshotGrants(),
+                                                                                    _permissions.WorkspaceRoot,
+                                                                                    canSavePersistentRule,
+                                                                                    approvedHostTarget?.ResolvedExecutable,
+                                                                                    approvedHostTarget?.ExecutableSha256,
+                                                                                    ruleWriteProposal),
+                                                  requireHumanApproval,
+                                                  canSavePersistentRule);
                 await PublishEventAsync(HostEventKind.ApprovalRequested, request, cancellationToken)
                    .ConfigureAwait(false);
                 var amendmentToken = _control?.AmendmentToken ?? CancellationToken.None;
@@ -135,6 +231,12 @@ public sealed partial class AgentLoop
                         if (!request.AllowedScopes.Contains(scope))
                             return await UnavailableAsync(preparation, evaluation, records,
                                                           $"The approval returned scope {scope} outside the allowed set.",
+                                                          cancellationToken).ConfigureAwait(false);
+                        if (resolution.SavePersistentRuleMatch is { } requestedMatch &&
+                            (!canSavePersistentRule || requestedMatch is not (PersistentCommandRuleMatchKind.Exact
+                                                                             or PersistentCommandRuleMatchKind.Prefix)))
+                            return await UnavailableAsync(preparation, evaluation, records,
+                                                          "This approval cannot save a command rule for the frozen invocation.",
                                                           cancellationToken).ConfigureAwait(false);
                         if (_permissions.AuthorizationRevision != revision)
                             return await UnavailableAsync(preparation, evaluation, records,
@@ -167,9 +269,29 @@ public sealed partial class AgentLoop
                                 break;
                         }
 
+                        // 人工宿主审批的「仅批准本次」也携带审批卡所示的冻结目标身份：
+                        // 卡片展示的就是实际启动的程序与目录，派发与启动都按这份身份复核。
+                        // 规则变更则绑定审批卡展示的冻结提案：执行阶段只能提交这份被确认的内容。
                         var dispatch =
-                            _permissions.CreateDispatchAuthorization(preparation, revision, grantId,
-                                                                     scope == GrantScope.SingleOperation);
+                            preparation.Capability == "permission.rules.write" && ruleWriteProposal is not null
+                                ? _permissions.CreateConfirmedRuleWriteDispatchAuthorization(preparation, revision,
+                                      ruleWriteProposal)
+                                : scope == GrantScope.SingleOperation && approvedHostTarget is not null
+                                    ? _permissions.CreateApprovedHostDispatchAuthorization(preparation, revision,
+                                          approvedHostTarget)
+                                    : _permissions.CreateDispatchAuthorization(preparation, revision, grantId,
+                                          scope == GrantScope.SingleOperation);
+
+                        // 「批准并保存」的持久写入延后到派发阶段（最终守卫之后）：
+                        // 若本轮随后因用户补充或项目指令变化被废弃，则不得留下已写入的持久授权。
+                        // 这里只把审批时冻结的规则提案绑定到派发凭据，派发前再原子提交。
+                        if (resolution.SavePersistentRuleMatch is { } saveMatch)
+                        {
+                            var frozenProposal = saveMatch == PersistentCommandRuleMatchKind.Prefix
+                                ? prefixRuleProposal!
+                                : exactRuleProposal!;
+                            dispatch.PendingRuleSave = new PermissionEngine.PendingRuleSave(frozenProposal);
+                        }
                         // 可信授权变更：批准同一绑定操作即精确解除其拒绝记忆，并写入 authorization-changed 审计。
                         if (_permissions.ReleaseDenialForApproval(preparation) && _recorder is { } recorder)
                             await recorder.RecordGrantEventsAsync(
@@ -208,6 +330,134 @@ public sealed partial class AgentLoop
                                                       cancellationToken).ConfigureAwait(false);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在审批展示前解析宿主直接调用的目标（可执行文件、工作区、工作目录）并冻结其身份。
+    ///         解析前先按引擎的资源分类确认目标可无额外审批读取；受保护或已知敏感位置、不可解析或不一致
+    ///         时返回 null，调用不可批准。
+    ///     </para>
+    ///     <para>
+    ///         Resolves and freezes the host direct-invocation target (executable, workspace, working directory)
+    ///         before the approval card is rendered. Resolution only proceeds when the engine's resource
+    ///         classification allows reading the target without extra approval; protected or known-sensitive
+    ///         locations, unresolvable targets, and identity mismatches return null and make the call unavailable.
+    ///     </para>
+    /// </summary>
+    private PermissionEngine.ApprovedHostTarget? TryResolveApprovedHostTarget(
+        PreparedProcessExecution hostPlan)
+    {
+        if (_permissions is null) return null;
+
+        var rawExecutable = !string.IsNullOrWhiteSpace(hostPlan.ResolvedExecutable)
+            ? hostPlan.ResolvedExecutable
+            : hostPlan.Executable;
+
+        // 候选路径解析只做词法与 PATH 查找，不打开文件；随后把「读取准入」交给解析器，
+        // 由它对实际打开句柄解析出的最终落点判定，通过后才读内容。分类后落点变化不会造成越权读取。
+        if (!PersistentCommandExecutableResolver.TryResolveLaunchCandidatePath(
+                rawExecutable, hostPlan.WorkingDirectory, out var candidatePath, out _) ||
+            candidatePath is null)
+            return null;
+        if (!_permissions.IsReadAllowedWithoutApproval(candidatePath)) return null;
+
+        var workingDirIdentity = SandboxFinalPathResolver.TryResolveDirectoryIdentity(hostPlan.WorkingDirectory);
+        if (workingDirIdentity is null) return null;
+        var workspaceFinal = SandboxFinalPathResolver.TryGetFinalDirectoryPath(_permissions.WorkspaceRoot);
+        if (workspaceFinal is null || !Workspace.IsInside(workspaceFinal, workingDirIdentity.FinalPath)) return null;
+
+        if (!PersistentCommandExecutableResolver.TryResolveForLaunch(candidatePath, hostPlan.WorkingDirectory,
+                                                                     _permissions.IsReadAllowedWithoutApproval,
+                                                                     out var resolvedExecutable, out _) ||
+            resolvedExecutable is null)
+            return null;
+
+        // 冻结计划已携带身份/哈希时必须一致，避免卡片展示与调用实际目标分离。
+        if (hostPlan.ExecutableIdentity is { } frozenIdentity &&
+            !PersistentCommandExecutableResolver.MatchesIdentity(resolvedExecutable.Identity, frozenIdentity))
+            return null;
+        if (!string.IsNullOrWhiteSpace(hostPlan.ExecutableSha256) &&
+            !string.Equals(resolvedExecutable.Sha256, hostPlan.ExecutableSha256, StringComparison.Ordinal))
+            return null;
+
+        return new PermissionEngine.ApprovedHostTarget(resolvedExecutable.Path,
+                                      resolvedExecutable.Identity,
+                                      resolvedExecutable.Sha256,
+                                      workspaceFinal,
+                                      workingDirIdentity.FinalPath,
+                                      workingDirIdentity);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在规则变更的审批点构建冻结提案：此时 worker 只读、未信任工作区、NeedsInspection 与拒绝记忆
+    ///         均已通过，提案解析的目标才能被读取。create/update 的可执行文件先做候选路径解析并按资源
+    ///         分类确认可读，之后才解析文件身份与哈希；解析或校验失败返回 null，审批卡不展示未经核实的差异。
+    ///     </para>
+    ///     <para>
+    ///         Builds the frozen proposal at the rule-change approval point, after worker read-only, untrusted
+    ///         workspace, NeedsInspection, and denial memory all passed, so targets the proposal resolves may be
+    ///         read. For create/update the executable is first resolved to a candidate path and checked against
+    ///         the resource classification before its file identity and digest are read; a resolution or
+    ///         validation failure returns null and the card never shows unverified diff content.
+    ///     </para>
+    /// </summary>
+    private async Task<PersistentCommandRuleProposal?> TryBuildRuleWriteProposalAsync(
+        ToolPreparation preparation, PersistentCommandRuleService ruleService, CancellationToken cancellationToken)
+    {
+        if (_permissions is null) return null;
+
+        if (FrozenCapabilityScopeReader.TryGetRuleChange(preparation) is not { } change)
+            return null;
+
+        try
+        {
+            // 提案会解析并读取目标，因此先确认「将要读取的可执行文件」处于可无额外审批读取的范围。
+            // create/update 有显式候选，enable/confirm 复用已存规则里的绝对路径；
+            // disable/delete 只改启用位或删除条目，不读取程序，因此不做读准入检查。
+            var readsTarget = change.Action is PersistentCommandRuleAction.Create
+                                               or PersistentCommandRuleAction.Update
+                                               or PersistentCommandRuleAction.Enable
+                                               or PersistentCommandRuleAction.Confirm;
+            if (readsTarget)
+            {
+                string targetExecutable;
+                string targetWorkingDirectory;
+                if (change.Intent is { Candidate: { } rawCandidate })
+                {
+                    targetExecutable       = rawCandidate.Executable;
+                    targetWorkingDirectory = rawCandidate.WorkingDirectory;
+                }
+                else
+                {
+                    var loaded = await ruleService.LoadAsync(cancellationToken).ConfigureAwait(false);
+                    var existing = loaded.Entries
+                                         .FirstOrDefault(entry => string.Equals(entry.Rule.Id, change.RuleId,
+                                                                                StringComparison.Ordinal))?.Rule;
+                    if (existing is null) return null;
+                    targetExecutable       = existing.Executable;
+                    targetWorkingDirectory = existing.WorkingDirectory;
+                }
+
+                // 候选路径解析只做词法与 PATH 查找，不打开文件；受保护或敏感目标在任何内容读取前被拒绝。
+                if (!PersistentCommandExecutableResolver.TryResolveCandidatePath(
+                        targetExecutable, targetWorkingDirectory, out var candidatePath, out _) ||
+                    candidatePath is null)
+                    return null;
+                if (!_permissions.IsReadAllowedWithoutApproval(candidatePath)) return null;
+            }
+
+            // 读取准入随提案构建一起下传：服务解析目标句柄的最终落点同样受该判定约束。
+            return await ruleService.PrepareProposalAsync(change.Action, change.RuleId, change.Candidate,
+                                                          change.ExpectedRevision, "model-proposal",
+                                                          _permissions.IsReadAllowedWithoutApproval,
+                                                          cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
