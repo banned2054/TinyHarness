@@ -306,7 +306,8 @@ public sealed partial class AgentLoop
         _reportedOutputTokens           = null;
         _toolCallRecords.Clear();
         _nextInvocationSequence = 0;
-        using var budget = new RunBudget(_options.Budget, cancellationToken);
+        using var ownedBudget = SharedRunBudget is null ? new RunBudget(_options.Budget, cancellationToken) : null;
+        var budget = SharedRunBudget ?? ownedBudget!;
         _budget           = budget;
         cancellationToken = budget.Token;
 
@@ -332,7 +333,6 @@ public sealed partial class AgentLoop
                 await PublishInstructionChangedAsync(initialInstructionEvent, cancellationToken).ConfigureAwait(false);
             }
 
-            _control?.Ready();
             await PublishEventAsync(HostEventKind.RunStarted, null, cancellationToken).ConfigureAwait(false);
 
             while (_options.MaxAgentSteps == 0 || steps < _options.MaxAgentSteps)

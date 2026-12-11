@@ -509,28 +509,54 @@ public sealed partial class ChatSessionHost : IDisposable
         turn.AddRun(run);
         using var control = CreateRunControl(run, cancellationToken);
         _activeControl = control;
+        RunBudget? budget = null;
         try
         {
+            budget = new RunBudget(_options.Budget, control.Token);
             if (_sessionWriter is not null)
                 await _sessionWriter.CommitAsync(Session, _context, cancellationToken).ConfigureAwait(false);
+            control.Ready();
             UserTurnCommitted?.Invoke();
             // 外部 MCP 工具只在普通 Run 的首个模型请求前发现一次，并随本 Run 的循环一起释放。
-            await using var externalTools = await DiscoverExternalToolsAsync(run, control.Token).ConfigureAwait(false);
-            var loop = ComposeRunLoop(run, externalTools);
-            var result = await loop.RunTurnAsync(_systemPrompt, userInput, control.Token).ConfigureAwait(false);
+            var events = _events is null ? null : new RunEventCorrelator(Session.Id, run.TurnId, run.Id, _events);
+            budget.Check();
+            AgentResult result;
+            await using (var externalTools = await DiscoverExternalToolsAsync(run, control, events, budget.Token)
+               .ConfigureAwait(false))
+            {
+                budget.Check();
+                var loop = ComposeRunLoop(run, externalTools, control, events, budget);
+                result = await loop.RunTurnAsync(_systemPrompt, userInput, budget.Token).ConfigureAwait(false);
+            }
             if (!string.IsNullOrWhiteSpace(result.PersistenceWarning))
                 PersistenceWarning = result.PersistenceWarning;
             run.Finish(result);
             return run;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (budget?.DeadlineReached == true)
+        {
+            run.Finish(new AgentResult
+            {
+                Status         = AgentStatus.BudgetLimitReached,
+                Error          = ex is OperationCanceledException or RunBudgetExceededException
+                    ? "Run budget reached: wall-clock."
+                    : $"Run budget reached: wall-clock. {ex.Message}",
+                ToolExecutions = budget.Snapshot.ToolExecutions,
+                Budget         = budget.Snapshot,
+                ToolCalls      = run.ExecutionRecords
+            });
+            return run;
+        }
+        catch (OperationCanceledException) when (control.Token.IsCancellationRequested)
         {
             // 循环之外的调用方取消也须留下终态；其他取消异常交由失败分支保留原因。
             run.Finish(new AgentResult
             {
-                Status    = AgentStatus.Cancelled,
-                Error     = "Run cancelled",
-                ToolCalls = run.ExecutionRecords
+                Status         = AgentStatus.Cancelled,
+                Error          = "Run cancelled",
+                ToolExecutions = budget?.Snapshot.ToolExecutions ?? 0,
+                Budget         = budget?.Snapshot,
+                ToolCalls      = run.ExecutionRecords
             });
             return run;
         }
@@ -538,17 +564,31 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             run.Finish(new AgentResult
             {
-                Status    = AgentStatus.Failed,
-                Error     = ex.Message,
-                ToolCalls = run.ExecutionRecords
+                Status         = AgentStatus.Failed,
+                Error          = ex.Message,
+                ToolExecutions = budget?.Snapshot.ToolExecutions ?? 0,
+                Budget         = budget?.Snapshot,
+                ToolCalls      = run.ExecutionRecords
             });
             return run;
         }
         finally
         {
+            budget?.Dispose();
             await control.SealAsync().ConfigureAwait(false);
             try
             {
+                try
+                {
+                    // 首次模型前结束时，仍按输入顺序保留已接收的补充及其所属的首条消息。
+                    var initialInput = control.InitialUserHistoryCommitted ? null : userInput;
+                    await OpenAmendmentHistoryAsync(control, initialInput, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    PersistenceWarning = ex.Message;
+                }
+
                 // 先回退不完整尾部再提交，避免 canonical 历史携带无法续传的工具组。
                 SettleInterruption(run);
                 await CommitSnapshotAsync().ConfigureAwait(false);
@@ -774,13 +814,13 @@ public sealed partial class ChatSessionHost : IDisposable
     ///         ensures non-read-only blocking while inspection is pending.
     ///     </para>
     /// </summary>
-    private AgentLoop ComposeRunLoop(SessionRun run, ISessionMcpToolSet? externalToolSet)
+    private AgentLoop ComposeRunLoop(SessionRun run, ISessionMcpToolSet? externalToolSet,
+                                    SessionRunControl control, RunEventCorrelator? events, RunBudget budget)
     {
-        var events = _events is null ? null : new RunEventCorrelator(Session.Id, run.TurnId, run.Id, _events);
         var recorder = _recorderFactory?.Invoke(run.Id) ??
                        _sessionWriter?.CreateRunRecorder(Session.Id, run.TurnId, run.Id,
                                                          token => _sessionWriter.CommitAsync(Session, _context, token),
-                                                         events is null ? null : events.PublishHistoryItemAsync);
+                                                         PublishHistoryItemAsync);
         _activeRecorder = recorder;
         var permissions = _permissions;
         if (Session.PermissionMigrationPending)
@@ -849,11 +889,22 @@ public sealed partial class ChatSessionHost : IDisposable
                              _sessionWriter is null
                                  ? null
                                  : (records, token) => CheckpointExecutionAsync(run, records, token),
-                             instructions, _activeControl, CheckCompositionGuard)
+                             instructions, control, CheckCompositionGuard)
         {
+            SharedRunBudget            = budget,
             McpReplaySession           = Session,
             ContainsMcpReplayCredential = containsMcpReplayCredential
         };
+
+        async ValueTask PublishHistoryItemAsync(SessionHistoryItem item, CancellationToken token)
+        {
+            if (item.Kind == SessionHistoryKind.User)
+            {
+                control.InitialUserHistoryCommitted = true;
+                await OpenAmendmentHistoryAsync(control, null, CancellationToken.None).ConfigureAwait(false);
+            }
+            if (events is not null) await events.PublishHistoryItemAsync(item, token).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -872,7 +923,8 @@ public sealed partial class ChatSessionHost : IDisposable
     ///     <para>本 Run 的外部工具集合；跳过时为 <see langword="null" />。</para>
     ///     <para>This run's external tool set, or <see langword="null" /> when skipped.</para>
     /// </returns>
-    private async Task<ISessionMcpToolSet?> DiscoverExternalToolsAsync(SessionRun run, CancellationToken cancellationToken)
+    private async Task<ISessionMcpToolSet?> DiscoverExternalToolsAsync(
+        SessionRun run, SessionRunControl control, RunEventCorrelator? events, CancellationToken cancellationToken)
     {
         // 外部调用一律非只读且必须经权限引擎派发：引擎缺失或硬拒绝非只读能力时不注册任何外部工具。
         if (_mcpTools is null || _permissions is null || _permissions.DeniesNonReadOnlyCapabilities) return null;
@@ -887,7 +939,13 @@ public sealed partial class ChatSessionHost : IDisposable
             WorkspaceRoot           = Session.WorkspaceRoot,
             ReservedToolNames       = reserved,
             ToolTimeout             = TimeSpan.FromSeconds(_options.DefaultToolTimeoutSeconds ?? 0),
-            ContainsKnownCredential = _eventRedactor is null ? null : _eventRedactor.ContainsKnownSecret
+            ContainsKnownCredential = _eventRedactor is null ? null : _eventRedactor.ContainsKnownSecret,
+            EnsureMcpStdioSandboxReadyAsync = EnsureMcpStdioSandboxReadyAsync is null ? null :
+                token => CheckMcpStdioLaunchReadinessAsync(control, events, token),
+            ApproveStdioStartAsync = _approver is null ? null :
+                (request, token) => PromptMcpStdioLaunchAsync(request, control, events, token),
+            StdioStartInvalidationToken = control.AmendmentToken,
+            StdioStartControl = (() => control.PauseRevision, control.CommitStdioStart)
         }, cancellationToken).ConfigureAwait(false);
     }
 

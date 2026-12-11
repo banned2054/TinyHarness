@@ -24,20 +24,30 @@ internal sealed class SessionRunControl : IDisposable
     private CancellationTokenSource _amendmentSignal = new();
     private int                     _characters;
     private bool                    _ended;
+    private long                    _pauseRevision;
     private TaskCompletionSource?   _resume;
 
     internal SessionRunControl(
-        SessionRun run, Func<RunAmendment, CancellationToken, Task> apply, CancellationToken cancellationToken)
+        SessionRun run, Func<RunAmendment, CancellationToken, Task> apply, CancellationToken cancellationToken,
+        bool deferAmendmentHistory = false)
     {
         Run        = run;
         ApplyAsync = apply;
         _cancel    = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        AmendmentHistoryReady = !deferAmendmentHistory;
     }
 
     internal SessionRun                                  Run        { get; }
     internal Func<RunAmendment, CancellationToken, Task> ApplyAsync { get; }
 
     internal CancellationToken Token => _cancel.Token;
+
+    internal long PauseRevision => Interlocked.Read(ref _pauseRevision);
+
+    internal bool InitialUserHistoryCommitted { get; set; }
+
+    // 在补充受理锁内读写；先保存补充原话，再按初始用户消息的顺序补写展示记录。
+    internal bool AmendmentHistoryReady { get; private set; }
 
     internal bool IsPaused
     {
@@ -87,6 +97,32 @@ internal sealed class SessionRunControl : IDisposable
 
     internal void Ready() => _ready.TrySetResult();
 
+    /// <summary>
+    ///     <para>补写首个模型前已受理的补充展示记录，并恢复受理时同步写入展示记录。</para>
+    ///     <para>Writes display history for early amendments and lets later acceptances write it inline.</para>
+    /// </summary>
+    internal async Task OpenAmendmentHistoryAsync(
+        Func<IReadOnlyList<RunAmendment>, Task> persist, CancellationToken cancellationToken)
+    {
+        await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (AmendmentHistoryReady) return;
+            RunAmendment[] accepted;
+            lock (_gate)
+            {
+                accepted = _pending.ToArray();
+            }
+
+            if (accepted.Length > 0) await persist(accepted).ConfigureAwait(false);
+            AmendmentHistoryReady = true;
+        }
+        finally
+        {
+            _submissionGate.Release();
+        }
+    }
+
     internal void RecordHistory(SessionHistoryItem item)
     {
         lock (_gate)
@@ -110,7 +146,11 @@ internal sealed class SessionRunControl : IDisposable
         lock (_gate)
         {
             if (_ended) return false;
-            _resume ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_resume is null)
+            {
+                _resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Interlocked.Increment(ref _pauseRevision);
+            }
             return true;
         }
     }
@@ -231,6 +271,33 @@ internal sealed class SessionRunControl : IDisposable
         }
     }
 
+    /// <summary>
+    ///     <para>将挂起进程的恢复与暂停、取消及补充受理串行化；提交动作必须同步。</para>
+    ///     <para>Serializes resuming the suspended process with pause, cancellation and amendment acceptance; the commit must be synchronous.</para>
+    /// </summary>
+    internal void CommitStdioStart(long pauseRevision, Action resume, CancellationToken cancellationToken)
+    {
+        // 不能等待正在持久化的补充：调用方仍持有 Windows 启动所需的资源。
+        if (!_submissionGate.Wait(0, cancellationToken))
+            throw new InvalidOperationException("Run input is being saved; the suspended MCP process was not resumed.");
+
+        try
+        {
+            lock (_gate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_ended || _pending.Count != 0)
+                    throw new InvalidOperationException("Run input changed; the suspended MCP process was not resumed.");
+                if (_resume is not null || _pauseRevision != pauseRevision) throw new StdioStartPausedException();
+                resume();
+            }
+        }
+        finally
+        {
+            _submissionGate.Release();
+        }
+    }
+
     internal IReadOnlyList<RunAmendment> Drain()
     {
         lock (_gate)
@@ -264,3 +331,5 @@ internal sealed class SessionRunControl : IDisposable
         }
     }
 }
+
+internal sealed class StdioStartPausedException() : Exception("The run paused before the MCP process was resumed.");

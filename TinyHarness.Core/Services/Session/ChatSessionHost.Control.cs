@@ -58,18 +58,12 @@ public sealed partial class ChatSessionHost
         {
             if (_sessionWriter is not null)
             {
-                var history = new SessionHistoryItem
-                {
-                    Id   = string.Empty, SessionId = Session.Id, TurnId = amendment.TurnId, RunId = amendment.RunId,
-                    Kind = SessionHistoryKind.User, Text = amendment.DisplayText
-                };
-                var appended = await _sessionWriter.AppendRecordsAsync([
-                    AmendmentRecord(amendment),
-                    new SessionLogRecord(string.Empty, "history", JsonSerializer.SerializeToElement(history,
-                                             SessionHistoryJsonContext.Default.SessionHistoryItem))
-                ], cancellationToken).ConfigureAwait(false);
-                control.RecordHistory(
-                    appended[^1].Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!);
+                var amend = AmendmentRecord(amendment);
+                if (control.AmendmentHistoryReady)
+                    await AppendUserHistoryAsync(control, [amend, UserHistoryRecord(control.Run, amendment.DisplayText)],
+                                                 cancellationToken).ConfigureAwait(false);
+                else
+                    await _sessionWriter.AppendRecordsAsync([amend], cancellationToken).ConfigureAwait(false);
             }
 
             Session.RecordAmendment(amendment);
@@ -78,7 +72,36 @@ public sealed partial class ChatSessionHost
     }
 
     private SessionRunControl CreateRunControl(SessionRun run, CancellationToken cancellationToken) =>
-        new(run, ApplyAmendmentAsync, cancellationToken);
+        new(run, ApplyAmendmentAsync, cancellationToken,
+            deferAmendmentHistory : _sessionWriter is SessionStoreWriter && _recorderFactory is null);
+
+    private Task OpenAmendmentHistoryAsync(
+        SessionRunControl control, string? initialInput, CancellationToken cancellationToken) =>
+        control.OpenAmendmentHistoryAsync(async amendments =>
+        {
+            var records = new List<SessionLogRecord>();
+            if (initialInput is not null) records.Add(UserHistoryRecord(control.Run, initialInput));
+            records.AddRange(amendments.Select(amendment => UserHistoryRecord(control.Run, amendment.DisplayText)));
+            await AppendUserHistoryAsync(control, records, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken);
+
+    private async Task AppendUserHistoryAsync(
+        SessionRunControl control, IReadOnlyList<SessionLogRecord> records, CancellationToken cancellationToken)
+    {
+        var appended = await _sessionWriter!.AppendRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+        foreach (var record in appended)
+        {
+            if (record.Kind == "history")
+                control.RecordHistory(record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!);
+        }
+    }
+
+    private SessionLogRecord UserHistoryRecord(SessionRun run, string text) =>
+        new(string.Empty, "history", JsonSerializer.SerializeToElement(new SessionHistoryItem
+        {
+            Id = string.Empty, SessionId = Session.Id, TurnId = run.TurnId, RunId = run.Id,
+            Kind = SessionHistoryKind.User, Text = text
+        }, SessionHistoryJsonContext.Default.SessionHistoryItem));
 
     private static SessionLogRecord AmendmentRecord(RunAmendment amendment) =>
         new(string.Empty, "run-amendment",

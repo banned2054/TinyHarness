@@ -1,3 +1,4 @@
+using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Core.Services.Session;
@@ -40,6 +41,30 @@ public sealed class SessionMcpToolRequest
     ///     <para>Checks credentials registered by the host for validating this run's outbound tool arguments.</para>
     /// </summary>
     internal Func<string, bool>? ContainsKnownCredential { get; init; }
+
+    /// <summary>
+    ///     <para>由宿主复核全局沙箱就绪与当前运行许可；缺失时 stdio 不启动。</para>
+    ///     <para>Rechecks global sandbox readiness and current run admission through the host; absent means no stdio launch.</para>
+    /// </summary>
+    internal Func<CancellationToken, ValueTask<bool>>? EnsureMcpStdioSandboxReadyAsync { get; init; }
+
+    /// <summary>
+    ///     <para>仅向人工审批当前冻结的 stdio 启动，独立于每次工具调用审批。</para>
+    ///     <para>Asks a human to approve only this frozen stdio launch, independently of per-call approval.</para>
+    /// </summary>
+    internal Func<McpStdioLaunchApprovalRequest, CancellationToken, Task<ApprovalResolution>>? ApproveStdioStartAsync { get; init; }
+
+    /// <summary>
+    ///     <para>补充输入使旧启动审批失效，不取消整个 Run 或 HTTP 发现。</para>
+    ///     <para>An amendment invalidates the prior launch approval without cancelling the run or HTTP discovery.</para>
+    /// </summary>
+    internal CancellationToken StdioStartInvalidationToken { get; init; }
+
+    /// <summary>
+    ///     <para>记录启动复核时的暂停修订，并在 Windows 恢复挂起线程时提交。</para>
+    ///     <para>Captures the pause revision for launch validation and commits when Windows resumes the suspended thread.</para>
+    /// </summary>
+    internal (Func<long> PauseRevision, Action<long, Action, CancellationToken> Commit)? StdioStartControl { get; init; }
 }
 
 /// <summary>
