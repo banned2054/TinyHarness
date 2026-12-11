@@ -10,6 +10,7 @@
 
 ## 后续方案
 
+- [MCP 客户端接入计划](Docs/mcp-client-plan.md)（待评审）。让 CLI 和 Desktop 会话调用用户配置的外部 MCP 工具，先完成 Streamable HTTP，再接入本地 stdio。
 - [Desktop 会话渲染懒加载与尾部优先分页计划](Docs/desktop-conversation-rendering-and-paging-plan.md)：待排期。解决长会话重开停在最早 200 条、折叠态提前实例化全部视觉树及向上翻页尺寸跳变问题。
 - 无项目会话独立工具目录（写目录与内置文件工具隔离）及新平台沙箱后端评估（如 Windows 11 24H2+ MXC）。
 

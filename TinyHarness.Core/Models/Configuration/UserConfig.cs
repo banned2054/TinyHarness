@@ -199,6 +199,19 @@ public sealed record UserConfigSettings
     ///     <para>The software-wide default network route and reusable proxies; missing values default to the system proxy.</para>
     /// </summary>
     public NetworkSettings? Network { get; init; }
+
+    /// <summary>
+    ///     <para>
+    ///         外部 MCP server 的可信连接设置。仅存放在用户配置中；项目配置、AGENTS.md、导入的会话与模型输出
+    ///         都不能注册、修改或启用连接。每个 server 缺省禁用，凭据只以环境变量名引用。
+    ///     </para>
+    ///     <para>
+    ///         Trusted connection settings for external MCP servers. Stored only in the user config; project configuration,
+    ///         AGENTS.md, imported sessions and model output can never register, modify or enable a connection. Every server
+    ///         is disabled by default, and credentials are referenced by environment variable name only.
+    ///     </para>
+    /// </summary>
+    public McpServersSettings? McpServers { get; init; }
 }
 
 /// <summary>

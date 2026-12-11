@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Agent;
@@ -371,9 +373,12 @@ public static class UserConfigStore
         if (bytes is null) return new ConfigSnapshot(new UserConfig(), null);
 
         using var reader = new StreamReader(new MemoryStream(bytes));
-        var root = JsonNode.Parse(reader.ReadToEnd()) as JsonObject
-                ?? throw new InvalidDataException($"User config '{filePath}' must contain a JSON object.");
-        return new ConfigSnapshot(Bind(root, filePath), bytes);
+        using var document = JsonDocument.Parse(reader.ReadToEnd());
+        var element = document.RootElement;
+        if (element.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException($"User config '{filePath}' must contain a JSON object.");
+
+        return new ConfigSnapshot(Bind(JsonObject.Create(element)!, element, filePath), bytes);
     }
 
     private static async Task<byte[]?> ReadConfigBytesAsync(
@@ -475,7 +480,7 @@ public static class UserConfigStore
                     InvalidDataException($"User config '{filePath}' changed while it was being edited; reload it and retry.");
         }
 
-        var content  = WriteRoot(config).ToJsonString(SerializedJsonOptions) + Environment.NewLine;
+        var content  = SerializeConfig(config) + Environment.NewLine;
         var tempPath = filePath                                              + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
@@ -576,13 +581,269 @@ public static class UserConfigStore
         }
     }
 
+    private static readonly string[] McpServerFields =
+    [
+        "enabled", "transport", "url", "bearerTokenEnvironmentVariable", "allowedTools"
+    ];
+
+    /// <summary>
+    ///     <para>
+    ///         绑定可信的 settings.mcpServers。整段不是对象或 server ID 重复时拒绝整个配置；
+    ///         单个 server 条目的错误只记为诊断并跳过，其原始 JSON 保留供保存时写回。
+    ///     </para>
+    ///     <para>
+    ///         Binds the trusted settings.mcpServers. A non-object section or duplicate server ID rejects the whole
+    ///         config. An invalid server entry is skipped with a diagnostic, and its raw JSON is preserved when saving.
+    ///     </para>
+    /// </summary>
+    private static McpServersSettings? BindMcpServers(JsonElement settings, string filePath)
+    {
+        const string sectionPath = "settings.mcpServers";
+        if (!settings.TryGetProperty("mcpServers", out var section) || section.ValueKind == JsonValueKind.Null) return null;
+        if (section.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException($"User config field '{sectionPath}' in '{filePath}' must be an object.");
+
+        var servers     = new Dictionary<string, McpServerSettings>(StringComparer.Ordinal);
+        var diagnostics = new List<McpConfigDiagnostic>();
+        var rejected    = new List<McpRejectedServerEntry>();
+        var rejectedProperties = new List<string>();
+        var serverIds   = new HashSet<string>(StringComparer.Ordinal);
+        var unreadableIds = new HashSet<string>(StringComparer.Ordinal);
+        var duplicateId = $"User config field '{sectionPath}' in '{filePath}' contains a duplicate server ID.";
+        var position    = 0;
+        foreach (var property in section.EnumerateObject())
+        {
+            position++;
+            string id;
+            try
+            {
+                id = property.Name;
+            }
+            catch (InvalidOperationException)
+            {
+                var rawName = Encoding.UTF8.GetString(JsonMarshal.GetRawUtf8PropertyName(property));
+                if (!unreadableIds.Add(rawName)) throw new InvalidDataException(duplicateId);
+
+                var location = $"entry {position}";
+                diagnostics.Add(new McpConfigDiagnostic(location,
+                    $"User config field '{sectionPath}' in '{filePath}' has an invalid Unicode server ID at {location}; the server was skipped."));
+                rejectedProperties.Add($"\"{rawName}\":{property.Value.GetRawText()}");
+                continue;
+            }
+
+            if (!serverIds.Add(id)) throw new InvalidDataException(duplicateId);
+
+            var value     = property.Value;
+            var fieldPath = $"{sectionPath}.{id}";
+            try
+            {
+                if (value.ValueKind != JsonValueKind.Object)
+                    throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' must be an object.");
+
+                var entry = JsonObject.Create(value)!;
+                try
+                {
+                    ValidatePermissionObjectKeys(entry, fieldPath, filePath);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' contains an invalid Unicode field name.", ex);
+                }
+
+                var unknown = entry.Select(pair => pair.Key)
+                                   .Where(key => !McpServerFields.Contains(key, StringComparer.Ordinal))
+                                   .ToArray();
+                if (unknown.Length > 0)
+                    throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' contains unknown field(s) " +
+                                                   $"{string.Join(", ", unknown.Select(QuoteField))}; expected: " +
+                                                   $"{string.Join(", ", McpServerFields)}.");
+
+                var enabledNode = entry["enabled"];
+                if (enabledNode is not null && enabledNode.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))
+                    throw new InvalidDataException($"User config field '{fieldPath}.enabled' in '{filePath}' must be a boolean.");
+
+                var url = ReadMcpString(entry, "url", fieldPath, filePath)?.Trim() ?? string.Empty;
+                var server = new McpServerSettings
+                {
+                    Id                            = id,
+                    Enabled                       = enabledNode?.GetValue<bool>() ?? false,
+                    Transport                     = ReadMcpTransport(entry, fieldPath, filePath),
+                    Url                           = url,
+                    BearerTokenEnvironmentVariable = ReadMcpString(entry, "bearerTokenEnvironmentVariable", fieldPath, filePath),
+                    AllowedTools                  = ReadMcpAllowedTools(entry, fieldPath, filePath)
+                };
+                if (McpServerSettingsValidator.GetError(server) is { } error)
+                    throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' {error}; the server was skipped.");
+
+                servers[server.Id] = server;
+            }
+            catch (InvalidDataException ex)
+            {
+                diagnostics.Add(new McpConfigDiagnostic(id, ex.Message));
+                // 保留未解码的 JSON，保存时无须重新访问坏字段或重建重复字段的字典。
+                var rawJson = value.GetRawText();
+                rejected.Add(new McpRejectedServerEntry(id, JsonNode.Parse(rawJson)) { RawJson = rawJson });
+            }
+        }
+
+        return new McpServersSettings
+        {
+            Servers         = servers,
+            Diagnostics     = diagnostics,
+            RejectedEntries = rejected,
+            RejectedPropertiesWithUnreadableIds = rejectedProperties
+        };
+    }
+
+    private static McpTransportKind ReadMcpTransport(JsonObject entry, string fieldPath, string filePath)
+    {
+        var text = ReadMcpString(entry, "transport", fieldPath, filePath);
+        if (text is null) return McpTransportKind.StreamableHttp;
+        return McpTransportParser.TryParse(text, out var transport)
+            ? transport
+            : throw new InvalidDataException($"User config field '{fieldPath}.transport' in '{filePath}' has an " +
+                                             $"unsupported value; expected {McpTransportParser.AcceptedValuesText}.");
+    }
+
+    private static IReadOnlyList<string> ReadMcpAllowedTools(JsonObject entry, string fieldPath, string filePath)
+    {
+        if (entry["allowedTools"] is not { } node) return [];
+        if (node is not JsonArray array)
+            throw new InvalidDataException($"User config field '{fieldPath}.allowedTools' in '{filePath}' must be an array.");
+
+        var tools = new List<string>(array.Count);
+        for (var i = 0; i < array.Count; i++)
+        {
+            if (array[i] is not JsonValue element || element.GetValueKind() is not JsonValueKind.String)
+                throw new InvalidDataException($"User config field '{fieldPath}.allowedTools[{i}]' in '{filePath}' must be a string.");
+
+            tools.Add(DecodeMcpString(element, $"{fieldPath}.allowedTools[{i}]", filePath));
+        }
+
+        return tools;
+    }
+
+    private static string? ReadMcpString(JsonObject entry, string property, string fieldPath, string filePath)
+    {
+        if (entry[property] is not { } node) return null;
+        if (node is not JsonValue value || value.GetValueKind() != JsonValueKind.String)
+            throw new InvalidDataException($"User config field '{fieldPath}.{property}' in '{filePath}' must be a string.");
+
+        var text = DecodeMcpString(value, $"{fieldPath}.{property}", filePath);
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
+
+    private static string DecodeMcpString(JsonValue value, string fieldPath, string filePath)
+    {
+        try
+        {
+            return value.GetValue<string>();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' contains invalid Unicode text.", ex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>把字段名截短并转义控制字符后用于诊断；只处理键名，不复述任何取值。</para>
+    ///     <para>
+    ///         Truncates a field name and escapes control characters for diagnostics; it handles key names only and
+    ///         never repeats a value.
+    ///     </para>
+    /// </summary>
+    private static string QuoteField(string key)
+    {
+        var text     = key.Length > 64 ? key[..64] : key;
+        var readable = new StringBuilder(text.Length);
+        foreach (var character in text)
+            readable.Append(char.IsControl(character) ? '?' : character);
+        return $"'{readable}'";
+    }
+
     /// <summary>
     ///     <para>按同一写出规范比较两份配置的结构内容，忽略文件级空白差异。</para>
     ///     <para>Compares two configs structurally through the same canonical writer, ignoring file-level whitespace.</para>
     /// </summary>
     private static bool ConfigEquals(UserConfig left, UserConfig right) =>
-        string.Equals(WriteRoot(left).ToJsonString(SerializedJsonOptions),
-                      WriteRoot(right).ToJsonString(SerializedJsonOptions), StringComparison.Ordinal);
+        string.Equals(SerializeConfig(left), SerializeConfig(right), StringComparison.Ordinal);
+
+    /// <summary>
+    ///     <para>写出配置。被拒的 MCP 条目保留原始 JSON，避免写出时解码损坏的 Unicode。</para>
+    ///     <para>Serializes the config, preserving rejected MCP entries as raw JSON to avoid decoding invalid Unicode.</para>
+    /// </summary>
+    private static string SerializeConfig(UserConfig config)
+    {
+        var root = WriteRoot(config);
+        if (config.Settings?.McpServers is not { } mcpServers ||
+            (mcpServers.RejectedEntries.Count == 0 && mcpServers.RejectedPropertiesWithUnreadableIds.Count == 0))
+            return root.ToJsonString(SerializedJsonOptions);
+
+        var settings = root["settings"]!.AsObject();
+        var servers  = settings["mcpServers"]!.AsObject();
+        using var output = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(output, new JsonWriterOptions { Indented = true }))
+        {
+            writer.WriteStartObject();
+            WriteConfigProperties(writer, root, "settings");
+            writer.WriteStartObject("settings");
+            WriteConfigProperties(writer, settings, "mcpServers");
+            writer.WritePropertyName("mcpServers");
+            WriteMcpServerSection(writer, servers, mcpServers);
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(output.GetBuffer().AsSpan(0, (int)output.Length));
+    }
+
+    private static void WriteMcpServerSection(Utf8JsonWriter writer, JsonObject servers, McpServersSettings settings)
+    {
+        var unreadableIds = settings.RejectedPropertiesWithUnreadableIds;
+        if (unreadableIds.Count == 0)
+        {
+            WriteNamedMcpEntries(writer, servers, settings.RejectedEntries);
+            return;
+        }
+
+        // JSON 写入器只接受已解码的属性名，因此把保留下来的原始属性作为整个对象的一部分写回。
+        using var buffer = new MemoryStream();
+        using (var namedWriter = new Utf8JsonWriter(buffer))
+            WriteNamedMcpEntries(namedWriter, servers, settings.RejectedEntries);
+
+        var namedJson = Encoding.UTF8.GetString(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
+        var separator = namedJson.Length > 2 ? "," : string.Empty;
+        writer.WriteRawValue(namedJson[..^1] + separator + string.Join(',', unreadableIds) + "}");
+    }
+
+    private static void WriteNamedMcpEntries(
+        Utf8JsonWriter writer, JsonObject servers, IReadOnlyList<McpRejectedServerEntry> rejectedEntries)
+    {
+        writer.WriteStartObject();
+        WriteConfigProperties(writer, servers);
+        var writtenIds = new HashSet<string>(servers.Select(property => property.Key), StringComparer.Ordinal);
+        foreach (var rejected in rejectedEntries)
+        {
+            if (!writtenIds.Add(rejected.Id)) continue;
+            writer.WritePropertyName(rejected.Id);
+            if (rejected.RawJson is { } rawJson) writer.WriteRawValue(rawJson);
+            else if (rejected.Source is { } source) source.WriteTo(writer, SerializedJsonOptions);
+            else writer.WriteNullValue();
+        }
+
+        writer.WriteEndObject();
+    }
+
+    private static void WriteConfigProperties(Utf8JsonWriter writer, JsonObject node, string? skip = null)
+    {
+        foreach (var (name, value) in node)
+        {
+            if (name == skip) continue;
+            writer.WritePropertyName(name);
+            if (value is null) writer.WriteNullValue();
+            else value.WriteTo(writer, SerializedJsonOptions);
+        }
+    }
 
     private static JsonObject WriteRoot(UserConfig config)
     {
@@ -871,10 +1132,46 @@ public static class UserConfigStore
                 settingsNode["network"] = networkNode;
             }
 
+            if (settings.McpServers is { } mcpServers &&
+                (mcpServers.Servers.Count > 0 || mcpServers.RejectedEntries.Count > 0 ||
+                 mcpServers.RejectedPropertiesWithUnreadableIds.Count > 0))
+                settingsNode["mcpServers"] = WriteMcpServers(mcpServers);
+
             if (settingsNode.Count > 0) root["settings"] = settingsNode;
         }
 
         return root;
+    }
+
+    /// <summary>
+    ///     <para>把有效的 MCP server 设置按 ID 排序并写成规范 JSON。</para>
+    ///     <para>Writes valid MCP server settings as canonical JSON sorted by ID.</para>
+    /// </summary>
+    private static JsonObject WriteMcpServers(McpServersSettings settings)
+    {
+        var node = new JsonObject();
+        foreach (var server in settings.Servers.Values.OrderBy(server => server.Id, StringComparer.Ordinal))
+        {
+            var entry = new JsonObject
+            {
+                // transport 始终显式写出，默认禁用时不写 enabled，与其余设置段省略缺省值的写法一致。
+                ["transport"] = McpTransportParser.ToValueString(server.Transport),
+                ["url"]       = server.Url
+            };
+            if (server.Enabled) entry["enabled"] = true;
+            if (!string.IsNullOrEmpty(server.BearerTokenEnvironmentVariable))
+                entry["bearerTokenEnvironmentVariable"] = server.BearerTokenEnvironmentVariable;
+            if (server.AllowedTools.Count > 0)
+            {
+                var allowed = new JsonArray();
+                foreach (var tool in server.AllowedTools) allowed.Add((JsonNode?)JsonValue.Create(tool));
+                entry["allowedTools"] = allowed;
+            }
+
+            node[server.Id] = entry;
+        }
+
+        return node;
     }
 
     /// <summary>
@@ -884,7 +1181,7 @@ public static class UserConfigStore
     ///         the file location.
     ///     </para>
     /// </summary>
-    private static UserConfig Bind(JsonObject root, string filePath)
+    private static UserConfig Bind(JsonObject root, JsonElement rawRoot, string filePath)
     {
         var defaultProfile = ReadString(root, "defaultProfile", filePath);
 
@@ -1077,7 +1374,8 @@ public static class UserConfigStore
                 : null,
             Worker         = workerSettings,
             WindowsSandbox = BindWindowsSandbox(settingsNode, filePath),
-            Network        = BindNetworkSettings(settingsNode, filePath)
+            Network        = BindNetworkSettings(settingsNode, filePath),
+            McpServers     = BindMcpServers(rawRoot.GetProperty("settings"), filePath)
         };
 
         var result = new UserConfig

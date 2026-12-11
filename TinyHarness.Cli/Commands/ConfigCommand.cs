@@ -6,10 +6,11 @@ using TinyHarness.Core.Services.ChatCompletions.Configuration;
 namespace TinyHarness.Cli.Commands;
 
 /// <summary>
-///     <para>`tinyharness config`：显示生效配置的值、来源与查找路径（密钥只显示可用性），以及更新用户配置中的非敏感默认值。</para>
+///     <para>`tinyharness config`：显示生效配置的值、来源与查找路径（密钥只显示可用性）、用户配置中的外部 MCP server（凭据只显示环境变量名与是否已设置），以及更新用户配置中的非敏感默认值。</para>
 ///     <para>
 ///         `tinyharness config`: shows the effective values, their source, and lookup paths (API key availability
-///         only, never the value), and updates non-sensitive defaults in the user config.
+///         only, never the value), the external MCP servers in the user config (credential environment variable name
+///         and availability only), and updates non-sensitive defaults in the user config.
 ///     </para>
 /// </summary>
 internal static class ConfigCommand
@@ -86,6 +87,7 @@ internal static class ConfigCommand
                                 cancellationToken).ConfigureAwait(false);
 
         await io.WriteLineAsync(string.Empty, cancellationToken).ConfigureAwait(false);
+        await WriteMcpServersAsync(io, resolution.UserConfigPath, cancellationToken).ConfigureAwait(false);
         await io
              .WriteLineAsync("Lookup paths (no implicit merging; a tinyharness.json in the working directory is never read automatically):",
                              cancellationToken).ConfigureAwait(false);
@@ -95,6 +97,63 @@ internal static class ConfigCommand
         await io.WriteLineAsync("Use --config <path> to run tasks against a specific file; see 'tinyharness help run'.",
                                 cancellationToken).ConfigureAwait(false);
         return 0;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         展示用户配置中的外部 MCP server：ID、启用状态、endpoint、凭据引用（只显示环境变量名及其是否已设置）
+    ///         与允许工具数；未通过校验的条目列出跳过原因。凭据值永不显示，这里也不连接任何 server。
+    ///     </para>
+    ///     <para>
+    ///         Shows the external MCP servers in the user config: id, enabled state, endpoint, the credential reference
+    ///         (the environment variable name and whether it is set only) and the number of allowed tools; entries that
+    ///         failed validation list the reason they were skipped. A credential value is never shown, and no server is
+    ///         contacted here.
+    ///     </para>
+    /// </summary>
+    private static async Task WriteMcpServersAsync(ICliConsole io, string userConfigPath, CancellationToken cancellationToken)
+    {
+        var servers = (await UserConfigStore.LoadAsync(userConfigPath, cancellationToken).ConfigureAwait(false))
+                      .Settings?.McpServers;
+        if (servers is null || (servers.Servers.Count == 0 && servers.Diagnostics.Count == 0))
+        {
+            await io.WriteLineAsync("  mcp servers      : (none configured)", cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await io.WriteLineAsync(
+                             "  mcp servers      : tools are discovered when a run starts; each external call needs its own " +
+                             "approval and no saved rule applies",
+                             cancellationToken).ConfigureAwait(false);
+        foreach (var server in servers.Servers.Values.OrderBy(server => server.Id, StringComparer.Ordinal))
+        {
+            var credential = string.IsNullOrEmpty(server.BearerTokenEnvironmentVariable)
+                ? "(none)"
+                : $"environment variable '{server.BearerTokenEnvironmentVariable}' " +
+                  (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(server.BearerTokenEnvironmentVariable))
+                      ? "(NOT set; the server is skipped)"
+                      : "(set)");
+            await io.WriteLineAsync($"    {SingleLine(server.Id),-16}: {(server.Enabled ? "enabled" : "disabled")}; " +
+                                    $"{server.Url}; credential: {credential}; allowed tools: {server.AllowedTools.Count}",
+                                    cancellationToken).ConfigureAwait(false);
+        }
+
+        // 被跳过的条目沿用配置加载时的诊断原文：只描述不合法的字段，不复述条目里的取值。
+        foreach (var diagnostic in servers.Diagnostics)
+            await io.WriteLineAsync($"    {SingleLine(diagnostic.ServerId),-16}: invalid, skipped: {SingleLine(diagnostic.Message)}",
+                                    cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>把控制字符替换为问号：条目 ID 来自尚未校验的配置键，一行展示不得被拆成多行。</para>
+    ///     <para>Replaces control characters with question marks: an entry id is a config key that was never validated, and one displayed line must not be split.</para>
+    /// </summary>
+    private static string SingleLine(string value)
+    {
+        var readable = value.ToCharArray();
+        for (var i = 0; i < readable.Length; i++)
+            if (char.IsControl(readable[i])) readable[i] = '?';
+        return new string(readable);
     }
 
     /// <summary>
