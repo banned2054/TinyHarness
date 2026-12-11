@@ -34,6 +34,7 @@ public class MicrosoftAiChatClientMcpTests
     private const string LocalToolName = "mcp_local_tool";
     private const string CallId = "call_mcp_wire";
     private const string LocalCallId = "call_local_wire";
+    private const string RewrittenItemId = "fc_other";
     private const int ReportedInput = 17;
     private const int ReportedOutput = 5;
     private const string LocalArguments = """{"value":true}""";
@@ -63,7 +64,21 @@ public class MicrosoftAiChatClientMcpTests
     [TestCase(ChatApiKind.ChatCompletions, ValidArguments, true, "missing-name")]
     [TestCase(ChatApiKind.ChatCompletions, ValidArguments, true, "incomplete-index")]
     [TestCase(ChatApiKind.Responses, ValidArguments, true, "missing-done")]
-    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-missing-done")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-unmapped-done")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-call-id")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-empty-call-id")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-tool-name")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-slot")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-reused-id")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-arguments")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-duplicate-arguments")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-missing-arguments")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-incomplete-status")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-missing-done-id")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-changed-done-id")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-failed-response")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-item-incomplete-response")]
     [TestCase(ChatApiKind.Responses, ValidArguments, true, "different-terminal-name")]
     [TestCase(ChatApiKind.Responses, ValidArguments, true, "unfinished-terminal-call")]
     [TestCase(ChatApiKind.Responses, ValidArguments, true, "omitted-terminal-call")]
@@ -78,7 +93,7 @@ public class MicrosoftAiChatClientMcpTests
         using var model = new ModelHttpScript(ToolRound(api, ToolName, arguments, reportsUsage, streamFault));
         using var http = new HttpClient(model);
         using var fixture = new McpProviderFixture();
-        fixture.AddServer(McpEndpoint, "reference", "search");
+        fixture.AddServer(McpEndpoint, "reference", "search", "closed");
         using var client = CreateModel(http, api);
         var approver = new McpApprover();
         var local = new FakeTool(LocalToolName);
@@ -97,15 +112,23 @@ public class MicrosoftAiChatClientMcpTests
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
             var expected = streamFault switch
             {
-                "changed-id" or "changed-name" or "changed-done-and-terminal-name" => "changed the tool call identity",
+                "changed-id" or "changed-name" or "changed-done-and-terminal-name" or
+                    "different-terminal-item-changed-done-id" => "changed the tool call identity",
                 "missing-id" => "a tool call without an ID",
                 "missing-name" or "incomplete-index" => "a tool call without a function name",
-                "missing-done" or "different-terminal-item" or "different-terminal-name" or "unfinished-terminal-call" =>
+                "missing-done" or "different-terminal-name" or "unfinished-terminal-call" or
+                    "different-terminal-item-missing-done" or "different-terminal-item-unmapped-done" or
+                    "different-terminal-item-call-id" or
+                    "different-terminal-item-empty-call-id" or "different-terminal-item-tool-name" or
+                    "different-terminal-item-reused-id" or "different-terminal-item-incomplete-status" or
+                    "different-terminal-item-missing-done-id" or "different-terminal-item-failed-response" or
+                    "different-terminal-item-incomplete-response" =>
                     "without a matching, validated output_item.done",
                 "omitted-terminal-call" => "omitted an observed MCP call",
-                "different-terminal-arguments" => "arguments differ from the validated output_item.done",
-                "duplicate-terminal-arguments" => "duplicate JSON key",
-                "duplicate-terminal-item" => "reused an observed MCP call identity",
+                "different-terminal-arguments" or "different-terminal-item-arguments" => "arguments differ from the validated output_item.done",
+                "duplicate-terminal-arguments" or "different-terminal-item-duplicate-arguments" => "duplicate JSON key",
+                "different-terminal-item-missing-arguments" => "missing the original model arguments",
+                "duplicate-terminal-item" or "different-terminal-item-slot" => "reused an observed MCP call identity",
                 _ => arguments is null ? "missing the original model arguments" : $"MCP tool '{ToolName}'"
             };
             Assert.That(run.Result.Error, Does.Contain(expected));
@@ -127,7 +150,10 @@ public class MicrosoftAiChatClientMcpTests
     [TestCase(ChatApiKind.Responses, false)]
     [TestCase(ChatApiKind.Responses, true, true)]
     [TestCase(ChatApiKind.Responses, false, true)]
-    public async Task InstanceLimitsRejectArgumentsBeforeWritingHistory(ChatApiKind api, bool overBytes, bool terminalOnly = false)
+    [TestCase(ChatApiKind.Responses, true, true, true)]
+    [TestCase(ChatApiKind.Responses, false, true, true)]
+    public async Task InstanceLimitsRejectArgumentsBeforeWritingHistory(
+        ChatApiKind api, bool overBytes, bool terminalOnly = false, bool rewrittenItemId = false)
     {
         const string marker = "mcp-wire-overlimit-argument";
         var limits = overBytes ? new McpClientLimits { MaxArgumentBytes = 80 } : new McpClientLimits { MaxJsonDepth = 6 };
@@ -137,6 +163,7 @@ public class MicrosoftAiChatClientMcpTests
                 .Replace("fixture-marker", marker, StringComparison.Ordinal);
         using var mcp = new McpHttpScript();
         using var model = new ModelHttpScript(ToolRound(api, ToolName, terminalOnly ? ValidArguments : arguments, true,
+                                                       rewrittenItemId ? "different-terminal-item" : null,
                                                        terminalArguments: terminalOnly ? arguments : null));
         using var http = new HttpClient(model);
         using var fixture = new McpProviderFixture { Limits = limits };
@@ -182,22 +209,44 @@ public class MicrosoftAiChatClientMcpTests
     [TestCase(ChatApiKind.ChatCompletions, ValidArguments, "late-identity")]
     [TestCase(ChatApiKind.Responses, ValidArguments, "equivalent-terminal-arguments")]
     [TestCase(ChatApiKind.Responses, ValidArguments, "sparse-metadata")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, "different-terminal-item")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, "different-terminal-item-equivalent-arguments")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, "different-terminal-item-missing-status")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, "different-terminal-item-missing-response-status")]
+    [TestCase(ChatApiKind.Responses, ValidArguments, "different-terminal-item-missing-both-statuses")]
     public async Task InterleavedCallsKeepTheirArgumentsIdentitiesAndSchemas(
         ChatApiKind api, string arguments, string? wireVariant = null)
     {
         var mcpName = arguments.Length == 0 ? ClosedToolName : ToolName;
+        var rewrittenItemId = wireVariant is "different-terminal-item" or "different-terminal-item-equivalent-arguments" or
+            "different-terminal-item-missing-status" or "different-terminal-item-missing-response-status" or
+            "different-terminal-item-missing-both-statuses";
         using var mcp = new McpHttpScript();
-        using var model = new ModelHttpScript(ToolRound(api, mcpName, arguments, false, wireVariant), Answer(api));
+        using var model = new ModelHttpScript(ToolRound(api, mcpName, arguments, rewrittenItemId, wireVariant), Answer(api));
         using var http = new HttpClient(model);
         using var fixture = new McpProviderFixture();
         fixture.AddServer(McpEndpoint, "reference", "search", "closed");
         using var client = CreateModel(http, api);
-        var approver = new McpApprover();
+        var approver = new McpApprover
+        {
+            OnPrompt = (approval, _) =>
+            {
+                if (approval.IsExternalCall) Assert.That(mcp.ToolsCalls, Is.Empty);
+                return Task.CompletedTask;
+            }
+        };
         var local = new FakeTool(LocalToolName);
-        using var host = CreateHost(api, mcp, fixture, client, approver, local, new ConversationContext());
+        var context = new ConversationContext();
+        using var store = rewrittenItemId ? new TestTempDir() : null;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
-        var run = await host.SubmitTurnAsync("search", deadline.Token);
+        SessionRun run;
+        string? journalPath;
+        using (var host = CreateHost(api, mcp, fixture, client, approver, local, context, storeRoot: store?.Root))
+        {
+            run = await host.SubmitTurnAsync("search", deadline.Token);
+            journalPath = store is null ? null : Path.Combine(store.Root, host.Session.Id + SessionStoreWriter.LogFileSuffix);
+        }
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), run.Result.Error);
         Assert.That(model.Requests, Has.Count.EqualTo(2));
@@ -232,6 +281,17 @@ public class MicrosoftAiChatClientMcpTests
             Assert.That(byCallId[CallId]!.ToJsonString(), Does.Contain("echo:"));
             Assert.That(byCallId[LocalCallId]!.ToJsonString(), Does.Contain($"{LocalToolName} ok"));
         });
+
+        if (journalPath is not null)
+        {
+            var streamedCall = context.Messages.SelectMany(message => message.ToolCalls ?? [])
+                                      .Single(toolCall => toolCall.Id == CallId);
+            var journal = await File.ReadAllTextAsync(journalPath, deadline.Token);
+            Assert.That(streamedCall.ArgumentsJson, Is.EqualTo(arguments));
+            Assert.That(run.Result.InputTokens, Is.EqualTo(ReportedInput));
+            Assert.That(run.Result.OutputTokens, Is.EqualTo(ReportedOutput));
+            Assert.That(journal, Does.Contain(CallId).And.Contain("model_usage").And.Not.Contain(RewrittenItemId));
+        }
     }
 
     private static MicrosoftAiChatClient CreateModel(HttpClient http, ChatApiKind api)
@@ -350,14 +410,32 @@ public class MicrosoftAiChatClientMcpTests
         var addedMcpItem = ResponseWireItem(1, CallId, mcpName, string.Empty, false);
         var doneMcpItem = ResponseWireItem(1, CallId, mcpName, arguments, true);
         var terminalMcpItem = ResponseWireItem(1, CallId, mcpName, terminalArguments ?? arguments, true);
+        if (wireVariant?.StartsWith("different-terminal-item", StringComparison.Ordinal) == true)
+            terminalMcpItem["id"] = RewrittenItemId;
         switch (wireVariant)
         {
-            case "different-terminal-item": terminalMcpItem["id"] = "fc_other"; break;
+            case "different-terminal-item-call-id": terminalMcpItem["call_id"] = "other_call_id"; break;
+            case "different-terminal-item-empty-call-id": terminalMcpItem["call_id"] = ""; break;
+            case "different-terminal-item-tool-name": terminalMcpItem["name"] = ClosedToolName; break;
+            case "different-terminal-item-reused-id": terminalMcpItem["id"] = "fc_0"; break;
+            case "different-terminal-item-missing-arguments": terminalMcpItem.Remove("arguments"); break;
+            case "different-terminal-item-missing-status" or "different-terminal-item-missing-both-statuses":
+                terminalMcpItem.Remove("status");
+                break;
+            case "different-terminal-item-missing-done-id": doneMcpItem.Remove("id"); break;
+            case "different-terminal-item-changed-done-id": doneMcpItem["id"] = "fc_wrong_done"; break;
             case "different-terminal-name": terminalMcpItem["name"] = LocalToolName; break;
-            case "unfinished-terminal-call": terminalMcpItem["status"] = "incomplete"; break;
-            case "different-terminal-arguments": terminalMcpItem["arguments"] = """{"query":"different"}"""; break;
-            case "duplicate-terminal-arguments": terminalMcpItem["arguments"] = """{"query":"docs","query":"docs"}"""; break;
+            case "unfinished-terminal-call" or "different-terminal-item-incomplete-status":
+                terminalMcpItem["status"] = "incomplete";
+                break;
+            case "different-terminal-arguments" or "different-terminal-item-arguments":
+                terminalMcpItem["arguments"] = """{"query":"different"}""";
+                break;
+            case "duplicate-terminal-arguments" or "different-terminal-item-duplicate-arguments":
+                terminalMcpItem["arguments"] = """{"query":"docs","query":"docs"}""";
+                break;
             case "equivalent-terminal-arguments":
+            case "different-terminal-item-equivalent-arguments":
                 terminalMcpItem["arguments"] = """{ "extra": [3,100,null], "query": "docs", "options": {"enabled": true} }""";
                 break;
             case "changed-done-and-terminal-name":
@@ -374,16 +452,28 @@ public class MicrosoftAiChatClientMcpTests
         }
 
         var terminalOutput = new JsonArray(ResponseWireItem(0, LocalCallId, LocalToolName, LocalArguments, true));
-        if (wireVariant != "omitted-terminal-call") terminalOutput.Add((JsonNode)terminalMcpItem);
+        if (wireVariant == "different-terminal-item-slot") terminalOutput.Insert(0, terminalMcpItem);
+        else if (wireVariant != "omitted-terminal-call") terminalOutput.Add((JsonNode)terminalMcpItem);
         if (wireVariant == "duplicate-terminal-item") terminalOutput.Add(terminalMcpItem.DeepClone());
 
+        var mcpDone = wireVariant is "missing-done" or "different-terminal-item-missing-done"
+            ? string.Empty
+            : ResponseToolItem(6, 1, doneMcpItem, done: true);
+        if (wireVariant == "different-terminal-item-unmapped-done")
+            mcpDone = mcpDone.Replace("\"type\":\"response.output_item.done\"", "\"type\":\"response.unmapped\"", StringComparison.Ordinal);
+        var terminalStatus = wireVariant switch
+        {
+            "different-terminal-item-failed-response" => "failed",
+            "different-terminal-item-incomplete-response" => "incomplete",
+            "different-terminal-item-missing-response-status" or "different-terminal-item-missing-both-statuses" => null,
+            _ => "completed"
+        };
         return ResponseEvent("response.created", 0, "resp_first", "in_progress") +
                ResponseToolItem(1, 0, ResponseWireItem(0, LocalCallId, LocalToolName, string.Empty, false), done: false) +
                ResponseToolItem(2, 1, addedMcpItem, done: false) +
                ResponseToolDelta(3, 1, arguments) + ResponseToolDelta(4, 0, LocalArguments) +
                ResponseToolItem(5, 0, ResponseWireItem(0, LocalCallId, LocalToolName, LocalArguments, true), done: true) +
-               (wireVariant == "missing-done" ? string.Empty : ResponseToolItem(6, 1, doneMcpItem, done: true)) +
-               ResponseEvent("response.completed", 7, "resp_first", "completed", reportsUsage, terminalOutput);
+               mcpDone + ResponseEvent("response.completed", 7, "resp_first", terminalStatus, reportsUsage, terminalOutput);
     }
 
     private static string ChatToolChunk(int index, string? arguments, string? id = null, string? name = null)
@@ -429,13 +519,14 @@ public class MicrosoftAiChatClientMcpTests
         $"\"model\":\"mock\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{JsonSerializer.Serialize(finishReason)}}}]}}\n\n";
 
     private static string ResponseEvent(
-        string type, int sequence, string id, string status, bool reportsUsage = false, JsonArray? output = null)
+        string type, int sequence, string id, string? status, bool reportsUsage = false, JsonArray? output = null)
     {
         var response = new JsonObject
         {
             ["id"] = id, ["object"] = "response", ["created_at"] = 1, ["model"] = "mock",
             ["status"] = status, ["output"] = output ?? new JsonArray(), ["store"] = false
         };
+        if (status is null) response.Remove("status");
         if (reportsUsage)
             response["usage"] = new JsonObject
             {

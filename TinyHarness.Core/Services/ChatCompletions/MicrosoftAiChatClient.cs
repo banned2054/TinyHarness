@@ -617,7 +617,8 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         StreamingResponseCompletedUpdate completed, IReadOnlyDictionary<string, Action<ChatToolCall>> mcpValidators,
         Dictionary<int, ResponseCallObservation> calls)
     {
-        var output = completed.Response.OutputItems;
+        var response = completed.Response;
+        var output = response.OutputItems;
         var observedMcpCalls = calls.Where(pair => pair.Value.IsMcp).ToArray();
         if (observedMcpCalls.Any(pair => pair.Key < 0 || pair.Key >= output.Count))
             return "The terminal model response omitted an observed MCP call; no tool in the round was started.";
@@ -636,14 +637,31 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                        "no tool in the round was started.";
             if (call?.IsMcp != true && validateArguments is null) continue;
 
+            // 终态可重写同槽位的 item ID。对账使用流内身份，调用仍以已校验的 done 为准。
+            var comparisonIdentity = identity;
+            if (response is { Status: null or ResponseStatus.Completed, Error: null, IncompleteStatusDetails: null } &&
+                output[index] is FunctionCallResponseItem &&
+                call is { Done: { } streamed, ValidatedArguments: not null } &&
+                !string.IsNullOrWhiteSpace(streamed.ItemId) &&
+                !string.IsNullOrWhiteSpace(identity.ItemId) &&
+                IdentityChanged(streamed.ItemId, identity.ItemId))
+            {
+                var withStreamedItemId = identity with { ItemId = streamed.ItemId };
+                if (withStreamedItemId == streamed &&
+                    !calls.Any(pair => pair.Key != index &&
+                                       (pair.Value.Added?.ItemId == identity.ItemId || pair.Value.Done?.ItemId == identity.ItemId)) &&
+                    !output.Where((_, slot) => slot != index).Any(other => other?.Id == identity.ItemId))
+                    comparisonIdentity = withStreamedItemId;
+            }
+
             if (output[index] is not FunctionCallResponseItem item ||
                 validateArguments is null ||
                 string.IsNullOrWhiteSpace(item.CallId) ||
                 (item.Status is { } status && status != FunctionCallStatus.Completed) ||
                 call is not { Done: { } done, ValidatedArguments: { } original } ||
                 call.HasIdentityConflict ||
-                done.ConflictsWith(identity) ||
-                call.Added?.ConflictsWith(identity) == true)
+                done.ConflictsWith(comparisonIdentity) ||
+                call.Added?.ConflictsWith(comparisonIdentity) == true)
                 return "The terminal model response contains an MCP call without a matching, validated output_item.done; " +
                        "no tool in the round was started.";
 
