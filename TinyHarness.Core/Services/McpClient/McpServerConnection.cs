@@ -68,6 +68,10 @@ internal sealed class McpServerConnection : IAsyncDisposable
 
     internal HttpClient? Http { get; init; }
 
+#if DEBUG
+    internal McpHttpDiscoveryTrace? HttpDiscoveryTrace { get; init; }
+#endif
+
     private McpStdioProcessTransport? StdioTransport { get; init; }
 
     internal required IMcpDiagnosticSink Diagnostics { get; init; }
@@ -97,7 +101,11 @@ internal sealed class McpServerConnection : IAsyncDisposable
     /// </returns>
     internal static async Task<McpServerConnection?> ConnectAsync(
         McpServerDefinition server, McpClientLimits limits, IMcpDiagnosticSink diagnostics,
-        CancellationToken cancellationToken, Func<DelegatingHandler>? additionalHandlerFactory = null)
+        CancellationToken cancellationToken, Func<DelegatingHandler>? additionalHandlerFactory = null
+#if DEBUG
+        , McpHttpDiscoveryTrace? trace = null
+#endif
+    )
     {
         cancellationToken.ThrowIfCancellationRequested();
         var credentials = server.BearerToken is null ? McpCredentialFilter.None : new McpCredentialFilter(server.BearerToken);
@@ -117,6 +125,9 @@ internal sealed class McpServerConnection : IAsyncDisposable
             ConnectTimeout    = limits.ConnectTimeout
         };
         var policy = new McpHttpPolicyHandler(server.Endpoint, limits.MaxTransportResponseBytes) { InnerHandler = sockets };
+#if DEBUG
+        policy.DiscoveryTrace = trace;
+#endif
         // 整次调用的时限由调用方令牌约束；HttpClient.Timeout 只覆盖到响应头，SSE 响应下不起作用。
         var http = new HttpClient(policy, disposeHandler : true) { Timeout = Timeout.InfiniteTimeSpan };
         SingleDispatchClientTransport? guard = null;
@@ -151,10 +162,17 @@ internal sealed class McpServerConnection : IAsyncDisposable
                 InitializationTimeout = Timeout.InfiniteTimeSpan
             };
 
+#if DEBUG
+            guard.DiscoveryTrace = trace;
+            trace?.StartHandshake(clientOptions.DiscoverProbeTimeout, limits);
+#endif
             // 握手取消可能触发 SDK 的会话清理。先关闭 HTTP，让清理请求也受发现时限约束。
             using var abort = cancellationToken.UnsafeRegister(static state => ((HttpClient)state!).Dispose(), http);
             var client = await McpSdkClient.CreateAsync(guard, clientOptions, NullLoggerFactory.Instance, cancellationToken)
                                        .ConfigureAwait(false);
+#if DEBUG
+            trace?.EndHandshake();
+#endif
             return new McpServerConnection
             {
                 ServerId    = server.Id,
@@ -162,12 +180,18 @@ internal sealed class McpServerConnection : IAsyncDisposable
                 Guard       = guard,
                 Client      = client,
                 Http        = http,
+#if DEBUG
+                HttpDiscoveryTrace = trace,
+#endif
                 Diagnostics = diagnostics,
                 Credentials = credentials
             };
         }
         catch (Exception ex)
         {
+#if DEBUG
+            trace?.EndHandshake(ex);
+#endif
             await ReleaseAsync(http, guard, diagnostics, server.Id).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             diagnostics.Report(new McpDiagnostic(DateTimeOffset.UtcNow, McpDiagnosticKind.Discovery, server.Id, null,

@@ -39,13 +39,22 @@ internal sealed class McpHttpPolicyHandler(Uri endpoint, long maximumResponseByt
 {
     private const string ParamHeaderPrefix = "Mcp-Param-";
 
+#if DEBUG
+    internal McpHttpDiscoveryTrace? DiscoveryTrace { get; set; }
+#endif
+
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, CancellationToken cancellationToken)
     {
         EnsureConfiguredTarget(request);
         RemoveMirroredParameterHeaders(request);
 
-        var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var response =
+#if DEBUG
+            DiscoveryTrace?.CurrentStep is { } step
+                ? await step.SendHttpAsync(base.SendAsync, request, cancellationToken).ConfigureAwait(false) :
+#endif
+                await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
         if (response.Content is not { } content) return response;
 
         if (content.Headers.ContentLength is { } declared && declared > maximumResponseBytes)

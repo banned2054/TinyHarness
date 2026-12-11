@@ -57,7 +57,7 @@ public static class McpServerSettingsValidator
     {
         ArgumentNullException.ThrowIfNull(server);
 
-        if (server.Id.Length is 0 or > McpServerSettings.MaximumIdLength || !IsId(server.Id))
+        if (!IsValidServerId(server.Id))
             return "must be a server id of 1-64 characters: a letter or digit first, then letters, digits, '.', '_' or '-'";
 
         if (!Enum.IsDefined(server.Transport))
@@ -182,9 +182,9 @@ public static class McpServerSettingsValidator
         return null;
     }
 
-    private static bool IsId(string id)
+    internal static bool IsValidServerId(string id)
     {
-        if (!char.IsAsciiLetterOrDigit(id[0])) return false;
+        if (id.Length is 0 or > McpServerSettings.MaximumIdLength || !char.IsAsciiLetterOrDigit(id[0])) return false;
 
         foreach (var character in id)
             if (!char.IsAsciiLetterOrDigit(character) && character is not ('.' or '_' or '-'))

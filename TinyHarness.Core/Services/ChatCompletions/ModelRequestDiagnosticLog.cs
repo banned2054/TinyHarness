@@ -92,7 +92,11 @@ public static class ModelRequestDiagnosticLog
                 _pendingLines ??= new Queue<string>(64);
                 if (_pendingLines.Count >= MaximumQueuedLines) return;
                 _pendingLines.Enqueue(line);
-                if (_drainTask is null || _drainTask.IsCompleted) _drainTask = DrainPendingLinesAsync(_logFilePath);
+                if (_drainTask is null || _drainTask.IsCompleted)
+                {
+                    var path = _logFilePath;
+                    _drainTask = Task.Run(() => DrainPendingLinesAsync(path));
+                }
             }
             catch
             {
@@ -113,6 +117,8 @@ public static class ModelRequestDiagnosticLog
     private static string?        _logFilePath;
     private static bool           _disabled;
     private static long           _sequence;
+
+    internal static bool IsEnabled => Volatile.Read(ref _logFilePath) is not null && !Volatile.Read(ref _disabled);
 
     /// <summary>
     ///     <para>测试注入的日志目录；为 null 时使用用户 LocalApplicationData 下的固定目录。</para>

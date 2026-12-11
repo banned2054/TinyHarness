@@ -171,6 +171,10 @@ public sealed partial class McpToolProvider : ISessionMcpToolProvider
             deadline.CancelAfter(Limits.DiscoveryTimeout);
             var diagnostics = new RunDiagnostics(this, run.RunId, stdio?.Protection ?? new McpCredentialFilter(definition?.BearerToken));
             McpServerConnection? connection = null;
+#if DEBUG
+            var trace = definition is null ? null :
+                McpHttpDiscoveryTrace.TryCreate(request, definition, cancellationToken, deadline.Token);
+#endif
             try
             {
                 // 凭据保护跟随本 Run 的 HTTPS 连接尝试，即使该 server 最终没有可用目录。
@@ -179,7 +183,11 @@ public sealed partial class McpToolProvider : ISessionMcpToolProvider
                     if (definition.Endpoint.Scheme == Uri.UriSchemeHttps && definition.BearerToken is { } bearer)
                         run.RegisterBearer(bearer);
                     connection = await McpServerConnection.ConnectAsync(definition, Limits, diagnostics, deadline.Token,
-                                                                        AdditionalHttpHandlerFactory).ConfigureAwait(false);
+                                                                        AdditionalHttpHandlerFactory
+#if DEBUG
+                                                                        , trace
+#endif
+                                                                       ).ConfigureAwait(false);
                 }
                 else if (stdio is not null)
                 {
@@ -193,7 +201,13 @@ public sealed partial class McpToolProvider : ISessionMcpToolProvider
                 deadline.Token.ThrowIfCancellationRequested();
                 if (connection is null) continue;
 
+#if DEBUG
+                trace?.StartCatalog();
+#endif
                 var catalog = await ReadCatalogAsync(server, connection, deadline.Token, cancellationToken).ConfigureAwait(false);
+#if DEBUG
+                trace?.SetCatalogCount(catalog.Count);
+#endif
                 cancellationToken.ThrowIfCancellationRequested();
                 if (catalog.Count == 0 || !connection.IsOpen) continue;
 
@@ -219,6 +233,9 @@ public sealed partial class McpToolProvider : ISessionMcpToolProvider
             }
             finally
             {
+#if DEBUG
+                trace?.FinishDiscovery();
+#endif
                 if (connection is not null) await connection.DisposeAsync(deadline.Token).ConfigureAwait(false);
             }
         }
@@ -310,16 +327,26 @@ public sealed partial class McpToolProvider : ISessionMcpToolProvider
         var parameters = new ListToolsRequestParams();
         for (var page = 1; ; page++)
         {
+#if DEBUG
+            var trace = connection.HttpDiscoveryTrace;
+            var pageStarted = trace is null ? 0 : Stopwatch.GetTimestamp();
+#endif
             ListToolsResult? result;
             try
             {
                 discoveryToken.ThrowIfCancellationRequested();
                 result = await ReadCatalogPageAsync(connection, parameters, discoveryToken).ConfigureAwait(false);
                 discoveryToken.ThrowIfCancellationRequested();
+#if DEBUG
+                trace?.CatalogPageFinished(page, pageStarted);
+#endif
             }
             catch (Exception ex) when (ex is McpException or HttpRequestException or IOException or JsonException or
                                            ArgumentException or InvalidOperationException or OperationCanceledException)
             {
+#if DEBUG
+                trace?.CatalogPageFinished(page, pageStarted, ex);
+#endif
                 cancellationToken.ThrowIfCancellationRequested();
                 string message = discoveryToken.IsCancellationRequested
                     ? $"MCP discovery timed out after {DiscoveryTimeoutText} while reading tools/list page {page}; " +

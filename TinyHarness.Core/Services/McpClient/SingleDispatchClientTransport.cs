@@ -50,6 +50,10 @@ internal sealed class SingleDispatchClientTransport(IClientTransport inner) : IC
 
     public string Name => inner.Name;
 
+#if DEBUG
+    internal McpHttpDiscoveryTrace? DiscoveryTrace { get; set; }
+#endif
+
     /// <summary>
     ///     <para>被拒绝的 tools/call 条数，含自动重发与未装填许可的调用。</para>
     ///     <para>The number of refused tools/call messages, automatic re-sends and unpermitted calls alike.</para>
@@ -123,6 +127,13 @@ internal sealed class SingleDispatchClientTransport(IClientTransport inner) : IC
             if (!owner.TryAdmit(message))
                 throw new McpException("TinyHarness refused to send a tools/call without a single-dispatch permit.");
 
+#if DEBUG
+            if (owner.DiscoveryTrace?.StartRpc(message) is { } step)
+            {
+                await step.SendAsync(inner, message, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+#endif
             await inner.SendMessageAsync(message, cancellationToken).ConfigureAwait(false);
         }
 
