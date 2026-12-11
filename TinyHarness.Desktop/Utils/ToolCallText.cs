@@ -1,4 +1,5 @@
 using Avalonia.Media;
+using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Desktop.Models;
 using System.Text.Json;
 
@@ -223,6 +224,58 @@ public static class ToolCallText
 
     /// <summary>折叠行标题；未知或空白名回退通用「工具调用」。</summary>
     public static string GetTitle(string? name) => ToolCallLabels.GetTitle(name);
+
+    /// <summary>
+    ///     <para>从历史中的 MCP 准备摘要读取来源标签；仅展示脱敏后重新转义的标识符。</para>
+    ///     <para>Reads the MCP source from recorded preparation text, showing only redacted and re-escaped identifiers.</para>
+    /// </summary>
+    internal static string? GetMcpSourceTitle(string? summary, Func<string, string> redact)
+    {
+        const string prefix = "mcp call: server ";
+        const string toolSeparator = " tool ";
+        if (summary is null || !summary.StartsWith(prefix, StringComparison.Ordinal)) return null;
+
+        var text   = summary.AsSpan(prefix.Length);
+        var server = ReadMcpIdentity(ref text);
+        if (server is null || !text.StartsWith(toolSeparator, StringComparison.Ordinal)) return null;
+
+        text = text[toolSeparator.Length..];
+        var tool = ReadMcpIdentity(ref text);
+        if (tool is null || !text.StartsWith(" -> ", StringComparison.Ordinal)) return null;
+
+        return FormatMcpSourceTitle(server, tool, redact);
+    }
+
+    internal static string FormatMcpSourceTitle(string server, string tool, Func<string, string> redact) =>
+        $"MCP · {McpResultFormatter.Quote(redact(server))} / {McpResultFormatter.Quote(redact(tool))}";
+
+    private static string? ReadMcpIdentity(ref ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty || text[0] != '"') return null;
+        var escaped = false;
+        for (var index = 1; index < text.Length; index++)
+        {
+            if (!escaped && text[index] == '"')
+            {
+                try
+                {
+                    using var value = JsonDocument.Parse(text[..(index + 1)].ToString());
+                    var identity = value.RootElement.GetString();
+                    text = text[(index + 1)..];
+                    return identity;
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+                {
+                    // JSON 可以延迟到 GetString 时才发现无效的 Unicode 转义。
+                    return null;
+                }
+            }
+
+            escaped = !escaped && text[index] == '\\';
+        }
+
+        return null;
+    }
 
     /// <summary>
     ///     折叠行摘要：已知工具按变体取参数字段，未知名在摘要前保留原始名

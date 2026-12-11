@@ -130,6 +130,8 @@ internal sealed partial class ConsoleHostEventSink
             if (_animationTask is not null) await _animationTask.ConfigureAwait(false);
             await StopThinkingAsync(CancellationToken.None).ConfigureAwait(false);
             await CloseOpenLineAsync(CancellationToken.None, true).ConfigureAwait(false);
+            // Run 结束后才释放外部工具集合，其收尾诊断可能晚于最后一个事件：释放时补写，保证不被丢弃。
+            await WriteQueuedNotesAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {

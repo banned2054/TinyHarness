@@ -1,17 +1,19 @@
+using System.Threading.Channels;
 using TinyHarness.Cli.Models;
 using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Cli.Services;
 
 /// <summary>
-///     <para>run 和 chat 的宿主事件展示：等待耗时、可选思考内容、流式回答与工具生命周期。</para>
+///     <para>run 和 chat 的宿主事件展示：等待耗时、可选思考内容、流式回答与工具生命周期；同时作为 MCP 可见诊断的出口。</para>
 ///     <para>
 ///         Host-event display for run and chat: elapsed waiting time, optional reasoning, streamed answers and tool
-///         lifecycle.
+///         lifecycle; it is also the exit for visible MCP diagnostics.
 ///     </para>
 /// </summary>
 /// <remarks>
@@ -20,6 +22,14 @@ namespace TinyHarness.Cli.Services;
 ///         Local text is preserved with controls escaped, while diagnostics remain redacted.
 ///         Controlled output surfaces can explicitly enable content redaction.
 ///     </para>
+///     <para>
+///         MCP 诊断在下一个宿主事件前或释放时输出。stderr 重定向时默认使用宿主事件输出，避免诊断管道停读
+///         阻塞宿主。写出前先结束正在显示的行。
+///     </para>
+///     <para>
+///         MCP diagnostics are written before the next host event or on disposal. With stderr redirected, they default
+///         to the host event output so a stalled diagnostics pipe cannot block the host. Any open line is closed first.
+///     </para>
 /// </remarks>
 internal sealed partial class ConsoleHostEventSink(
     IReadOnlyDictionary<string, string>? knownSecrets     = null,
@@ -27,11 +37,16 @@ internal sealed partial class ConsoleHostEventSink(
     ReasoningDisplayMode                 reasoningDisplay = ReasoningDisplayMode.Status,
     bool?                                animateThinking  = null,
     TimeProvider?                        timeProvider     = null,
-    bool                                 redactContent    = false) : IHostEventSink, IAsyncDisposable
+    bool                                 redactContent    = false,
+    TextWriter?                          diagnostics      = null) : IHostEventSink, IMcpDiagnosticSink, IAsyncDisposable
 {
     private readonly TextWriter             _output          = output ?? Console.Out;
+    private readonly TextWriter             _diagnostics     = diagnostics ??
+                                                               (Console.IsErrorRedirected ? output ?? Console.Out : Console.Error);
     private readonly DisplaySecretRedactor  _redactor        = new(knownSecrets);
     private readonly DisplaySecretRedactor? _contentRedactor = redactContent ? new(knownSecrets) : null;
+    private readonly Channel<string>        _notes           = Channel.CreateUnbounded<string>(
+                                                                  new UnboundedChannelOptions { SingleReader = true });
 
     private bool _lineOpen;
 
@@ -47,11 +62,62 @@ internal sealed partial class ConsoleHostEventSink(
         try
         {
             if (_animationTask is { IsFaulted: true }) await _animationTask.ConfigureAwait(false);
+            await WriteQueuedNotesAsync(cancellationToken).ConfigureAwait(false);
             await PublishCoreAsync(@event, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _displayGate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         接收一条 MCP 可见诊断：需要让用户看到的才排成一行，派发与单纯成功不上屏。诊断出口必须同步返回
+    ///         且不得抛出，所以这里只排队；出口自身的故障不得改变任何工具调用的结局，该诊断随之丢弃。
+    ///     </para>
+    ///     <para>
+    ///         Receives one visible MCP diagnostic: only what the user needs to see is queued as one line, while a
+    ///         dispatch and a plain success stay off screen. A diagnostic sink must return synchronously and never
+    ///         throw, so this only queues; a failure of the sink itself must not change any tool call outcome and the
+    ///         diagnostic is dropped.
+    ///     </para>
+    /// </summary>
+    public void Report(McpDiagnostic diagnostic)
+    {
+        try
+        {
+            if (McpDiagnosticDisplay.Describe(diagnostic) is { } text) _notes.Writer.TryWrite(text);
+        }
+        catch (Exception)
+        {
+            // 诊断不得影响工具调用的结局：无法成行的诊断直接丢弃。
+        }
+    }
+
+    /// <summary>
+    ///     <para>把排队的诊断逐行写到诊断流并脱敏转义；每行都从行首开始，不接在流式正文、等待动画或工具行之后。</para>
+    ///     <para>
+    ///         Writes queued diagnostics line by line to the diagnostics stream with redaction and escaping; each line
+    ///         starts at column zero instead of trailing streamed text, the waiting animation or a tool line.
+    ///     </para>
+    /// </summary>
+    private async Task WriteQueuedNotesAsync(CancellationToken cancellationToken)
+    {
+        while (_notes.Reader.TryRead(out var note))
+        {
+            await StopThinkingAsync(cancellationToken).ConfigureAwait(false);
+            await CloseOpenLineAsync(cancellationToken).ConfigureAwait(false);
+            var line = TerminalDisplay.Format(note, _redactor);
+            try
+            {
+                await _diagnostics.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                // 诊断流断开时只丢弃该诊断；当前事件、标准输出和取消仍走原有路径。
+                cancellationToken.ThrowIfCancellationRequested();
+            }
         }
     }
 
@@ -228,12 +294,17 @@ internal sealed partial class ConsoleHostEventSink(
     }
 
     /// <summary>
-    ///     <para>仅对命令摘要或显式脱敏出口隐藏密钥，普通本地工具摘要保留原文。</para>
-    ///     <para>Hides keys in command summaries or explicitly redacted output, preserving ordinary local tool summaries.</para>
+    ///     <para>仅对命令摘要、外部 MCP 调用摘要或显式脱敏出口隐藏密钥，普通本地工具摘要保留原文。</para>
+    ///     <para>
+    ///         Hides keys in command summaries, external MCP call summaries or explicitly redacted output, preserving
+    ///         ordinary local tool summaries.
+    ///     </para>
     /// </summary>
     private string ToolSummary(ToolPreparation preparation) =>
         TerminalDisplay.Format($"tool: {preparation.Summary}",
-                               preparation.Capability == "process.execute" ? _redactor : _contentRedactor);
+                               preparation.Capability is "process.execute" or ToolCapabilities.McpCall
+                                   ? _redactor
+                                   : _contentRedactor);
 
     /// <summary>
     ///     输出一行前补换行关闭流式文本行，然后写入事件行。

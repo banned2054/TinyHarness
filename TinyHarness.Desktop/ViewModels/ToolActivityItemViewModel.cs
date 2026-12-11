@@ -19,6 +19,7 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
 
     private string? _errorReason;
     private bool    _isExpanded;
+    private string? _mcpSourceTitle;
     private string? _resultText;
 
     private ToolActivityStatus _status;
@@ -31,6 +32,7 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
         _status              = activity.Status;
         _resultText          = activity.ResultText;
         _errorReason         = activity.ErrorReason;
+        _mcpSourceTitle      = activity.McpSourceTitle;
         _todoDiffSummary     = todoDiffSummary;
         CreatedAtText        = activity.CreatedAt.ToLocalTime().ToString("HH:mm");
         ToggleDetailsCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
@@ -62,8 +64,11 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
 
     public string DisplayName => string.IsNullOrWhiteSpace(Name) ? "工具调用" : Name;
 
-    /// <summary>折叠行口语化标题：已知工具映射中文动词，未知名回退通用词。</summary>
-    public string Title => ToolCallLabels.GetTitle(Name);
+    /// <summary>
+    ///     <para>折叠行标题优先展示 MCP 来源，其他工具使用本地名称映射。</para>
+    ///     <para>The collapsed title shows the MCP source when present, or uses the local tool-name mapping.</para>
+    /// </summary>
+    public string Title => _mcpSourceTitle ?? ToolCallLabels.GetTitle(Name);
 
     /// <summary>
     ///     折叠行摘要：失败时显示错误首行，否则按工具变体从参数推导；
@@ -155,6 +160,12 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
     /// <summary>结果事件到达：保持发起位置与参数，落定状态与结果。</summary>
     public void Settle(ToolActivity settled)
     {
+        if (settled.McpSourceTitle is { } source && source != _mcpSourceTitle)
+        {
+            _mcpSourceTitle = source;
+            OnPropertyChanged(nameof(Title));
+        }
+
         if (!string.IsNullOrWhiteSpace(settled.Name))
         {
             Name = settled.Name;

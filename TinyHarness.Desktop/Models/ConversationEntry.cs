@@ -48,6 +48,12 @@ public sealed record ToolActivity(
     long?                     Turn        = null,
     IReadOnlyList<ToolFileDiff>? MetaDiffs = null) : ConversationEntry(Seq, CreatedAt)
 {
+    /// <summary>
+    ///     <para>用于工具卡的脱敏 MCP 来源标签。</para>
+    ///     <para>The redacted MCP source label for the tool card.</para>
+    /// </summary>
+    internal string? McpSourceTitle { get; init; }
+
     public ToolActivity Settle(
         ToolActivityStatus status, string? resultText, string? errorReason, DateTimeOffset completedAt)
     {

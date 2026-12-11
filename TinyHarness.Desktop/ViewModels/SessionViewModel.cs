@@ -5,10 +5,12 @@ using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Runtime;
+using TinyHarness.Desktop.Utils;
 
 namespace TinyHarness.Desktop.ViewModels;
 
@@ -18,6 +20,15 @@ namespace TinyHarness.Desktop.ViewModels;
 /// </summary>
 public sealed partial class SessionViewModel : ObservableObject
 {
+    /// <summary>
+    ///     <para>会话提示里最多并列的外部 MCP 诊断行数；超出部分只注明数量。</para>
+    ///     <para>
+    ///         The maximum number of external MCP diagnostic lines listed side by side in the session notice; the rest
+    ///         are only counted.
+    ///     </para>
+    /// </summary>
+    private const int MaximumMcpDiagnosticLines = 5;
+
     private readonly Func<Action, ValueTask>                       _dispatch;
     private readonly DesktopSessionFactory                         _factory;
     private readonly HashSet<string>                               _historyIds = new(StringComparer.Ordinal);
@@ -26,6 +37,7 @@ public sealed partial class SessionViewModel : ObservableObject
     private readonly Dictionary<string, string>                    _runLabels     = new(StringComparer.Ordinal);
     private readonly StreamingEventBatcher                         _streamingEvents;
     private readonly Dictionary<string, ToolActivityItemViewModel> _tools = new(StringComparer.Ordinal);
+    private readonly List<string>                                  _mcpDiagnostics = new();
     private          string?                                       _activeRunId;
     private          DesktopApproval?                              _approval;
     private          bool                                          _archiveMutationPending;
@@ -411,10 +423,24 @@ public sealed partial class SessionViewModel : ObservableObject
     public bool IsNotRuleChange => !IsRuleChangePrompt;
 
     /// <summary>
-    ///     <para>审批卡标题：规则变更使用独立标题，不把持久变更显示为普通工具审批。</para>
-    ///     <para>The approval card header: rule changes use a distinct title rather than a generic tool-approval label.</para>
+    ///     <para>本次审批是一次外部 MCP 调用：卡片使用独立标题，不把它显示成普通的本机工具审批。</para>
+    ///     <para>
+    ///         This approval is an external MCP call: the card uses its own title instead of presenting it as an
+    ///         ordinary local tool approval.
+    ///     </para>
     /// </summary>
-    public string ApprovalHeader => IsRuleChangePrompt ? "确认持久命令规则变更" : "工具请求审批";
+    public bool IsExternalCallPrompt => _approval is { IsExternalCall: true };
+
+    /// <summary>
+    ///     <para>审批卡标题：规则变更与外部 MCP 调用各用独立标题，不把持久变更或外部调用显示成普通工具审批。</para>
+    ///     <para>
+    ///         The approval card header: rule changes and external MCP calls each use a distinct title rather than a
+    ///         generic tool-approval label.
+    ///     </para>
+    /// </summary>
+    public string ApprovalHeader => IsRuleChangePrompt ? "确认持久命令规则变更"
+                                        : IsExternalCallPrompt ? "确认外部 MCP 调用"
+                                        : "工具请求审批";
 
     public bool CanAllowTurn => _approval is { Level: not PermissionLevel.Level3 } approval &&
                                 approval.AllowedScopes.Contains(GrantScope.Turn);
@@ -435,18 +461,21 @@ public sealed partial class SessionViewModel : ObservableObject
 
     /// <summary>
     ///     <para>
-    ///         审批卡正文的后端行：持久规则变更不是命令执行，如实标注为受信宿主的规则变更确认，
+    ///         审批卡正文的类型行：持久规则变更不是命令执行，外部 MCP 调用也不是本机执行，两者如实标注各自的类型，
     ///         不套用宿主进程执行后端措辞。
     ///     </para>
     ///     <para>
-    ///         The backend line of the approval card: a persistent rule change is not a command execution, so it
-    ///         is labeled as a trusted-host rule-change confirmation instead of host-process execution wording.
+    ///         The type line of the approval card: a persistent rule change is not a command execution and an external
+    ///         MCP call is not local execution either, so each is labeled with its own type instead of host-process
+    ///         execution wording.
     ///     </para>
     /// </summary>
     private static string ApprovalBackendIdentity(DesktopApproval approval) =>
         approval.IsRuleChange
             ? "类型：持久命令规则变更（批准即写入规则，不是一次命令授权）"
-            : BackendIdentity(approval.Level);
+            : approval.IsExternalCall
+                ? "类型：外部 MCP 调用（请求发往外部 server，不在本机执行；仅单次，没有可保存的规则）"
+                : BackendIdentity(approval.Level);
 
     /// <summary>
     ///     <para>更新会话侧栏置顶状态；未建立会话不参与置顶。</para>
@@ -798,6 +827,8 @@ public sealed partial class SessionViewModel : ObservableObject
             // 恢复目标失效时宿主未绑定：拒绝发送，保留草稿等待显式选择。
             _submittedDraftRevision = revision;
             _runError               = null;
+            // 外部 MCP 诊断只保留最近一次发送的运行：新运行开始时清空，旧运行被跳过的原因不再提示。
+            _mcpDiagnostics.Clear();
             UpdateNotices();
             _completion = CompleteRunAsync(_runtime!.SubmitAsync(text));
         }
@@ -918,6 +949,7 @@ public sealed partial class SessionViewModel : ObservableObject
             OnPropertyChanged(nameof(CanSavePersistentRule));
             OnPropertyChanged(nameof(IsRuleChangePrompt));
             OnPropertyChanged(nameof(IsNotRuleChange));
+            OnPropertyChanged(nameof(IsExternalCallPrompt));
             OnPropertyChanged(nameof(ApprovalHeader));
             OnPropertyChanged(nameof(CanAllowTurn));
             OnPropertyChanged(nameof(CanAllowSession));
@@ -956,6 +988,11 @@ public sealed partial class SessionViewModel : ObservableObject
             case "error" :
                 _runError = update.Text ?? "运行失败";
                 Notice    = _runError;
+                break;
+            // 外部 MCP 诊断（配置条目、发现失败、未发送或结果未知的调用）并入会话提示，保留到下一次发送。
+            case "mcp-diagnostic" when !string.IsNullOrWhiteSpace(update.Text) :
+                _mcpDiagnostics.Add(update.Text);
+                UpdateNotices();
                 break;
             case "workspace-repair" when update.WorkspaceRepair is { } repair : ApplyWorkspaceRepair(repair); break;
             case "history" when update.History is { } history :                 ApplyHistory(history); break;
@@ -1035,7 +1072,14 @@ public sealed partial class SessionViewModel : ObservableObject
                                             item.Text ?? item.Stdout,
                                             item.NotStartedReason ??
                                             item.PreparationError ?? (succeeded ? null : item.State),
-                                            DateTimeOffset.Now);
+                                            DateTimeOffset.Now)
+            {
+                McpSourceTitle = item is { McpServerId: { } server, McpOriginalToolName: { } toolName }
+                    ? ToolCallText.FormatMcpSourceTitle(server, toolName, _factory.Redact)
+                    : item.Capability == ToolCapabilities.McpCall
+                        ? ToolCallText.GetMcpSourceTitle(item.Summary, _factory.Redact)
+                        : null
+            };
             if (_tools.TryGetValue(key, out var existing))
             {
                 existing.Settle(activity);
@@ -1236,7 +1280,15 @@ public sealed partial class SessionViewModel : ObservableObject
                 : null,
             host.Session.Amendments.Any(item => item.CanonicalMessageIndex is null)
                 ? "有已保存但未生效的补充；重启不会自动发送。"
-                : null
+                : null,
+            // 诊断行数不设上限会把输入区挤出窗口：超过五行时只列前五行并注明其余数量。
+            _mcpDiagnostics.Count switch
+            {
+                0 => null,
+                <= MaximumMcpDiagnosticLines => string.Join('\n', _mcpDiagnostics),
+                _ => string.Join('\n', _mcpDiagnostics.Take(MaximumMcpDiagnosticLines)) +
+                     $"\n（另有 {_mcpDiagnostics.Count - MaximumMcpDiagnosticLines} 条 MCP 诊断未显示）"
+            }
         }.Where(value => !string.IsNullOrEmpty(value)));
         OnPropertyChanged(nameof(InspectionPending));
         OnPropertyChanged(nameof(PermissionMigrationPending));

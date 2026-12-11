@@ -49,11 +49,14 @@ internal sealed class ConsoleApprovalProvider(
     ///     <para>
     ///         显示执行分类、副作用摘要、规范化目标、补丁预览与可授权范围，再把输入映射为审批结论。
     ///         调用方未声明交互输入时返回 Unavailable；无法识别的输入按拒绝处理。
+    ///         外部 MCP 调用使用独立标题与选项：只有“确认本次外部调用”与“拒绝”，不显示规则保存或 Turn/Session 范围。
     ///     </para>
     ///     <para>
     ///         Shows the execution level, side-effect summary, normalized targets, patch preview and grantable
     ///         scopes, then maps the input to a resolution. Without a declared interactive input the provider
-    ///         returns Unavailable; unrecognized input is treated as a denial.
+    ///         returns Unavailable; unrecognized input is treated as a denial. An external MCP call uses its own
+    ///         title and options: only "confirm this one external call" and "deny", with no rule saving and no
+    ///         Turn/Session scope.
     ///     </para>
     /// </summary>
     public async Task<ApprovalResolution> PromptAsync(ApprovalRequest request, CancellationToken cancellationToken)
@@ -67,19 +70,23 @@ internal sealed class ConsoleApprovalProvider(
         }
 
         var preparation = request.Preparation;
+        var isExternal  = request.IsExternalCall;
         await output.WriteLineAsync().ConfigureAwait(false);
-        // 规则变更批准即提交持久变更：使用独立标题与选项，不显示「仅批准本次」这类按次措辞。
+        // 规则变更批准即提交持久变更；外部 MCP 调用把参数发往外部 server：两者各用独立标题，不套用普通副作用措辞。
         await output.WriteLineAsync(request.IsRuleChange
                                         ? "! Agent requests a persistent command-rule change:"
-                                        : "! Agent requests a side effect:")
+                                        : isExternal
+                                            ? "! Agent requests an external MCP call:"
+                                            : "! Agent requests a side effect:")
                     .ConfigureAwait(false);
-        await output.WriteLineAsync($"  level: {DescribeLevel(request.Level)}").ConfigureAwait(false);
+        await output.WriteLineAsync($"  level: {DescribeLevel(request.Level, isExternal)}").ConfigureAwait(false);
         if (preparation.RiskLevel == ToolRiskLevel.Elevated)
             await output
                  .WriteLineAsync("  RISK: elevated — shell syntax can chain commands, redirect output, and expand variables.")
                  .ConfigureAwait(false);
 
-        var commandRedactor = preparation.Capability == "process.execute" ? _redactor : null;
+        // 命令摘要与外部 MCP 调用摘要都会离开本机边界（执行或发往外部 server）：已知密钥在展示时隐藏并标记。
+        var commandRedactor = preparation.Capability is "process.execute" or ToolCapabilities.McpCall ? _redactor : null;
         await output.WriteLineAsync($"  {TerminalDisplay.Format(preparation.Summary, commandRedactor)}")
                     .ConfigureAwait(false);
         foreach (var target in preparation.TargetPaths)
@@ -112,6 +119,15 @@ internal sealed class ConsoleApprovalProvider(
                         .ConfigureAwait(false);
             await output.WriteLineAsync("  [y]es confirms and saves this exact rule change / [d]eny.").ConfigureAwait(false);
         }
+        else if (isExternal)
+        {
+            // 外部 MCP 调用只有“确认本次”与“拒绝”：没有可保存的规则，也不提供 Turn/Session 范围。
+            await output.WriteLineAsync(
+                                         "  This confirmation covers this one external call only; grants and standing trust do " +
+                                         "not apply, and there is no rule to save.")
+                        .ConfigureAwait(false);
+            await output.WriteLineAsync("  [y]es confirms this one external call / [d]eny.").ConfigureAwait(false);
+        }
         else
         {
             await output.WriteLineAsync(ScopeHelp(scopes, request.CanSavePersistentRule)).ConfigureAwait(false);
@@ -125,7 +141,10 @@ internal sealed class ConsoleApprovalProvider(
         }
         await output.WriteAsync("  choice: ").ConfigureAwait(false);
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-        var line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+        var line = isExternal && input is ExclusiveInputReader exclusive
+            ? await exclusive.ReadExternalApprovalLineAsync(cancellationToken).ConfigureAwait(false)
+            : await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+        if (isExternal) cancellationToken.ThrowIfCancellationRequested();
         if (line is null)
             return ApprovalResolution.Unavailable("No interactive input available; the operation was not executed.");
 
@@ -157,14 +176,16 @@ internal sealed class ConsoleApprovalProvider(
         return ApprovalResolution.Denied($"Unrecognized approval input '{choice}'; treated as a denial.");
     }
 
-    /// <summary>把执行分类转成面向终端的说明。</summary>
-    private static string DescribeLevel(PermissionLevel level) => level switch
-    {
-        PermissionLevel.Level1 => "1 (sandbox baseline)",
-        PermissionLevel.Level2 => "2 (sandbox add-on: outside paths, metadata writes or network)",
-        PermissionLevel.Level3 => "3 (host execution, no OS isolation, single operation only)",
-        _                      => "unclassified (fail-closed approval)"
-    };
+    /// <summary>把执行分类转成面向终端的说明；外部 MCP 调用不是本机执行，按“发往外部 server 的单次请求”说明。</summary>
+    private static string DescribeLevel(PermissionLevel level, bool externalCall) => externalCall
+        ? $"{(int)level} (external MCP call: one request is sent from this computer to the server below; single operation only)"
+        : level switch
+        {
+            PermissionLevel.Level1 => "1 (sandbox baseline)",
+            PermissionLevel.Level2 => "2 (sandbox add-on: outside paths, metadata writes or network)",
+            PermissionLevel.Level3 => "3 (host execution, no OS isolation, single operation only)",
+            _                      => "unclassified (fail-closed approval)"
+        };
 
     /// <summary>按可授权范围生成输入说明。</summary>
     private static string ScopeHelp(IReadOnlyList<GrantScope> scopes, bool canSavePersistentRule)

@@ -18,13 +18,15 @@ namespace TinyHarness.Cli.Services;
 internal sealed class ExclusiveInputReader : TextReader
 {
     private readonly TextReader _inner;
+    private readonly TextReader _externalApproval;
 
     private int _reading;
 
-    public ExclusiveInputReader(TextReader inner)
+    public ExclusiveInputReader(TextReader inner, TextReader? externalApproval = null)
     {
         ArgumentNullException.ThrowIfNull(inner);
-        _inner = inner;
+        _inner            = inner;
+        _externalApproval = externalApproval ?? inner;
     }
 
     /// <summary>
@@ -32,14 +34,20 @@ internal sealed class ExclusiveInputReader : TextReader
     ///     Reads one line; throws an explanatory exception when another read is in
     ///     flight. The exclusive slot is released when the read ends.
     /// </summary>
-    public override async ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken)
+    public override ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken) =>
+        ReadLineAsync(_inner, cancellationToken);
+
+    internal ValueTask<string?> ReadExternalApprovalLineAsync(CancellationToken cancellationToken) =>
+        ReadLineAsync(_externalApproval, cancellationToken);
+
+    private async ValueTask<string?> ReadLineAsync(TextReader reader, CancellationToken cancellationToken)
     {
         if (Interlocked.CompareExchange(ref _reading, 1, 0) != 0)
             throw AlreadyReading();
 
         try
         {
-            return await _inner.ReadLineAsync(cancellationToken);
+            return await reader.ReadLineAsync(cancellationToken);
         }
         finally
         {

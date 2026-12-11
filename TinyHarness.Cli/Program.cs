@@ -20,6 +20,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Mcp;
+using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.ProjectInstructions;
@@ -141,7 +142,13 @@ internal static class Program
         }
     }
 
-    private static async Task<int> DispatchAsync(string[] args)
+    /// <summary>
+    ///     <para>解析并执行命令；单次运行可显式提供输入、交互状态和取消令牌。</para>
+    ///     <para>Parses and executes a command. A single run can supply a reader, its interactivity, and cancellation.</para>
+    /// </summary>
+    internal static async Task<int> DispatchAsync(
+        string[] args, (TextReader Reader, bool Interactive, TextReader? ExternalApproval)? runInput = null,
+        CancellationToken runCancellationToken = default)
     {
         if (OperatingSystem.IsWindows() && SandboxRuntimeTempSlotReaper.IsCommandLine(args))
             return await SandboxRuntimeTempSlotReaper.RunCommandLineAsync(args, Console.Error).ConfigureAwait(false);
@@ -181,7 +188,9 @@ internal static class Program
                 return await RunMcpServerAsync();
 
             case CliCommandKind.Run :
-                return await RunAsync(options.Prompt!, options.ConfigPath, options.ReasoningDisplay);
+                var input = runInput ?? (Console.In, !Console.IsInputRedirected, new ConsoleExternalApprovalInput(Console.Out));
+                return await RunAsync(options.Prompt!, options.ConfigPath, options.ReasoningDisplay, input,
+                                      runCancellationToken).ConfigureAwait(false);
 
             case CliCommandKind.Chat :
                 return await RunChatAsync(options.ConfigPath, options.ResumeSessionId, options.ReasoningDisplay);
@@ -240,11 +249,13 @@ internal static class Program
     ///         approvals use a single input reader.
     ///     </para>
     /// </remarks>
-    private static async Task<int> RunAsync(string prompt, string? configPath, ReasoningDisplayMode reasoningDisplay)
+    private static async Task<int> RunAsync(
+        string prompt, string? configPath, ReasoningDisplayMode reasoningDisplay,
+        (TextReader Reader, bool Interactive, TextReader? ExternalApproval) input, CancellationToken cancellationToken)
     {
-        using var cts                = new CancellationTokenSource();
+        using var cts                = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var cancelRegistration = new ConsoleCancellation(cts);
-        var       reader             = new ExclusiveInputReader(Console.In);
+        using var reader             = new ExclusiveInputReader(input.Reader, input.ExternalApproval);
         var migrationConfig = await UserConfigStore.LoadAsync(UserConfigStore.DefaultFilePath(), cts.Token)
                                                    .ConfigureAwait(false);
         if (migrationConfig.Settings?.Permissions is { PendingMigration: true })
@@ -271,7 +282,7 @@ internal static class Program
         var approver = CliApprovalRouting.Create(
                                                  new ConsoleApprovalProvider(reader, Console.Out,
                                                                              composition.KnownSecrets,
-                                                                             !Console.IsInputRedirected),
+                                                                             input.Interactive),
                                                  () => activeHost ??
                                                        throw new
                                                            InvalidOperationException("The session host is not ready."),
@@ -310,7 +321,8 @@ internal static class Program
                                              credentialRoute : composition.CredentialRoute,
                                              modelTimeouts : (composition.Model as MicrosoftAiChatClient)
                                            ?.EffectiveTimeouts,
-                                             compositionGuard : composition.CompositionGuard);
+                                             compositionGuard : composition.CompositionGuard,
+                                             mcpTools : CreateMcpToolProvider(composition.Permissions, composition.Access.State, events));
         activeHost = host;
 
         await host.ChangeApprovalModeAsync(composition.DefaultApprovalMode, cts.Token).ConfigureAwait(false);
@@ -510,7 +522,9 @@ internal static class Program
                                                   ownsModelClient : draft is not null,
                                                   modelTimeouts : (selectedClient as MicrosoftAiChatClient)
                                                 ?.EffectiveTimeouts,
-                                                  compositionGuard : composition.CompositionGuard);
+                                                  compositionGuard : composition.CompositionGuard,
+                                                  mcpTools : CreateMcpToolProvider(newStack.Permissions, composition.Access.State,
+                                                                                   events));
                 await createdHost.ChangeModelAsync(new SessionModelBinding(selectedIdentity, selectedClient!,
                                                                            selectedOptions.Context,
                                                                            selectedOptions.ReasoningEffort,
@@ -607,7 +621,9 @@ internal static class Program
                                                needsInspection : restored.NeedsInspection,
                                                instructionLoader : instructionLoader,
                                                knownSecrets : composition.KnownSecrets,
-                                               compositionGuard : composition.CompositionGuard);
+                                               compositionGuard : composition.CompositionGuard,
+                                               mcpTools : CreateMcpToolProvider(resumeStack.Permissions,
+                                                                                composition.Access.State, events));
                     await Console.Out.WriteLineAsync("  model     : " + outcome.ReselectionReason);
                     await Console.Out.WriteLineAsync(
                                                      "  model     : the session history stays resumable; select a model with " +
@@ -628,7 +644,9 @@ internal static class Program
                                            ownsModelClient : !ReferenceEquals(target.Client, composition.Model),
                                            modelTimeouts : (target.Client as MicrosoftAiChatClient)
                                          ?.EffectiveTimeouts,
-                                           compositionGuard : composition.CompositionGuard);
+                                           compositionGuard : composition.CompositionGuard,
+                                           mcpTools : CreateMcpToolProvider(resumeStack.Permissions,
+                                                                            composition.Access.State, events));
 
                 // 恢复不经过会话内切换入口：把本次实际使用的客户端路由交给 Core 核对；
                 // 不一致时按选择事务采纳当前路由并开启新 epoch，隔离旧路由产生的 opaque 推理。
@@ -1622,6 +1640,29 @@ internal static class Program
                                commandRules : composition.CommandRules);
         return new ChatExecutionStack(permissions, tools, grants, resourcePolicy);
     }
+
+    /// <summary>
+    ///     <para>
+    ///         为会话宿主组合外部 MCP 工具提供者。连接设置取自与其余可信设置相同的用户配置文件，每次发现与
+    ///         每次派发前重新读取；<paramref name="permissions" /> 与 <paramref name="workspaceAccess" /> 必须是该宿主
+    ///         实际派发所用的同一实例：run 用组合的引擎，chat 新建与恢复用各自 <see cref="ChatExecutionStack" /> 的引擎。
+    ///     </para>
+    ///     <para>
+    ///         Composes the external MCP tool provider for a session host. Connection settings come from the same user
+    ///         config file as the other trusted settings and are read again for every discovery and before every
+    ///         dispatch; <paramref name="permissions" /> and <paramref name="workspaceAccess" /> must be the very
+    ///         instances the host dispatches through: run uses the composed engine, while a new or resumed chat uses its
+    ///         own <see cref="ChatExecutionStack" /> engine.
+    ///     </para>
+    /// </summary>
+    /// <param name="diagnostics">
+    ///     <para>MCP 可见诊断的出口，run 与 chat 都传入各自的 <see cref="ConsoleHostEventSink" />。</para>
+    ///     <para>The exit for visible MCP diagnostics; run and chat each pass their own <see cref="ConsoleHostEventSink" />.</para>
+    /// </param>
+    internal static McpToolProvider CreateMcpToolProvider(
+        PermissionEngine permissions, WorkspaceAccessState workspaceAccess, IMcpDiagnosticSink diagnostics) =>
+        new(permissions, workspaceAccess, new UserConfigMcpSettingsSource(UserConfigStore.DefaultFilePath()),
+            diagnostics : diagnostics);
 
     /// <summary>
     ///     <para>通过共享的 <see cref="SandboxCliComposition" /> 从可信用户设置组合 Windows 沙箱。</para>

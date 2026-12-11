@@ -1,4 +1,5 @@
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
 
 namespace TinyHarness.Desktop.Runtime;
@@ -12,6 +13,13 @@ namespace TinyHarness.Desktop.Runtime;
 ///         wait.
 ///     </para>
 /// </summary>
+/// <param name="IsExternalCall">
+///     <para>本次请求是一次外部 MCP 调用：卡片用独立的标题与类型说明，不把它显示成宿主进程执行。</para>
+///     <para>
+///         This request is an external MCP call: the card uses its own title and type line instead of presenting it
+///         as host-process execution.
+///     </para>
+/// </param>
 public sealed record DesktopApproval(
     string                    Id,
     string                    ToolName,
@@ -25,7 +33,8 @@ public sealed record DesktopApproval(
     AiReviewResult?           Review                = null,
     IReadOnlyList<string>?    DisplayNotes          = null,
     bool                      CanSavePersistentRule = false,
-    bool                      IsRuleChange          = false);
+    bool                      IsRuleChange          = false,
+    bool                      IsExternalCall        = false);
 
 /// <summary>
 ///     <para>将 Core 审批等待交给桌面；取消或过期的裁决不能批准下一次调用。</para>
@@ -59,7 +68,8 @@ public sealed class DesktopApprovalProvider(
                                           request.Review,
                                           request.DisplayNotes?.Select(redact).ToArray(),
                                           request.CanSavePersistentRule,
-                                          request.IsRuleChange);
+                                          request.IsRuleChange,
+                                          request.IsExternalCall);
         var completion =
             new TaskCompletionSource<ApprovalResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)

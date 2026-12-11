@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Persistence;
@@ -9,6 +10,7 @@ using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
+using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.ProjectInstructions;
@@ -82,6 +84,11 @@ public sealed partial class ChatSessionHost : IDisposable
     private readonly IHostEventSink?             _events;
     private readonly ProjectInstructionSnapshot? _initialInstructions;
     private readonly ProjectInstructionLoader?   _instructionLoader;
+    /// <summary>
+    ///     <para>外部 MCP 工具提供者；未注入时会话没有任何外部工具。</para>
+    ///     <para>The external MCP tool provider; a session without one has no external tools.</para>
+    /// </summary>
+    private readonly ISessionMcpToolProvider?    _mcpTools;
     private readonly PermissionEngine?           _permissions;
     private readonly Func<string, IRunRecorder>? _recorderFactory;
     private readonly ISessionStoreWriter?        _sessionWriter;
@@ -131,13 +138,14 @@ public sealed partial class ChatSessionHost : IDisposable
                            string?                              credentialRoute      = null,
                            bool                                 ownsModelClient      = true,
                            ModelTimeouts?                       modelTimeouts        = null,
-                           PermissionCompositionGuard?          compositionGuard     = null)
+                           PermissionCompositionGuard?          compositionGuard     = null,
+                           ISessionMcpToolProvider?             mcpTools            = null)
         : this(new ChatSession(NewId(), workspaceRoot, model), ContextFor(options), options,
                // 新会话必须携带可执行客户端；仅恢复接管允许未绑定等待显式重选目标。
                modelClient ?? throw new ArgumentNullException(nameof(modelClient)), tools,
                systemPrompt, permissions, approver, events, recorderFactory, sessionWriterFactory, null,
                instructionLoader, initialInstructions, knownSecrets, credentialRoute, ownsModelClient,
-               modelTimeouts, compositionGuard)
+               modelTimeouts, compositionGuard, mcpTools)
     {
     }
 
@@ -183,6 +191,15 @@ public sealed partial class ChatSessionHost : IDisposable
     ///         detection, and null selects <see cref="ModelTimeouts.Default" /> without entering the persisted
     ///         selection.
     ///     </para>
+    ///     <para>
+    ///         <paramref name="mcpTools" /> 是可选的外部 MCP 工具提供者。传入后，普通 Run 在首个模型请求前发现一次
+    ///         外部工具并合并进同一个注册表；只读 worker、标题生成与 AI 审核员不经过这里，因此不注册外部工具。
+    ///     </para>
+    ///     <para>
+    ///         <paramref name="mcpTools" /> is the optional external MCP tool provider. When supplied, an ordinary run
+    ///         discovers external tools once before its first model request and merges them into the same registry;
+    ///         read-only workers, title generation and AI reviewers never pass through here and therefore register none.
+    ///     </para>
     /// </remarks>
     public ChatSessionHost(ChatSession                          session,
                            ConversationContext                  context,
@@ -202,11 +219,12 @@ public sealed partial class ChatSessionHost : IDisposable
                            string?                              credentialRoute     = null,
                            bool                                 ownsModelClient     = true,
                            ModelTimeouts?                       modelTimeouts       = null,
-                           PermissionCompositionGuard?          compositionGuard    = null)
+                           PermissionCompositionGuard?          compositionGuard    = null,
+                           ISessionMcpToolProvider?             mcpTools           = null)
         : this(session, context, options, modelClient, tools, systemPrompt, permissions, approver, events,
                recorderFactory, sessionWriter is null ? null : _ => sessionWriter, needsInspection,
                instructionLoader, initialInstructions, knownSecrets, credentialRoute, ownsModelClient,
-               modelTimeouts, compositionGuard)
+               modelTimeouts, compositionGuard, mcpTools)
     {
     }
 
@@ -235,7 +253,8 @@ public sealed partial class ChatSessionHost : IDisposable
                             string?                              credentialRoute,
                             bool                                 ownsModelClient,
                             ModelTimeouts?                       modelTimeouts,
-                            PermissionCompositionGuard?          compositionGuard)
+                            PermissionCompositionGuard?          compositionGuard,
+                            ISessionMcpToolProvider?             mcpTools)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(context);
@@ -268,6 +287,7 @@ public sealed partial class ChatSessionHost : IDisposable
         _systemPrompt        = systemPrompt;
         _permissions         = permissions;
         _compositionGuard    = compositionGuard;
+        _mcpTools            = mcpTools;
         _approver            = approver;
         _events              = events;
         _recorderFactory     = recorderFactory;
@@ -494,7 +514,9 @@ public sealed partial class ChatSessionHost : IDisposable
             if (_sessionWriter is not null)
                 await _sessionWriter.CommitAsync(Session, _context, cancellationToken).ConfigureAwait(false);
             UserTurnCommitted?.Invoke();
-            var loop   = ComposeRunLoop(run);
+            // 外部 MCP 工具只在普通 Run 的首个模型请求前发现一次，并随本 Run 的循环一起释放。
+            await using var externalTools = await DiscoverExternalToolsAsync(run, control.Token).ConfigureAwait(false);
+            var loop = ComposeRunLoop(run, externalTools);
             var result = await loop.RunTurnAsync(_systemPrompt, userInput, control.Token).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(result.PersistenceWarning))
                 PersistenceWarning = result.PersistenceWarning;
@@ -676,15 +698,17 @@ public sealed partial class ChatSessionHost : IDisposable
             var incompleteTail = boundary < _context.Messages.Count;
             if (incompleteTail) _context.TruncateToMessageCount(boundary);
             var status = run.Result?.Status.ToString().ToLowerInvariant() ?? "unfinished";
-            var unknownSideEffects = run.Result?.ToolCalls?
-                                        .Where(record => record.State == ToolCallExecutionState.UnknownResult &&
-                                                         record.SideEffects)
-                                        .Select(record => $"{record.ToolName} ({record.Summary})")
-                                        .ToArray();
-            if (unknownSideEffects is { Length: > 0 })
+            var unknown = run.Result?.ToolCalls?
+                              .Where(record => record.State == ToolCallExecutionState.UnknownResult && record.SideEffects)
+                              .ToArray();
+            if (unknown is { Length: > 0 })
+                // 外部 MCP 调用的副作用落在 server 一侧：提示同时指向对应外部服务，而不只是本地工作区。
                 LatchNeedsInspection($"run '{run.Id}' ({status}) left side-effect tools with unknown results: " +
-                                     string.Join("; ", unknownSideEffects)                                      +
-                                     ". The workspace may carry their effects; inspect it before allowing more side effects.");
+                                     string.Join("; ", unknown.Select(record => $"{record.ToolName} ({record.Summary})")) +
+                                     ". The workspace may carry their effects; inspect it before allowing more side effects." +
+                                     (unknown.Any(record => record.Capability == ToolCapabilities.McpCall)
+                                         ? " MCP calls run on the external server named in each summary; check that service as well."
+                                         : string.Empty));
             else if (incompleteTail && run.Result?.ToolCalls is not { Count: > 0 })
                 // 缺少执行记录，无法证明副作用未发生。
                 LatchNeedsInspection($"run '{run.Id}' ({status}) ended mid tool execution without execution records; " +
@@ -750,7 +774,7 @@ public sealed partial class ChatSessionHost : IDisposable
     ///         ensures non-read-only blocking while inspection is pending.
     ///     </para>
     /// </summary>
-    private AgentLoop ComposeRunLoop(SessionRun run)
+    private AgentLoop ComposeRunLoop(SessionRun run, ISessionMcpToolSet? externalToolSet)
     {
         var events = _events is null ? null : new RunEventCorrelator(Session.Id, run.TurnId, run.Id, _events);
         var recorder = _recorderFactory?.Invoke(run.Id) ??
@@ -792,25 +816,105 @@ public sealed partial class ChatSessionHost : IDisposable
             ? null
             : new ProjectInstructionBoundary(this, run, _instructionLoader);
 
-        var tools = _options.EnableWorkItems
-            ? new ToolRegistry([
-                .. _tools.Values, new SessionWorkItemTool(() => Session.WorkItems,
-                                                          WorkEvidenceCandidates,
-                                                          (id, title, status, evidence, token) =>
-                                                              UpdateWorkItemAsync(run, id, title,
-                                                                       status, evidence, token))
-            ])
-            : _tools;
+        // 内置工具与本 Run 发现的外部工具合并成同一个不可变注册表：内置名优先，外部工具撞名即丢弃。
+        var externalTools = externalToolSet?.Tools;
+        var tools = _tools;
+        if (externalTools is not null || _options.EnableWorkItems)
+        {
+            var values = new List<ITool>(ComposeTools(externalTools));
+            if (_options.EnableWorkItems)
+                values.Add(new SessionWorkItemTool(() => Session.WorkItems,
+                                                   WorkEvidenceCandidates,
+                                                   (id, title, status, evidence, token) =>
+                                                       UpdateWorkItemAsync(run, id, title,
+                                                                           status, evidence, token)));
+            tools = new ToolRegistry(values);
+        }
+
         if (Session.PermissionMigrationPending)
             // 门禁在工具边界生效：注册保持（模型视图可见并可经其定义调用），但每次调用都在准备期
             // 以固定理由拒绝，绝不执行；解除后按原样组合，无需重建注册。
             tools = new ToolRegistry(tools.Values.Select(tool => new MigrationPendingToolGate(tool)));
 
+        // 历史回放即使没有工具目录，也需要当前 Run 和宿主已登记的凭据检查。
+        Func<JsonElement, bool>? containsMcpReplayCredential = externalToolSet switch
+        {
+            McpRunToolSet mcpRun => mcpRun.ContainsArgumentCredential,
+            _ when _eventRedactor is { } redactor =>
+                arguments => McpCredentialFilter.ContainsDecodedText(arguments, redactor.ContainsKnownSecret),
+            _ => null
+        };
+
         return new AgentLoop(_binding!.Client, tools, _options, permissions, _approver, recorder, events, _context,
                              _sessionWriter is null
                                  ? null
                                  : (records, token) => CheckpointExecutionAsync(run, records, token),
-                             instructions, _activeControl, CheckCompositionGuard);
+                             instructions, _activeControl, CheckCompositionGuard)
+        {
+            McpReplaySession           = Session,
+            ContainsMcpReplayCredential = containsMcpReplayCredential
+        };
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在首个模型请求前发现本 Run 的外部 MCP 工具。未注入提供者、未注入权限引擎、工作区只读或未信任，
+    ///         或会话处于副作用阻断（待检查、权限迁移待确认）时不调用提供者，直接跳过发现与注册。
+    ///     </para>
+    ///     <para>
+    ///         Discovers this run's external MCP tools before the first model request. Without a provider, without an
+    ///         injected permission engine, with a read-only or untrusted workspace, or while the session blocks side
+    ///         effects (inspection pending, permission migration pending), the provider is not called and discovery and
+    ///         registration are skipped.
+    ///     </para>
+    /// </summary>
+    /// <returns>
+    ///     <para>本 Run 的外部工具集合；跳过时为 <see langword="null" />。</para>
+    ///     <para>This run's external tool set, or <see langword="null" /> when skipped.</para>
+    /// </returns>
+    private async Task<ISessionMcpToolSet?> DiscoverExternalToolsAsync(SessionRun run, CancellationToken cancellationToken)
+    {
+        // 外部调用一律非只读且必须经权限引擎派发：引擎缺失或硬拒绝非只读能力时不注册任何外部工具。
+        if (_mcpTools is null || _permissions is null || _permissions.DeniesNonReadOnlyCapabilities) return null;
+        if (InspectionPending || Session.PermissionMigrationPending) return null;
+
+        var reserved = new List<string>(_tools.Keys);
+        if (_options.EnableWorkItems) reserved.Add(SessionWorkItemTool.ToolName);
+        return await _mcpTools.CreateAsync(new SessionMcpToolRequest
+        {
+            SessionId               = Session.Id,
+            RunId                   = run.Id,
+            WorkspaceRoot           = Session.WorkspaceRoot,
+            ReservedToolNames       = reserved,
+            ToolTimeout             = TimeSpan.FromSeconds(_options.DefaultToolTimeoutSeconds ?? 0),
+            ContainsKnownCredential = _eventRedactor is null ? null : _eventRedactor.ContainsKnownSecret
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         合并内置工具与本 Run 的外部工具：内置工具原样保留并占住名称，外部工具撞名（序数相同或仅大小写不同）
+    ///         即丢弃，发现结果因此不可能挤掉或替换内置工具。
+    ///     </para>
+    ///     <para>
+    ///         Merges built-in tools with this run's external tools: built-in tools stay verbatim and own their names, and
+    ///         an external tool whose name collides (equal ordinally or differing only by case) is dropped, so a discovery
+    ///         result can never displace or replace a built-in tool.
+    ///     </para>
+    /// </summary>
+    private IEnumerable<ITool> ComposeTools(IReadOnlyList<ITool>? externalTools)
+    {
+        foreach (var tool in _tools.Values) yield return tool;
+
+        if (externalTools is null) yield break;
+
+        var names = new HashSet<string>(_tools.Keys, StringComparer.OrdinalIgnoreCase);
+        if (_options.EnableWorkItems) names.Add(SessionWorkItemTool.ToolName);
+        foreach (var tool in externalTools)
+        {
+            if (string.IsNullOrWhiteSpace(tool.Definition.Name) || !names.Add(tool.Definition.Name)) continue;
+            yield return tool;
+        }
     }
 
     private IReadOnlyList<ProjectInstructionRecord> RetainedInstructionRecords(int boundary)

@@ -18,9 +18,15 @@ internal sealed class SessionWorkItemTool(
     Func<IReadOnlyList<SessionWorkItem>> list, Func<string> evidenceCandidates,
     Func<string?, string, string, IReadOnlyList<int>, CancellationToken, Task<SessionWorkItem>> update) : ITool
 {
+    /// <summary>
+    ///     <para>工具名称；宿主合并外部工具时把它作为保留名。</para>
+    ///     <para>The tool name; the host reserves it while merging external tools.</para>
+    /// </summary>
+    internal const string ToolName = "work_items";
+
     public ToolDefinition Definition { get; } = new()
     {
-        Name = "work_items",
+        Name = ToolName,
         Description =
             "List or update a bounded session work list with stable IDs. Use it for multi-step work and follow-ups. " +
             "Statuses are model claims, not verification. References may point to complete earlier canonical tool messages only. " +

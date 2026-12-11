@@ -14,6 +14,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Context;
+using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.ProjectInstructions;
@@ -380,6 +381,11 @@ public sealed partial class DesktopSessionFactory
                                                           permissionSystemPaths);
             shellRouter = new PermissionShellTool(restrictedShell, hostShell);
         }
+
+        // 外部 MCP 工具：权限引擎与工作区访问状态就是本宿主实际派发所用的实例；连接设置取自本次组合读取的
+        // 同一份用户配置文件，每次发现与每次派发前重新读取。可见诊断经会话事件通道交给桌面。
+        var mcpTools = new McpToolProvider(permissions, access, new UserConfigMcpSettingsSource(userPath),
+                                           diagnostics : sink);
         ITool[] toolSet =
         [
             new ListFilesTool(workspace, resourcePolicy : resourcePolicy),
@@ -457,7 +463,7 @@ public sealed partial class DesktopSessionFactory
                                            sessionWriter : writer, needsInspection : restored.NeedsInspection,
                                            instructionLoader : instructions, knownSecrets : secrets,
                                            modelTimeouts : user.Settings?.ModelTimeouts,
-                                           compositionGuard : compositionGuard);
+                                           compositionGuard : compositionGuard, mcpTools : mcpTools);
                 // 目标缺失或显式重选时保持未绑定，历史仍可浏览；缺失由选择器状态提示，不向对话追加错误。
                 if (!request.Reselect && target is not null)
                 {
@@ -532,7 +538,7 @@ public sealed partial class DesktopSessionFactory
                                            instructionLoader : instructions, initialInstructions : initial,
                                            knownSecrets : secrets, credentialRoute : credentialRoute,
                                            modelTimeouts : user.Settings?.ModelTimeouts,
-                                           compositionGuard : compositionGuard);
+                                           compositionGuard : compositionGuard, mcpTools : mcpTools);
                 await host.ChangeModelAsync(new SessionModelBinding(identity, model!, options.Context,
                                                                     options.ReasoningEffort,
                                                                     credentialRoute, profile?.Name,
@@ -806,13 +812,74 @@ public sealed partial class DesktopSessionFactory
     }
 }
 
+/// <summary>
+///     <para>
+///         把宿主事件投影成桌面事件，同时作为 MCP 可见诊断的出口：诊断经同一事件通道以
+///         <c>mcp-diagnostic</c> 事件交给桌面，文本沿用诊断脱敏。
+///     </para>
+///     <para>
+///         Projects host events into desktop events and doubles as the exit for visible MCP diagnostics: a diagnostic
+///         reaches the desktop as an <c>mcp-diagnostic</c> event on the same event channel, its text passing through
+///         the diagnostic redaction.
+///     </para>
+/// </summary>
 internal sealed class DesktopEventSink(
     Func<DesktopEvent, ValueTask>       publish,
     IReadOnlyDictionary<string, string> secrets,
-    bool                                includeReasoning) : IHostEventSink
+    bool                                includeReasoning) : IHostEventSink, IMcpDiagnosticSink
 {
     private readonly DisplaySecretRedactor _diagnostics = new(secrets);
     public           bool                  IncludeReasoningText => includeReasoning;
+
+    /// <summary>
+    ///     <para>
+    ///         接收一条 MCP 可见诊断：需要让用户看到的才发布为 <c>mcp-diagnostic</c> 事件，派发与单纯成功不上屏。
+    ///         诊断出口必须同步返回且不得抛出，而事件通道是异步的，所以这里只启动发布并在后台观察结果；
+    ///         通道自身的故障不得改变任何工具调用的结局，该诊断随之丢弃。
+    ///     </para>
+    ///     <para>
+    ///         Receives one visible MCP diagnostic: only what the user needs to see is published as an
+    ///         <c>mcp-diagnostic</c> event, while a dispatch and a plain success stay off screen. A diagnostic sink must
+    ///         return synchronously and never throw while the event channel is asynchronous, so this only starts the
+    ///         publication and observes it in the background; a failure of the channel itself must not change any tool
+    ///         call outcome and the diagnostic is dropped.
+    ///     </para>
+    /// </summary>
+    public void Report(McpDiagnostic diagnostic)
+    {
+        ValueTask publication;
+        try
+        {
+            if (McpDiagnosticDisplay.Describe(diagnostic) is not { } text) return;
+            publication = publish(new DesktopEvent("mcp-diagnostic", null, _diagnostics.Redact(text)));
+        }
+        catch (Exception)
+        {
+            // 诊断通道自身的故障不得向调用方传播。
+            return;
+        }
+
+        if (!publication.IsCompletedSuccessfully) _ = ObserveAsync(publication.AsTask());
+    }
+
+    /// <summary>
+    ///     <para>在后台等待已启动的诊断发布结束并吞掉它的失败，不让异常逃逸到无人观察的任务。</para>
+    ///     <para>
+    ///         Awaits the started diagnostic publication in the background and swallows its failure so no exception
+    ///         escapes into an unobserved task.
+    ///     </para>
+    /// </summary>
+    private static async Task ObserveAsync(Task publication)
+    {
+        try
+        {
+            await publication.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 诊断已丢弃；工具调用的结局不受影响。
+        }
+    }
 
     public async ValueTask PublishAsync(HostEvent @event, CancellationToken cancellationToken)
     {
