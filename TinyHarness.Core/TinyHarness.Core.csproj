@@ -26,6 +26,10 @@
 		<!-- PLAN「Session 列表加载与 SQLite 索引」：列表投影索引用官方轻量 provider；
 		     原生 e_sqlite3 随 publish 输出，已通过 win-x64 NativeAOT 0 警告验证（阶段 A）。 -->
 		<PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+		<!-- MCP 客户端接入：只使用 Core 包的客户端 API 与 Streamable HTTP 传输，SDK 类型止于
+		     Services/McpClient 适配层；宿主注册与 ASP.NET Core 服务端包不引入。net11.0 选用
+		     lib/net10.0 资产，依赖图与 win-x64 NativeAOT publish 0 警告已由隔离探针核对。 -->
+		<PackageReference Include="ModelContextProtocol.Core" Version="2.4.1" />
 	</ItemGroup>
 
 </Project>
