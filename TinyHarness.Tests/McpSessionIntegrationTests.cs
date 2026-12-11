@@ -8,15 +8,19 @@ using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.RuntimeTempSlotTestHost;
 
 namespace TinyHarness.Tests;
 
@@ -146,6 +150,378 @@ public class McpSessionIntegrationTests
     private static string Text(ChatApiKind api, string text) =>
         api == ChatApiKind.ChatCompletions ? ChatCompletionsText(text) : ResponsesText(text);
 
+    [TestCase("unready", 0)]
+    [TestCase("sandbox", 0)]
+    [TestCase("host-credential", 0)]
+    [TestCase("http-bearer-alias", 0)]
+    [TestCase("model-profile-alias", 0)]
+    [TestCase("denied", 1)]
+    [TestCase("changed-config", 1)]
+    [TestCase("changed-permissions", 1)]
+    [TestCase("changed-workspace", 1)]
+    [TestCase("lost-readiness", 1)]
+    [TestCase("amended", 1)]
+    [Platform("Win")]
+    public async Task StdioLaunchGate_RefusesBeforeStartingAndKeepsHttpAvailable(string scenario, int expectedPrompts)
+    {
+        const string safeName = "TINYHARNESS_TEST_MCP_APPROVED";
+        const string bearerName = "TINYHARNESS_TEST_HTTP_BEARER";
+        const string modelProfileName = "TINYHARNESS_TEST_OTHER_PROFILE";
+        const string protectedValue = "fixture-launch-protected-value";
+        using var fixture = new McpProviderFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var amendment = new CancellationTokenSource();
+        var local = StdioServer(fixture.Workspace.Root, scenario == "sandbox" ? ProcessExecutionBackendKind.WindowsSandbox : ProcessExecutionBackendKind.Host);
+        fixture.AddServer(local);
+        var http = fixture.AddServer(new McpServerSettings
+        {
+            Id = "reference", Enabled = true, Url = "https://reference.invalid/mcp", AllowedTools = ["search"],
+            BearerTokenEnvironmentVariable = bearerName
+        });
+        fixture.Environment[bearerName] = scenario == "http-bearer-alias" ? protectedValue : "fixture-http-only-bearer";
+        if (scenario is "http-bearer-alias" or "host-credential" or "model-profile-alias") fixture.Environment[safeName] = protectedValue;
+        if (scenario == "model-profile-alias")
+        {
+            fixture.Environment[modelProfileName] = protectedValue;
+            fixture.Source.Set(fixture.Source.Current with
+            {
+                Settings = fixture.Source.Current.Settings with { ModelCredentialEnvironmentNames = [modelProfileName] }
+            });
+        }
+
+        var exchanges = new List<CredentialExchange>();
+        var provider = new McpToolProvider(fixture.Engine, fixture.Access, fixture.Source,
+                                           environmentVariableReader : name => fixture.Environment.GetValueOrDefault(name),
+                                           diagnostics : fixture.Sink)
+        {
+            AdditionalHttpHandlerFactory = () => new CredentialMcpWire(exchanges, "empty")
+        };
+        var prompts = 0;
+        var ready = scenario != "unready";
+        var marker = Path.Combine(fixture.Workspace.Root, "approved.txt");
+        await using var run = await provider.CreateAsync(new SessionMcpToolRequest
+        {
+            SessionId = "session", RunId = "run", WorkspaceRoot = fixture.Workspace.Root, ReservedToolNames = [],
+            ToolTimeout = TimeSpan.FromSeconds(10),
+            ContainsKnownCredential = scenario == "host-credential" ? text => text.Contains(protectedValue, StringComparison.Ordinal) : null,
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(ready),
+            StdioStartInvalidationToken = amendment.Token,
+            ApproveStdioStartAsync = (_, _) =>
+            {
+                prompts++;
+                Assert.That(File.Exists(marker), Is.False);
+                if (scenario == "changed-config") fixture.Source.Set(local with { Enabled = false }, http);
+                if (scenario == "changed-permissions") fixture.Engine.SetApprovalMode(SessionApprovalMode.AIAutoReview);
+                if (scenario == "changed-workspace")
+                {
+                    fixture.Access.SetReadOnly(true);
+                    fixture.Access.SetReadOnly(false);
+                }
+                if (scenario == "lost-readiness") ready = false;
+                if (scenario == "amended") amendment.Cancel();
+                return Task.FromResult(scenario == "denied" ? ApprovalResolution.Denied("test declined")
+                                       : ApprovalResolution.Granted(GrantScope.SingleOperation));
+            }
+        }, timeout.Token);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(prompts, Is.EqualTo(expectedPrompts));
+            Assert.That(File.Exists(marker), Is.False);
+            Assert.That(run.Tools.Select(tool => tool.Definition.Name), Is.EqualTo(new[] { ToolName }));
+            Assert.That(exchanges.Select(exchange => exchange.Method), Does.Contain("tools/list").And.Not.Contain("tools/call"));
+            Assert.That(fixture.Sink.Text, Does.Contain("stdio server was skipped").And.Not.Contain(protectedValue));
+        });
+    }
+
+    [TestCase("disabled")]
+    [TestCase("arguments")]
+    [TestCase("environment")]
+    [Platform("Win")]
+    public async Task StdioLaunchRechecksSettingsAfterTheLastReadinessWait(string change)
+    {
+        using var fixture = new McpProviderFixture();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = limit.Token;
+        var server = fixture.AddServer(StdioServer(fixture.Workspace.Root, ProcessExecutionBackendKind.Host));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        fixture.Environment["TINYHARNESS_TEST_MCP_APPROVED"] = "approved-value";
+        var pending = fixture.CreateProvider().CreateAsync(new SessionMcpToolRequest
+        {
+            SessionId = "session", RunId = "run", WorkspaceRoot = fixture.Workspace.Root, ReservedToolNames = [],
+            ToolTimeout = TimeSpan.FromSeconds(10),
+            ApproveStdioStartAsync = (_, _) => Task.FromResult(ApprovalResolution.Granted(GrantScope.SingleOperation)),
+            EnsureMcpStdioSandboxReadyAsync = async cancellationToken =>
+            {
+                if (++checks != 1)
+                {
+                    entered.TrySetResult();
+                    await ready.Task.WaitAsync(cancellationToken);
+                }
+
+                return true;
+            }
+        }, token);
+        try
+        {
+            await entered.Task.WaitAsync(token);
+            switch (change)
+            {
+                case "disabled" :
+                    fixture.Source.Set(server with { Enabled = false });
+                    break;
+                case "arguments" :
+                    fixture.Source.Set(StdioServer(fixture.Workspace.Root, ProcessExecutionBackendKind.Host, "changed"));
+                    break;
+                case "environment" :
+                    fixture.Environment["TINYHARNESS_TEST_MCP_APPROVED"] = "changed-value";
+                    break;
+            }
+        }
+        finally
+        {
+            ready.TrySetResult();
+        }
+
+        await using var tools = await pending.WaitAsync(token);
+        Assert.That(File.Exists(Path.Combine(fixture.Workspace.Root, "approved.txt")), Is.False);
+        Assert.That(tools.Tools, Is.Empty);
+        Assert.That(fixture.Sink.Text, Does.Contain("changed after launch approval"));
+    }
+
+    [TestCase("disabled")]
+    [TestCase("changed")]
+    [TestCase("unchanged")]
+    [Platform("Win")]
+    public async Task LaterHttpDiscoveryRereadsSettingsAfterStdioApproval(string change)
+    {
+        using var fixture = new McpProviderFixture();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = limit.Token;
+        var stdio = fixture.AddServer(StdioServer(fixture.Workspace.Root, ProcessExecutionBackendKind.Host));
+        var http = fixture.AddServer("https://old.invalid/mcp", "reference", "search");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishApproval = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exchanges = new List<CredentialExchange>();
+        var provider = new McpToolProvider(fixture.Engine, fixture.Access, fixture.Source, diagnostics : fixture.Sink)
+        {
+            AdditionalHttpHandlerFactory = () => new CredentialMcpWire(exchanges, "empty")
+        };
+        var pending = provider.CreateAsync(new SessionMcpToolRequest
+        {
+            SessionId = "session", RunId = "run", WorkspaceRoot = fixture.Workspace.Root, ReservedToolNames = [],
+            ToolTimeout = TimeSpan.FromSeconds(10),
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true),
+            ApproveStdioStartAsync = async (_, cancellationToken) =>
+            {
+                entered.TrySetResult();
+                await finishApproval.Task.WaitAsync(cancellationToken);
+                return ApprovalResolution.Denied("test declined");
+            }
+        }, token);
+        try
+        {
+            await entered.Task.WaitAsync(token);
+            Assert.That(exchanges, Is.Empty);
+            if (change == "disabled") fixture.Source.Set(stdio, http with { Enabled = false });
+            if (change == "changed") fixture.Source.Set(stdio, http with { Url = "https://new.invalid/mcp" });
+        }
+        finally
+        {
+            finishApproval.TrySetResult();
+        }
+
+        await using var tools = await pending.WaitAsync(token);
+        if (change == "unchanged")
+        {
+            Assert.That(tools.Tools.Select(tool => tool.Definition.Name), Is.EqualTo(new[] { ToolName }));
+            Assert.That(exchanges.Select(exchange => exchange.Host), Is.All.EqualTo("old.invalid"));
+        }
+        else
+        {
+            Assert.That(tools.Tools, Is.Empty);
+            Assert.That(exchanges, Is.Empty);
+            Assert.That(fixture.Sink.Text, Does.Contain("the server was not contacted"));
+        }
+    }
+
+    [TestCase(".", null, true)]
+    [TestCase("mcp", null, true)]
+    [TestCase("echo", null, false)]
+    [TestCase("local_echo", null, false)]
+    [TestCase("regular argument", "single call.", false)]
+    [Platform("Win")]
+    public async Task LaunchDataIsCheckedOnSourceFieldsAndCredentialsStillProtectComposedText(
+        string literal, string? credential, bool registered)
+    {
+        using var fixture = new McpProviderFixture();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        fixture.AddServer(StdioServer(fixture.Workspace.Root, ProcessExecutionBackendKind.Host, literal));
+        await using var tools = await fixture.CreateProvider().CreateAsync(new SessionMcpToolRequest
+        {
+            SessionId = "session", RunId = "run", WorkspaceRoot = fixture.Workspace.Root, ReservedToolNames = [],
+            ToolTimeout = TimeSpan.FromSeconds(10),
+            ContainsKnownCredential = credential is null ? null : text => text.Contains(credential, StringComparison.Ordinal),
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true),
+            ApproveStdioStartAsync = (_, _) => Task.FromResult(ApprovalResolution.Granted(GrantScope.SingleOperation))
+        }, limit.Token);
+
+        Assert.That(File.Exists(Path.Combine(fixture.Workspace.Root, "approved.txt")), Is.True);
+        Assert.That(tools.Tools.Select(tool => tool.Definition.Name), Is.EqualTo(registered ? new[] { "mcp_local_echo" } : []));
+        if (!registered) Assert.That(fixture.Sink.Text, Does.Contain("protected credential or launch detail"));
+    }
+
+    [TestCase(ChatApiKind.ChatCompletions, true)]
+    [TestCase(ChatApiKind.Responses, false)]
+    [Platform("Win")]
+    public async Task ApprovedLocalProcess_PublishesAllowedToolAndStillRequiresCallApproval(ChatApiKind api, bool waitBeforeApproval)
+    {
+        const string localTool = "mcp_local_echo";
+        const string allowedName = "TINYHARNESS_TEST_MCP_APPROVED";
+        const string allowedValue = "fixture-approved-environment-value";
+        const string literal = "private launch argument & literal quotes";
+        const string prompt = "call the approved local tool";
+        using var fixture = new McpProviderFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(22));
+        var token = timeout.Token;
+        var local = StdioServer(fixture.Workspace.Root, ProcessExecutionBackendKind.Host, literal);
+        fixture.AddServer(local);
+        fixture.Environment[allowedName] = allowedValue;
+        fixture.Limits = new McpClientLimits { DiscoveryTimeout = TimeSpan.FromSeconds(4) };
+        var provider = fixture.CreateProvider();
+        var marker = Path.Combine(fixture.Workspace.Root, "approved.txt");
+        var prompts = 0;
+        var request = new SessionMcpToolRequest
+        {
+            SessionId = "session", RunId = "run", WorkspaceRoot = fixture.Workspace.Root, ReservedToolNames = [],
+            ToolTimeout = TimeSpan.FromSeconds(10),
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true),
+            ApproveStdioStartAsync = async (plan, approvalToken) =>
+            {
+                prompts++;
+                Assert.That(File.Exists(marker), Is.False);
+                Assert.That(plan.IsolationDescription, Does.Contain("None"));
+                Assert.That(plan.EnvironmentNames, Is.EqualTo(new[] { allowedName }));
+                if (waitBeforeApproval) await Task.Delay(TimeSpan.FromMilliseconds(4200), approvalToken);
+                return ApprovalResolution.Granted(GrantScope.SingleOperation);
+            }
+        };
+        using var wire = new CredentialModelWire(Round(api, localTool, "{}"), Text(api, "local result received"));
+        using var http = new HttpClient(wire);
+        using var model = CredentialWireClient(http, api);
+        var toolApproval = new McpApprover();
+        await using (var run = await provider.CreateAsync(request, token))
+        {
+            Assert.That(run.Tools.Select(tool => tool.Definition.Name), Is.EqualTo(new[] { localTool }), fixture.Sink.Text);
+            var loop = new AgentLoop(model, new ToolRegistry(run.Tools), Options(), fixture.Engine, toolApproval);
+            var result = await loop.RunTurnAsync("system prompt", prompt, token);
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
+            Assert.That(result.ToolExecutions, Is.EqualTo(1));
+        }
+
+        var observed = await File.ReadAllLinesAsync(marker, token);
+        var workingDirectory = TestAssert.NotNull(SandboxFinalPathResolver.TryResolveDirectoryIdentity(fixture.Workspace.Root));
+        Assert.Multiple(() =>
+        {
+            Assert.That(prompts, Is.EqualTo(1));
+            Assert.That(toolApproval.Requests.Single().RequireHumanApproval, Is.True);
+            Assert.That(observed, Is.EqualTo(new[] { allowedValue, "<missing>", workingDirectory.FinalPath, literal }));
+            Assert.That(wire.Requests, Has.Count.EqualTo(2));
+            Assert.That(wire.Requests[1], Does.Contain("offline response").And.Not.Contain(literal).And.Not.Contain(allowedValue));
+            Assert.That(fixture.Sink.Text, Does.Contain("stderr (content withheld)").And.Not.Contain("synthetic-stderr-secret")
+                                                      .And.Not.Contain(literal).And.Not.Contain(allowedValue));
+        });
+    }
+
+    [Test]
+    [Platform("Win")]
+    public async Task LocalCatalog_IsFilteredAndRediscoveredUnderEachRunApproval()
+    {
+        using var fixture = new McpProviderFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var local = StdioServer(fixture.Workspace.Root, ProcessExecutionBackendKind.Host);
+        fixture.AddServer(local with { AllowedTools = ["unlisted"] });
+        var provider = fixture.CreateProvider();
+        var approvals = 0;
+        SessionMcpToolRequest Request(string id) => new()
+        {
+            SessionId = "session", RunId = id, WorkspaceRoot = fixture.Workspace.Root, ReservedToolNames = [],
+            ToolTimeout = TimeSpan.FromSeconds(10),
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true),
+            ApproveStdioStartAsync = (_, _) =>
+            {
+                approvals++;
+                return Task.FromResult(ApprovalResolution.Granted(GrantScope.SingleOperation));
+            }
+        };
+
+        await using (var first = await provider.CreateAsync(Request("first"), timeout.Token))
+        {
+            Assert.That(first.Tools, Is.Empty, fixture.Sink.Text);
+            Assert.That(File.Exists(Path.Combine(fixture.Workspace.Root, "approved.txt")), Is.True, fixture.Sink.Text);
+        }
+
+        fixture.AddServer(local);
+        await using var second = await provider.CreateAsync(Request("second"), timeout.Token);
+        Assert.That(second.Tools.Select(tool => tool.Definition.Name), Is.EqualTo(new[] { "mcp_local_echo" }), fixture.Sink.Text);
+        Assert.That(approvals, Is.EqualTo(2));
+    }
+
+    [Test]
+    [Platform("Win")]
+    public async Task StdioInputRequired_BlocksSdkResendAndStopsTheRemainingBatch()
+    {
+        const string localTool = "mcp_local_echo";
+        using var fixture = new McpProviderFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        fixture.AddServer(StdioServer(fixture.Workspace.Root, ProcessExecutionBackendKind.Host, mode : "protocol-input-required"));
+        var client = new FakeChatClient();
+        client.Enqueue(FakeChatClient.ToolCalls(localTool, 2, "stdio"));
+        client.Enqueue(FakeChatClient.Text("external tools await inspection"));
+        var approver = new McpApprover();
+        var api = ChatApiKind.ChatCompletions;
+        using var host = new ChatSessionHost(fixture.Workspace.Root, Identity(api), Options(), client, new ToolRegistry([]),
+                                              "system prompt", fixture.Engine, approver, mcpTools : fixture.CreateProvider())
+        {
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true)
+        };
+
+        var first  = await host.SubmitTurnAsync("go", token);
+        var second = await host.SubmitTurnAsync("check the session", token);
+        var requests = await File.ReadAllLinesAsync(Path.Combine(fixture.Workspace.Root, "tool-requests.txt"), token);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(requests, Is.EqualTo(new[] { "echo" }));
+            Assert.That(approver.Requests[0].Preparation.Capability, Is.EqualTo("mcp.start"));
+            Assert.That(approver.Requests.Count(request => request.Preparation.Capability == "mcp.start"), Is.EqualTo(1));
+            Assert.That(approver.Requests.Any(request => request.Preparation.CallId == "stdio_1" && request.RequireHumanApproval), Is.True);
+            Assert.That(first.Result!.Status, Is.EqualTo(AgentStatus.Failed), first.Result.Error);
+            Assert.That(first.Result.ToolCalls!.Select(record => record.State),
+                        Is.EqualTo(new[] { ToolCallExecutionState.UnknownResult, ToolCallExecutionState.KnownNotStarted }));
+            Assert.That(fixture.Sink.Text, Does.Contain("input_required; automatic re-send blocked"));
+            Assert.That(host.InspectionPending, Is.True);
+            Assert.That(second.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(client.RequestLog, Has.Count.EqualTo(2));
+            Assert.That(client.RequestLog[1].Tools, Is.Null.Or.Empty);
+        });
+    }
+
+    private static McpServerSettings StdioServer(
+        string directory, ProcessExecutionBackendKind backend, string literal = "local test", string mode = "protocol") => new()
+    {
+        Id = "local", Enabled = true, Transport = McpTransportKind.Stdio, AllowedTools = ["echo"],
+        Stdio = new McpStdioSettings
+        {
+            Command = Path.ChangeExtension(typeof(PersistentCommandRuleTestCommand).Assembly.Location, ".exe"),
+            Arguments = ["mcp-stdio-fixture", mode, directory, literal],
+            WorkingDirectory = directory, Backend = backend, EnvironmentAllowlist = ["TINYHARNESS_TEST_MCP_APPROVED"]
+        }
+    };
+
     private sealed class CredentialModelWire(params string[] replies) : HttpMessageHandler
     {
         internal List<string> Requests { get; } = [];
@@ -274,24 +650,29 @@ public class McpSessionIntegrationTests
     }
 
     /// <summary>
-    ///     <para>首读用于发现；第二次读取停在派发前，供测试改变运行状态。</para>
-    ///     <para>Serves discovery on the first read and suspends the pre-dispatch read for run-state changes.</para>
+    ///     <para>从审批显式标记后，暂停下一次配置读取，供测试改变派发状态。</para>
+    ///     <para>When armed by approval, suspends the next settings read for dispatch-state changes.</para>
     /// </summary>
     private sealed class SuspendedDispatchRead(IMcpSettingsSource inner) : IMcpSettingsSource
     {
         private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _reads;
+        private int _armed;
 
         internal Task Started => _started.Task;
 
         internal void Release() => _release.TrySetResult();
 
+        internal Task ArmAsync(ApprovalRequest request, CancellationToken cancellationToken)
+        {
+            Interlocked.Exchange(ref _armed, 1);
+            return Task.CompletedTask;
+        }
+
         public async Task<McpSettingsSnapshot> GetAsync(CancellationToken cancellationToken)
         {
-            if (Interlocked.Increment(ref _reads) == 2)
+            if (Interlocked.Exchange(ref _armed, 0) != 0 && _started.TrySetResult())
             {
-                _started.SetResult();
                 await _release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
 
@@ -431,7 +812,7 @@ public class McpSessionIntegrationTests
         client.Enqueue(FakeChatClient.Text("Continuing without search."));
         var settings = new SuspendedDispatchRead(fixture.Source);
         var provider = new McpToolProvider(fixture.Engine, fixture.Access, settings, diagnostics: fixture.Sink);
-        var approver = new McpApprover();
+        var approver = new McpApprover { OnPrompt = settings.ArmAsync };
         using var host = new ChatSessionHost(fixture.Workspace.Root, Identity(ChatApiKind.ChatCompletions), Options(), client,
                                              new ToolRegistry([]), "system prompt", fixture.Engine, approver, mcpTools: provider);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -632,7 +1013,8 @@ public class McpSessionIntegrationTests
         var settings = new SuspendedDispatchRead(fixture.Source);
         var provider = new McpToolProvider(fixture.Engine, fixture.Access, settings, diagnostics: fixture.Sink);
         using var host = new ChatSessionHost(fixture.Workspace.Root, Identity(ChatApiKind.ChatCompletions), Options(), client,
-                                             new ToolRegistry([]), "system prompt", fixture.Engine, new McpApprover(),
+                                             new ToolRegistry([]), "system prompt", fixture.Engine,
+                                             new McpApprover { OnPrompt = settings.ArmAsync },
                                              mcpTools: provider);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 
