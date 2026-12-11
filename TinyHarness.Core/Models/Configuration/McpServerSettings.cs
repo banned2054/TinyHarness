@@ -1,13 +1,11 @@
 using System.Text.Json.Nodes;
+using TinyHarness.Core.Models.Runtime;
 
 namespace TinyHarness.Core.Models.Configuration;
 
 /// <summary>
-///     <para>MCP server 的传输方式；首版只实现 Streamable HTTP，本地 stdio 另行验收后才加入。</para>
-///     <para>
-///         The transport of an MCP server; the first release implements Streamable HTTP only, and local stdio joins
-///         after its own acceptance.
-///     </para>
+///     <para>外部 MCP server 的 Streamable HTTP 或本地 stdio 传输。</para>
+///     <para>An external MCP server's Streamable HTTP or local stdio transport.</para>
 /// </summary>
 public enum McpTransportKind
 {
@@ -18,7 +16,13 @@ public enum McpTransportKind
     ///         stream.
     ///     </para>
     /// </summary>
-    StreamableHttp
+    StreamableHttp,
+
+    /// <summary>
+    ///     <para>由宿主审批并持有本地进程的 stdio 传输。</para>
+    ///     <para>Local stdio transport through a process approved and owned by the host.</para>
+    /// </summary>
+    Stdio
 }
 
 /// <summary>
@@ -37,7 +41,9 @@ public static class McpTransportParser
     ///     <para>全部可接受的取值说明，供诊断文本使用。</para>
     ///     <para>The accepted values, for diagnostic text.</para>
     /// </summary>
-    public const string AcceptedValuesText = "'streamableHttp'";
+    public const string AcceptedValuesText = "'streamableHttp' or 'stdio'";
+
+    private const string StdioValue = "stdio";
 
     /// <summary>
     ///     <para>大小写不敏感地解析传输名；未实现或拼错的取值一律返回 false，不回落到其他传输。</para>
@@ -53,6 +59,11 @@ public static class McpTransportParser
             value = McpTransportKind.StreamableHttp;
             return true;
         }
+        if (string.Equals(text?.Trim(), StdioValue, StringComparison.OrdinalIgnoreCase))
+        {
+            value = McpTransportKind.Stdio;
+            return true;
+        }
 
         value = McpTransportKind.StreamableHttp;
         return false;
@@ -65,19 +76,19 @@ public static class McpTransportParser
     public static string ToValueString(McpTransportKind value) => value switch
     {
         McpTransportKind.StreamableHttp => StreamableHttpValue,
+        McpTransportKind.Stdio          => StdioValue,
         _                               => throw new ArgumentOutOfRangeException(nameof(value), value, "Unknown MCP transport.")
     };
 }
 
 /// <summary>
 ///     <para>
-///         用户配置中一个外部 MCP server 的连接设置。只保存 endpoint 与凭据引用（环境变量名），
-///         不保存令牌值；每个 server 缺省禁用，启用后还必须列出允许发布给模型的原始工具名。
+///         用户配置中一个外部 MCP server 的连接设置。HTTP 仅保存凭据引用，stdio 保存受控启动配置。
+///         每个 server 缺省禁用，启用后必须列出允许发布给模型的原始工具名。
 ///     </para>
 ///     <para>
-///         Connection settings for one external MCP server in the user config. It stores the endpoint and a credential
-///         reference (an environment variable name) but never a token value; every server is disabled by default, and an
-///         enabled server must also list the original tool names that may be published to the model.
+///         Connection settings for an external MCP server in user config. HTTP stores only credential references and
+///         stdio stores controlled launch settings. Servers default to disabled and enabled servers require a tool allowlist.
 ///     </para>
 /// </summary>
 public sealed record McpServerSettings
@@ -148,6 +159,8 @@ public sealed record McpServerSettings
     /// </summary>
     public string? BearerTokenEnvironmentVariable { get; init; }
 
+    internal McpStdioSettings? Stdio { get; init; }
+
     /// <summary>
     ///     <para>允许发布给模型的 MCP 原始工具名（序数精确匹配）；不在列表中的工具不注册、不可调用。</para>
     ///     <para>
@@ -156,6 +169,22 @@ public sealed record McpServerSettings
     ///     </para>
     /// </summary>
     public IReadOnlyList<string> AllowedTools { get; init; } = [];
+}
+
+/// <summary>
+///     <para>仅来自可信用户配置的 stdio 启动选项；环境只记录允许读取的名称。</para>
+///     <para>Stdio launch options from trusted user config, with only approved environment names retained.</para>
+/// </summary>
+internal sealed class McpStdioSettings
+{
+    internal required string Command { get; init; }
+    internal required IReadOnlyList<string> Arguments { get; init; }
+    internal required string WorkingDirectory { get; init; }
+    internal required ProcessExecutionBackendKind Backend { get; init; }
+    internal required IReadOnlyList<string> EnvironmentAllowlist { get; init; }
+
+    internal const string HostBackend = "host";
+    internal const string SandboxBackend = "windowsSandbox";
 }
 
 /// <summary>
@@ -211,6 +240,12 @@ public sealed record McpServersSettings
     public IReadOnlyList<McpConfigDiagnostic> Diagnostics { get; init; } = [];
 
     public IReadOnlyList<McpRejectedServerEntry> RejectedEntries { get; init; } = [];
+
+    /// <summary>
+    ///     <para>用户供应商配置引用的环境变量名，供 stdio 防止继承其他模型的凭据。</para>
+    ///     <para>User model-profile environment references that stdio must exclude from its child environment.</para>
+    /// </summary>
+    internal IReadOnlyList<string> ModelCredentialEnvironmentNames { get; init; } = [];
 
     /// <summary>
     ///     <para>server ID 无法解码的原始 JSON 属性，供保存时保留该键值对。</para>

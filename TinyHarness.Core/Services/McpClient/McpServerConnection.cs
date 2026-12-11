@@ -3,6 +3,8 @@ using ModelContextProtocol;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using Microsoft.Extensions.Logging.Abstractions;
+using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Session;
 // 本命名空间与 SDK 的 McpClient 类型同名，用别名区分，避免简单名称被解析成命名空间。
 using McpSdkClient = ModelContextProtocol.Client.McpClient;
 
@@ -64,7 +66,9 @@ internal sealed class McpServerConnection : IAsyncDisposable
 
     public required McpSdkClient Client { get; init; }
 
-    internal required HttpClient Http { get; init; }
+    internal HttpClient? Http { get; init; }
+
+    private McpStdioProcessTransport? StdioTransport { get; init; }
 
     internal required IMcpDiagnosticSink Diagnostics { get; init; }
 
@@ -174,6 +178,68 @@ internal sealed class McpServerConnection : IAsyncDisposable
     }
 
     /// <summary>
+    ///     <para>接管已批准的进程，握手失败或取消也回收进程树。</para>
+    ///     <para>Takes ownership of the approved process and reclaims its tree even if handshake fails or is cancelled.</para>
+    /// </summary>
+    internal static async Task<McpServerConnection?> ConnectStdioAsync(
+        string serverId, PreparedMcpStdioLaunch launch, McpCredentialFilter protectedText, McpClientLimits limits,
+        IMcpDiagnosticSink diagnostics, CancellationToken cancellationToken,
+        Action<Action> commitResume, Action<int>? onSuspended)
+    {
+        McpStdioProcessTransport? transport = null;
+        SingleDispatchClientTransport? guard = null;
+        try
+        {
+            transport = await McpStdioProcessTransport.StartAsync(launch, serverId, limits.MaxTransportResponseBytes,
+                                                                 diagnostics, cancellationToken, commitResume, onSuspended)
+                                                     .ConfigureAwait(false);
+            guard = new SingleDispatchClientTransport(transport);
+            using var abort = cancellationToken.UnsafeRegister(static state => ((McpStdioProcessTransport)state!).Abort(), transport);
+            cancellationToken.ThrowIfCancellationRequested();
+            var options = new McpClientOptions
+            {
+                ClientInfo            = new Implementation { Name = ClientName, Version = ClientVersion },
+                // 只实现工具调用，不向本地 server 提供宿主侧能力或处理器。
+                Capabilities          = new ClientCapabilities(),
+                InitializationTimeout = Timeout.InfiniteTimeSpan
+            };
+            var client = await McpSdkClient.CreateAsync(guard, options, NullLoggerFactory.Instance, cancellationToken)
+                                           .ConfigureAwait(false);
+            return new McpServerConnection
+            {
+                ServerId        = serverId,
+                Endpoint        = new Uri("stdio://local/" + Uri.EscapeDataString(serverId)),
+                Guard           = guard,
+                Client          = client,
+                StdioTransport  = transport,
+                Diagnostics     = diagnostics,
+                Credentials     = protectedText
+            };
+        }
+        catch (StdioStartPausedException)
+        {
+            // 等整树确认退出后，启动层才会报告可重试的暂停。
+            throw;
+        }
+        catch (WindowsJobProcess.StdioStartCleanupException)
+        {
+            diagnostics.Report(new McpDiagnostic(DateTimeOffset.UtcNow, McpDiagnosticKind.Discovery, serverId, null,
+                                                 "The local MCP server was not loaded. Whole-tree exit could not be confirmed."));
+            cancellationToken.ThrowIfCancellationRequested();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            transport?.Abort();
+            await ReleaseAsync(null, guard, diagnostics, serverId).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            diagnostics.Report(new McpDiagnostic(DateTimeOffset.UtcNow, McpDiagnosticKind.Discovery, serverId, null,
+                                                 "The stdio server could not be connected (" + McpFailures.Describe(ex) + "); its tools were not loaded."));
+            return null;
+        }
+    }
+
+    /// <summary>
     ///     <para>
     ///         释放连接：先结束 MCP 会话，再释放传输与 HTTP 客户端。重复调用无操作，任何失败只报告诊断，
     ///         不向调用方抛出。
@@ -193,7 +259,7 @@ internal sealed class McpServerConnection : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-        using (cancellationToken.UnsafeRegister(static state => ((HttpClient)state!).Dispose(), Http))
+        using (cancellationToken.UnsafeRegister(static state => ((McpServerConnection)state!).AbortTransport(), this))
         {
             try
             {
@@ -210,8 +276,14 @@ internal sealed class McpServerConnection : IAsyncDisposable
         await ReleaseAsync(Http, Guard, Diagnostics, ServerId).ConfigureAwait(false);
     }
 
+    private void AbortTransport()
+    {
+        Http?.Dispose();
+        StdioTransport?.Abort();
+    }
+
     private static async Task ReleaseAsync(
-        HttpClient http, SingleDispatchClientTransport? guard, IMcpDiagnosticSink diagnostics, string serverId)
+        HttpClient? http, SingleDispatchClientTransport? guard, IMcpDiagnosticSink diagnostics, string serverId)
     {
         try
         {
@@ -224,9 +296,10 @@ internal sealed class McpServerConnection : IAsyncDisposable
         }
         finally
         {
-            http.Dispose();
+            http?.Dispose();
         }
     }
+
 }
 
 /// <summary>

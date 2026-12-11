@@ -42,7 +42,7 @@ namespace TinyHarness.Core.Services.McpClient;
 ///         the next run rediscovers.
 ///     </para>
 /// </remarks>
-public sealed class McpToolProvider : ISessionMcpToolProvider
+public sealed partial class McpToolProvider : ISessionMcpToolProvider
 {
     private const string HeaderExtension = "x-mcp-header";
     private const string NoServer        = "(none)";
@@ -50,7 +50,7 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
     private const int    MaximumDiagnosticIdLength  = 64;
     private const string DescriptionTruncationMarker = " [...truncated]";
     private const string CredentialMetadataRejection =
-        "The tool was not registered because its metadata could expose the server's bearer credential.";
+        "The tool was not registered because its metadata could expose a protected credential or launch detail.";
 
     private static readonly TimeSpan DefaultToolTimeout = TimeSpan.FromSeconds(120);
 
@@ -118,7 +118,7 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
 
             // 工作区只读或未信任时外部调用一律不可派发：不连接、不注册。
             if (!WorkspaceAccess.IsReadOnly)
-                await DiscoverAsync(run, snapshot.Settings, request.ReservedToolNames, cancellationToken).ConfigureAwait(false);
+                await DiscoverAsync(run, snapshot.Settings, request, cancellationToken).ConfigureAwait(false);
 
             return run;
         }
@@ -131,7 +131,7 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
     }
 
     private async Task DiscoverAsync(
-        McpRunToolSet run, McpServersSettings settings, IReadOnlyList<string> reservedToolNames, CancellationToken cancellationToken)
+        McpRunToolSet run, McpServersSettings settings, SessionMcpToolRequest request, CancellationToken cancellationToken)
     {
         var enabled = settings.EnabledServers.OrderBy(server => server.Id, StringComparer.Ordinal).ToArray();
         if (enabled.Length == 0) return;
@@ -144,8 +144,12 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
         }
 
         var candidates = new List<McpToolCandidate>();
-        foreach (var server in enabled)
+        ApprovedStdioLaunch? interrupted = null;
+        for (var index = 0; index < enabled.Length; index++)
         {
+            var server = enabled[index];
+            var previous = interrupted;
+            interrupted = null;
             cancellationToken.ThrowIfCancellationRequested();
             if (server.AllowedTools.Count == 0)
             {
@@ -154,20 +158,38 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
                 continue;
             }
 
-            var definition = ResolveDefinition(server);
-            if (definition is null) continue;
+            var definition = server.Transport == McpTransportKind.StreamableHttp
+                ? await ResolveCurrentHttpDefinitionAsync(server, cancellationToken).ConfigureAwait(false)
+                : null;
+            var stdio = server.Transport == McpTransportKind.Stdio
+                ? await ApproveStdioAsync(server, settings, request, previous, cancellationToken).ConfigureAwait(false)
+                : null;
+            if (definition is null && stdio is null) continue;
 
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken, stdio is null ? CancellationToken.None : request.StdioStartInvalidationToken);
             deadline.CancelAfter(Limits.DiscoveryTimeout);
-            var diagnostics = new RunDiagnostics(this, run.RunId, new McpCredentialFilter(definition.BearerToken));
+            var diagnostics = new RunDiagnostics(this, run.RunId, stdio?.Protection ?? new McpCredentialFilter(definition?.BearerToken));
             McpServerConnection? connection = null;
             try
             {
                 // 凭据保护跟随本 Run 的 HTTPS 连接尝试，即使该 server 最终没有可用目录。
-                if (definition.Endpoint.Scheme == Uri.UriSchemeHttps && definition.BearerToken is { } bearer)
-                    run.RegisterBearer(bearer);
-                connection = await McpServerConnection.ConnectAsync(definition, Limits, diagnostics, deadline.Token,
-                                                                    AdditionalHttpHandlerFactory).ConfigureAwait(false);
+                if (definition is not null)
+                {
+                    if (definition.Endpoint.Scheme == Uri.UriSchemeHttps && definition.BearerToken is { } bearer)
+                        run.RegisterBearer(bearer);
+                    connection = await McpServerConnection.ConnectAsync(definition, Limits, diagnostics, deadline.Token,
+                                                                        AdditionalHttpHandlerFactory).ConfigureAwait(false);
+                }
+                else if (stdio is not null)
+                {
+                    run.RegisterStdioProtection(stdio.Protection);
+                    connection = await McpServerConnection.ConnectStdioAsync(server.Id, stdio.Launch, stdio.Protection,
+                                                                             Limits, diagnostics, deadline.Token,
+                                                                             resume => CommitStdioResume(stdio, request, resume, deadline.Token),
+                                                                             StdioProcessSuspended)
+                                                          .ConfigureAwait(false);
+                }
                 deadline.Token.ThrowIfCancellationRequested();
                 if (connection is null) continue;
 
@@ -179,11 +201,21 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
                 run.Add(connection);
                 connection = null;
             }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            catch (StdioStartPausedException)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 diagnostics.Report(new McpDiagnostic(DateTimeOffset.UtcNow, McpDiagnosticKind.Discovery, server.Id, null,
-                                                     $"MCP discovery timed out after {DiscoveryTimeoutText}; the server's tools were not loaded."));
+                                                     "The suspended MCP process was reclaimed. Resume the run to prepare and approve a new launch."));
+                interrupted = stdio;
+                index--;
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var reason = stdio is not null && request.StdioStartInvalidationToken.IsCancellationRequested
+                    ? "The Run changed during stdio discovery; the server's tools were not loaded."
+                    : $"MCP discovery timed out after {DiscoveryTimeoutText}; the server's tools were not loaded.";
+                diagnostics.Report(new McpDiagnostic(DateTimeOffset.UtcNow, McpDiagnosticKind.Discovery, server.Id, null, reason));
             }
             finally
             {
@@ -192,7 +224,26 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        run.Complete(Register(run, candidates, reservedToolNames));
+        run.Complete(Register(run, candidates, request.ReservedToolNames));
+    }
+
+    private async Task<McpServerDefinition?> ResolveCurrentHttpDefinitionAsync(
+        McpServerSettings server, CancellationToken cancellationToken)
+    {
+        var latest = await _settings.GetAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (latest.LoadError is not null ||
+            !latest.Settings.Servers.TryGetValue(server.Id, out var current) || !current.Enabled ||
+            McpFingerprint.Of(ConfigIdentity(server)) != McpFingerprint.Of(ConfigIdentity(current)) ||
+            WorkspaceAccess.IsReadOnly || _permissions.DeniesNonReadOnlyCapabilities ||
+            _permissions.NonReadOnlyBlockReason is not null)
+        {
+            Report(McpDiagnosticKind.Discovery, server.Id, null,
+                   "The HTTP configuration or workspace authorization changed before discovery; the server was not contacted.");
+            return null;
+        }
+
+        return ResolveDefinition(current);
     }
 
     /// <summary>
@@ -518,7 +569,9 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
         foreach (var entry in candidates)
         {
             entry.ToolName = McpToolName.Create(entry.Server.Id, entry.OriginalToolName);
-            if (entry.Connection.Credentials.Contains(entry.ToolName))
+            if (entry.Connection.Credentials.Contains(entry.Server.Id) ||
+                entry.Connection.Credentials.Contains(entry.ToolName[McpToolName.Prefix.Length..]) ||
+                entry.Connection.Credentials.ContainsCredential(entry.ToolName))
             {
                 ReportDiscovery(entry.Connection, null, CredentialMetadataRejection);
                 continue;
@@ -562,7 +615,7 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
                 CatalogFingerprint = candidate.CatalogFingerprint
             };
             var external = new McpExternalTool(this, run, registration);
-            if (candidate.Connection.Credentials.Contains(external.Definition.Description))
+            if (candidate.Connection.Credentials.ContainsCredential(external.Definition.Description))
             {
                 ReportDiscovery(candidate.Connection, null, CredentialMetadataRejection);
                 continue;
@@ -576,25 +629,27 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
 
     /// <summary>
     ///     <para>
-    ///         server 连接设置的规范身份：ID、传输、endpoint、凭据引用、启用状态与白名单。
-    ///         不含令牌值；任何一项变化都会改变身份，使旧的准备计划作废。
+    ///         连接设置的规范身份，包含传输参数与工具白名单。身份只用于计算指纹，不进入诊断或模型。
     ///     </para>
     ///     <para>
-    ///         The canonical identity of a server's connection settings: id, transport, endpoint, credential reference,
-    ///         enabled state and allowlist. It excludes the token value; any change alters the identity and voids older
-    ///         prepared plans.
+    ///         Canonical connection settings, including transport inputs and the allowlist. The identity only feeds the
+    ///         fingerprint and never enters diagnostics or model requests.
     ///     </para>
     /// </summary>
-    internal static string ConfigIdentity(McpServerSettings server) =>
-        string.Join("\n",
-                    [
-                        server.Id,
-                        ((int)server.Transport).ToString(CultureInfo.InvariantCulture),
-                        server.Url,
-                        server.BearerTokenEnvironmentVariable ?? string.Empty,
-                        server.Enabled ? "enabled" : "disabled",
-                        .. server.AllowedTools
-                    ]);
+    internal static string ConfigIdentity(McpServerSettings server)
+    {
+        if (server.Stdio is { } stdio)
+            return string.Join('\n',
+                               [server.Id, "stdio", server.Enabled ? "enabled" : "disabled",
+                                stdio.Command, stdio.WorkingDirectory, stdio.Backend.ToString(),
+                                stdio.Arguments.Count.ToString(CultureInfo.InvariantCulture), .. stdio.Arguments,
+                                stdio.EnvironmentAllowlist.Count.ToString(CultureInfo.InvariantCulture), .. stdio.EnvironmentAllowlist,
+                                .. server.AllowedTools]);
+
+        return string.Join('\n', [server.Id, ((int)server.Transport).ToString(CultureInfo.InvariantCulture), server.Url,
+                                  server.BearerTokenEnvironmentVariable ?? string.Empty, server.Enabled ? "enabled" : "disabled",
+                                  .. server.AllowedTools]);
+    }
 
     /// <summary>
     ///     <para>
@@ -708,6 +763,7 @@ internal sealed class McpRunToolSet : ISessionMcpToolSet
 {
     private readonly List<McpServerConnection> _connections = [];
     private readonly HashSet<string> _bearers = new(StringComparer.Ordinal);
+    private readonly List<McpCredentialFilter> _stdioProtection = [];
     private readonly Func<string, bool>? _containsHostCredential;
 
     internal string RunId { get; }
@@ -731,6 +787,8 @@ internal sealed class McpRunToolSet : ISessionMcpToolSet
 
     internal void RegisterBearer(string bearer) => _bearers.Add(bearer);
 
+    internal void RegisterStdioProtection(McpCredentialFilter protection) => _stdioProtection.Add(protection);
+
     internal void Complete(IReadOnlyList<ITool> tools) => Tools = tools;
 
     /// <summary>
@@ -742,7 +800,8 @@ internal sealed class McpRunToolSet : ISessionMcpToolSet
 
     private bool ContainsCredential(string text) =>
         _containsHostCredential?.Invoke(text) == true ||
-        _bearers.Any(bearer => text.Contains(bearer, StringComparison.Ordinal));
+        _bearers.Any(bearer => text.Contains(bearer, StringComparison.Ordinal)) ||
+        _stdioProtection.Any(protection => protection.Contains(text));
 
     /// <summary>
     ///     <para>记录一次调用的日志行：只含 Run、调用标识、目的地与说明。</para>
@@ -775,6 +834,7 @@ internal sealed class McpRunToolSet : ISessionMcpToolSet
         finally
         {
             _bearers.Clear();
+            _stdioProtection.Clear();
         }
     }
 }

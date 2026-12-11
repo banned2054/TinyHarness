@@ -33,9 +33,16 @@ internal static class McpResultFormatter
     ///         while the status line and notices are always kept.
     ///     </para>
     /// </summary>
+    /// <exception cref="InvalidDataException">
+    ///     <para>结果缺少内容列表或含有无效的空块。</para>
+    ///     <para>The result has no content list or contains an invalid null block.</para>
+    /// </exception>
     internal static ToolResult Format(
         ExternalCallTarget target, CallToolResult result, McpCredentialFilter credentials, int maximumCharacters)
     {
+        if (result.Content is null || result.Content.Any(block => block is null or TextContentBlock { Text: null }))
+            throw new InvalidDataException("The MCP tool result contains invalid content.");
+
         var isError = result.IsError == true;
         var header  = $"MCP tool {Quote(target.OriginalToolName)} on server {Quote(target.ServerId)} " +
                       $"at {target.Endpoint}: " +

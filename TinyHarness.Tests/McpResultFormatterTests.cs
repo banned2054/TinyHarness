@@ -11,6 +11,17 @@ public class McpResultFormatterTests
 
     [TestCase(false)]
     [TestCase(true)]
+    public void NullContentBlock_RejectsTheWholeResult(bool isError)
+    {
+        var response = new CallToolResult { Content = [new TextContentBlock { Text = "private payload" }, null!], IsError = isError };
+
+        var error = TestAssert.Throws<InvalidDataException>(() => McpResultFormatter.Format(Target, response,
+                                                                                            McpCredentialFilter.None, 1024));
+        Assert.That(error.Message, Does.Contain("invalid content").And.Not.Contain("private payload"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
     public void OversizeStructuredContent_OmitsTheWholeJsonAndKeepsTheServerStatus(bool isError)
     {
         const int budget = 700;

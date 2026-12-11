@@ -23,6 +23,12 @@ namespace TinyHarness.Core.Services.ChatCompletions.Configuration;
 public static class McpServerSettingsValidator
 {
     private const int MaximumEnvironmentVariableLength = 256;
+    private const int MaximumStdioArguments = 128;
+    private const int MaximumStdioArgumentCharacters = 8192;
+    private const int MaximumStdioEnvironmentNames = 32;
+
+    private static readonly string[] ProtectedEnvironmentNameParts =
+        ["TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH", "APIKEY", "PRIVATEKEY", "PROXY"];
 
     /// <summary>
     ///     <para>校验全部有效 server；任一无效即抛出带字段路径的异常，保证已保存的配置始终可以再次保存。</para>
@@ -57,18 +63,8 @@ public static class McpServerSettingsValidator
         if (!Enum.IsDefined(server.Transport))
             return $"has an unsupported transport; expected {McpTransportParser.AcceptedValuesText}";
 
-        // URL 只要有值就必须合法；启用项还必须提供，缺省禁用的半配置条目允许暂时留空。
-        // Any supplied URL must be valid; an enabled server must also supply one, so a half-configured disabled entry may stay empty.
-        var variable = server.BearerTokenEnvironmentVariable;
-        if ((server.Enabled || server.Url.Length > 0) && GetUrlError(server.Url, !string.IsNullOrEmpty(variable)) is { } urlError)
-            return urlError;
-
-        if (variable is { Length: > 0 } &&
-            (variable.Length > MaximumEnvironmentVariableLength ||
-             variable.Any(character => char.IsControl(character) || char.IsWhiteSpace(character))              ||
-             variable.Contains('=')))
-            return "has an invalid bearerTokenEnvironmentVariable; expected an environment variable name without " +
-                   "whitespace, control characters or '='";
+        var transportError = server.Transport == McpTransportKind.Stdio ? GetStdioError(server) : GetHttpError(server);
+        if (transportError is not null) return transportError;
 
         if (server.AllowedTools.Count > McpServerSettings.MaximumAllowedTools)
             return $"lists more than {McpServerSettings.MaximumAllowedTools} allowedTools";
@@ -86,6 +82,67 @@ public static class McpServerSettingsValidator
                        $"{McpServerSettings.MaximumToolNameLength} characters without control characters";
 
         return null;
+    }
+
+    private static string? GetHttpError(McpServerSettings server)
+    {
+        if (server.Stdio is not null) return "has stdio launch settings for an HTTP transport";
+
+        // 缺省禁用的半配置 HTTP 条目允许暂时没有 URL。
+        var variable = server.BearerTokenEnvironmentVariable;
+        if ((server.Enabled || server.Url.Length > 0) && GetUrlError(server.Url, !string.IsNullOrEmpty(variable)) is { } urlError)
+            return urlError;
+
+        if (variable is { Length: > 0 } &&
+            (variable.Length > MaximumEnvironmentVariableLength ||
+             variable.Any(character => char.IsControl(character) || char.IsWhiteSpace(character))              ||
+             variable.Contains('=')))
+            return "has an invalid bearerTokenEnvironmentVariable; expected an environment variable name without " +
+                   "whitespace, control characters or '='";
+
+        return null;
+    }
+
+    private static string? GetStdioError(McpServerSettings server)
+    {
+        if (server.Url.Length != 0 || server.BearerTokenEnvironmentVariable is not null)
+            return "has HTTP endpoint or bearer settings for stdio";
+        if (server.Stdio is not { } stdio || !Enum.IsDefined(stdio.Backend))
+            return "must explicitly select a stdio execution backend";
+        if (!IsLocalAbsolutePath(stdio.Command) ||
+            !Path.GetExtension(stdio.Command).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            return "must provide command as an absolute local .exe path";
+        if (!IsLocalAbsolutePath(stdio.WorkingDirectory))
+            return "must provide workingDirectory as an absolute local path";
+
+        if (stdio.Arguments.Count > MaximumStdioArguments ||
+            stdio.Arguments.Any(argument => argument is null || argument.Any(char.IsControl)) ||
+            stdio.Arguments.Sum(argument => (long)argument.Length) > MaximumStdioArgumentCharacters)
+            return "has invalid arguments; expected a bounded string array without control characters";
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (stdio.EnvironmentAllowlist.Count > MaximumStdioEnvironmentNames ||
+            stdio.EnvironmentAllowlist.Any(name => !IsAllowedEnvironmentName(name) || !seen.Add(name)))
+            return "has an invalid environmentAllowlist; expected distinct environment names without credential or proxy entries";
+
+        return null;
+    }
+
+    private static bool IsLocalAbsolutePath(string path) =>
+        path.Length is > 0 and <= McpServerSettings.MaximumUrlLength &&
+        path == path.Trim() && !path.Any(char.IsControl) &&
+        Path.IsPathFullyQualified(path) &&
+        !path.StartsWith("//", StringComparison.Ordinal) &&
+        (!OperatingSystem.IsWindows() ||
+         (path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && !path.AsSpan(2).Contains(':')));
+
+    private static bool IsAllowedEnvironmentName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > MaximumEnvironmentVariableLength ||
+            name.Any(character => !char.IsAsciiLetterOrDigit(character) && character != '_')) return false;
+
+        var normalized = name.Replace("_", string.Empty, StringComparison.Ordinal).ToUpperInvariant();
+        return !ProtectedEnvironmentNameParts.Any(part => normalized.Contains(part, StringComparison.Ordinal));
     }
 
     /// <summary>

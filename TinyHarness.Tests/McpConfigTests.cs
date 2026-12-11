@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.McpClient;
 
@@ -491,18 +492,101 @@ public class McpConfigTests
         }
     }
 
-    [TestCase("streamableHttp", true)]
-    [TestCase("STREAMABLEHTTP", true)]
-    [TestCase(" streamableHttp ", true)]
-    [TestCase("sse", false)]
-    [TestCase("stdio", false)]
-    [TestCase("", false)]
-    [TestCase(null, false)]
-    public void TransportParser_AcceptsOnlyStreamableHttp(string? text, bool accepted)
+    [TestCase("streamableHttp", "streamableHttp")]
+    [TestCase("STREAMABLEHTTP", "streamableHttp")]
+    [TestCase(" streamableHttp ", "streamableHttp")]
+    [TestCase(" STDIO ", "stdio")]
+    [TestCase("sse", null)]
+    [TestCase("", null)]
+    [TestCase(null, null)]
+    public void TransportParser_CanonicalizesSupportedValues(string? text, string? canonical)
     {
-        Assert.That(McpTransportParser.TryParse(text, out var transport), Is.EqualTo(accepted));
-        if (accepted) Assert.That(McpTransportParser.ToValueString(transport), Is.EqualTo("streamableHttp"));
+        Assert.That(McpTransportParser.TryParse(text, out var transport), Is.EqualTo(canonical is not null));
+        if (canonical is not null) Assert.That(McpTransportParser.ToValueString(transport), Is.EqualTo(canonical));
     }
+
+    [TestCase("host", ProcessExecutionBackendKind.Host)]
+    [TestCase("windowsSandbox", ProcessExecutionBackendKind.WindowsSandbox)]
+    public async Task StdioConfig_RoundTripsOnlyItsOwnFields(string backend, ProcessExecutionBackendKind expectedBackend)
+    {
+        using var root = new TestTempDir();
+        var entry = StdioEntry(root.Root, backend);
+        var input = JsonNode.Parse(Entry(entry.ToJsonString()))!;
+        input["profiles"]![0]!["apiKeyEnvironmentVariable"] = "CUSTOM_PROFILE_VARIABLE";
+        var path = root.WriteFile("user-config.json", input.ToJsonString());
+        var config = await UserConfigStore.LoadAsync(path, CancellationToken.None);
+        await UserConfigStore.SaveAsync(path, config, CancellationToken.None);
+        var reloaded = await UserConfigStore.LoadAsync(path, CancellationToken.None);
+        var saved = JsonNode.Parse(await File.ReadAllTextAsync(path))!["settings"]!["mcpServers"]!["entry"]!.AsObject();
+        var settings = TestAssert.NotNull(reloaded.Settings?.McpServers);
+        var server = settings.Servers["entry"];
+        var stdio = TestAssert.NotNull(server.Stdio);
+        Assert.Multiple(() =>
+        {
+            Assert.That(settings.Diagnostics, Is.Empty);
+            Assert.That(settings.ModelCredentialEnvironmentNames, Is.EqualTo(new[] { "CUSTOM_PROFILE_VARIABLE" }));
+            Assert.That(server.Transport, Is.EqualTo(McpTransportKind.Stdio));
+            Assert.That(server.AllowedTools, Is.EqualTo(new[] { "lookup" }));
+            Assert.That(stdio.Backend, Is.EqualTo(expectedBackend));
+            Assert.That(JsonNode.DeepEquals(saved, entry), Is.True);
+            Assert.That(saved.ContainsKey("url") || saved.ContainsKey("bearerTokenEnvironmentVariable"), Is.False);
+        });
+    }
+
+    [TestCase("missing-backend", "must explicitly select")]
+    [TestCase("relative-executable", "absolute local .exe path")]
+    [TestCase("remote-executable", "absolute local .exe path")]
+    [TestCase("string-arguments", "arguments")]
+    [TestCase("null-environment", "environmentAllowlist")]
+    [TestCase("protected-environment", "environmentAllowlist")]
+    [TestCase("duplicate-environment", "environmentAllowlist")]
+    [TestCase("http-field", "outside the stdio transport schema")]
+    [TestCase("unknown-field", "outside the stdio transport schema")]
+    public async Task BadStdioEntry_IsIsolatedAndItsSensitiveFieldsAreNotPrinted(string fault, string reason)
+    {
+        using var root = new TestTempDir();
+        var entry = StdioEntry(root.Root, "host");
+        switch (fault)
+        {
+            case "missing-backend": entry.Remove("backend"); break;
+            case "relative-executable": entry["command"] = Secret + ".exe"; break;
+            case "remote-executable": entry["command"] = "//remote/share/" + Secret + ".exe"; break;
+            case "string-arguments": entry["arguments"] = Secret; break;
+            case "null-environment": entry["environmentAllowlist"] = null; break;
+            case "protected-environment": entry["environmentAllowlist"] = new JsonArray("SECRET_ENV_NAME"); break;
+            case "duplicate-environment": entry["environmentAllowlist"] = new JsonArray("SAFE_TEST", "safe_test"); break;
+            case "http-field": entry["bearerTokenEnvironmentVariable"] = Secret; break;
+            case "unknown-field": entry[Secret] = Secret; break;
+        }
+
+        var json = JsonNode.Parse(Entry(entry.ToJsonString()))!;
+        json["settings"]!["mcpServers"]!["reference"] = JsonNode.Parse(
+            """{"enabled":true,"url":"https://reference.example.invalid/mcp","allowedTools":["lookup"]}""");
+        var path = root.WriteFile("user-config.json", json.ToJsonString());
+        var config = await UserConfigStore.LoadAsync(path, CancellationToken.None);
+        var settings = TestAssert.NotNull(config.Settings?.McpServers);
+        await UserConfigStore.SaveAsync(path, config, CancellationToken.None);
+        var preserved = JsonNode.Parse(await File.ReadAllTextAsync(path))!["settings"]!["mcpServers"]!["entry"];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(settings.Servers.Keys, Is.EqualTo(new[] { "reference" }));
+            Assert.That(settings.Diagnostics.Single().Message, Does.Contain(reason).And.Not.Contain(Secret));
+            Assert.That(JsonNode.DeepEquals(preserved, entry), Is.True);
+        });
+    }
+
+    private static JsonObject StdioEntry(string directory, string backend) => new()
+    {
+        ["enabled"]              = true,
+        ["transport"]            = "stdio",
+        ["command"]              = Path.Combine(directory, "mcp-test.exe"),
+        ["arguments"]            = new JsonArray("", "literal with spaces and \"quotes\""),
+        ["workingDirectory"]     = directory,
+        ["backend"]              = backend,
+        ["environmentAllowlist"] = new JsonArray("SAFE_TEST"),
+        ["allowedTools"]         = new JsonArray("lookup")
+    };
 
     [Test]
     public async Task SettingsSource_ReportsLoadErrorsByTypeOnly_AndBindsValidFiles()

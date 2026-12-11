@@ -25,7 +25,7 @@ internal static class McpToolName
     /// </summary>
     internal const int MaximumLength = 64;
 
-    private const string  Prefix     = "mcp_";
+    internal const string Prefix     = "mcp_";
     private const int     HashLength = 10;
 
     /// <summary>

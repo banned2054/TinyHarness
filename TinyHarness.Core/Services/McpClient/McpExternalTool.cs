@@ -172,7 +172,8 @@ internal sealed class McpExternalTool : ITool
         RejectProtectedCredentials(argumentsJson, "MCP call refused at preparation because ");
 
         // 目的地取规范化 URI 的 scheme、主机与路径；已校验的 URL 不含 userinfo、查询串与片段。
-        var endpoint  = _registration.Endpoint.GetLeftPart(UriPartial.Path);
+        var endpoint = _registration.Endpoint.GetLeftPart(UriPartial.Path);
+        var transport = _registration.Connection.Endpoint.Scheme == "stdio" ? "stdio" : "streamable-http";
         // 会话约束把这次操作绑定到 server、原始工具名、目的地与参数摘要：拒绝记忆据此精确匹配同一操作。
         var constraint = $"mcp.call;server={_registration.ServerId};tool={_registration.OriginalToolName};url={endpoint};" +
                          $"args={McpFingerprint.Of(argumentsJson)}";
@@ -186,7 +187,7 @@ internal sealed class McpExternalTool : ITool
             RiskLevel              = ToolRiskLevel.Standard,
             SessionConstraint      = constraint,
             SessionGrantConstraint = constraint,
-            ExecutionPolicy        = "transport=streamable-http"                                +
+            ExecutionPolicy        = $"transport={transport}"                                   +
                                       $";server={_registration.ServerId}"                    +
                                       $";endpoint={endpoint}"                                +
                                       $";config={_registration.ConfigFingerprint}"           +
@@ -217,13 +218,13 @@ internal sealed class McpExternalTool : ITool
     /// <remarks>
     ///     <para>
     ///         结局分层：复核未过即“未执行”；server 返回结果或 JSON-RPC 错误即“已派发的确定结局”；
-    ///         发送之后出现超时、断线、取消、响应超限或被阻断的自动重发，一律“结果未知”，返回
+    ///         发送之后出现超时、断线、取消、响应无效或超限、自动重发被阻断，一律“结果未知”，返回
     ///         <see cref="ToolResult.ExecutionIncomplete" /> 或抛出 <see cref="ToolExecutionCanceledException" />，
     ///         由既有未知结果路径处理。任何 SDK、HTTP 或协议异常都在这里转成结果，异常报文不外泄。
     ///     </para>
     ///     <para>
     ///         Outcome layers: a failed recheck is "not executed"; a server result or JSON-RPC error is a "confirmed
-    ///         outcome after dispatch"; a timeout, disconnect, cancellation, over-limit response or blocked automatic
+    ///         outcome after dispatch"; a timeout, disconnect, cancellation, invalid or oversized response or blocked automatic
     ///         re-send after sending is always an "unknown result", returned as
     ///         <see cref="ToolResult.ExecutionIncomplete" /> or thrown as <see cref="ToolExecutionCanceledException" />
     ///         for the existing unknown-result path. Every SDK, HTTP or protocol exception is converted here and its
@@ -281,46 +282,40 @@ internal sealed class McpExternalTool : ITool
         await evidence.RecheckAndCommitAsync(ArmIfCurrent, cancellationToken).ConfigureAwait(false);
         if (voided is not null) return NotExecuted(voided);
 
-        CallToolResult? response = null;
-        Exception?      failure  = null;
+        ToolResult result;
         try
         {
-            _run.Report(McpDiagnosticKind.Dispatch, _registration, preparation.CallId,
-                        "Dispatching the approved single call to " + _registration.Endpoint + ".");
-            // RequestOptions 没有超时，HttpClient.Timeout 在 SSE 响应下只覆盖到响应头：
-            // 整次调用的时限只能由链接令牌约束。
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(_run.ToolTimeout);
-            response = await connection.Client
-                                 .CallToolAsync(new CallToolRequestParams
-                                 {
-                                     Name      = _registration.OriginalToolName,
-                                     Arguments = parameters
-                                 }, timeout.Token)
-                                 .ConfigureAwait(false);
+            CallToolResult response;
+            try
+            {
+                _run.Report(McpDiagnosticKind.Dispatch, _registration, preparation.CallId,
+                            "Dispatching the approved single call to " + _registration.Endpoint + ".");
+                // RequestOptions 没有超时，HttpClient.Timeout 在 SSE 响应下只覆盖到响应头：
+                // 整次调用的时限只能由链接令牌约束。
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(_run.ToolTimeout);
+                response = await connection.Client.CallToolAsync(new CallToolRequestParams
+                {
+                    Name      = _registration.OriginalToolName,
+                    Arguments = parameters
+                }, timeout.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                // 调用结束或取消后，SDK 迟到的重发不得再借用尚未使用的许可。
+                guard.Disarm(attempt);
+            }
+
+            result = McpResultFormatter.Format(_target, response, connection.Credentials, _owner.Limits.MaxResultCharacters);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            failure = ex;
-        }
-        finally
-        {
-            // 调用结束或取消后，SDK 迟到的重发不得再借用尚未使用的许可。
-            guard.Disarm(attempt);
+            return ClassifyFailure(ex, preparation.CallId, attempt, guard.Blocked - blockedBefore, cancellationToken);
         }
 
-        if (failure is null && response is not null)
-        {
-            var result =
-                McpResultFormatter.Format(_target, response, connection.Credentials, _owner.Limits.MaxResultCharacters);
-            _run.Report(McpDiagnosticKind.Outcome, _registration, preparation.CallId,
-                          result.Succeeded
-                              ? "succeeded"
-                              : "dispatched once; the server reported an error (isError)");
-            return result;
-        }
-
-        return ClassifyFailure(failure!, preparation.CallId, attempt, guard.Blocked - blockedBefore, cancellationToken);
+        _run.Report(McpDiagnosticKind.Outcome, _registration, preparation.CallId,
+                    result.Succeeded ? "succeeded" : "dispatched once; the server reported an error (isError)");
+        return result;
     }
 
     private string? ValidateWorkspace(McpDispatchPlan plan)
@@ -373,12 +368,12 @@ internal sealed class McpExternalTool : ITool
 
     /// <summary>
     ///     <para>
-    ///         把发送阶段的异常归入故障分层：发送前失败是“未执行”；发送后的取消沿用
+    ///         把派发与结果解析阶段的异常归入故障分层：发送前失败是“未执行”；发送后的取消沿用
     ///         <see cref="ToolExecutionCanceledException" />；server 的 JSON-RPC 错误是“已派发的确定失败”；
     ///         其余一律“结果未知”。
     ///     </para>
     ///     <para>
-    ///         Classifies a send-phase exception into the failure layers: a failure before sending is "not executed";
+    ///         Classifies dispatch and result decoding failures: a failure before sending is "not executed";
     ///         a cancellation after sending keeps <see cref="ToolExecutionCanceledException" />; a JSON-RPC error from
     ///         the server is a "confirmed failure after dispatch"; everything else is an "unknown result".
     ///     </para>

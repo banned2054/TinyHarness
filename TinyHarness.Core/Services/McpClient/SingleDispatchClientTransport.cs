@@ -31,18 +31,18 @@ internal sealed class McpDispatchAttempt
 
 /// <summary>
 ///     <para>
-///         包裹 <see cref="HttpClientTransport" /> 的一次性派发装饰器。没有装填许可时，任何 tools/call
+///         包裹 SDK 客户端传输的一次性派发装饰器。没有装填许可时，任何 tools/call
 ///         一律被拒绝；装填后只放行第一条 tools/call 并立即消耗许可。SDK 在 server 返回 input_required
 ///         等情况时会自动重发相同的 tools/call，这些重发因此全部被阻断，宿主绝不自动重发工具调用。
 ///     </para>
 ///     <para>
-///         A single-dispatch decorator around <see cref="HttpClientTransport" />. Without an armed permit every
+///         A single-dispatch decorator around an SDK client transport. Without an armed permit every
 ///         tools/call is refused; once armed, exactly the first tools/call is admitted and the permit is spent at once.
 ///         The SDK automatically re-sends an identical tools/call in cases such as a server's input_required answer, and
 ///         all of those re-sends are blocked, so the host never re-sends a tool call automatically.
 ///     </para>
 /// </summary>
-internal sealed class SingleDispatchClientTransport(HttpClientTransport inner) : IClientTransport
+internal sealed class SingleDispatchClientTransport(IClientTransport inner) : IClientTransport
 {
     private readonly Lock          _gate = new();
     private          McpDispatchAttempt? _armed;
@@ -89,7 +89,7 @@ internal sealed class SingleDispatchClientTransport(HttpClientTransport inner) :
     ///     <para>释放内层传输；本装饰器自身不持有需要释放的资源。</para>
     ///     <para>Releases the inner transport; this decorator itself owns nothing that needs releasing.</para>
     /// </summary>
-    internal ValueTask DisposeAsync() => inner.DisposeAsync();
+    internal ValueTask DisposeAsync() => (inner as IAsyncDisposable)?.DisposeAsync() ?? ValueTask.CompletedTask;
 
     private bool TryAdmit(JsonRpcMessage message)
     {

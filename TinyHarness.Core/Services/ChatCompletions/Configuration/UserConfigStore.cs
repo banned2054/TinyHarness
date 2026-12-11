@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Services.ChatCompletions;
@@ -581,9 +582,14 @@ public static class UserConfigStore
         }
     }
 
-    private static readonly string[] McpServerFields =
+    private static readonly string[] McpHttpFields =
     [
         "enabled", "transport", "url", "bearerTokenEnvironmentVariable", "allowedTools"
+    ];
+
+    private static readonly string[] McpStdioFields =
+    [
+        "enabled", "transport", "command", "arguments", "workingDirectory", "backend", "environmentAllowlist", "allowedTools"
     ];
 
     /// <summary>
@@ -596,7 +602,7 @@ public static class UserConfigStore
     ///         config. An invalid server entry is skipped with a diagnostic, and its raw JSON is preserved when saving.
     ///     </para>
     /// </summary>
-    private static McpServersSettings? BindMcpServers(JsonElement settings, string filePath)
+    private static McpServersSettings? BindMcpServers(JsonElement settings, string filePath, UserProfile[]? profiles)
     {
         const string sectionPath = "settings.mcpServers";
         if (!settings.TryGetProperty("mcpServers", out var section) || section.ValueKind == JsonValueKind.Null) return null;
@@ -650,27 +656,32 @@ public static class UserConfigStore
                     throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' contains an invalid Unicode field name.", ex);
                 }
 
+                var transport = ReadMcpTransport(entry, fieldPath, filePath);
+                var stdio = transport == McpTransportKind.Stdio;
+                var fields = stdio ? McpStdioFields : McpHttpFields;
                 var unknown = entry.Select(pair => pair.Key)
-                                   .Where(key => !McpServerFields.Contains(key, StringComparer.Ordinal))
+                                   .Where(key => !fields.Contains(key, StringComparer.Ordinal))
                                    .ToArray();
+                if (unknown.Length > 0 && stdio)
+                    throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' contains field(s) outside the stdio transport schema.");
                 if (unknown.Length > 0)
                     throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' contains unknown field(s) " +
                                                    $"{string.Join(", ", unknown.Select(QuoteField))}; expected: " +
-                                                   $"{string.Join(", ", McpServerFields)}.");
+                                                   $"{string.Join(", ", fields)}.");
 
                 var enabledNode = entry["enabled"];
                 if (enabledNode is not null && enabledNode.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))
                     throw new InvalidDataException($"User config field '{fieldPath}.enabled' in '{filePath}' must be a boolean.");
 
-                var url = ReadMcpString(entry, "url", fieldPath, filePath)?.Trim() ?? string.Empty;
                 var server = new McpServerSettings
                 {
                     Id                            = id,
                     Enabled                       = enabledNode?.GetValue<bool>() ?? false,
-                    Transport                     = ReadMcpTransport(entry, fieldPath, filePath),
-                    Url                           = url,
+                    Transport                     = transport,
+                    Url                           = ReadMcpString(entry, "url", fieldPath, filePath)?.Trim() ?? string.Empty,
                     BearerTokenEnvironmentVariable = ReadMcpString(entry, "bearerTokenEnvironmentVariable", fieldPath, filePath),
-                    AllowedTools                  = ReadMcpAllowedTools(entry, fieldPath, filePath)
+                    Stdio                         = stdio ? ReadMcpStdio(entry, fieldPath, filePath) : null,
+                    AllowedTools                  = ReadMcpStrings(entry, "allowedTools", fieldPath, filePath)
                 };
                 if (McpServerSettingsValidator.GetError(server) is { } error)
                     throw new InvalidDataException($"User config field '{fieldPath}' in '{filePath}' {error}; the server was skipped.");
@@ -691,6 +702,8 @@ public static class UserConfigStore
             Servers         = servers,
             Diagnostics     = diagnostics,
             RejectedEntries = rejected,
+            ModelCredentialEnvironmentNames = profiles?.Select(profile => profile.ApiKeyEnvironmentVariable)
+                                                       .Where(name => !string.IsNullOrEmpty(name)).ToArray() ?? [],
             RejectedPropertiesWithUnreadableIds = rejectedProperties
         };
     }
@@ -705,22 +718,42 @@ public static class UserConfigStore
                                              $"unsupported value; expected {McpTransportParser.AcceptedValuesText}.");
     }
 
-    private static IReadOnlyList<string> ReadMcpAllowedTools(JsonObject entry, string fieldPath, string filePath)
+    private static McpStdioSettings ReadMcpStdio(JsonObject entry, string fieldPath, string filePath)
     {
-        if (entry["allowedTools"] is not { } node) return [];
-        if (node is not JsonArray array)
-            throw new InvalidDataException($"User config field '{fieldPath}.allowedTools' in '{filePath}' must be an array.");
+        var backend = ReadMcpString(entry, "backend", fieldPath, filePath) switch
+        {
+            McpStdioSettings.HostBackend    => ProcessExecutionBackendKind.Host,
+            McpStdioSettings.SandboxBackend => ProcessExecutionBackendKind.WindowsSandbox,
+            _ => throw new InvalidDataException($"User config field '{fieldPath}.backend' in '{filePath}' must explicitly select " +
+                                               $"'{McpStdioSettings.HostBackend}' or '{McpStdioSettings.SandboxBackend}'.")
+        };
+        return new McpStdioSettings
+        {
+            Command              = ReadMcpString(entry, "command", fieldPath, filePath) ?? string.Empty,
+            Arguments            = ReadMcpStrings(entry, "arguments", fieldPath, filePath, allowNull : false),
+            WorkingDirectory     = ReadMcpString(entry, "workingDirectory", fieldPath, filePath) ?? string.Empty,
+            Backend              = backend,
+            EnvironmentAllowlist = ReadMcpStrings(entry, "environmentAllowlist", fieldPath, filePath, allowNull : false)
+        };
+    }
 
-        var tools = new List<string>(array.Count);
+    private static IReadOnlyList<string> ReadMcpStrings(
+        JsonObject entry, string property, string fieldPath, string filePath, bool allowNull = true)
+    {
+        if (!entry.TryGetPropertyValue(property, out var node) || (allowNull && node is null)) return [];
+        if (node is not JsonArray array)
+            throw new InvalidDataException($"User config field '{fieldPath}.{property}' in '{filePath}' must be an array.");
+
+        var values = new List<string>(array.Count);
         for (var i = 0; i < array.Count; i++)
         {
             if (array[i] is not JsonValue element || element.GetValueKind() is not JsonValueKind.String)
-                throw new InvalidDataException($"User config field '{fieldPath}.allowedTools[{i}]' in '{filePath}' must be a string.");
+                throw new InvalidDataException($"User config field '{fieldPath}.{property}[{i}]' in '{filePath}' must be a string.");
 
-            tools.Add(DecodeMcpString(element, $"{fieldPath}.allowedTools[{i}]", filePath));
+            values.Add(DecodeMcpString(element, $"{fieldPath}.{property}[{i}]", filePath));
         }
 
-        return tools;
+        return values;
     }
 
     private static string? ReadMcpString(JsonObject entry, string property, string fieldPath, string filePath)
@@ -1155,23 +1188,39 @@ public static class UserConfigStore
             var entry = new JsonObject
             {
                 // transport 始终显式写出，默认禁用时不写 enabled，与其余设置段省略缺省值的写法一致。
-                ["transport"] = McpTransportParser.ToValueString(server.Transport),
-                ["url"]       = server.Url
+                ["transport"] = McpTransportParser.ToValueString(server.Transport)
             };
-            if (server.Enabled) entry["enabled"] = true;
-            if (!string.IsNullOrEmpty(server.BearerTokenEnvironmentVariable))
-                entry["bearerTokenEnvironmentVariable"] = server.BearerTokenEnvironmentVariable;
-            if (server.AllowedTools.Count > 0)
+            if (server.Stdio is { } stdio)
             {
-                var allowed = new JsonArray();
-                foreach (var tool in server.AllowedTools) allowed.Add((JsonNode?)JsonValue.Create(tool));
-                entry["allowedTools"] = allowed;
+                entry["command"] = stdio.Command;
+                entry["arguments"] = WriteMcpStrings(stdio.Arguments);
+                entry["workingDirectory"] = stdio.WorkingDirectory;
+                entry["backend"] = stdio.Backend == ProcessExecutionBackendKind.Host
+                    ? McpStdioSettings.HostBackend
+                    : McpStdioSettings.SandboxBackend;
+                entry["environmentAllowlist"] = WriteMcpStrings(stdio.EnvironmentAllowlist);
             }
+            else
+            {
+                entry["url"] = server.Url;
+                if (!string.IsNullOrEmpty(server.BearerTokenEnvironmentVariable))
+                    entry["bearerTokenEnvironmentVariable"] = server.BearerTokenEnvironmentVariable;
+            }
+            if (server.Enabled) entry["enabled"] = true;
+            if (server.AllowedTools.Count > 0)
+                entry["allowedTools"] = WriteMcpStrings(server.AllowedTools);
 
             node[server.Id] = entry;
         }
 
         return node;
+    }
+
+    private static JsonArray WriteMcpStrings(IReadOnlyList<string> values)
+    {
+        var array = new JsonArray();
+        foreach (var value in values) array.Add((JsonNode?)JsonValue.Create(value));
+        return array;
     }
 
     /// <summary>
@@ -1375,7 +1424,7 @@ public static class UserConfigStore
             Worker         = workerSettings,
             WindowsSandbox = BindWindowsSandbox(settingsNode, filePath),
             Network        = BindNetworkSettings(settingsNode, filePath),
-            McpServers     = BindMcpServers(rawRoot.GetProperty("settings"), filePath)
+            McpServers     = BindMcpServers(rawRoot.GetProperty("settings"), filePath, profiles)
         };
 
         var result = new UserConfig
