@@ -192,6 +192,7 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        run.Complete(Register(run, candidates, reservedToolNames));
     }
 
     /// <summary>
@@ -498,6 +499,79 @@ public sealed class McpToolProvider : ISessionMcpToolProvider
         }
 
         return null;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         为候选工具生成模型可见名称并做冲突检查：生成名相异的歧义项与内置名一律不注册，
+    ///         通过检查的工具经工作区守卫包装后按名称排序返回。
+    ///     </para>
+    ///     <para>
+    ///         Generates model-facing names for the candidates and checks conflicts: ambiguous entries sharing a
+    ///         generated name and built-in names are never registered; tools that pass are wrapped by the workspace
+    ///         guard and returned sorted by name.
+    ///     </para>
+    /// </summary>
+    private IReadOnlyList<ITool> Register(McpRunToolSet run, List<McpToolCandidate> candidates, IReadOnlyList<string> reservedToolNames)
+    {
+        var byName = new Dictionary<string, List<McpToolCandidate>>(StringComparer.Ordinal);
+        foreach (var entry in candidates)
+        {
+            entry.ToolName = McpToolName.Create(entry.Server.Id, entry.OriginalToolName);
+            if (entry.Connection.Credentials.Contains(entry.ToolName))
+            {
+                ReportDiscovery(entry.Connection, null, CredentialMetadataRejection);
+                continue;
+            }
+
+            if (!byName.TryGetValue(entry.ToolName, out var group)) byName[entry.ToolName] = group = [];
+            group.Add(entry);
+        }
+
+        var tools = new List<ITool>();
+        foreach (var (name, group) in byName)
+        {
+            if (group.Count > 1)
+            {
+                // 不同的 server 或原始工具名折叠成了同一个模型可见名称：无法保证派发身份，全部不注册。
+                foreach (var ambiguous in group)
+                    ReportDiscovery(ambiguous.Connection, ambiguous.OriginalToolName,
+                                    $"Its model-facing name '{name}' collides with another MCP tool; the ambiguous tool was not registered.");
+                continue;
+            }
+
+            // 内置名优先：外部工具撞名即丢弃，绝不替换或挤掉内置工具。
+            if (reservedToolNames.Any(reserved => string.Equals(reserved, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                ReportDiscovery(group[0].Connection, group[0].OriginalToolName,
+                                $"Its model-facing name '{name}' collides with a built-in tool; the external tool was not registered.");
+                continue;
+            }
+
+            var candidate = group[0];
+            var registration = new McpToolRegistration
+            {
+                ServerId           = candidate.Server.Id,
+                Endpoint           = candidate.Connection.Endpoint,
+                Connection         = candidate.Connection,
+                OriginalToolName   = candidate.OriginalToolName,
+                ToolName           = candidate.ToolName,
+                Description        = candidate.Description,
+                Schema             = candidate.Schema,
+                ConfigFingerprint  = McpFingerprint.Of(ConfigIdentity(candidate.Server)),
+                CatalogFingerprint = candidate.CatalogFingerprint
+            };
+            var external = new McpExternalTool(this, run, registration);
+            if (candidate.Connection.Credentials.Contains(external.Definition.Description))
+            {
+                ReportDiscovery(candidate.Connection, null, CredentialMetadataRejection);
+                continue;
+            }
+
+            tools.Add(WorkspaceAccess.Guard(() => external));
+        }
+
+        return tools.OrderBy(tool => tool.Definition.Name, StringComparer.Ordinal).ToArray();
     }
 
     /// <summary>
