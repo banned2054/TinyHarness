@@ -1,6 +1,7 @@
 using NUnit.Framework;
 using System.Collections.Specialized;
 using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Models.Tools;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
@@ -125,6 +126,30 @@ public sealed class DesktopProcessGroupTests
         Assert.That(tool.ResultText, Is.EqualTo("file contents"));
         Assert.That(groups[1].Items.Single(), Is.Not.SameAs(tool));
         Assert.That(page.Items.OfType<ToolActivityItemViewModel>(), Is.Empty);
+    }
+
+    [TestCase("""mcp call: server "\uD800" tool "search" -> https://example.invalid/mcp""")]
+    [TestCase("""mcp call: server "reference" tool "\uD800" -> https://example.invalid/mcp""")]
+    public async Task InvalidLegacyMcpSummaryFallsBackAndLaterHistoryStillRenders(string summary)
+    {
+        await using var manager = new DesktopSessionManager();
+        var             page    = new SessionViewModel(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        var legacy = History("legacy", "run", SessionHistoryKind.Tool) with
+        {
+            Sequence = 1, InvocationId = "call-1", ToolName = "mcp_reference_search", Capability = ToolCapabilities.McpCall,
+            Summary = summary, State = "ConfirmedResult", Succeeded = true
+        };
+        page.ApplyHistory(legacy);
+        page.ApplyHistory(legacy with
+        {
+            Id = "next", Sequence = 2, InvocationId = "call-2",
+            Summary = """mcp call: server "reference" tool "search" -> https://example.invalid/mcp"""
+        });
+        page.ApplyHistory(History("answer", "run", SessionHistoryKind.Final, "later answer") with { Sequence = 3 });
+
+        var tools = page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.OfType<ToolActivityItemViewModel>();
+        Assert.That(tools.Select(item => item.Title), Is.EqualTo(new[] { "工具调用", "MCP · \"reference\" / \"search\"" }));
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Single().Content, Is.EqualTo("later answer"));
     }
 
     [TestCase(0, false)]

@@ -14,4 +14,10 @@
     <PackageReference Include="NUnit" Version="5.0.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../TinyHarness.Tests/McpHostEntryFixture.cs" Link="TestSupport/McpHostEntryFixture.cs" />
+    <Compile Include="../TinyHarness.Tests/McpLoopbackTestServer.cs" Link="TestSupport/McpLoopbackTestServer.cs" />
+    <Compile Include="../TinyHarness.Tests/MockSseServer.cs" Link="TestSupport/MockSseServer.cs" />
+    <Compile Include="../TinyHarness.Tests/TestTempDir.cs" Link="TestSupport/TestTempDir.cs" />
+  </ItemGroup>
 </Project>
