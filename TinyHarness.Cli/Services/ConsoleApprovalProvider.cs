@@ -1,6 +1,7 @@
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
+using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Cli.Services;
 
@@ -71,12 +72,17 @@ internal sealed class ConsoleApprovalProvider(
 
         var preparation = request.Preparation;
         var isExternal  = request.IsExternalCall;
+        var isMcpLaunch = preparation.Capability == McpStdioLaunchApprovalRequest.Capability;
+        if (isMcpLaunch && LaunchDetailsWouldBeHidden(request))
+            return ApprovalResolution.Unavailable("The MCP launch details could not be displayed safely.");
+
         await output.WriteLineAsync().ConfigureAwait(false);
         // 规则变更批准即提交持久变更；外部 MCP 调用把参数发往外部 server：两者各用独立标题，不套用普通副作用措辞。
         await output.WriteLineAsync(request.IsRuleChange
                                         ? "! Agent requests a persistent command-rule change:"
                                         : isExternal
                                             ? "! Agent requests an external MCP call:"
+                                            : isMcpLaunch ? "! Start a local MCP stdio server:"
                                             : "! Agent requests a side effect:")
                     .ConfigureAwait(false);
         await output.WriteLineAsync($"  level: {DescribeLevel(request.Level, isExternal)}").ConfigureAwait(false);
@@ -86,11 +92,13 @@ internal sealed class ConsoleApprovalProvider(
                  .ConfigureAwait(false);
 
         // 命令摘要与外部 MCP 调用摘要都会离开本机边界（执行或发往外部 server）：已知密钥在展示时隐藏并标记。
-        var commandRedactor = preparation.Capability is "process.execute" or ToolCapabilities.McpCall ? _redactor : null;
+        var commandRedactor = preparation.Capability is "process.execute" or ToolCapabilities.McpCall || isMcpLaunch
+            ? _redactor : null;
         await output.WriteLineAsync($"  {TerminalDisplay.Format(preparation.Summary, commandRedactor)}")
                     .ConfigureAwait(false);
         foreach (var target in preparation.TargetPaths)
-            await output.WriteLineAsync($"  target: {TerminalDisplay.Format(target)}").ConfigureAwait(false);
+            await output.WriteLineAsync($"  target: {TerminalDisplay.Format(target, isMcpLaunch ? _redactor : null)}")
+                        .ConfigureAwait(false);
 
         if (preparation.ToolName == "apply_patch")
         {
@@ -128,6 +136,11 @@ internal sealed class ConsoleApprovalProvider(
                         .ConfigureAwait(false);
             await output.WriteLineAsync("  [y]es confirms this one external call / [d]eny.").ConfigureAwait(false);
         }
+        else if (isMcpLaunch)
+        {
+            await output.WriteLineAsync("  [y]es starts this server for this run / [d]eny. Tool calls require separate approval.")
+                        .ConfigureAwait(false);
+        }
         else
         {
             await output.WriteLineAsync(ScopeHelp(scopes, request.CanSavePersistentRule)).ConfigureAwait(false);
@@ -141,14 +154,24 @@ internal sealed class ConsoleApprovalProvider(
         }
         await output.WriteAsync("  choice: ").ConfigureAwait(false);
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-        var line = isExternal && input is ExclusiveInputReader exclusive
-            ? await exclusive.ReadExternalApprovalLineAsync(cancellationToken).ConfigureAwait(false)
-            : await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-        if (isExternal) cancellationToken.ThrowIfCancellationRequested();
+        var line = input switch
+        {
+            ChatInputRouter router when isMcpLaunch =>
+                await router.ReadStdioLaunchApprovalLineAsync(cancellationToken).ConfigureAwait(false),
+            ExclusiveInputReader exclusive when isExternal || isMcpLaunch =>
+                await exclusive.ReadExternalApprovalLineAsync(cancellationToken).ConfigureAwait(false),
+            _ => await input.ReadLineAsync(cancellationToken).ConfigureAwait(false)
+        };
+        if (isExternal || isMcpLaunch) cancellationToken.ThrowIfCancellationRequested();
         if (line is null)
             return ApprovalResolution.Unavailable("No interactive input available; the operation was not executed.");
 
         var choice = line.Trim().ToLowerInvariant();
+        if (isMcpLaunch)
+            return choice is "y" or "yes"
+                ? ApprovalResolution.Granted(GrantScope.SingleOperation)
+                : ApprovalResolution.Denied("The MCP server launch was not approved.");
+
         if (request.IsRuleChange)
         {
             // 只接受明确的保存确认；once/allow once 这类按次措辞按未识别处理，避免误导为一次性授权。
@@ -175,6 +198,12 @@ internal sealed class ConsoleApprovalProvider(
         // 无法识别的输入按拒绝处理：宁可不执行。
         return ApprovalResolution.Denied($"Unrecognized approval input '{choice}'; treated as a denial.");
     }
+
+    private bool LaunchDetailsWouldBeHidden(ApprovalRequest request) =>
+        _redactor.Redact(request.Preparation.ToolName) != request.Preparation.ToolName ||
+        _redactor.Redact(request.Preparation.Summary) != request.Preparation.Summary ||
+        request.Preparation.TargetPaths.Any(path => _redactor.Redact(path) != path) ||
+        (request.DisplayNotes?.Any(note => _redactor.Redact(note) != note) ?? false);
 
     /// <summary>把执行分类转成面向终端的说明；外部 MCP 调用不是本机执行，按“发往外部 server 的单次请求”说明。</summary>
     private static string DescribeLevel(PermissionLevel level, bool externalCall) => externalCall

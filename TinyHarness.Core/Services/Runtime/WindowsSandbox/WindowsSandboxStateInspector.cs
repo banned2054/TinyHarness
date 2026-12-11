@@ -74,6 +74,65 @@ public sealed class WindowsSandboxStateInspector
     }
 
     /// <summary>
+    ///     <para>启动宿主进程前只读复核受信配置指向的实际沙箱部署；常设联网时也检查本机在线账户。</para>
+    ///     <para>Rechecks the live sandbox deployment selected by trusted settings before host launch, including the local online account when required.</para>
+    /// </summary>
+    internal static async ValueTask<bool> IsDeploymentReadyForHostLaunchAsync(
+        WindowsSandboxSettings? settings, string workspaceRoot, IReadOnlyDictionary<string, string> knownSecrets,
+        string? appBaseDirectory, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows() || settings is not { Enabled: true }) return false;
+
+        var components = await Task.Run(() => ResolveDeployment(settings, workspaceRoot, knownSecrets, appBaseDirectory),
+                                        cancellationToken).ConfigureAwait(false);
+        if (components is null) return false;
+
+        var inspector = new WindowsSandboxStateInspector(components);
+        if (!(await inspector.InspectAsync(cancellationToken).ConfigureAwait(false)).Ready)
+            return false;
+
+        // 刷新门可能清理旧租约。并发刷新造成的读取失败按未就绪处理。
+        return settings.NetworkPolicy != SandboxNetworkPolicy.Enabled ||
+               (await inspector.InspectOnlineAccountAsync(cancellationToken).ConfigureAwait(false)).Ready;
+    }
+
+    private static WindowsSandboxComponents? ResolveDeployment(
+        WindowsSandboxSettings settings, string workspaceRoot, IReadOnlyDictionary<string, string> knownSecrets,
+        string? appBaseDirectory)
+    {
+        var plan = WindowsSandboxPolicyPlanner.Plan(settings, workspaceRoot, knownSecrets,
+                                                    appBaseDirectory : appBaseDirectory);
+        if (SandboxFinalPathResolver.TryResolveDirectoryIdentity(plan.SandboxHome) is not { } home) return null;
+
+        var writeRoots = SandboxIsolationPolicy.Deduplicate(
+        [
+            workspaceRoot, .. plan.AdditionalWriteRoots, .. plan.Policy.EffectiveWriteRoots,
+            .. plan.Policy.TempWriteRoots, .. plan.TempRoot is { } tempRoot ? new[] { tempRoot } : []
+        ]);
+        var exclusions = WindowsSandboxComponentResolver.ComponentExclusionRoots(writeRoots, plan.SandboxHome);
+        var setup = WindowsSandboxComponentResolver.ValidateExecutableForUse(plan.ResolvedComponents.Setup,
+                                                                             plan.ResolvedComponents.AppBaseDirectory, exclusions);
+        var runner = WindowsSandboxComponentResolver.ValidateExecutableForUse(plan.ResolvedComponents.Runner,
+                                                                               plan.ResolvedComponents.AppBaseDirectory, exclusions);
+        var components = new WindowsSandboxComponents
+        {
+            SandboxHome = home.FinalPath,
+            SetupExecutablePath = setup.FinalPath,
+            RunnerExecutablePath = runner.FinalPath,
+            AllowTcpLoopback = settings.AllowTcpLoopback
+        };
+        foreach (var path in components.ProtectedHomeSubpaths)
+        {
+            var finalPath = SandboxFinalPathResolver.TryGetFinalPathAllowMissing(path);
+            if (WindowsSandboxComponentResolver.FindPlacementConflict(path, finalPath, writeRoots) is not null)
+                return null;
+        }
+
+        return components;
+    }
+
+    /// <summary>
     ///     <para>
     ///         从可信设置推导受管 scratch 与生效 HTTP 缓存根，并只读检查归属声明及 scratch 是否已创建。
     ///         任何推导或读取失败都作为问题返回；本方法不创建目录、不写声明、不调用组合器或提权器。

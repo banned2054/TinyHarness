@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using TinyHarness.Cli;
 using TinyHarness.Cli.Services;
+using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
@@ -15,6 +16,109 @@ namespace TinyHarness.Tests;
 /// </summary>
 public sealed class CliMcpEntryTests
 {
+    [TestCase(true, true, false)]
+    [TestCase(true, true, true)]
+    [TestCase(false, true, false)]
+    [TestCase(true, false, false)]
+    [Platform("Win")]
+    [NonParallelizable]
+    public async Task RunStdioStartsOnlyAfterHumanConfirmationAndPromptsSeparatelyForToolCall(
+        bool sandboxReady, bool interactive, bool cancelWhileWaiting)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var token = deadline.Token;
+        using var fixture = new McpStdioHostFixture();
+        Assert.That(File.Exists(fixture.ProbePath), Is.True, "The isolated stdio probe executable must be built with the tests.");
+        await fixture.SaveAsync(token);
+        await new WorkspaceTrustStore(Path.Combine(fixture.ConfigDirectory, "workspace-trust.json"), [fixture.Workspace])
+              .SaveAsync(WorkspaceDirectoryIdentity.Capture(fixture.Workspace), true, token);
+        var runConfig = Path.Combine(fixture.ConfigDirectory, "run.json");
+        await File.WriteAllTextAsync(runConfig, new JsonObject
+        {
+            ["workspaceRoot"] = fixture.Workspace, ["endpoint"] = McpStdioHostFixture.Endpoint, ["model"] = "offline-model",
+            ["apiKeyEnvironmentVariable"] = McpStdioHostFixture.CredentialVariable, ["contextWindowTokens"] = 64_000
+        }.ToJsonString(), token);
+
+        var savedDirectory = Environment.GetEnvironmentVariable(UserConfigStore.DirectoryOverrideVariable);
+        var savedKey = Environment.GetEnvironmentVariable(McpStdioHostFixture.CredentialVariable);
+        using var runCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task<int>? run = null;
+        try
+        {
+            Environment.SetEnvironmentVariable(UserConfigStore.DirectoryOverrideVariable, fixture.ConfigDirectory);
+            Environment.SetEnvironmentVariable(McpStdioHostFixture.CredentialVariable, McpStdioHostFixture.FakeKey);
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var model = new McpStdioHostFixture.Model();
+            var keysRead = 0;
+            using var approval = new ConsoleExternalApprovalInput(TextWriter.Null, () =>
+            {
+                waiting.TrySetResult();
+                return !cancelWhileWaiting;
+            }, () =>
+            {
+                if (keysRead < 2)
+                {
+                    Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+                    Assert.That(model.Requests, Is.Empty);
+                }
+                else
+                {
+                    Assert.That(File.Exists(fixture.StartupMarker), Is.True);
+                    Assert.That(model.Requests, Has.Count.EqualTo(1));
+                }
+
+                return keysRead++ % 2 == 0
+                    ? new ConsoleKeyInfo('y', ConsoleKey.Y, false, false, false)
+                    : new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            });
+            run = Program.DispatchAsync(["run", "--config", runConfig, "stdio fixture"],
+                                        (TextReader.Null, interactive, approval), runCancellation.Token,
+                                        (model, _ => ValueTask.FromResult(sandboxReady)));
+            if (cancelWhileWaiting)
+            {
+                Assert.That(await Task.WhenAny(waiting.Task, run).WaitAsync(token), Is.SameAs(waiting.Task));
+                Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+                await runCancellation.CancelAsync();
+                Assert.That(await run.WaitAsync(token), Is.EqualTo(130));
+                Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+                Assert.That(model.Requests, Is.Empty);
+                return;
+            }
+
+            Assert.That(await run.WaitAsync(token), Is.Zero);
+            if (!sandboxReady || !interactive)
+            {
+                Assert.That(waiting.Task.IsCompleted, Is.False);
+                Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+                Assert.That(model.Requests.Single().Tools?.Any(tool => tool.Name == McpStdioHostFixture.ToolName), Is.Not.True);
+                return;
+            }
+
+            Assert.That(keysRead, Is.EqualTo(4));
+            Assert.That(model.Requests, Has.Count.EqualTo(2));
+            Assert.That(model.Requests[0].Tools!.Single(tool => tool.Name == McpStdioHostFixture.ToolName).Parameters["type"]!
+                             .GetValue<string>(), Is.EqualTo("object"));
+            Assert.That(model.Requests[1].Messages.Single(message => message.Role == ChatRole.Tool).Content,
+                        Does.Contain("offline response"));
+        }
+        finally
+        {
+            try
+            {
+                if (run is { IsCompleted: false })
+                {
+                    await runCancellation.CancelAsync();
+                    await run.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(UserConfigStore.DirectoryOverrideVariable, savedDirectory);
+                Environment.SetEnvironmentVariable(McpStdioHostFixture.CredentialVariable, savedKey);
+            }
+        }
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     [NonParallelizable]

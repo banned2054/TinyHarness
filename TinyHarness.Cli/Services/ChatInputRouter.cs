@@ -16,7 +16,7 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
     private bool                           _disposed;
     private bool                           _eof;
     private Exception?                     _fault;
-    private TaskCompletionSource<string?>? _prompt;
+    private InputPrompt?                   _prompt;
     private Task?                          _pump;
 
     internal void SetActiveHandler(Func<string?, Task>? handler)
@@ -42,9 +42,19 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
         }
     }
 
-    public override async ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken)
+    public override ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken) =>
+        ReadPromptAsync(false, cancellationToken);
+
+    /// <summary>
+    ///     <para>等待 stdio 启动答复；运行中只有启动审批支持的答复交给提示。</para>
+    ///     <para>Reads a stdio launch reply, routing only its supported replies to the active prompt.</para>
+    /// </summary>
+    internal ValueTask<string?> ReadStdioLaunchApprovalLineAsync(CancellationToken cancellationToken) =>
+        ReadPromptAsync(true, cancellationToken);
+
+    private async ValueTask<string?> ReadPromptAsync(bool stdioLaunch, CancellationToken cancellationToken)
     {
-        TaskCompletionSource<string?> prompt;
+        InputPrompt prompt;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -59,7 +69,7 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
             }
 
             if (_eof) return null;
-            prompt  =   new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            prompt  =   new InputPrompt(stdioLaunch, cancellationToken);
             _prompt =   prompt;
             _pump   ??= Task.Run(PumpAsync);
             Wake();
@@ -67,7 +77,7 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
 
         try
         {
-            return await prompt.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return await prompt.Reply.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -105,13 +115,13 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
                     if (line is null)
                     {
                         _eof = true;
-                        _prompt?.TrySetResult(null);
+                        _prompt?.Reply.TrySetResult(null);
                         _prompt = null;
                     }
-                    else if (_prompt is not null &&
-                             (handler is null || IsApprovalReply(line)))
+                    else if (_prompt is { } prompt && !prompt.Token.IsCancellationRequested &&
+                             (handler is null || IsApprovalReply(line, prompt.StdioLaunch)))
                     {
-                        _prompt.TrySetResult(line);
+                        prompt.Reply.TrySetResult(line);
                         _prompt = null;
                         handler = null;
                     }
@@ -154,7 +164,7 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
             lock (_gate)
             {
                 _fault = ex;
-                _prompt?.TrySetException(new IOException("The chat input pump failed.", ex));
+                _prompt?.Reply.TrySetException(new IOException("The chat input pump failed.", ex));
                 _prompt = null;
                 handler = _activeHandler;
             }
@@ -163,11 +173,18 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
         }
     }
 
-    private static bool IsApprovalReply(string line) => line.Trim().ToLowerInvariant() is
-        "a" or "allow" or "once" or "allow once" or "y" or "yes" or
-        "r" or "rule" or "save" or "p" or "prefix" or
-        "t" or "turn" or
-        "s" or "session" or "allow session" or "d" or "deny" or "n" or "no";
+    private static bool IsApprovalReply(string line, bool stdioLaunch)
+    {
+        var choice = line.Trim().ToLowerInvariant();
+        return choice is "y" or "yes" or "d" or "deny" or "n" or "no" ||
+               !stdioLaunch && choice is "a" or "allow" or "once" or "allow once" or "r" or "rule" or "save" or
+                                         "p" or "prefix" or "t" or "turn" or "s" or "session" or "allow session";
+    }
+
+    private sealed record InputPrompt(bool StdioLaunch, CancellationToken Token)
+    {
+        internal TaskCompletionSource<string?> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     protected override void Dispose(bool disposing)
     {
@@ -177,7 +194,7 @@ internal sealed class ChatInputRouter(TextReader inner) : TextReader
             if (_disposed) return;
             _disposed      = true;
             _activeHandler = null;
-            _prompt?.TrySetCanceled();
+            _prompt?.Reply.TrySetCanceled();
             _prompt = null;
             _lifetime.Cancel();
         }

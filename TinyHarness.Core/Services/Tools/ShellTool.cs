@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
@@ -137,6 +138,15 @@ public sealed class ShellTool : ITool
     private readonly IProcessExecutionBackend                                        _processBackend;
 
     private readonly Workspace _workspace;
+
+    /// <summary>
+    ///     <para>以当前 Shell 的工作区和已知密钥范围只读检查沙箱部署。</para>
+    ///     <para>Checks the sandbox deployment read-only using this shell's workspace and known secrets.</para>
+    /// </summary>
+    internal ValueTask<bool> IsSandboxDeploymentReadyForHostLaunchAsync(
+        WindowsSandboxSettings? settings, string appBaseDirectory, CancellationToken cancellationToken) =>
+        WindowsSandboxStateInspector.IsDeploymentReadyForHostLaunchAsync(settings, _workspace.Root, _knownSecrets,
+                                                                         appBaseDirectory, cancellationToken);
 
     public ShellTool(Workspace                            workspace, int? defaultTimeoutSeconds = null,
                      IReadOnlyDictionary<string, string>? knownSecrets         = null,

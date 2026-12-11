@@ -148,7 +148,8 @@ internal static class Program
     /// </summary>
     internal static async Task<int> DispatchAsync(
         string[] args, (TextReader Reader, bool Interactive, TextReader? ExternalApproval)? runInput = null,
-        CancellationToken runCancellationToken = default)
+        CancellationToken runCancellationToken = default,
+        (IChatCompletionClient Model, Func<CancellationToken, ValueTask<bool>> SandboxReady)? stdioTest = null)
     {
         if (OperatingSystem.IsWindows() && SandboxRuntimeTempSlotReaper.IsCommandLine(args))
             return await SandboxRuntimeTempSlotReaper.RunCommandLineAsync(args, Console.Error).ConfigureAwait(false);
@@ -190,7 +191,7 @@ internal static class Program
             case CliCommandKind.Run :
                 var input = runInput ?? (Console.In, !Console.IsInputRedirected, new ConsoleExternalApprovalInput(Console.Out));
                 return await RunAsync(options.Prompt!, options.ConfigPath, options.ReasoningDisplay, input,
-                                      runCancellationToken).ConfigureAwait(false);
+                                      runCancellationToken, stdioTest).ConfigureAwait(false);
 
             case CliCommandKind.Chat :
                 return await RunChatAsync(options.ConfigPath, options.ResumeSessionId, options.ReasoningDisplay);
@@ -251,7 +252,8 @@ internal static class Program
     /// </remarks>
     private static async Task<int> RunAsync(
         string prompt, string? configPath, ReasoningDisplayMode reasoningDisplay,
-        (TextReader Reader, bool Interactive, TextReader? ExternalApproval) input, CancellationToken cancellationToken)
+        (TextReader Reader, bool Interactive, TextReader? ExternalApproval) input, CancellationToken cancellationToken,
+        (IChatCompletionClient Model, Func<CancellationToken, ValueTask<bool>> SandboxReady)? stdioTest)
     {
         using var cts                = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var cancelRegistration = new ConsoleCancellation(cts);
@@ -271,7 +273,8 @@ internal static class Program
         // 常设信任未确认不阻断 run：联网与附加写根写按逐次审批运行，提示确认入口。
         await WriteStandingTrustNoticeAsync(migrationConfig, Console.Error).ConfigureAwait(false);
 
-        var composition = await ComposeAgentAsync(configPath, cts.Token, true, reader).ConfigureAwait(false);
+        var composition = await ComposeAgentAsync(configPath, cts.Token, true, reader, modelOverride : stdioTest?.Model)
+                              .ConfigureAwait(false);
         await using var events =
             new ConsoleHostEventSink(composition.KnownSecrets, reasoningDisplay : reasoningDisplay);
 
@@ -322,7 +325,12 @@ internal static class Program
                                              modelTimeouts : (composition.Model as MicrosoftAiChatClient)
                                            ?.EffectiveTimeouts,
                                              compositionGuard : composition.CompositionGuard,
-                                             mcpTools : CreateMcpToolProvider(composition.Permissions, composition.Access.State, events));
+                                             mcpTools : CreateMcpToolProvider(composition.Permissions, composition.Access.State, events))
+        {
+            EnsureMcpStdioSandboxReadyAsync = input.Interactive
+                ? token => CheckMcpStdioSandboxReadyAsync(composition, token, stdioTest?.SandboxReady)
+                : null
+        };
         activeHost = host;
 
         await host.ChangeApprovalModeAsync(composition.DefaultApprovalMode, cts.Token).ConfigureAwait(false);
@@ -524,7 +532,11 @@ internal static class Program
                                                 ?.EffectiveTimeouts,
                                                   compositionGuard : composition.CompositionGuard,
                                                   mcpTools : CreateMcpToolProvider(newStack.Permissions, composition.Access.State,
-                                                                                   events));
+                                                                                   events))
+                {
+                    EnsureMcpStdioSandboxReadyAsync = Console.IsInputRedirected ? null
+                        : token => CheckMcpStdioSandboxReadyAsync(composition, token)
+                };
                 await createdHost.ChangeModelAsync(new SessionModelBinding(selectedIdentity, selectedClient!,
                                                                            selectedOptions.Context,
                                                                            selectedOptions.ReasoningEffort,
@@ -623,7 +635,11 @@ internal static class Program
                                                knownSecrets : composition.KnownSecrets,
                                                compositionGuard : composition.CompositionGuard,
                                                mcpTools : CreateMcpToolProvider(resumeStack.Permissions,
-                                                                                composition.Access.State, events));
+                                                                                composition.Access.State, events))
+                    {
+                        EnsureMcpStdioSandboxReadyAsync = Console.IsInputRedirected ? null
+                            : token => CheckMcpStdioSandboxReadyAsync(composition, token)
+                    };
                     await Console.Out.WriteLineAsync("  model     : " + outcome.ReselectionReason);
                     await Console.Out.WriteLineAsync(
                                                      "  model     : the session history stays resumable; select a model with " +
@@ -646,7 +662,11 @@ internal static class Program
                                          ?.EffectiveTimeouts,
                                            compositionGuard : composition.CompositionGuard,
                                            mcpTools : CreateMcpToolProvider(resumeStack.Permissions,
-                                                                            composition.Access.State, events));
+                                                                            composition.Access.State, events))
+                {
+                    EnsureMcpStdioSandboxReadyAsync = Console.IsInputRedirected ? null
+                        : token => CheckMcpStdioSandboxReadyAsync(composition, token)
+                };
 
                 // 恢复不经过会话内切换入口：把本次实际使用的客户端路由交给 Core 核对；
                 // 不一致时按选择事务采纳当前路由并开启新 epoch，隔离旧路由产生的 opaque 推理。
@@ -1137,7 +1157,7 @@ internal static class Program
     /// </exception>
     internal static async Task<AgentComposition> ComposeAgentAsync(
         string? configPath, CancellationToken cancellationToken, bool persistSessions = false, TextReader? input = null,
-        bool    allowMissingModelCredentials = false)
+        bool    allowMissingModelCredentials = false, IChatCompletionClient? modelOverride = null)
     {
         var resolution = await ConfigResolver.ResolveAsync(configPath, cancellationToken).ConfigureAwait(false);
         var config     = resolution.Config;
@@ -1366,12 +1386,12 @@ internal static class Program
         var executionPolicy = access.Policy;
 
         // 降级组合（恢复入口且凭据缺失）没有客户端与路由；其余执行栈照常组装。
-        var model = apiKey is null
+        var model = modelOverride ?? (apiKey is null
             ? null
             : ModelClientFactory.Create(config.Model, config.Endpoint, apiKey, config.ChatApi,
                                         userConfig.Settings?.Network, networkProfile?.Network,
                                         new WindowsCredentialStore(),
-                                        userConfig.Settings?.ModelTimeouts ?? ModelTimeouts.Default);
+                                        userConfig.Settings?.ModelTimeouts ?? ModelTimeouts.Default));
         // 与 Desktop 同构：文件工具与 shell 槽位共用允许外部路径的 workspace。allowExternalPaths
         // 只放开 Prepare 期的词法越界拒绝，让越界读/敏感读/越界写到达权限引擎的 L1 广泛读基线
         // 与 L2 审批；实际授权仍由引擎与沙箱 OS 边界决定，不扩大 shell 工作目录以外的边界。
@@ -1663,6 +1683,28 @@ internal static class Program
         PermissionEngine permissions, WorkspaceAccessState workspaceAccess, IMcpDiagnosticSink diagnostics) =>
         new(permissions, workspaceAccess, new UserConfigMcpSettingsSource(UserConfigStore.DefaultFilePath()),
             diagnostics : diagnostics);
+
+    /// <summary>
+    ///     <para>启动 stdio 前检查现有沙箱部署，再重读 CLI 工作区信任。</para>
+    ///     <para>Checks the live sandbox deployment and then rereads CLI workspace trust before stdio launch.</para>
+    /// </summary>
+    private static async ValueTask<bool> CheckMcpStdioSandboxReadyAsync(
+        AgentComposition composition, CancellationToken cancellationToken,
+        Func<CancellationToken, ValueTask<bool>>? sandboxReadyOverride = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (composition.Access.State.IsReadOnly) return false;
+
+        var ready = sandboxReadyOverride is not null
+            ? await sandboxReadyOverride(cancellationToken).ConfigureAwait(false)
+            : composition.Sandbox is not null &&
+              composition.Access.Policy.Backend == ProcessExecutionBackendKind.WindowsSandbox &&
+              await WindowsSandboxStateInspector.IsDeploymentReadyForHostLaunchAsync(
+                  StandingTrustEvaluation.EffectiveSandboxSettings(composition.SandboxSettings, composition.StandingTrust),
+                  composition.Access.State.Identity.Path, composition.KnownSecrets, null, cancellationToken).ConfigureAwait(false);
+
+        return ready && await composition.Access.CheckStdioLaunchTrustAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     ///     <para>通过共享的 <see cref="SandboxCliComposition" /> 从可信用户设置组合 Windows 沙箱。</para>

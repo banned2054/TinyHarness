@@ -221,6 +221,24 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
     }
 
     /// <summary>
+    ///     <para>启动 stdio 前重读当前绑定目录的信任决定，并复核目录仍为同一对象。</para>
+    ///     <para>Rereads consent for the bound workspace and verifies its current identity before stdio launch.</para>
+    /// </summary>
+    internal async ValueTask<bool> CheckStdioLaunchTrustAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (State.IsReadOnly) return false;
+
+        var revision = State.Revision;
+        var identity = State.Identity;
+        if (await _store.ReadAsync(identity, cancellationToken).ConfigureAwait(false) != true) return false;
+
+        await Task.Run(identity.EnsureUnchanged, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return !State.IsReadOnly && State.Revision == revision;
+    }
+
+    /// <summary>
     ///     <para>在空闲输入边界处理 /trust，不发送给模型，不重放旧工具；已可信且启用沙箱时提供显式 ACL 修复。</para>
     ///     <para>
     ///         Handles /trust at an idle input boundary without sending it to a model or replaying tools; offers explicit ACL

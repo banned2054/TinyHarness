@@ -3,12 +3,59 @@ using TinyHarness.Cli.Services;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Tests;
 
 public class ConsoleApprovalProviderTests
 {
+    [TestCase("yes", true, ApprovalResolutionKind.Granted)]
+    [TestCase("allow once", true, ApprovalResolutionKind.Denied)]
+    [TestCase("yes", false, ApprovalResolutionKind.Unavailable)]
+    public async Task McpStdioLaunchUsesDedicatedSingleOperationPrompt(string answer, bool interactive,
+                                                                      ApprovalResolutionKind expected)
+    {
+        var path = Path.GetFullPath("test-mcp.exe");
+        var request = new McpStdioLaunchApprovalRequest("stdio", path, ["contains\nnew-line", "sample"],
+                                                      Path.GetDirectoryName(path)!, ["SystemRoot"], "fixture-identity",
+                                                      "HostProcess", "none").CreatePrompt(null)!;
+        using var output = new StringWriter();
+        using var reader = new ExclusiveInputReader(new InspectingReader(answer, () => Assert.Fail("Used the normal run reader.")),
+                                                    new StringReader(answer));
+        var resolution = await new ConsoleApprovalProvider(reader, output, interactive : interactive)
+                              .PromptAsync(request, CancellationToken.None);
+
+        Assert.That(resolution.Kind, Is.EqualTo(expected));
+        Assert.That(resolution.Scope, Is.EqualTo(expected == ApprovalResolutionKind.Granted ? GrantScope.SingleOperation : null));
+        if (!interactive) return;
+
+        var display = output.ToString();
+        Assert.That(display, Does.Contain("Start a local MCP stdio server"));
+        Assert.That(display, Does.Contain("fixture-identity").And.Contain("SystemRoot").And.Contain("OS isolation"));
+        Assert.That(display, Does.Contain("contains\\nnew-line").And.Not.Contain("contains\nnew-line"));
+        Assert.That(display, Does.Contain("Tool calls require separate approval").And.Not.Contain("[t]urn"));
+    }
+
+    [Test]
+    public async Task McpStdioLaunchWithAnUnreviewableArgumentOrPathDoesNotShowAnApproval()
+    {
+        var path = Path.GetFullPath(Path.Combine("example-secret", "test-mcp.exe"));
+        var launch = new McpStdioLaunchApprovalRequest("stdio", path, [], Path.GetFullPath("."), [], "identity",
+                                                     "HostProcess", "none");
+        Assert.That(launch.CreatePrompt(text => text.Contains("example-secret", StringComparison.Ordinal)), Is.Null);
+        Assert.That((launch with { Arguments = ["--password=fixture-value"] }).CreatePrompt(null), Is.Null);
+        Assert.That((launch with { Arguments = ["\uD800"] }).CreatePrompt(null), Is.Null);
+
+        using var output = new StringWriter();
+        using var input = new InspectingReader("yes", () => Assert.Fail("A hidden path must not be approved."));
+        var approver = new ConsoleApprovalProvider(input, output, new Dictionary<string, string> { ["TEST"] = "example-secret" },
+                                                  interactive : true);
+        var resolution = await approver.PromptAsync(launch.CreatePrompt(null)!, CancellationToken.None);
+        Assert.That(resolution.Kind, Is.EqualTo(ApprovalResolutionKind.Unavailable));
+        Assert.That(output.ToString(), Does.Not.Contain("example-secret"));
+    }
+
     private static ToolPreparation PatchPreparation(TestTempDir dir, string patch) =>
         new ApplyPatchTool(dir.Workspace).Prepare(new ChatToolCall("p", "apply_patch",
                                                                    new JsonObject { ["patch"] = patch }.ToJsonString()));
