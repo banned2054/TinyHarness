@@ -33,7 +33,7 @@ English | [简体中文](Docs/README.md)
 - **Tools** — List, search, read, patch, and run commands with approvals and timeouts.
 - **Context** — Scoped `AGENTS.md` rules, token tracking, and automatic context compaction.
 - **Models** — Provider profiles, configurable context windows, key references, and per-provider proxies.
-- **Integrations** — A read-only MCP worker and Windows Shell sandboxing.
+- **Integrations** — An MCP client for Streamable HTTP and local stdio, a read-only MCP worker, and Windows Shell sandboxing.
 
 ## 🗺️ Limitations
 
@@ -104,6 +104,31 @@ tinyharness chat --session <session-id>
 Sessions default to `%LOCALAPPDATA%\tinyharness\sessions` (override with `settings.sessionStoreDirectory` or `TINYHARNESS_SESSION_STORE_DIR`). Older binaries may refuse logs from newer versions; session-store migration is explicit—close older clients and back up first (`tinyharness help session`, [backup & restore](Docs/Archive/session-storage-plan.md#54-备份恢复与回退)).
 
 Additional CLI groups (`provider`, `model`, `auth`, `config`, `mcp`, `sandbox`, `rules`) are documented under `tinyharness help <command>`. See [budgets](Docs/Archive/task-control-design.md) and [project `AGENTS.md` rules](Docs/Archive/project-instructions-design.md) for defaults and scoping.
+
+In the current source, CLI `run`, `chat`, and Desktop read MCP servers from `settings.mcpServers` in the trusted `user-config.json`. Enable each server and list its original tool names in `allowedTools`. Streamable HTTP uses `"transport": "streamableHttp"`, `url`, and an optional `bearerTokenEnvironmentVariable`. The `tinyharness mcp` command serves the read-only `ask_glm` worker.
+
+For stdio on Windows, merge this example into your user config and substitute your installed server's absolute `.exe` path, absolute working directory, arguments, and tool names. `environmentAllowlist` lists the environment variable names to forward.
+
+```json
+{
+  "settings": {
+    "mcpServers": {
+      "local": {
+        "enabled": true,
+        "transport": "stdio",
+        "backend": "host",
+        "command": "C:\\Tools\\MyMcp\\server.exe",
+        "workingDirectory": "C:\\Tools\\MyMcp",
+        "arguments": [],
+        "environmentAllowlist": [],
+        "allowedTools": ["lookup"]
+      }
+    }
+  }
+}
+```
+
+`"backend": "host"` explicitly selects `HostProcess`. The global Windows sandbox must be enabled and ready at launch. The server runs under the host account without OS isolation. Manually approve the start before discovery and each tool call separately. CLI stdio requires interactive input. If the selected backend is unavailable, TinyHarness skips only that server and continues with HTTP.
 
 <a id="platform-status"></a>
 

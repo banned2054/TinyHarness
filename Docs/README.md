@@ -33,7 +33,7 @@
 - **工具** — 列举、搜索、读取、应用补丁和运行命令，支持审批与超时。
 - **上下文** — 按范围加载 `AGENTS.md`，统计 token 并自动压缩上下文。
 - **模型** — 管理供应商、上下文窗口、密钥引用和独立代理。
-- **集成** — 只读 MCP worker 和 Windows Shell 沙箱。
+- **集成** — Streamable HTTP 与本地 stdio MCP 客户端、只读 MCP worker 和 Windows Shell 沙箱。
 
 ## 🗺️ 限制
 
@@ -104,6 +104,12 @@ tinyharness chat --session <session-id>
 会话默认保存在 `%LOCALAPPDATA%\tinyharness\sessions`（可用 `settings.sessionStoreDirectory` 或 `TINYHARNESS_SESSION_STORE_DIR` 覆盖）。旧版程序可能无法打开新版日志；会话存储迁移需手动触发，迁移前请关闭旧版并备份（见 `tinyharness help session` 及[备份、恢复与回退](Archive/session-storage-plan.md#54-备份恢复与回退)）。
 
 其余子命令组（`provider`、`model`、`auth`、`config`、`mcp`、`sandbox`、`rules`）见 `tinyharness help <命令>`。默认运行预算与 `AGENTS.md` 作用域规则见[运行预算](Archive/task-control-design.md)和[项目规则](Archive/project-instructions-design.md)。
+
+当前源码中，CLI `run`、`chat` 和 Desktop 从可信用户配置 `user-config.json` 的 `settings.mcpServers` 读取 MCP 服务。用 `enabled` 启用服务，在 `allowedTools` 中填写原始工具名。Streamable HTTP 使用 `"transport": "streamableHttp"`、`url` 和可选的 `bearerTokenEnvironmentVariable`。`tinyharness mcp` 提供只读 `ask_glm` worker。
+
+Windows 本地 stdio 使用 `"transport": "stdio"`，在 `command` 和 `workingDirectory` 中分别填写已安装的 `.exe` 和工作目录的绝对路径。`arguments` 是参数数组，`environmentAllowlist` 列出允许传入的环境变量名。[配置示例](../README.md#sessions-budgets-and-integrations)
+
+`"backend": "host"` 显式选择 `HostProcess`，要求全局 Windows 沙箱已启用且就绪。服务以宿主账户运行，无操作系统隔离。先人工批准启动，再逐次人工批准工具调用。CLI stdio 需要交互输入。所选后端不可用时，仅跳过该服务，HTTP 继续可用。
 
 <a id="platform-status"></a>
 
