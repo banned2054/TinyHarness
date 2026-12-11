@@ -29,6 +29,8 @@ internal static class Program
         var command = args.FirstOrDefault();
         if (command == PersistentCommandRuleTestCommand.Name)
             return PersistentCommandRuleTestCommand.Run(args[1..]);
+        if (command == McpStdioTestCommand.Name)
+            return await McpStdioTestCommand.RunAsync(args[1..]).ConfigureAwait(false);
 
         if (!OperatingSystem.IsWindows())
         {
