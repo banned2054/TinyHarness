@@ -36,6 +36,20 @@ public sealed record SessionHistoryItem
     public string? Capability    { get; init; }
     public string? Summary       { get; init; }
 
+    /// <summary>
+    ///     <para>供工具卡展示的脱敏 MCP 服务标识。</para>
+    ///     <para>The redacted MCP server identity for the tool card.</para>
+    /// </summary>
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? McpServerId { get; init; }
+
+    /// <summary>
+    ///     <para>供工具卡展示的脱敏 MCP 原始工具名。</para>
+    ///     <para>The redacted original MCP tool name for the tool card.</para>
+    /// </summary>
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? McpOriginalToolName { get; init; }
+
     public IReadOnlyList<string>? TargetPaths { get; init; }
 
     public string? ExecutionPolicy  { get; init; }

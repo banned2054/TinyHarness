@@ -170,4 +170,10 @@ public sealed record ChatStreamEvent
     ///     Usage or End events.
     /// </summary>
     public string? FinishReason { get; init; }
+
+    /// <summary>
+    ///     <para>随 End 带回的工具参数错误。先结算同一响应的用量，再拒绝该响应。</para>
+    ///     <para>A tool argument error carried by End. Settle usage from the same response before rejecting it.</para>
+    /// </summary>
+    internal string? ToolArgumentError { get; init; }
 }

@@ -116,6 +116,7 @@ public sealed class WorkspaceAccessState(WorkspaceDirectoryIdentity identity)
                 RequestedWriteRoots    = plan.RequestedWriteRoots,
                 RequiresNetworkAccess  = plan.RequiresNetworkAccess,
                 ResourceClassification = plan.ResourceClassification,
+                ExternalCallTarget     = plan.ExternalCallTarget,
                 ExecutionPlan          = new GuardedPlan(this, tool, plan, state.Revision)
             };
         }

@@ -46,4 +46,17 @@ public sealed record ApprovalRequest(
     ///     </para>
     /// </summary>
     public bool IsRuleChange => Preparation.Capability == "permission.rules.write";
+
+    /// <summary>
+    ///     <para>
+    ///         本次请求是一次外部 MCP 调用（<c>mcp.call</c>）：宿主向外部 server 发出一条请求，恒为单次人工确认。
+    ///         宿主据此使用独立的标题与措辞，不显示“批准并保存规则”，也不提供 Turn 或 Session 范围。
+    ///     </para>
+    ///     <para>
+    ///         This request is an external MCP call (<c>mcp.call</c>): the host sends one request to an external
+    ///         server and it is always a single human confirmation. Hosts use a distinct title and wording, show no
+    ///         "approve and save rule", and offer no Turn or Session scope.
+    ///     </para>
+    /// </summary>
+    public bool IsExternalCall => Preparation.Capability == ToolCapabilities.McpCall;
 }

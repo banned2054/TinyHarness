@@ -399,6 +399,7 @@ public sealed partial class AgentLoop
                                                                    true);
 
                 ValidateCallIds(assistant.ToolCalls);
+                ValidateMcpArgumentCredentials(assistant.ToolCalls);
                 _context.Append(assistant);
                 if (_recorder is not null)
                     await _recorder.RecordAssistantAsync(assistant, cancellationToken).ConfigureAwait(false);
@@ -420,7 +421,7 @@ public sealed partial class AgentLoop
                 }
 
                 // 整轮先准备运行基础设施并冻结计划；任一调用无效时整轮不执行请求的操作。
-                var round = await PrepareRoundAsync(_tools, assistant.ToolCalls, cancellationToken)
+                var round = await PrepareRoundAsync(_tools, definitions, assistant.ToolCalls, cancellationToken)
                    .ConfigureAwait(false);
                 if (_instructionBoundary is not null && round.Any(item => item.Preparation is not null))
                 {
@@ -1432,7 +1433,8 @@ public sealed partial class AgentLoop
     }
 
     private static async Task<IReadOnlyList<RoundCall>> PrepareRoundAsync(
-        ToolRegistry tools, IReadOnlyList<ChatToolCall> calls, CancellationToken cancellationToken)
+        ToolRegistry tools, IReadOnlyList<ToolDefinition> definitions, IReadOnlyList<ChatToolCall> calls,
+        CancellationToken cancellationToken)
     {
         var round = new List<RoundCall>(calls.Count);
         foreach (var call in calls)
@@ -1450,7 +1452,9 @@ public sealed partial class AgentLoop
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                round.Add(RoundCall.Failed(call, $"Tool '{call.FunctionName}' failed to prepare: {ex.Message}"));
+                var source = definitions.FirstOrDefault(definition => definition.Name == call.FunctionName)?.ExternalCallTarget;
+                round.Add(RoundCall.Failed(call, $"Tool '{call.FunctionName}' failed to prepare: {ex.Message}",
+                                           source));
             }
         }
 
@@ -1702,7 +1706,7 @@ public sealed partial class AgentLoop
                 throw FinalDispatchBlockedException.ForAmendment();
             commit = await ruleService.CommitProposalLockedAsync(pendingSave.Proposal, cancellationToken,
                                                                 ValidateBeforeReplaceAsync,
-                                                                _control is null ? null : CommitRuleConfirmationAsync)
+                                                                 _control is null ? null : CommitBeforeAmendmentAsync)
                                       .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException
@@ -1758,11 +1762,32 @@ public sealed partial class AgentLoop
     ///         shown on the approval card and confirmed by the human, other tools run the frozen plan, and
     ///         side-effect outcomes feed the session audit.
     ///     </para>
+    ///     <para>
+    ///         外部调用沿异步流接收已消费的派发证据，在准备发送时复核整轮，并与补充受理串行装填许可。
+    ///     </para>
+    ///     <para>
+    ///         External calls receive consumed dispatch evidence along the async flow so they can recheck the round
+    ///         when ready to send and serialize arming the permit with amendment acceptance.
+    ///     </para>
     /// </summary>
     private async Task<ToolResult> ExecuteToolAsync(
         ITool tool, ToolPreparation preparation, PermissionEngine.DispatchAuthorization? authorization,
         Func<CancellationToken, Task> checkFinalDispatch, CancellationToken cancellationToken)
     {
+        async Task RecheckAndCommitExternalDispatchAsync(Action commit, CancellationToken token)
+        {
+            try
+            {
+                await checkFinalDispatch(token).ConfigureAwait(false);
+                await CommitBeforeAmendmentAsync(commit, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (token.IsCancellationRequested)
+            {
+                throw new FinalDispatchBlockedException("The run was cancelled before this call started.",
+                                                        cancelled: true, innerException: ex);
+            }
+        }
+
         async Task ValidateRuleProposalDispatchAsync(CancellationToken token)
         {
             await checkFinalDispatch(token).ConfigureAwait(false);
@@ -1796,9 +1821,12 @@ public sealed partial class AgentLoop
             var result = authorization?.ConfirmedRuleProposal is { } confirmedProposal
                 ? await ManageCommandRulesTool.DispatchConfirmedProposalAsync(
                         tool, preparation, confirmedProposal, ValidateRuleProposalDispatchAsync, cancellationToken,
-                        _control is null ? null : CommitRuleConfirmationAsync)
+                         _control is null ? null : CommitBeforeAmendmentAsync)
                     .ConfigureAwait(false)
-                : await tool.ExecuteAsync(preparation, cancellationToken).ConfigureAwait(false);
+                : await DispatchEvidenceScope.InvokeAsync(_permissions, preparation, authorization,
+                                                          RecheckAndCommitExternalDispatchAsync,
+                                                          () => tool.ExecuteAsync(preparation, cancellationToken))
+                    .ConfigureAwait(false);
             if (result.Succeeded                                        &&
                 preparation.Capability == "permission.rules.write"      &&
                 _recorder is { } ruleAuditRecorder)
@@ -1971,7 +1999,8 @@ public sealed partial class AgentLoop
                     InvocationId     = NextInvocationId(),
                     ToolName         = item.Call.FunctionName,
                     Summary          = $"{item.Call.FunctionName}()",
-                    PreparationError = item.Error
+                    PreparationError = item.Error,
+                    ExternalCallTarget = item.ExternalCallTarget
                 };
             records[item.Call.Id] = record;
             _toolCallRecords.Add(record);
@@ -2010,6 +2039,8 @@ public sealed partial class AgentLoop
     /// </summary>
     private sealed record RoundCall(ChatToolCall Call, ITool? Tool, ToolPreparation? Preparation, string? Error)
     {
+        public ExternalCallTarget? ExternalCallTarget { get; private init; }
+
         /// <summary>
         ///     <para>
         ///         创建可进入授权阶段的调用记录。
@@ -2029,7 +2060,8 @@ public sealed partial class AgentLoop
         ///         Creates a non-executable call record carrying its preparation error.
         ///     </para>
         /// </summary>
-        public static RoundCall Failed(ChatToolCall call, string error) => new(call, null, null, error);
+        public static RoundCall Failed(ChatToolCall call, string error, ExternalCallTarget? externalCallTarget = null) =>
+            new(call, null, null, error) { ExternalCallTarget = externalCallTarget };
     }
 
     /// <summary>

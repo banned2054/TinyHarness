@@ -17,6 +17,19 @@ namespace TinyHarness.Core.Models.Tools;
 /// </remarks>
 public static class ToolCapabilities
 {
+    /// <summary>
+    ///     <para>
+    ///         外部 MCP server 工具调用的能力名。它让宿主向外部服务发起请求，归入非只读操作；
+    ///         常设网络信任、Shell 命令规则、已有 Grant 与 server 自报的 readOnlyHint 都不产生这项授权。
+    ///     </para>
+    ///     <para>
+    ///         The capability of an external MCP server tool call. It makes the host send a request to an external
+    ///         service and counts as non-read-only; standing network trust, shell command rules, existing grants and a
+    ///         server's own readOnlyHint never produce authority for it.
+    ///     </para>
+    /// </summary>
+    public const string McpCall = "mcp.call";
+
     private static readonly HashSet<string> ReadOnlyCapabilities = new(StringComparer.Ordinal)
     {
         "filesystem.list",

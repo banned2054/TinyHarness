@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using TinyHarness.Core.Models.Tools;
 
 namespace TinyHarness.Core.Models.Agent;
 
@@ -63,6 +64,12 @@ public sealed class ToolCallRecord
     public string? PreparationError { get; init; }
 
     /// <summary>
+    ///     <para>准备失败时已知的外部来源，仅供当前运行投影历史。</para>
+    ///     <para>The external source known at preparation failure, used to project history in the current run.</para>
+    /// </summary>
+    internal ExternalCallTarget? ExternalCallTarget { get; init; }
+
+    /// <summary>
     ///     <para>工具未开始的原因，例如项目规则变化导致延期；与准备失败及授权拒绝分开记录。</para>
     ///     <para>
     ///         Why the tool did not start, such as deferral after project-rule changes; distinct from preparation failure
@@ -94,6 +101,7 @@ public sealed class ToolCallRecord
         SideEffects      = SideEffects,
         Summary          = Summary,
         PreparationError = PreparationError,
+        ExternalCallTarget = ExternalCallTarget,
         NotStartedReason = NotStartedReason,
         Approval         = Approval,
         State            = State

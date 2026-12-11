@@ -2,11 +2,15 @@ using Microsoft.Extensions.AI;
 using OpenAI.Responses;
 using ChatCompletionOptions = OpenAI.Chat.ChatCompletionOptions;
 using ChatReasoningEffortLevel = OpenAI.Chat.ChatReasoningEffortLevel;
+using ChatTool = OpenAI.Chat.ChatTool;
+using StreamingChatCompletionUpdate = OpenAI.Chat.StreamingChatCompletionUpdate;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Tools;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
 using ChatRole = Microsoft.Extensions.AI.ChatRole;
 using ChatToolCall = TinyHarness.Core.Models.ChatCompletions.ChatToolCall;
@@ -157,8 +161,16 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var enumerationToken = streamAbort.Token;
 
+        var mcpTools = request.Tools?.Where(tool => tool.ValidateExternalMcpArguments is not null).ToArray() ?? [];
+        var mcpValidators = mcpTools.ToDictionary(tool => tool.Name, tool => tool.ValidateExternalMcpArguments!, StringComparer.Ordinal);
+        var chatArgumentFragments = _api == ChatApiKind.ChatCompletions
+            ? new Dictionary<int, ChatArgumentFragments>()
+            : null;
+        var responseCalls = _api == ChatApiKind.Responses && mcpValidators.Count > 0
+            ? new Dictionary<int, ResponseCallObservation>()
+            : null;
         var messages = ToMicrosoftMessages(request);
-        var options  = ToChatOptions(request);
+        var options  = ToChatOptions(request, mcpTools);
 
         // The M.E.AI/OpenAI stack surfaces HTTP errors and malformed streams as
         // ClientModelException/ClientResultException whose message already
@@ -186,6 +198,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         long?             cachedInputTokens = null;
         long?             reasoningTokens   = null;
         ChatFinishReason? finishReason      = null;
+        string?           toolArgumentError = null;
         var               started           = false;
 
         await using var updates = _inner.GetStreamingResponseAsync(messages, options, enumerationToken)
@@ -193,9 +206,20 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         while (true)
         {
             ThrowIfResponseTimedOut(cancellationToken, responseTimeout);
-            if (!await MoveNextGuardedAsync(updates, streamAbort, cancellationToken, responseTimeout)
-                            .ConfigureAwait(false))
+            try
+            {
+                if (!await MoveNextGuardedAsync(updates, streamAbort, cancellationToken, responseTimeout)
+                                .ConfigureAwait(false))
+                    break;
+            }
+            catch (ArgumentNullException ex) when (ex.ParamName == "callId" &&
+                                                   chatArgumentFragments?.Values.Any(call =>
+                                                       call.CallId is null && !string.IsNullOrWhiteSpace(call.Name)) == true)
+            {
+                // SDK 已枚举到 EOF，构造缺 ID 的调用时才抛异常。保留之前收到的用量。
+                toolArgumentError ??= "The model returned a tool call without an ID; no tool in the round was started.";
                 break;
+            }
             ThrowIfResponseTimedOut(cancellationToken, responseTimeout);
             var update = updates.Current;
 
@@ -206,6 +230,14 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             }
 
             if (update.FinishReason is { } reason) finishReason = reason;
+
+            if (chatArgumentFragments is not null && update.RawRepresentation is StreamingChatCompletionUpdate chatUpdate)
+            {
+                var identityConflict = CollectChatArguments(chatArgumentFragments, chatUpdate, mcpValidators.Count > 0);
+                toolArgumentError ??= identityConflict;
+            }
+            if (responseCalls is not null && toolArgumentError is null)
+                toolArgumentError = ObserveResponseCalls(update.RawRepresentation, mcpValidators, responseCalls);
 
             if (_api == ChatApiKind.Responses && ToTextMessageBoundary(update.RawRepresentation) is { } boundary)
             {
@@ -279,29 +311,46 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                         break;
 
                     case FunctionCallContent call :
-                        // The M.E.AI adapter assembles wire fragments itself and
-                        // emits each call once, complete; the arguments are
-                        // therefore serialized as one full fragment, which the
-                        // accumulator's per-index merge handles natively.
+                        if (toolArgumentError is not null) break;
+
+                        mcpValidators.TryGetValue(call.Name, out var validateMcpArguments);
+                        string arguments;
+                        try
+                        {
+                            arguments = validateMcpArguments is not null
+                                 ? ReadMcpArguments(call, update.RawRepresentation, chatArgumentFragments,
+                                                    responseCalls, validateMcpArguments)
+                                : SerializeArguments(call.CallId, call.Arguments);
+                        }
+                        catch (InvalidDataException ex) when (validateMcpArguments is not null)
+                        {
+                            // 继续读取流的结局和用量，整批调用由请求边界拒绝。
+                            toolArgumentError = ex.Message;
+                            break;
+                        }
+
                         yield return new ChatStreamEvent
                         {
                             Kind                   = ChatStreamEventKind.ToolCallDelta,
                             ToolCallIndex          = IndexForCall(callIndexes, call.CallId, ref nextCallIndex),
                             ToolCallId             = string.IsNullOrEmpty(call.CallId) ? null : call.CallId,
                             ToolCallFunctionName   = string.IsNullOrEmpty(call.Name) ? null : call.Name,
-                            ToolCallArgumentsDelta = SerializeArguments(call.CallId, call.Arguments)
+                            ToolCallArgumentsDelta = arguments
                         };
                         break;
                 }
         }
 
         ThrowIfResponseTimedOut(cancellationToken, responseTimeout);
+        if (chatArgumentFragments is not null)
+            toolArgumentError ??= CheckChatCallIdentities(chatArgumentFragments);
 
         // 枚举结束不证明响应完整；保留缺失的结束原因，由循环在执行工具前统一拒绝。
         yield return new ChatStreamEvent
         {
             Kind              = ChatStreamEventKind.End,
             FinishReason      = finishReason?.ToString(),
+            ToolArgumentError = toolArgumentError,
             InputTokens       = inputTokens is { } inputTokenCount ? checked((int)inputTokenCount) : null,
             OutputTokens      = outputTokens is { } outputTokenCount ? checked((int)outputTokenCount) : null,
             CachedInputTokens = cachedInputTokens is { } cachedCount ? checked((int)cachedCount) : null,
@@ -390,6 +439,234 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
 
     private static string ResponseTimeoutMessage(TimeSpan configured) =>
         $"The model response exceeded the configured response timeout of {configured}.";
+
+    private sealed class ChatArgumentFragments
+    {
+        internal string? CallId { get; set; }
+        internal string? Name { get; set; }
+        internal StringBuilder? Arguments { get; set; }
+    }
+
+    private readonly record struct ResponseCallIdentity(string? ItemId, string? CallId, string? Name, bool IsFunction)
+    {
+        internal bool ConflictsWith(ResponseCallIdentity other) =>
+            IsFunction != other.IsFunction ||
+            IdentityChanged(ItemId, other.ItemId) ||
+            IdentityChanged(CallId, other.CallId) ||
+            IdentityChanged(Name, other.Name);
+
+        internal bool SharesIdentifierWith(ResponseCallIdentity other) =>
+            (!string.IsNullOrEmpty(ItemId) && ItemId == other.ItemId) ||
+            (!string.IsNullOrEmpty(CallId) && CallId == other.CallId);
+    }
+
+    private sealed class ResponseCallObservation
+    {
+        internal ResponseCallIdentity? Added { get; set; }
+        internal ResponseCallIdentity? Done { get; set; }
+        internal bool IsMcp { get; set; }
+        internal bool RepeatedEvent { get; set; }
+        internal string? ValidatedArguments { get; set; }
+
+        internal bool HasIdentityConflict =>
+            RepeatedEvent || (Added is { } added && Done is { } done && added.ConflictsWith(done));
+    }
+
+    /// <summary>
+    ///     <para>按 Chat Completions 的流索引关联调用，并在同一索引的身份变化时拒绝该轮。</para>
+    ///     <para>Associates Chat Completions fragments by stream index and rejects the round if an identity changes.</para>
+    /// </summary>
+    private static string? CollectChatArguments(
+        Dictionary<int, ChatArgumentFragments> calls, StreamingChatCompletionUpdate update, bool collectArguments)
+    {
+        string? identityConflict = null;
+        foreach (var fragment in update.ToolCallUpdates)
+        {
+            if (!calls.TryGetValue(fragment.Index, out var call)) calls[fragment.Index] = call = new ChatArgumentFragments();
+            if (IdentityChanged(call.CallId, fragment.ToolCallId) || IdentityChanged(call.Name, fragment.FunctionName))
+            {
+                identityConflict ??= $"The model changed the tool call identity at stream index {fragment.Index}; " +
+                                     "no tool in the round was started.";
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(fragment.ToolCallId)) call.CallId ??= fragment.ToolCallId;
+            if (!string.IsNullOrEmpty(fragment.FunctionName)) call.Name ??= fragment.FunctionName;
+            if (collectArguments && fragment.FunctionArgumentsUpdate is { } arguments)
+                (call.Arguments ??= new StringBuilder()).Append(arguments.ToString());
+        }
+        return identityConflict;
+    }
+
+    private static bool IdentityChanged(string? known, string? incoming) =>
+        !string.IsNullOrEmpty(known) && !string.IsNullOrEmpty(incoming) &&
+        !string.Equals(known, incoming, StringComparison.Ordinal);
+
+    private static string? CheckChatCallIdentities(Dictionary<int, ChatArgumentFragments> calls)
+    {
+        // SDK 在流尾会忽略没有函数名的槽位，不能让同轮其他调用就此通过。
+        foreach (var (index, call) in calls)
+        {
+            if (string.IsNullOrWhiteSpace(call.Name))
+                return $"The model returned a tool call without a function name at stream index {index}; no tool in the round was started.";
+            if (string.IsNullOrWhiteSpace(call.CallId))
+                return $"The model returned a tool call without an ID at stream index {index}; no tool in the round was started.";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     <para>在 SDK 转成字典前的原始参数上校验 MCP 调用，随后保留原始 JSON。</para>
+    ///     <para>Validates an MCP call against the raw arguments from before SDK dictionary conversion, preserving that JSON.</para>
+    /// </summary>
+    private static string ReadMcpArguments(
+        FunctionCallContent call, object? rawRepresentation, Dictionary<int, ChatArgumentFragments>? chatCalls,
+        Dictionary<int, ResponseCallObservation>? responseCalls, Action<ChatToolCall> validateArguments)
+    {
+        string? arguments = null;
+        ResponseCallObservation? responseCall = null;
+        if (chatCalls is not null)
+        {
+            ChatArgumentFragments? match = null;
+            foreach (var fragments in chatCalls.Values)
+            {
+                if (!string.Equals(fragments.CallId, call.CallId, StringComparison.Ordinal)) continue;
+                if (match is not null)
+                    throw new InvalidDataException($"MCP tool '{call.Name}' has an ambiguous tool call ID.");
+                match = fragments;
+            }
+            if (match is not null && string.Equals(match.Name, call.Name, StringComparison.Ordinal))
+                arguments = match.Arguments?.ToString();
+        }
+#pragma warning disable OPENAI001
+        else if (rawRepresentation is StreamingResponseOutputItemDoneUpdate { Item: FunctionCallResponseItem item } done &&
+                 !string.IsNullOrWhiteSpace(item.CallId) &&
+                 string.Equals(item.CallId, call.CallId, StringComparison.Ordinal) &&
+                 string.Equals(item.FunctionName, call.Name, StringComparison.Ordinal) &&
+                 responseCalls?.TryGetValue(done.OutputIndex, out responseCall) == true)
+        {
+            arguments = item.FunctionArguments?.ToString();
+        }
+#pragma warning restore OPENAI001
+
+        if (responseCall?.ValidatedArguments is not null)
+            throw new InvalidDataException($"MCP tool '{call.Name}' has a duplicate completed call identity.");
+        arguments = ValidateMcpArguments(call.CallId, call.Name, arguments, validateArguments);
+        if (responseCall is not null) responseCall.ValidatedArguments = arguments;
+        return arguments;
+    }
+
+    private static string ValidateMcpArguments(
+        string callId, string name, string? arguments, Action<ChatToolCall> validateArguments)
+    {
+        if (arguments is null)
+            throw new InvalidDataException($"MCP tool '{name}' is missing the original model arguments.");
+        if (arguments.Length == 0) arguments = "{}";
+        validateArguments(new ChatToolCall(callId, name, arguments));
+        return arguments;
+    }
+
+#pragma warning disable OPENAI001
+    private static string? ObserveResponseCalls(
+        object? update, IReadOnlyDictionary<string, Action<ChatToolCall>> mcpValidators,
+        Dictionary<int, ResponseCallObservation> calls) => update switch
+    {
+        StreamingResponseOutputItemAddedUpdate added =>
+            ObserveResponseCall(calls, mcpValidators, added.OutputIndex, added.Item, false),
+        StreamingResponseOutputItemDoneUpdate done =>
+            ObserveResponseCall(calls, mcpValidators, done.OutputIndex, done.Item, true),
+        StreamingResponseCompletedUpdate completed => CheckCompletedResponseCalls(completed, mcpValidators, calls),
+        _ => null
+    };
+
+    private static string? ObserveResponseCall(
+        Dictionary<int, ResponseCallObservation> calls, IReadOnlyDictionary<string, Action<ChatToolCall>> mcpValidators,
+        int index, ResponseItem? item, bool done)
+    {
+        if (!calls.TryGetValue(index, out var call)) calls[index] = call = new ResponseCallObservation();
+        var identity = GetResponseCallIdentity(item);
+        call.IsMcp |= identity.Name is { } name && mcpValidators.ContainsKey(name);
+        if (done)
+        {
+            call.RepeatedEvent |= call.Done is not null;
+            call.Done ??= identity;
+        }
+        else
+        {
+            call.RepeatedEvent |= call.Added is not null;
+            call.Added ??= identity;
+        }
+
+        return call.IsMcp && call.HasIdentityConflict
+            ? $"The model changed the tool call identity at response output index {index}; " +
+              "no tool in the round was started."
+            : null;
+    }
+
+    private static ResponseCallIdentity GetResponseCallIdentity(ResponseItem? item) =>
+        item is FunctionCallResponseItem call
+            ? new ResponseCallIdentity(call.Id, call.CallId, call.FunctionName, true)
+            : new ResponseCallIdentity(item?.Id, null, null, false);
+
+    /// <summary>
+    ///     <para>对账 MCP 输出槽位、已有身份和已校验的参数；终态不补造调用。</para>
+    ///     <para>Reconciles MCP output slots, observed identities and validated arguments; the terminal response never creates calls.</para>
+    /// </summary>
+    private static string? CheckCompletedResponseCalls(
+        StreamingResponseCompletedUpdate completed, IReadOnlyDictionary<string, Action<ChatToolCall>> mcpValidators,
+        Dictionary<int, ResponseCallObservation> calls)
+    {
+        var output = completed.Response.OutputItems;
+        var observedMcpCalls = calls.Where(pair => pair.Value.IsMcp).ToArray();
+        if (observedMcpCalls.Any(pair => pair.Key < 0 || pair.Key >= output.Count))
+            return "The terminal model response omitted an observed MCP call; no tool in the round was started.";
+
+        for (var index = 0; index < output.Count; index++)
+        {
+            var identity = GetResponseCallIdentity(output[index]);
+            calls.TryGetValue(index, out var call);
+            Action<ChatToolCall>? validateArguments = null;
+            if (identity.Name is { } name) mcpValidators.TryGetValue(name, out validateArguments);
+
+            if (observedMcpCalls.Any(pair => pair.Key != index &&
+                                            (pair.Value.Added?.SharesIdentifierWith(identity) == true ||
+                                             pair.Value.Done?.SharesIdentifierWith(identity) == true)))
+                return "The terminal model response reused an observed MCP call identity at a different output index; " +
+                       "no tool in the round was started.";
+            if (call?.IsMcp != true && validateArguments is null) continue;
+
+            if (output[index] is not FunctionCallResponseItem item ||
+                validateArguments is null ||
+                string.IsNullOrWhiteSpace(item.CallId) ||
+                (item.Status is { } status && status != FunctionCallStatus.Completed) ||
+                call is not { Done: { } done, ValidatedArguments: { } original } ||
+                call.HasIdentityConflict ||
+                done.ConflictsWith(identity) ||
+                call.Added?.ConflictsWith(identity) == true)
+                return "The terminal model response contains an MCP call without a matching, validated output_item.done; " +
+                       "no tool in the round was started.";
+
+            string terminal;
+            try
+            {
+                terminal = ValidateMcpArguments(item.CallId, item.FunctionName, item.FunctionArguments?.ToString(),
+                                                validateArguments);
+            }
+            catch (InvalidDataException ex)
+            {
+                return ex.Message;
+            }
+
+            using var doneJson = JsonDocument.Parse(original);
+            using var terminalJson = JsonDocument.Parse(terminal);
+            if (!JsonElement.DeepEquals(doneJson.RootElement, terminalJson.RootElement))
+                return "The terminal MCP call arguments differ from the validated output_item.done; " +
+                       "no tool in the round was started.";
+        }
+        return null;
+    }
+#pragma warning restore OPENAI001
 
     /// <summary>
     ///     <para>从 Responses 原始事件恢复文本消息边界；完成事件携带权威正文和阶段，不重发正文增量。</para>
@@ -623,7 +900,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
 
     /// <summary>
     ///     <para>
-    ///         把工具定义映射为 <see cref="ChatOptions" /> 的声明式工具；Chat Completions 无工具时返回 null。
+    ///         使用原生声明发送 MCP schema，其余工具沿用 <see cref="ChatOptions" /> 的声明工具。
     ///         Responses 即使无工具也创建 ChatOptions，并通过 RawRepresentationFactory 固定
     ///         <c>StoredOutputEnabled = false</c>：服务端不存储输出、不依赖 previous_response_id 会话状态，
     ///         全部上下文（含 reasoning）由本地历史逐回合传（PLAN §21；探针 ProviderProbe.cs）。
@@ -635,8 +912,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     ///         OpenAIResponsesChatClient.cs；Chat 通路经离线抓包验证）。
     ///     </para>
     ///     <para>
-    ///         Maps tool definitions to declaration-only tools on <see cref="ChatOptions" />;
-    ///         Chat Completions returns null when the request carries no tools. Responses
+    ///         Sends MCP schemas through native declarations and keeps other tools on <see cref="ChatOptions" />. Responses
     ///         always creates a ChatOptions and pins <c>StoredOutputEnabled = false</c> via
     ///         RawRepresentationFactory: no server-side stored output and no
     ///         previous_response_id session state — every round replays the full local
@@ -651,17 +927,17 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     ///         path was verified by offline request capture).
     ///     </para>
     /// </summary>
-    private ChatOptions? ToChatOptions(ChatCompletionRequest request)
+    private ChatOptions? ToChatOptions(ChatCompletionRequest request, IReadOnlyList<ToolDefinition> mcpTools)
     {
         ChatOptions? options;
         if (_api == ChatApiKind.Responses)
             options = new ChatOptions
             {
-                RawRepresentationFactory = _ => CreateResponsesOptions(request.ReasoningEffort)
+                RawRepresentationFactory = _ => CreateResponsesOptions(request.ReasoningEffort, mcpTools)
             };
         else if (request.Tools is { Count: > 0 } || request.ReasoningEffort is not null)
-            options = request.ReasoningEffort is { } level
-                ? new ChatOptions { RawRepresentationFactory = _ => CreateChatCompletionsOptions(level) }
+            options = request.ReasoningEffort is not null || mcpTools.Count > 0
+                ? new ChatOptions { RawRepresentationFactory = _ => CreateChatCompletionsOptions(request.ReasoningEffort, mcpTools) }
                 : new ChatOptions();
         else
             return null;
@@ -671,6 +947,8 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         options.Tools ??= [];
         foreach (var tool in request.Tools)
         {
+            if (tool.ValidateExternalMcpArguments is not null) continue;
+
             // The schema lives as a JsonObject; parse-and-clone yields the
             // JsonElement the declaration factory expects without reflection.
             using var document = JsonDocument.Parse(tool.Parameters.ToJsonString());
@@ -751,27 +1029,40 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     // re-checked by this round's win-x64 NativeAOT publish.
 #pragma warning disable OPENAI001
     /// <summary>
-    ///     <para>构造 Responses 请求的原生选项：固定不存储输出，并在声明档位时写入推理强度。</para>
-    ///     <para>Builds the native Responses options: stored output stays off, and a declared effort is written.</para>
+    ///     <para>构造 Responses 原生选项，保留 MCP schema 并禁用服务端输出存储。</para>
+    ///     <para>Builds native Responses options, preserving MCP schemas and disabling server-side output storage.</para>
     /// </summary>
-    private static CreateResponseOptions CreateResponsesOptions(ModelReasoningEffort? effort) => new()
+    private static CreateResponseOptions CreateResponsesOptions(ModelReasoningEffort? effort, IReadOnlyList<ToolDefinition> mcpTools)
     {
-        StoredOutputEnabled = false,
-        ReasoningOptions = effort is { } level
-            ? new ResponseReasoningOptions
+        var options = new CreateResponseOptions { StoredOutputEnabled = false };
+        if (effort is { } level)
+            options.ReasoningOptions = new ResponseReasoningOptions
             {
                 ReasoningEffortLevel = new ResponseReasoningEffortLevel(ModelReasoningEffortParser.ToValueString(level))
-            }
-            : null
-    };
+            };
+
+        // MCP 的标准 JSON Schema 可省略 additionalProperties；原生声明不补写该字段。
+        foreach (var tool in mcpTools)
+            options.Tools.Add(ResponseTool.CreateFunctionTool(tool.Name, BinaryData.FromString(tool.Parameters.ToJsonString()),
+                                                             strictModeEnabled: false, functionDescription: tool.Description));
+        return options;
+    }
 
     /// <summary>
-    ///     <para>构造 Chat Completions 请求的原生选项，仅承载推理强度。</para>
-    ///     <para>Builds the native Chat Completions options, carrying only the reasoning effort.</para>
+    ///     <para>构造 Chat Completions 原生选项，保留 MCP schema 和可选的推理档位。</para>
+    ///     <para>Builds native Chat Completions options, preserving MCP schemas and optional reasoning effort.</para>
     /// </summary>
-    private static ChatCompletionOptions CreateChatCompletionsOptions(ModelReasoningEffort effort) => new()
+    private static ChatCompletionOptions CreateChatCompletionsOptions(
+        ModelReasoningEffort? effort, IReadOnlyList<ToolDefinition> mcpTools)
     {
-        ReasoningEffortLevel = new ChatReasoningEffortLevel(ModelReasoningEffortParser.ToValueString(effort))
-    };
+        var options = new ChatCompletionOptions();
+        if (effort is { } level)
+            options.ReasoningEffortLevel = new ChatReasoningEffortLevel(ModelReasoningEffortParser.ToValueString(level));
+
+        foreach (var tool in mcpTools)
+            options.Tools.Add(ChatTool.CreateFunctionTool(tool.Name, tool.Description,
+                                                         BinaryData.FromString(tool.Parameters.ToJsonString())));
+        return options;
+    }
 #pragma warning restore OPENAI001
 }

@@ -542,6 +542,7 @@ public sealed class SessionLogRunRecorder : IRunRecorder
         }
 
         var outputWarning = outputWarnings.Count == 0 ? null : string.Join("; ", outputWarnings);
+        var source        = preparation?.ExternalCallTarget ?? execution?.ExternalCallTarget;
         return NewHistoryItem(SessionHistoryKind.Tool,
                               result?.Content,
                               callId : preparation?.CallId ?? pending.Call?.Id ?? execution?.CallId ?? string.Empty,
@@ -564,7 +565,11 @@ public sealed class SessionLogRunRecorder : IRunRecorder
                               stderr : stderr,
                               patchChanges : result?.PatchChanges,
                               outputIncomplete : outputIncomplete || outputWarning is not null,
-                              outputWarning : outputWarning);
+                              outputWarning : outputWarning) with
+        {
+            McpServerId         = _redactor.RedactNullable(source?.ServerId),
+            McpOriginalToolName = _redactor.RedactNullable(source?.OriginalToolName)
+        };
     }
 
     private static async Task<ArtifactReadResult> ReadArtifactAsync(

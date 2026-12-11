@@ -136,8 +136,11 @@ public sealed partial class AgentLoop
                 var approvalProvider = _approver ??
                                        throw new
                                            InvalidOperationException("An approval provider is required when the permission engine returns Ask.");
-                var allowedScopes        = GrantScopeOptions.AllowedForPreparation(evaluation.Level, preparation);
-                var requireHumanApproval = preparation.Capability == "permission.rules.write";
+                var allowedScopes = GrantScopeOptions.AllowedForPreparation(evaluation.Level, preparation);
+                // 人审路由与规则变更的差异审查分开：规则变更和外部 MCP 调用都必须人工确认，
+                // AI 自动审核模式也不代批；只有规则变更需要在弹卡前构建冻结差异提案。
+                var isRuleChange         = preparation.Capability == "permission.rules.write";
+                var requireHumanApproval = isRuleChange || preparation.Capability == ToolCapabilities.McpCall;
 
                 // 审批展示前（已通过全部硬限制并进入 Level 3 宿主审批点）预先解析并冻结宿主直接调用的目标身份，
                 // 使「仅批准本次」「批准并保存规则（exact/prefix）」共用同一份已验证目标，启动时按卡片所示身份复核。
@@ -173,7 +176,7 @@ public sealed partial class AgentLoop
                         }
                     }
                 }
-                else if (requireHumanApproval)
+                else if (isRuleChange)
                 {
                     // 规则变更的差异在全部硬限制通过后才构建：受保护或敏感目标在读取前就被拒绝，
                     // 审批卡展示的正是随后提交的冻结提案。

@@ -1,13 +1,29 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json;
+using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.McpClient;
 
 namespace TinyHarness.Core.Services.Agent;
 
 public sealed partial class AgentLoop
 {
     private string? _modelRequestPersistenceWarning;
+
+    /// <summary>
+    ///     <para>提供已恢复及先前 Run 的工具身份事实。</para>
+    ///     <para>Provides restored and prior-run tool identity facts.</para>
+    /// </summary>
+    internal ChatSession? McpReplaySession { private get; init; }
+
+    /// <summary>
+    ///     <para>检查解码后的历史参数是否含宿主或当前 Run 已知的凭据。</para>
+    ///     <para>Checks decoded historical arguments for credentials known to the host or current run.</para>
+    /// </summary>
+    internal Func<JsonElement, bool>? ContainsMcpReplayCredential { private get; init; }
 
     /// <summary>
     ///     <para>消费模型流并记录请求状态和 usage；仅返回有明确终止信息的可用回答或工具轮。</para>
@@ -28,6 +44,9 @@ public sealed partial class AgentLoop
         ChatCompletionRequest request,               CancellationToken cancellationToken,
         int                   estimatedPromptTokens, bool              publishTextDeltas)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateMcpReplayCredentials(request.Messages);
+
         var       accumulator   = new StreamAccumulator();
         var       ended         = false;
         using var charge        = _budget!.BeginRequest(estimatedPromptTokens);
@@ -83,7 +102,6 @@ public sealed partial class AgentLoop
                 }
             }
 
-            accumulator.Finish();
             if (accumulator.InputTokens is < 0                          ||
                 accumulator.OutputTokens is < 0                         ||
                 accumulator.CachedInputTokens is < 0                    ||
@@ -121,6 +139,7 @@ public sealed partial class AgentLoop
             if (accumulator.InputTokens is { } actualInputTokens)
                 _context.RecordModelUsage(estimatedPromptTokens, actualInputTokens);
 
+            accumulator.Finish();
             ValidateModelCompletion(accumulator, ended);
             outcome = "completed";
             return ChatMessage.Assistant(accumulator.Content, accumulator.ToolCalls, accumulator.Reasoning) with
@@ -165,6 +184,75 @@ public sealed partial class AgentLoop
                    .ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>
+    ///     <para>用当前已登记工具的凭据规则复核待追加的 MCP 参数。</para>
+    ///     <para>Rechecks MCP arguments against currently registered tools before appending them.</para>
+    /// </summary>
+    private void ValidateMcpArgumentCredentials(IReadOnlyList<ChatToolCall>? calls)
+    {
+        if (calls is null) return;
+
+        foreach (var call in calls)
+            if (_tools.TryGetValue(call.FunctionName, out var tool))
+                tool.Definition.ValidateExternalMcpCredentials?.Invoke(call);
+    }
+
+    /// <summary>
+    ///     <para>在模型出站前按已保存的调用身份检查当前已知凭据。</para>
+    ///     <para>Checks currently known credentials against saved tool call identities before model egress.</para>
+    /// </summary>
+    private void ValidateMcpReplayCredentials(IReadOnlyList<ChatMessage> messages)
+    {
+        if (ContainsMcpReplayCredential is not { } containsCredential)
+        {
+            foreach (var message in messages) ValidateMcpArgumentCredentials(message.ToolCalls);
+            return;
+        }
+        if (!messages.Any(message => message.ToolCalls is { Count: > 0 })) return;
+
+        var previous = McpReplaySession?.Turns.SelectMany(turn => turn.Runs)
+                                       .SelectMany(run => run.Result?.ToolCalls ?? run.ExecutionRecords ?? []) ?? [];
+        var identities = previous.Concat(_toolCallRecords)
+                                 .Where(record => record.ExternalCallTarget is not null ||
+                                                  !string.IsNullOrWhiteSpace(record.Capability))
+                                 .ToLookup(record => (record.CallId, record.ToolName));
+
+        foreach (var message in messages)
+        foreach (var call in message.ToolCalls ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(call.ArgumentsJson) ||
+                !IsMcpReplayCandidate(call.FunctionName, identities[(call.Id, call.FunctionName)])) continue;
+
+            using var arguments = JsonDocument.Parse(call.ArgumentsJson);
+            if (containsCredential(arguments.RootElement))
+                throw new InvalidDataException("MCP call refused at the model boundary because the arguments contain a credential protected by TinyHarness.");
+        }
+    }
+
+    private bool IsMcpReplayCandidate(string name, IEnumerable<ToolCallRecord> identities)
+    {
+        var known = false;
+        foreach (var record in identities)
+        {
+            if (record.ExternalCallTarget is not null || record.Capability == ToolCapabilities.McpCall) return true;
+            known = true;
+        }
+        if (known) return false;
+
+        if (_tools.TryGetValue(name, out var tool)) return tool.Definition.ValidateExternalMcpCredentials is not null;
+
+        // 无来源事实的旧记录只在符合生成名称的形态且参数命中已知凭据时拦截。
+        if (name.Length > McpToolName.MaximumLength || !name.StartsWith("mcp_", StringComparison.Ordinal)) return false;
+        var suffix = name.AsSpan(4);
+        var separator = suffix.IndexOf('_');
+        if (separator <= 0 || separator == suffix.Length - 1 || suffix[^1] == '_' ||
+            suffix.Contains("__", StringComparison.Ordinal)) return false;
+        foreach (var character in suffix)
+            if (character is not (>= 'a' and <= 'z' or >= '0' and <= '9' or '_')) return false;
+
+        return true;
     }
 
     /// <summary>

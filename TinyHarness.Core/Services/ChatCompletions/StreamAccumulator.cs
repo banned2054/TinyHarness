@@ -31,6 +31,7 @@ public sealed class StreamAccumulator
     private          TextMessageBuffer? _currentTextMessage;
 
     private string? _openReasoningItemId;
+    private string? _toolArgumentError;
 
     public string Content => _content.ToString();
 
@@ -272,6 +273,7 @@ public sealed class StreamAccumulator
     /// </summary>
     private void AppendStreamMetadata(ChatStreamEvent @event)
     {
+        _toolArgumentError ??= @event.ToolArgumentError;
         if (@event.InputTokens is { } inputTokens) InputTokens ??= inputTokens;
 
         if (@event.OutputTokens is { } outputTokens) OutputTokens ??= outputTokens;
@@ -290,6 +292,8 @@ public sealed class StreamAccumulator
     /// </summary>
     public void Finish()
     {
+        if (_toolArgumentError is not null) throw new InvalidDataException(_toolArgumentError);
+
         FlushReasoningEntry();
 
         foreach (var buffer in _buffers)

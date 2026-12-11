@@ -9,14 +9,17 @@ namespace TinyHarness.Core.Services.Permissions;
 ///     <para>
 ///         审批展示补齐的单一来源：按冻结计划与执行分类生成展示事实行（真实执行后端与隔离声明、
 ///         实际文件权限含本次申请写根、网络权限精确措辞、可授权范围的有效期、已有活动授权摘要），
-///         供 CLI 审批器与 Desktop 审批卡一致呈现。展示不授权，授权判定仍属于权限引擎。
+///         供 CLI 审批器与 Desktop 审批卡一致呈现。外部 MCP 调用与持久规则变更各有独立分支：
+///         前者展示目的地、原始工具名与单次确认语义，后者展示冻结差异。展示不授权，授权判定仍属于权限引擎。
 ///     </para>
 ///     <para>
 ///         The single source of the completed approval display: it derives the display fact lines (the real
 ///         execution backend with its isolation declaration, the effective file permissions including this
 ///         call's requested write roots, the exact network wording, the scope validity, and existing active
 ///         grant summaries) from the frozen plan and level, for identical rendering by the CLI approver and the
-///         Desktop approval card. Display never grants authority; the permission engine still decides.
+///         Desktop approval card. External MCP calls and persistent rule changes each have their own branch:
+///         the former shows the destination, the original tool name and the single-confirmation semantics, the
+///         latter the frozen diff. Display never grants authority; the permission engine still decides.
 ///     </para>
 /// </summary>
 public static class ApprovalDisplay
@@ -25,11 +28,14 @@ public static class ApprovalDisplay
     ///     <para>
     ///         生成展示事实行：申请层级与真实执行后端、L2/L3 隔离声明、文件权限（广泛读基线、
     ///         本次申请写根）、网络权限（F6 精确措辞）、有效期（可授权范围）与活动授权摘要。
+    ///         外部 MCP 调用不走本地执行与路径分支，改为目的地、原始工具名与单次确认语义。
     ///     </para>
     ///     <para>
     ///         Builds the display fact lines: the requested level with the real execution backend, the L2/L3
-    ///         isolation declarations, file permissions (the broad-read baseline and this call's requested write
-    ///         roots), the network permission (exact F6 wording), scope validity, and active grant summaries.
+    ///         isolation declarations, file permissions (the broad-read baseline and this call's requested
+    ///         write roots), the network permission (exact F6 wording), scope validity, and active grant summaries.
+    ///         An external MCP call skips the local-execution and path branches and shows the destination, the
+    ///         original tool name and the single-confirmation semantics instead.
     ///     </para>
     /// </summary>
     public static IReadOnlyList<string> DescribeLines(
@@ -66,6 +72,13 @@ public static class ApprovalDisplay
                       "the approved command itself is not a one-time grant)");
             return lines;
         }
+
+        if (preparation.Capability == ToolCapabilities.McpCall)
+        {
+            lines.AddRange(DescribeExternalCall(preparation));
+            return lines;
+        }
+
 
         var isHostRequest    = preparation.RequestedBackend == ProcessExecutionBackendKind.Host;
         var isProcessExecute = preparation.Capability       == "process.execute";
@@ -142,4 +155,41 @@ public static class ApprovalDisplay
 
         return lines;
     }
+
+    /// <summary>
+    ///     <para>
+    ///         外部 MCP 调用的事实行：目的地与工具的实际运行位置、登记的原始工具名、单次确认语义，
+    ///         以及不存在“批准并保存规则”。目的地取自 Prepare 期写入的结构化注记；注记缺失时只展示
+    ///         计划仍能确定的内容，不解析摘要文本。
+    ///     </para>
+    ///     <para>
+    ///         The fact lines of an external MCP call: the destination and where the tool actually runs, the
+    ///         registered original tool name, the single-confirmation semantics, and that no "approve and save
+    ///         rule" exists. The destination comes from the structured annotation written during Prepare; without
+    ///         it only what the plan still determines is shown, and summary text is never parsed.
+    ///     </para>
+    /// </summary>
+    private static IEnumerable<string> DescribeExternalCall(ToolPreparation preparation)
+    {
+        var target = preparation.ExternalCallTarget;
+        var destination = target is null
+            ? "an external MCP server"
+            : $"MCP server '{target.ServerId}' at {Host(target.Endpoint)}";
+        yield return "external call: " + destination +
+                     " — one request is sent from this computer to that server; the tool runs there under its " +
+                     "own permissions, not in a local sandbox or host process";
+        if (target is not null)
+            yield return $"original tool name: '{target.OriginalToolName}' (published to the model as " +
+                         $"{preparation.ToolName})";
+        yield return "validity: confirms this one external call; grants and standing trust do not apply";
+        yield return "reusable authority: none — there is no \"approve and save rule\" for an external MCP call; " +
+                     "each call needs its own confirmation";
+    }
+
+    /// <summary>
+    ///     <para>目的地只展示主机与非缺省端口；路径等其余部分由摘要与目标行如实给出。</para>
+    ///     <para>The destination shows the host and a non-default port only; the path and the rest appear verbatim in the summary and target lines.</para>
+    /// </summary>
+    private static string Host(Uri endpoint) =>
+        endpoint.IsDefaultPort ? endpoint.Host : endpoint.Authority;
 }

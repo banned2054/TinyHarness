@@ -112,6 +112,14 @@ internal sealed class SecretRedactor
 
     public string? RedactNullable(string? value) => value is null ? null : Redact(value);
 
+    /// <summary>
+    ///     <para>检查已登记的实际密钥，沿用显示脱敏的序数匹配。</para>
+    ///     <para>Checks registered credential values with the same ordinal matching as display redaction.</para>
+    /// </summary>
+    internal bool ContainsKnownSecret(string value) =>
+        (_knownSecrets?.Values ?? []).Any(secret => !string.IsNullOrEmpty(secret) &&
+                                                    value.Contains(secret, StringComparison.Ordinal));
+
     private string RedactKnownSecrets(string value)
     {
         // 切换模型后仍使用同一秘密来源；旧值由组合层保留，不随凭据路由变化丢失。

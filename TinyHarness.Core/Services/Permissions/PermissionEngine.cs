@@ -30,7 +30,8 @@ namespace TinyHarness.Core.Services.Permissions;
 ///         已知敏感位置读写与越界写、未确认附加写根写入、受保护元数据写入 Level2，其余文件读写属
 ///         基线 Level1）、基线放行、活动授权、审批。分类与级别是审核维度，不是授权来源；授权只来自
 ///         Level1 基线或 <see cref="GrantRegistry" /> 中的活动 Grant。这是应用层策略，不是 OS 沙箱；
-///         运行时另行强制文件系统边界。
+///         运行时另行强制文件系统边界。外部 MCP 调用（<see cref="ToolCapabilities.McpCall" />）不按路径分类，
+///         恒为单次人工确认：持久规则、活动 Grant 与 Turn/Session 范围都不构成它的授权。
 ///     </para>
 ///     <para>
 ///         The evaluation order is fixed: worker and untrusted-workspace hard limits, NeedsInspection blocking,
@@ -43,7 +44,9 @@ namespace TinyHarness.Core.Services.Permissions;
 ///         baseline allowance, active grants, approval. Levels are review dimensions, never sources of
 ///         authority; authorization comes only from the Level1 baseline or an active Grant in the
 ///         <see cref="GrantRegistry" />. This is application policy, not an OS sandbox; the runtime enforces
-///         filesystem boundaries separately.
+///         filesystem boundaries separately. External MCP calls (<see cref="ToolCapabilities.McpCall" />) are
+///         never classified by path and are always a single human confirmation: persistent rules, active
+///         grants and Turn/Session scopes never authorize them.
 ///     </para>
 /// </remarks>
 public sealed class PermissionEngine
@@ -57,12 +60,14 @@ public sealed class PermissionEngine
         {
             "filesystem.list", "filesystem.search", "filesystem.read", "filesystem.write",
             "process.execute", "session.work",
-            "permission.rules.read", "permission.rules.write"
+            "permission.rules.read", "permission.rules.write",
+            ToolCapabilities.McpCall
         };
 
-    private static readonly IReadOnlyList<string> HostExecutionMissing   = ["host-execution"];
-    private static readonly IReadOnlyList<string> NetworkAccessMissing   = ["network-access"];
+    private static readonly IReadOnlyList<string> HostExecutionMissing    = ["host-execution"];
+    private static readonly IReadOnlyList<string> NetworkAccessMissing    = ["network-access"];
     private static readonly IReadOnlyList<string> CommandRuleWriteMissing = ["command-rule-write"];
+    private static readonly IReadOnlyList<string> McpCallMissing           = ["mcp-call"];
     private readonly        TimeProvider          _clock;
     private readonly        HashSet<string>       _deniedFingerprints = new(StringComparer.Ordinal);
     private readonly        List<PermissionRule>  _deniedRules        = [];
@@ -205,6 +210,20 @@ public sealed class PermissionEngine
     public string? NonReadOnlyBlockReason { get; private set; }
 
     /// <summary>
+    ///     <para>
+    ///         非只读能力当前是否被硬拒绝：worker 模式，或活动守卫把工作区判为只读／未信任。
+    ///         宿主据此决定是否完全跳过外部工具的发现与注册；它只陈述硬限制，不代表任何能力已获授权。
+    ///     </para>
+    ///     <para>
+    ///         Whether non-read-only capabilities are currently hard-denied: worker mode, or an active guard verdict
+    ///         marking the workspace read-only or untrusted. Hosts use it to skip external tool discovery and
+    ///         registration entirely; it states the hard limit only and never means any capability is authorized.
+    ///     </para>
+    /// </summary>
+    public bool DeniesNonReadOnlyCapabilities =>
+        _denyNonReadOnlyCapabilities || _workspaceReadOnly?.Invoke() == true;
+
+    /// <summary>
     ///     <para>当前审批模式；缺省人工审批。切换模式撤销全部活动授权，拒绝记忆保留。</para>
     ///     <para>
     ///         The current approval mode; human approval by default. Switching modes revokes every active grant
@@ -282,8 +301,8 @@ public sealed class PermissionEngine
                                                     matchedRule.Confirmation.ConfirmationId,
                                                     $"Authorized by persistent command rule '{matchedRule.Rule.Id}' ({matchedRule.RuleRevision}).");
 
-        // Level2/Level3 先尝试活动授权，再进入审批。
-        if (preparation.Capability != "permission.rules.write" &&
+        // Level2/Level3 先尝试活动授权，再进入审批；规则变更与外部 MCP 调用不复用任何活动授权。
+        if (preparation.Capability is not (ToolCapabilities.McpCall or "permission.rules.write") &&
             !RequiresApprovedHostTarget(preparation) &&
             Grants.Peek(preparation, _clock.GetUtcNow()) is { } grant)
             return PermissionEvaluation.Allow(classification.Level,
@@ -466,6 +485,12 @@ public sealed class PermissionEngine
         // 授权凭据复核：匹配中的活动授权即存活（约束含策略身份与工作区修订，失效即不再匹配）。
         var grant = Grants.Peek(preparation, _clock.GetUtcNow());
 
+        // 外部 MCP 调用只认本次的单次人工确认凭据：持久规则、Turn/Session 授权与任何活动 Grant 都不构成授权。
+        if (preparation.Capability == ToolCapabilities.McpCall)
+            return authorization is { SingleOperationApproved: true, GrantId: null }
+                ? PermissionEvaluation.Allow(classification.Level, "Revalidated against the single-operation approval.")
+                : PermissionEvaluation.Deny("External MCP calls require a single human-approved operation.", classification.Level);
+
         // 新增和撤销能力都使旧计划失效，防止冻结计划继续携带已经撤销的权限。
         // 单次调用显式申请的写根由本次批准（单次批准或绑定 GrantId 的 Turn 授权）背书，
         // 不参与快照存活子集复核；grant 来源的根仍要求双向一致（撤销或收缩即失效）。
@@ -602,8 +627,9 @@ public sealed class PermissionEngine
     public void RecordDenial(ToolPreparation preparation)
     {
         _deniedFingerprints.Add(Fingerprint(preparation));
-        _deniedRules.Add(new PermissionRule(preparation.Capability, preparation.TargetPaths.ToArray(),
-                                            preparation.SessionConstraint));
+        // 外部 MCP 调用的目标是 URL 而非文件路径：拒绝记忆不进入路径包含判断，只按能力与会话约束精确匹配。
+        var scope = preparation.Capability == ToolCapabilities.McpCall ? Array.Empty<string>() : preparation.TargetPaths.ToArray();
+        _deniedRules.Add(new PermissionRule(preparation.Capability, scope, preparation.SessionConstraint));
     }
 
     /// <summary>
@@ -788,6 +814,14 @@ public sealed class PermissionEngine
             return (null, PermissionLevel.Level3,
                     "Modifying persistent command rules requires explicit human confirmation.",
                     CommandRuleWriteMissing);
+
+        // 外部 MCP 调用不按文件路径分类：请求由宿主发往外部服务，不在任何沙箱基线内，恒为 Level3 单次审批。
+        if (preparation.Capability == ToolCapabilities.McpCall)
+            return (null, PermissionLevel.Level3,
+                    "This call sends a tools/call request from this computer to an external MCP server; the tool " +
+                    "runs there under its own permissions and may change external systems. Approve this single " +
+                    "operation to send it.",
+                    McpCallMissing);
 
         // 未知能力 fail closed：一律审批，不按文件路径分类放行。
         if (!KnownCapabilities.Contains(preparation.Capability))

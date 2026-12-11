@@ -59,21 +59,23 @@ public static class GrantScopeOptions
 
     /// <summary>
     ///     <para>
-    ///         按冻结计划推导审批卡可提供的授权范围：携带 shell 写根申请的调用把写范围冻结进
-    ///         授权与 OS 生效面，Session 范围会使模型在会话内以同一授权反复申请新命令写根——
-    ///         因此只允许单次（缺省）与 Turn；其余计划沿用 <see cref="AllowedForLevel" />。
+    ///         按冻结计划推导审批卡可提供的授权范围：外部 MCP 调用恒为单次人工确认，任何层级都不提供
+    ///         Turn 或 Session；携带 shell 写根申请的调用把写范围冻结进授权与 OS 生效面，Session 范围会使
+    ///         模型在会话内以同一授权反复申请新命令写根——因此只允许单次（缺省）与 Turn；
+    ///         其余计划沿用 <see cref="AllowedForLevel" />。
     ///     </para>
     ///     <para>
-    ///         Derives the grant-scope options from the frozen plan: a call carrying shell write roots freezes
-    ///         the write scope into both the grant and the OS effective surface, and a Session scope would let
-    ///         the model re-request new command write roots under one approval for the whole session — so only
-    ///         single-operation (the default) and Turn are allowed; every other plan keeps
-    ///         <see cref="AllowedForLevel" />.
+    ///         Derives the grant-scope options from the frozen plan: an external MCP call is always a single human
+    ///         confirmation and no level offers Turn or Session; a call carrying shell write roots freezes the write
+    ///         scope into both the grant and the OS effective surface, and a Session scope would let the model
+    ///         re-request new command write roots under one approval for the whole session — so only single-operation
+    ///         (the default) and Turn are allowed; every other plan keeps <see cref="AllowedForLevel" />.
     ///     </para>
     /// </summary>
     public static IReadOnlyList<GrantScope> AllowedForPreparation(PermissionLevel level, ToolPreparation preparation)
     {
         ArgumentNullException.ThrowIfNull(preparation);
+        if (preparation.Capability == ToolCapabilities.McpCall) return [GrantScope.SingleOperation];
         if (preparation.RequestedWriteRoots.Count == 0) return AllowedForLevel(level);
         if (level is PermissionLevel.Level1 or PermissionLevel.Level3) return [GrantScope.SingleOperation];
 

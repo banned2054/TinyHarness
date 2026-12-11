@@ -276,6 +276,20 @@ public sealed class ToolPreparation
     internal ResourceClassification? ResourceClassification { get; init; }
 
     /// <summary>
+    ///     <para>
+    ///         Prepare 期声明的外部调用目的地注记，只有 <see cref="ToolCapabilities.McpCall" /> 能力携带；
+    ///         未声明或不是外部调用时为 null。它只供审批与审计展示呈现目的地，不参与任何授权判定。
+    ///     </para>
+    ///     <para>
+    ///         The external-call destination annotation declared during Prepare, carried by the
+    ///         <see cref="ToolCapabilities.McpCall" /> capability only; null when not declared or not an external
+    ///         call. It only lets approval and audit display present the destination and takes no part in
+    ///         authorization.
+    ///     </para>
+    /// </summary>
+    internal ExternalCallTarget? ExternalCallTarget { get; init; }
+
+    /// <summary>
     ///     <para>本次调用将访问的规范化绝对路径；权限规则以此匹配范围，Agent Loop 与 CLI 用于展示。</para>
     ///     <para>
     ///         Normalized absolute resource paths this invocation will access. The
@@ -345,7 +359,21 @@ public sealed class ToolPreparation
             InstructionScopes      = _instructionScopes,
             ExecutionPlan          = ExecutionPlan,
             ResourceClassification = ResourceClassification,
+            ExternalCallTarget     = ExternalCallTarget,
             Coverage               = coverage
         };
     }
 }
+
+/// <summary>
+///     <para>
+///         外部调用的目的地身份：server ID、登记的原始工具名与 endpoint。由工具在 Prepare 期写入冻结计划，
+///         只描述计划已经确定的事实，不授予也不否决权限；审批展示据此呈现目的地，不解析摘要文本。
+///     </para>
+///     <para>
+///         The destination identity of an external call: the server id, the registered original tool name and the
+///         endpoint. The tool writes it into the frozen plan during Prepare; it only states facts the plan already
+///         fixed and grants or vetoes nothing, and the approval display reads it instead of parsing summary text.
+///     </para>
+/// </summary>
+internal sealed record ExternalCallTarget(string ServerId, string OriginalToolName, Uri Endpoint);

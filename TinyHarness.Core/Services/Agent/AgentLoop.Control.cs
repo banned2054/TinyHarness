@@ -9,9 +9,20 @@ public sealed partial class AgentLoop
 {
     private readonly SessionRunControl? _control;
 
-    private async Task CommitRuleConfirmationAsync(Action commit, CancellationToken cancellationToken)
+    /// <summary>
+    ///     <para>在运行补充受理边界内执行同步提交；补充已经入队时延后本次派发。</para>
+    ///     <para>Commits synchronously at the amendment acceptance boundary, deferring dispatch if an amendment is queued.</para>
+    /// </summary>
+    private async Task CommitBeforeAmendmentAsync(Action commit, CancellationToken cancellationToken)
     {
-        if (!await _control!.TryCommitBeforeAmendmentAsync(commit, cancellationToken).ConfigureAwait(false))
+        if (_control is null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            commit();
+            return;
+        }
+
+        if (!await _control.TryCommitBeforeAmendmentAsync(commit, cancellationToken).ConfigureAwait(false))
             throw FinalDispatchBlockedException.ForAmendment();
     }
 
