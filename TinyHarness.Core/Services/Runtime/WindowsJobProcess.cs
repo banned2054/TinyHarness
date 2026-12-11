@@ -20,7 +20,7 @@ namespace TinyHarness.Core.Services.Runtime;
 ///         descendants remain managed by the Job even if the root process exits immediately.
 ///     </para>
 /// </remarks>
-internal static class WindowsJobProcess
+internal static partial class WindowsJobProcess
 {
     private const uint CreateNoWindow                = 0x08000000;
     private const uint CreateSuspended               = 0x00000004;
@@ -29,8 +29,14 @@ internal static class WindowsJobProcess
     private const uint JobObjectLimitKillOnClose     = 0x00002000;
     private const int  ExtendedLimitInformationClass = 9;
     private const uint DuplicateSameAccess           = 0x00000002;
+    private static readonly Lock ProcessStartHandleGate = new();
 
     public static RunningProcess Start(ProcessStartInfo startInfo, string? rawCmdCommand)
+    {
+        lock (ProcessStartHandleGate) return StartHostProcess(startInfo, rawCmdCommand);
+    }
+
+    private static RunningProcess StartHostProcess(ProcessStartInfo startInfo, string? rawCmdCommand)
     {
         ArgumentNullException.ThrowIfNull(startInfo);
         if (!OperatingSystem.IsWindows())
