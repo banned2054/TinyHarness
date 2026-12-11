@@ -101,6 +101,7 @@ public static class ModelClientFactory
                     };
 #if DEBUG
                     responsesOptions.AddPolicy(new ModelRetryDiagnosticPolicy(model, api), PipelinePosition.PerTry);
+                    responsesOptions.AddPolicy(ResponsesSseDiagnosticPolicy.Instance, PipelinePosition.PerCall);
 #endif
                     var responsesClient = new ResponsesClient(new ApiKeyCredential(apiKey), responsesOptions);
                     return new MicrosoftAiChatClient(responsesClient.AsIChatClient(model), api, transport,

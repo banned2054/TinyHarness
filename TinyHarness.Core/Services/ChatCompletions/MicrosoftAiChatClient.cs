@@ -119,6 +119,11 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     /// </summary>
     public ModelTimeouts EffectiveTimeouts => _timeouts;
 
+#if DEBUG
+    internal ResponsesStreamTrace? BeginResponsesTrace(object session, string? runId, int requestNumber) =>
+        _api == ChatApiKind.Responses ? ResponsesStreamTrace.TryBegin(session, runId, requestNumber) : null;
+#endif
+
     /// <summary>
     ///     <para>将内部请求转换为 M.E.AI 输入，并把 M.E.AI 的文本与工具调用增量映射为项目流事件。</para>
     ///     <para>
@@ -222,6 +227,9 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             }
             ThrowIfResponseTimedOut(cancellationToken, responseTimeout);
             var update = updates.Current;
+#if DEBUG
+            if (_api == ChatApiKind.Responses) ResponsesStreamTrace.Current?.ObserveSdk(update);
+#endif
 
             if (!started)
             {
@@ -324,6 +332,9 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                         }
                         catch (InvalidDataException ex) when (validateMcpArguments is not null)
                         {
+#if DEBUG
+                            if (_api == ChatApiKind.Responses) ResponsesStreamTrace.Current?.Check("done-validation-rejected");
+#endif
                             // 继续读取流的结局和用量，整批调用由请求边界拒绝。
                             toolArgumentError = ex.Message;
                             break;
@@ -548,6 +559,12 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         {
             arguments = item.FunctionArguments?.ToString();
         }
+#if DEBUG
+        else
+        {
+            ResponsesStreamTrace.Current?.Check("done-mapping-unmatched");
+        }
+#endif
 #pragma warning restore OPENAI001
 
         if (responseCall?.ValidatedArguments is not null)
@@ -598,10 +615,12 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             call.Added ??= identity;
         }
 
-        return call.IsMcp && call.HasIdentityConflict
-            ? $"The model changed the tool call identity at response output index {index}; " +
-              "no tool in the round was started."
-            : null;
+        if (!call.IsMcp || !call.HasIdentityConflict) return null;
+#if DEBUG
+        ResponsesStreamTrace.Current?.Check("stream-identity-conflict", index);
+#endif
+        return $"The model changed the tool call identity at response output index {index}; " +
+               "no tool in the round was started.";
     }
 
     private static ResponseCallIdentity GetResponseCallIdentity(ResponseItem? item) =>
@@ -621,7 +640,12 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         var output = response.OutputItems;
         var observedMcpCalls = calls.Where(pair => pair.Value.IsMcp).ToArray();
         if (observedMcpCalls.Any(pair => pair.Key < 0 || pair.Key >= output.Count))
+        {
+#if DEBUG
+            ResponsesStreamTrace.Current?.Check("terminal-slot-omitted");
+#endif
             return "The terminal model response omitted an observed MCP call; no tool in the round was started.";
+        }
 
         for (var index = 0; index < output.Count; index++)
         {
@@ -633,8 +657,13 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             if (observedMcpCalls.Any(pair => pair.Key != index &&
                                             (pair.Value.Added?.SharesIdentifierWith(identity) == true ||
                                              pair.Value.Done?.SharesIdentifierWith(identity) == true)))
+            {
+#if DEBUG
+                ResponsesStreamTrace.Current?.Check("terminal-slot-reused", index);
+#endif
                 return "The terminal model response reused an observed MCP call identity at a different output index; " +
                        "no tool in the round was started.";
+            }
             if (call?.IsMcp != true && validateArguments is null) continue;
 
             // 终态可重写同槽位的 item ID。对账使用流内身份，调用仍以已校验的 done 为准。
@@ -662,8 +691,28 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                 call.HasIdentityConflict ||
                 done.ConflictsWith(comparisonIdentity) ||
                 call.Added?.ConflictsWith(comparisonIdentity) == true)
+            {
+#if DEBUG
+                if (ResponsesStreamTrace.Current is { } trace)
+                {
+                    var reason = output[index] switch
+                    {
+                        not FunctionCallResponseItem => "terminal-item-kind",
+                        FunctionCallResponseItem when validateArguments is null => "terminal-tool-unregistered",
+                        FunctionCallResponseItem terminalCall when string.IsNullOrWhiteSpace(terminalCall.CallId) => "terminal-call-id-missing",
+                        FunctionCallResponseItem { Status: { } state } when state != FunctionCallStatus.Completed => "terminal-status",
+                        _ when call is null => "done-slot-missing",
+                        _ when call.Done is null => "done-event-missing",
+                        _ when call.HasIdentityConflict || call.Done.Value.ConflictsWith(comparisonIdentity) ||
+                               call.Added?.ConflictsWith(comparisonIdentity) == true => "terminal-identity-mismatch",
+                        _ => "done-arguments-unvalidated"
+                    };
+                    trace.Check(reason, index);
+                }
+#endif
                 return "The terminal model response contains an MCP call without a matching, validated output_item.done; " +
                        "no tool in the round was started.";
+            }
 
             string terminal;
             try
@@ -673,14 +722,25 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             }
             catch (InvalidDataException ex)
             {
+#if DEBUG
+                ResponsesStreamTrace.Current?.Check("terminal-arguments-rejected", index);
+#endif
                 return ex.Message;
             }
 
             using var doneJson = JsonDocument.Parse(original);
             using var terminalJson = JsonDocument.Parse(terminal);
             if (!JsonElement.DeepEquals(doneJson.RootElement, terminalJson.RootElement))
+            {
+#if DEBUG
+                ResponsesStreamTrace.Current?.Check("terminal-arguments-different", index);
+#endif
                 return "The terminal MCP call arguments differ from the validated output_item.done; " +
                        "no tool in the round was started.";
+            }
+#if DEBUG
+            ResponsesStreamTrace.Current?.Check(comparisonIdentity == identity ? "terminal-matched" : "terminal-item-id-rewritten", index);
+#endif
         }
         return null;
     }

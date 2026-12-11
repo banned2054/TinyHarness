@@ -893,6 +893,9 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             SharedRunBudget            = budget,
             McpReplaySession           = Session,
+#if DEBUG
+            DiagnosticRunId            = run.Id,
+#endif
             ContainsMcpReplayCredential = containsMcpReplayCredential
         };
 

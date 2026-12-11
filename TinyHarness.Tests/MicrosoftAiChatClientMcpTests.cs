@@ -294,6 +294,117 @@ public class MicrosoftAiChatClientMcpTests
         }
     }
 
+#if DEBUG
+    [TestCase("matching", "terminal-matched", "capture-through-terminal")]
+    [TestCase("missing-done", "done-event-missing", "capture-through-terminal")]
+    [TestCase("unmapped-done", "done-event-missing", "capture-through-terminal")]
+    [TestCase("different-terminal-item", "terminal-item-id-rewritten", "capture-through-terminal")]
+    [TestCase("different-terminal-item-call-id", "terminal-identity-mismatch", "capture-through-terminal")]
+    [TestCase("unfinished-terminal-call", "terminal-status", "capture-through-terminal")]
+    [TestCase("different-terminal-arguments", "terminal-arguments-different", "capture-through-terminal")]
+    [TestCase("oversized-frame", "done-event-missing", "capture-incomplete-skipped-frame")]
+    [TestCase("interrupted-frame", null, "capture-incomplete-read")]
+    [TestCase("partial-frame", null, "capture-incomplete-partial-frame")]
+    [NonParallelizable]
+    public async Task ResponsesTraceCorrelatesTheHttpStreamAndSdkWithoutLoggingPayloads(
+        string variant, string? check, string capture)
+    {
+        const string privateArgument = "private-query-marker";
+        const string privateEvent = "private-event-marker";
+        const string privateFailure = "private-disconnect-marker";
+        using var directory = new TestTempDir();
+        using var mcp = new McpHttpScript();
+        using var fixture = new McpProviderFixture();
+        fixture.AddServer(McpEndpoint, "reference", "search");
+        var wireVariant = variant is "oversized-frame" ? "missing-done" : variant;
+        var input = ToolRound(ChatApiKind.Responses, ToolName, $$"""{"query":"{{privateArgument}}"}""", true, wireVariant);
+        if (variant == "unmapped-done")
+        {
+            var mcpDone = input.LastIndexOf("\"type\":\"response.output_item.done\"", StringComparison.Ordinal);
+            input = input.Remove(mcpDone, "\"type\":\"response.output_item.done\"".Length)
+                         .Insert(mcpDone, $"\"type\":\"{privateEvent}\"");
+        }
+        if (variant == "oversized-frame")
+            input = ": " + new string('x', 270_000) + "\n\n" + input;
+        if (variant is "interrupted-frame" or "partial-frame")
+            input = input[..^7];
+
+        using var model = new ModelHttpScript(input.Replace("\n", "\r\n", StringComparison.Ordinal), Answer(ChatApiKind.Responses))
+        {
+            ChunkSize = variant == "oversized-frame" ? 911 : 7,
+            ReadFailure = variant == "interrupted-frame" ? privateFailure : null
+        };
+        using var http = new HttpClient(model);
+        using var client = CreateModel(http, ChatApiKind.Responses);
+        var approver = new McpApprover();
+        var local = new FakeTool(LocalToolName);
+        using var host = CreateHost(ChatApiKind.Responses, mcp, fixture, client, approver, local, new ConversationContext());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        ModelRequestDiagnosticLog.ResetForTests();
+        ModelRequestDiagnosticLog.LogDirectoryOverrideForTests = directory.Root;
+        ModelRequestDiagnosticLog.Initialize();
+        try
+        {
+            var run = await host.SubmitTurnAsync("private-prompt-marker", deadline.Token);
+            await ModelRequestDiagnosticLog.FlushForTestsAsync();
+            var path = Directory.GetFiles(directory.Root, "model-request-diagnostic-*.log").Single();
+            var lines = (await File.ReadAllLinesAsync(path, deadline.Token))
+                       .Where(line => line.Contains("|responses-stream|", StringComparison.Ordinal)).ToArray();
+
+            Assert.That(lines, Has.Some.Contains($"side=raw stream=1 event={capture}"));
+            var accepted = variant is "matching" or "different-terminal-item";
+            Assert.That(run.Result!.Status, Is.EqualTo(accepted ? AgentStatus.Completed : AgentStatus.Failed));
+            Assert.That(mcp.ToolsCalls, Has.Count.EqualTo(accepted ? 1 : 0));
+            if (check is not null)
+                Assert.That(lines, Has.Some.Contains($"side=check event={check} slot=1"));
+            if (!accepted)
+                Assert.That(local.ExecuteCount, Is.Zero);
+            if (variant == "unmapped-done")
+                Assert.That(lines, Has.Some.Contains("event=unknown sse=response.output_item.done slot=1"));
+
+            foreach (var secret in new[]
+                     {
+                         privateArgument, privateEvent, privateFailure, "private-prompt-marker", ToolName, CallId, LocalCallId,
+                         "fc_1", "resp_first", "test-key", ModelEndpoint, run.Id, host.Session.Id
+                     })
+                Assert.That(lines, Has.None.Contains(secret));
+
+            if (check is null) return;
+            var rawTerminal = lines.Single(line => line.Contains("side=raw", StringComparison.Ordinal) &&
+                                                   line.Contains("event=response.completed sse=response.completed part=terminal-item slot=1", StringComparison.Ordinal));
+            var sdkTerminal = lines.Single(line => line.Contains("side=sdk", StringComparison.Ordinal) &&
+                                                   line.Contains("event=response.completed part=terminal-item slot=1", StringComparison.Ordinal));
+            foreach (var field in new[] { "trace", "item", "call", "tool" })
+                Assert.That(TraceField(rawTerminal, field), Is.EqualTo(TraceField(sdkTerminal, field)).And.Match("^[0-9A-F]+$"));
+
+            var sdkDone = lines.SingleOrDefault(line => line.Contains("event=response.output_item.done mapped=yes slot=1", StringComparison.Ordinal));
+            if (wireVariant is "missing-done" or "unmapped-done")
+            {
+                Assert.That(sdkDone, Is.Null);
+                return;
+            }
+            Assert.That(sdkDone, Is.Not.Null);
+            var rawDone = lines.Single(line => line.Contains("event=response.output_item.done sse=response.output_item.done slot=1", StringComparison.Ordinal));
+            var sdkCall = lines.Single(line => line.Contains("event=response.output_item.done part=function-call-content slot=1", StringComparison.Ordinal));
+            Assert.That(TraceField(rawDone, "item"), Is.EqualTo(TraceField(sdkDone!, "item")));
+            Assert.That(TraceField(rawDone, "call"), Is.EqualTo(TraceField(sdkCall, "call")));
+            Assert.That(TraceField(rawDone, "tool"), Is.EqualTo(TraceField(sdkCall, "tool")));
+            Assert.That(TraceField(rawDone, "item") != TraceField(rawTerminal, "item"),
+                        Is.EqualTo(variant is "different-terminal-item" or "different-terminal-item-call-id"));
+        }
+        finally
+        {
+            await ModelRequestDiagnosticLog.FlushForTestsAsync();
+            ModelRequestDiagnosticLog.ResetForTests();
+            ModelRequestDiagnosticLog.LogDirectoryOverrideForTests = null;
+        }
+    }
+
+    private static string TraceField(string line, string name) =>
+        line.Split(' ').Single(part => part.StartsWith(name + "=", StringComparison.Ordinal))[(name.Length + 1)..];
+#endif
+
     private static MicrosoftAiChatClient CreateModel(HttpClient http, ChatApiKind api)
     {
         var transport = new HttpClientPipelineTransport(http);
@@ -306,10 +417,14 @@ public class MicrosoftAiChatClientMcpTests
             }).AsIChatClient(), api);
 
 #pragma warning disable OPENAI001
-        return new MicrosoftAiChatClient(new ResponsesClient(key, new ResponsesClientOptions
+        var options = new ResponsesClientOptions
         {
             Endpoint = endpoint, Transport = transport
-        }).AsIChatClient(Model), api);
+        };
+#if DEBUG
+        options.AddPolicy(ResponsesSseDiagnosticPolicy.Instance, PipelinePosition.PerCall);
+#endif
+        return new MicrosoftAiChatClient(new ResponsesClient(key, options).AsIChatClient(Model), api);
 #pragma warning restore OPENAI001
     }
 
@@ -333,16 +448,65 @@ public class MicrosoftAiChatClientMcpTests
     private sealed class ModelHttpScript(params string[] replies) : HttpMessageHandler
     {
         public List<string> Requests { get; } = [];
+#if DEBUG
+        public int ChunkSize { private get; init; }
+        public string? ReadFailure { private get; init; }
+#endif
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
-            return new HttpResponseMessage(HttpStatusCode.OK)
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = CreateContent(replies[Requests.Count - 1]) };
+        }
+
+        private HttpContent CreateContent(string reply)
+        {
+#if DEBUG
+            if (ChunkSize > 0)
             {
-                Content = new StringContent(replies[Requests.Count - 1], Encoding.UTF8, "text/event-stream")
-            };
+                var content = new StreamContent(new FragmentedSseStream(Encoding.UTF8.GetBytes(reply), ChunkSize, ReadFailure));
+                content.Headers.ContentType = new("text/event-stream");
+                return content;
+            }
+#endif
+            return new StringContent(reply, Encoding.UTF8, "text/event-stream");
         }
     }
+
+#if DEBUG
+    private sealed class FragmentedSseStream(byte[] content, int chunkSize, string? failure) : Stream
+    {
+        private int _offset;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            var read = Math.Min(Math.Min(chunkSize, buffer.Length), content.Length - _offset);
+            if (read == 0 && !buffer.IsEmpty && failure is not null) throw new IOException(failure);
+            content.AsSpan(_offset, read).CopyTo(buffer);
+            _offset += read;
+            return read;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+#endif
 
     private sealed class McpHttpScript : DelegatingHandler
     {

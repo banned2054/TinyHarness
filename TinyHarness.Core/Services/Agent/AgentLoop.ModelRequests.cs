@@ -19,6 +19,10 @@ public sealed partial class AgentLoop
     /// </summary>
     internal ChatSession? McpReplaySession { private get; init; }
 
+#if DEBUG
+    internal string? DiagnosticRunId { private get; init; }
+#endif
+
     /// <summary>
     ///     <para>检查解码后的历史参数是否含宿主或当前 Run 已知的凭据。</para>
     ///     <para>Checks decoded historical arguments for credentials known to the host or current run.</para>
@@ -55,6 +59,10 @@ public sealed partial class AgentLoop
                                                       request.Messages.Count, accumulator);
         var outcome      = "failed";
         var streamedText = false;
+#if DEBUG
+        using var responsesTrace = (_model as MicrosoftAiChatClient)?.BeginResponsesTrace(McpReplaySession ?? (object)this,
+                                                                                         DiagnosticRunId, requestNumber);
+#endif
         try
         {
             var started = observation.Snapshot();
