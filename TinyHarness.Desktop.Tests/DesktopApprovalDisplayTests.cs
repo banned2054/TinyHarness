@@ -4,6 +4,7 @@ using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Runtime;
 
 namespace TinyHarness.Desktop.Tests;
@@ -24,6 +25,47 @@ namespace TinyHarness.Desktop.Tests;
 [TestFixture]
 public sealed class DesktopApprovalDisplayTests
 {
+    [Test]
+    public async Task StdioLaunchApprovalIsWithdrawnOnCancellationAndRejectsLateResponses()
+    {
+        var path = Path.GetFullPath("test-mcp.exe");
+        var request = new McpStdioLaunchApprovalRequest("stdio", path, ["one\nargument"], Path.GetDirectoryName(path)!,
+                                                      ["SystemRoot"], "fixture-identity", "HostProcess", "none").CreatePrompt(null)!;
+        using var cancel = new CancellationTokenSource();
+        var updates = new List<DesktopApproval?>();
+        var approver = new DesktopApprovalProvider(approval =>
+        {
+            updates.Add(approval);
+            return ValueTask.CompletedTask;
+        }, static text => text);
+
+        var pending = approver.PromptAsync(request, cancel.Token);
+        var card = updates.Single()!;
+        await cancel.CancelAsync();
+        Assert.That(async () => await pending, Throws.InstanceOf<OperationCanceledException>());
+        Assert.Multiple(() =>
+        {
+            Assert.That(updates, Has.Count.EqualTo(2));
+            Assert.That(updates[1], Is.Null);
+            Assert.That(card.ToolName, Is.EqualTo("mcp.start"));
+            Assert.That(card.Level, Is.EqualTo(PermissionLevel.Level3));
+            Assert.That(card.AllowedScopes, Is.EqualTo(new[] { GrantScope.SingleOperation }));
+            Assert.That(card.DisplayNotes, Has.Some.Contains("one\\nargument"));
+            Assert.That(approver.Respond(card.Id, ApprovalResolution.Granted(GrantScope.SingleOperation)), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task StdioLaunchWithoutAnApprovalChannelIsUnavailable()
+    {
+        var path = Path.GetFullPath("test-mcp.exe");
+        var request = new McpStdioLaunchApprovalRequest("stdio", path, [], Path.GetDirectoryName(path)!, [],
+                                                      "fixture-identity", "HostProcess", "none").CreatePrompt(null)!;
+        var approver = new DesktopApprovalProvider(null, static text => text);
+        var resolution = await approver.PromptAsync(request, CancellationToken.None);
+        Assert.That(resolution.Kind, Is.EqualTo(ApprovalResolutionKind.Unavailable));
+    }
+
     [Test]
     public async Task Provider_MapsDisplayNotesIntoDesktopApproval_WithRedaction()
     {

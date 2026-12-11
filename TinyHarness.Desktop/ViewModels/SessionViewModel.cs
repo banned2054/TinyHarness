@@ -8,6 +8,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Permissions;
+using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.Utils;
@@ -438,9 +439,13 @@ public sealed partial class SessionViewModel : ObservableObject
     ///         generic tool-approval label.
     ///     </para>
     /// </summary>
-    public string ApprovalHeader => IsRuleChangePrompt ? "确认持久命令规则变更"
-                                        : IsExternalCallPrompt ? "确认外部 MCP 调用"
-                                        : "工具请求审批";
+    public string ApprovalHeader => _approval switch
+    {
+        { IsRuleChange: true } => "确认持久命令规则变更",
+        { IsExternalCall: true } => "确认外部 MCP 调用",
+        { ToolName: McpStdioLaunchApprovalRequest.Capability } => "确认启动本地 MCP 服务",
+        _ => "工具请求审批"
+    };
 
     public bool CanAllowTurn => _approval is { Level: not PermissionLevel.Level3 } approval &&
                                 approval.AllowedScopes.Contains(GrantScope.Turn);
@@ -475,7 +480,9 @@ public sealed partial class SessionViewModel : ObservableObject
             ? "类型：持久命令规则变更（批准即写入规则，不是一次命令授权）"
             : approval.IsExternalCall
                 ? "类型：外部 MCP 调用（请求发往外部 server，不在本机执行；仅单次，没有可保存的规则）"
-                : BackendIdentity(approval.Level);
+                : approval.ToolName == McpStdioLaunchApprovalRequest.Capability
+                    ? "类型：本次运行启动本地 MCP 服务，后续工具调用需单独审批"
+                    : BackendIdentity(approval.Level);
 
     /// <summary>
     ///     <para>更新会话侧栏置顶状态；未建立会话不参与置顶。</para>

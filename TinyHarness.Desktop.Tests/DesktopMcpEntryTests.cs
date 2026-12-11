@@ -8,6 +8,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.Utils;
@@ -22,6 +23,134 @@ namespace TinyHarness.Desktop.Tests;
 /// </summary>
 public sealed class DesktopMcpEntryTests
 {
+    [TestCase("approve")]
+    [TestCase("deny")]
+    [TestCase("cancel")]
+    [TestCase("readiness-changed")]
+    [Platform("Win")]
+    public async Task RuntimeApprovesStdioLaunchAndTheToolSeparately_OrWithdrawsTheStartCard(string decision)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var token = deadline.Token;
+        using var fixture = new McpStdioHostFixture();
+        Assert.That(File.Exists(fixture.ProbePath), Is.True, "The isolated stdio probe executable must be built with the tests.");
+        await fixture.SaveAsync(token);
+        var model = new McpStdioHostFixture.Model();
+        var sandboxReady = true;
+        var factory = new DesktopSessionFactory((_, _) => model, new StdioCredentials(), fixture.ConfigPath)
+        {
+            StdioSandboxReadinessOverride = _ => ValueTask.FromResult(Volatile.Read(ref sandboxReady))
+        };
+        var launch = new TaskCompletionSource<DesktopApproval>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tool = new TaskCompletionSource<DesktopApproval>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var withdrawn = 0;
+        await using var runtime = await factory.OpenAsync(new DesktopSessionRequest(fixture.Workspace), _ => ValueTask.CompletedTask,
+                                                         Notify, token);
+        Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+        var run = runtime.SubmitAsync("exercise stdio", token);
+        Assert.That(await Task.WhenAny(run, launch.Task).WaitAsync(token), Is.SameAs(launch.Task));
+        var launchCard = await launch.Task;
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+            Assert.That(model.Requests, Is.Empty);
+            Assert.That(launchCard.IsExternalCall, Is.False);
+            Assert.That(launchCard.AllowedScopes, Is.EqualTo(new[] { GrantScope.SingleOperation }));
+            Assert.That(launchCard.CanSavePersistentRule, Is.False);
+            Assert.That(launchCard.TargetPaths.Single(), Does.Contain("TinyHarness.RuntimeTempSlotTestHost.exe"));
+            var notes = string.Join('\n', launchCard.DisplayNotes!);
+            Assert.That(notes, Does.Contain("HostProcess").And.Contain("OS isolation").And.Contain("Program identity")
+                                   .And.Contain("Working directory").And.Contain("host fixture").And.Contain("environment names"));
+        });
+
+        if (decision == "approve")
+        {
+            Assert.That(runtime.Approvals.Respond(launchCard.Id, ApprovalResolution.Granted(GrantScope.SingleOperation)), Is.True);
+            Assert.That(await Task.WhenAny(run, tool.Task).WaitAsync(token), Is.SameAs(tool.Task));
+            var callCard = await tool.Task;
+            Assert.Multiple(() =>
+            {
+                Assert.That(File.Exists(fixture.StartupMarker), Is.True);
+                Assert.That(model.Requests, Has.Count.EqualTo(1));
+                Assert.That(callCard.Id, Is.Not.EqualTo(launchCard.Id));
+                Assert.That(callCard.IsExternalCall, Is.True);
+                Assert.That(callCard.AllowedScopes, Is.EqualTo(new[] { GrantScope.SingleOperation }));
+            });
+            Assert.That(runtime.Approvals.Respond(launchCard.Id, ApprovalResolution.Granted(GrantScope.SingleOperation)), Is.False);
+            Assert.That(runtime.Approvals.Respond(callCard.Id, ApprovalResolution.Granted(GrantScope.SingleOperation)), Is.True);
+            Assert.That((await run.WaitAsync(token)).Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(model.Requests[1].Messages.Single(message => message.Role == ChatRole.Tool).Content,
+                        Does.Contain("offline response"));
+            Assert.That(withdrawn, Is.EqualTo(2));
+            return;
+        }
+
+        if (decision == "cancel")
+            Assert.That(runtime.Host.CancelRun(), Is.True);
+        else if (decision == "readiness-changed")
+        {
+            Volatile.Write(ref sandboxReady, false);
+            Assert.That(runtime.Approvals.Respond(launchCard.Id, ApprovalResolution.Granted(GrantScope.SingleOperation)), Is.True);
+        }
+        else
+            Assert.That(runtime.Approvals.Respond(launchCard.Id, ApprovalResolution.Denied("test declined")), Is.True);
+
+        var result = (await run.WaitAsync(token)).Result!;
+        Assert.That(result.Status, Is.EqualTo(decision == "cancel" ? AgentStatus.Cancelled : AgentStatus.Completed));
+        Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+        Assert.That(tool.Task.IsCompleted, Is.False);
+        Assert.That(withdrawn, Is.EqualTo(1));
+        Assert.That(runtime.Approvals.Respond(launchCard.Id, ApprovalResolution.Granted(GrantScope.SingleOperation)), Is.False);
+
+        ValueTask Notify(DesktopApproval? approval)
+        {
+            if (approval is null) Interlocked.Increment(ref withdrawn);
+            else if (approval.ToolName == McpStdioLaunchApprovalRequest.Capability) launch.TrySetResult(approval);
+            else if (approval.IsExternalCall) tool.TrySetResult(approval);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [Platform("Win")]
+    public async Task RuntimeSkipsStdioWithoutSandboxReadinessOrApprovalChannel(bool sandboxReady, bool hasApprovalChannel)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        using var fixture = new McpStdioHostFixture();
+        await fixture.SaveAsync(token);
+        var model = new McpStdioHostFixture.Model();
+        var factory = new DesktopSessionFactory((_, _) => model, new StdioCredentials(), fixture.ConfigPath)
+        {
+            StdioSandboxReadinessOverride = _ => ValueTask.FromResult(sandboxReady)
+        };
+        var prompts = 0;
+        Func<DesktopApproval?, ValueTask>? notify = hasApprovalChannel ? CheckUnexpectedPrompt : null;
+        await using var runtime = await factory.OpenAsync(new DesktopSessionRequest(fixture.Workspace), _ => ValueTask.CompletedTask,
+                                                         notify, token);
+
+        Assert.That((await runtime.SubmitAsync("stdio fixture without approval", token)).Result!.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(prompts, Is.Zero);
+        Assert.That(File.Exists(fixture.StartupMarker), Is.False);
+        Assert.That(model.Requests.Single().Tools?.Any(tool => tool.Name == McpStdioHostFixture.ToolName), Is.Not.True);
+
+        ValueTask CheckUnexpectedPrompt(DesktopApproval? approval)
+        {
+            if (approval is null) return ValueTask.CompletedTask;
+            Interlocked.Increment(ref prompts);
+            return ValueTask.FromException(new InvalidOperationException("The unready sandbox asked for approval."));
+        }
+    }
+
+    private sealed class StdioCredentials : ICredentialStore
+    {
+        public bool IsSupported => true;
+        public string? Read(string targetName) => targetName == "fixture" ? McpStdioHostFixture.FakeKey : null;
+        public void Save(string targetName, string secret) => throw new NotSupportedException();
+        public bool Delete(string targetName) => throw new NotSupportedException();
+    }
+
     [Test]
     public async Task RuntimeApprovesTheExternalCall_AndReopenUsesCurrentConfigAndKeepsCardSources()
     {

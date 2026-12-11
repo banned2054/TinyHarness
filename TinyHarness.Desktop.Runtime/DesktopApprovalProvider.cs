@@ -1,4 +1,5 @@
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
 
@@ -41,7 +42,7 @@ public sealed record DesktopApproval(
 ///     <para>Bridges Core approval waits to the desktop; cancelled or stale decisions cannot approve a later invocation.</para>
 /// </summary>
 public sealed class DesktopApprovalProvider(
-    Func<DesktopApproval?, ValueTask> changed,
+    Func<DesktopApproval?, ValueTask>? changed,
     Func<string, string>              redact) : IApprovalProvider
 {
     private readonly object                                                                          _sync = new();
@@ -55,6 +56,16 @@ public sealed class DesktopApprovalProvider(
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
+        if (changed is null)
+            return Task.FromResult(ApprovalResolution.Unavailable("No desktop approval channel is available."));
+
+        var preparation = request.Preparation;
+        if (preparation.Capability == McpStdioLaunchApprovalRequest.Capability &&
+            (redact(preparation.ToolName) != preparation.ToolName || redact(preparation.Summary) != preparation.Summary ||
+             preparation.TargetPaths.Any(path => redact(path) != path) ||
+             request.DisplayNotes?.Any(note => redact(note) != note) == true))
+            return Task.FromResult(ApprovalResolution.Unavailable("The MCP launch details could not be displayed safely."));
+
         var pending = new DesktopApproval(
                                           Guid.NewGuid().ToString("N"),
                                           redact(request.Preparation.ToolName),
@@ -79,7 +90,7 @@ public sealed class DesktopApprovalProvider(
             _pending = (pending, completion);
         }
 
-        return AwaitAsync(pending, completion, cancellationToken);
+        return AwaitAsync(changed, pending, completion, cancellationToken);
     }
 
     /// <summary>
@@ -90,12 +101,12 @@ public sealed class DesktopApprovalProvider(
     ///     </para>
     /// </summary>
     private async Task<ApprovalResolution> AwaitAsync(
-        DesktopApproval   pending, TaskCompletionSource<ApprovalResolution> completion,
+        Func<DesktopApproval?, ValueTask> notify, DesktopApproval pending, TaskCompletionSource<ApprovalResolution> completion,
         CancellationToken cancellationToken)
     {
         try
         {
-            await changed(pending).ConfigureAwait(false);
+            await notify(pending).ConfigureAwait(false);
             var resolution = await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             return resolution;
@@ -107,7 +118,7 @@ public sealed class DesktopApprovalProvider(
                 _pending = null;
             }
 
-            await changed(null).ConfigureAwait(false);
+            await notify(null).ConfigureAwait(false);
         }
     }
 

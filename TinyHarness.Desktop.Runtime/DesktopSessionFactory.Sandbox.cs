@@ -21,19 +21,28 @@ public sealed partial class DesktopSessionFactory
     ///     </para>
     /// </summary>
     internal Func<CancellationToken, SandboxBaselineReadProtection?>? BaselineReadProtectionOverride { get; init; }
+    internal Func<CancellationToken, ValueTask<bool>>? StdioSandboxReadinessOverride { get; init; }
 
     /// <summary>
-    ///     <para>为两个执行作用域组装共用的沙箱就绪门。</para>
-    ///     <para>Builds both execution scopes with a shared sandbox readiness gate.</para>
+    ///     <para>为两个 Shell 作用域延迟组合执行栈，并为 stdio 提供独立的只读部署检查。</para>
+    ///     <para>Defers composition for both shell scopes and supplies an independent read-only deployment check for stdio.</para>
     /// </summary>
-    private static PermissionShellTool CreateDeferredSandboxShell(
+    private (PermissionShellTool Shell, Func<CancellationToken, ValueTask<bool>> EnsureReady) CreateDeferredSandboxShell(
         string rulesDirectory, ShellTool hostShell, Func<string, CancellationToken, ShellTool> initialize)
     {
         var deferred   = new DeferredSandboxShell(rulesDirectory, initialize);
         var restricted = new DeferredShellTool(ShellTool.CreateDefinition(windowsRestrictedTokenSandbox : true),
                                                deferred);
         var host = new DeferredShellTool(hostShell.Definition, deferred, hostShell);
-        return new PermissionShellTool(restricted, host);
+        return (new PermissionShellTool(restricted, host), async token =>
+        {
+            var user = await LoadUserConfigAsync(token).ConfigureAwait(false);
+            var settings = user.Settings?.WindowsSandbox;
+            var trust = StandingTrustEvaluation.Evaluate(settings, user.Settings?.Permissions);
+            var effectiveSettings = StandingTrustEvaluation.EffectiveSandboxSettings(settings, trust);
+            return await hostShell.IsSandboxDeploymentReadyForHostLaunchAsync(effectiveSettings, _appBaseDirectory, token)
+                                  .ConfigureAwait(false);
+        });
     }
 
     /// <summary>
@@ -72,8 +81,7 @@ public sealed partial class DesktopSessionFactory
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var composition = await Task.Run(() => Compose(cancellationToken), cancellationToken)
-                                            .ConfigureAwait(false);
+                var composition = await Task.Run(() => Compose(cancellationToken), cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 _composition = composition;
                 return composition;

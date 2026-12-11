@@ -10,6 +10,7 @@
     <ProjectReference Include="../TinyHarness.Desktop.Runtime/TinyHarness.Desktop.Runtime.csproj" />
     <ProjectReference Include="../TinyHarness.Desktop/TinyHarness.Desktop.csproj" />
     <ProjectReference Include="../TinyHarness.IndexProbe/TinyHarness.IndexProbe.csproj" />
+    <ProjectReference Include="../TinyHarness.RuntimeTempSlotTestHost/TinyHarness.RuntimeTempSlotTestHost.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
     <PackageReference Include="NUnit" Version="5.0.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
@@ -17,6 +18,7 @@
   <ItemGroup>
     <Compile Include="../TinyHarness.Tests/McpHostEntryFixture.cs" Link="TestSupport/McpHostEntryFixture.cs" />
     <Compile Include="../TinyHarness.Tests/McpLoopbackTestServer.cs" Link="TestSupport/McpLoopbackTestServer.cs" />
+    <Compile Include="../TinyHarness.Tests/McpStdioHostFixture.cs" Link="TestSupport/McpStdioHostFixture.cs" />
     <Compile Include="../TinyHarness.Tests/MockSseServer.cs" Link="TestSupport/MockSseServer.cs" />
     <Compile Include="../TinyHarness.Tests/TestTempDir.cs" Link="TestSupport/TestTempDir.cs" />
   </ItemGroup>

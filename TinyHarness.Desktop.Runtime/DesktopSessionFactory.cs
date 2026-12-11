@@ -160,7 +160,7 @@ public sealed partial class DesktopSessionFactory
     /// </summary>
     public async Task<DesktopSession> OpenAsync(
         DesktopSessionRequest             request,         Func<DesktopEvent, ValueTask> events,
-        Func<DesktopApproval?, ValueTask> approvalChanged, CancellationToken             cancellationToken)
+        Func<DesktopApproval?, ValueTask>? approvalChanged, CancellationToken            cancellationToken)
     {
         if (!Enum.IsDefined(request.ProjectAssignmentState))
             throw new ArgumentOutOfRangeException(nameof(request), "The project-assignment state is invalid.");
@@ -340,10 +340,11 @@ public sealed partial class DesktopSessionFactory
         var hostShell = new ShellTool(workspace, config.DefaultToolTimeoutSeconds, secrets,
                                       executionPolicy : ProcessExecutionPolicy.Host());
         PermissionShellTool shellRouter;
+        Func<CancellationToken, ValueTask<bool>>? stdioSandboxReady = null;
         if (sandboxSettings is { Enabled: true })
         {
             // 两个作用域共用就绪门。必须先组合包含规则目录保护的沙箱，才能冻结进程计划。
-            shellRouter = CreateDeferredSandboxShell(rulesDirectory, hostShell, (readyRulesDirectory, token) =>
+            (shellRouter, stdioSandboxReady) = CreateDeferredSandboxShell(rulesDirectory, hostShell, (readyRulesDirectory, token) =>
             {
                 foreach (var writeRoot in sandboxSettings.AdditionalWriteRoots)
                     SessionStorePaths.EnsureOutsideWorkspace(directory, writeRoot, "settings.sessionStoreDirectory");
@@ -463,7 +464,10 @@ public sealed partial class DesktopSessionFactory
                                            sessionWriter : writer, needsInspection : restored.NeedsInspection,
                                            instructionLoader : instructions, knownSecrets : secrets,
                                            modelTimeouts : user.Settings?.ModelTimeouts,
-                                           compositionGuard : compositionGuard, mcpTools : mcpTools);
+                                           compositionGuard : compositionGuard, mcpTools : mcpTools)
+                {
+                    EnsureMcpStdioSandboxReadyAsync = approvalChanged is null ? null : StdioSandboxReadinessOverride ?? stdioSandboxReady
+                };
                 // 目标缺失或显式重选时保持未绑定，历史仍可浏览；缺失由选择器状态提示，不向对话追加错误。
                 if (!request.Reselect && target is not null)
                 {
@@ -538,7 +542,10 @@ public sealed partial class DesktopSessionFactory
                                            instructionLoader : instructions, initialInstructions : initial,
                                            knownSecrets : secrets, credentialRoute : credentialRoute,
                                            modelTimeouts : user.Settings?.ModelTimeouts,
-                                           compositionGuard : compositionGuard, mcpTools : mcpTools);
+                                           compositionGuard : compositionGuard, mcpTools : mcpTools)
+                {
+                    EnsureMcpStdioSandboxReadyAsync = approvalChanged is null ? null : StdioSandboxReadinessOverride ?? stdioSandboxReady
+                };
                 await host.ChangeModelAsync(new SessionModelBinding(identity, model!, options.Context,
                                                                     options.ReasoningEffort,
                                                                     credentialRoute, profile?.Name,
