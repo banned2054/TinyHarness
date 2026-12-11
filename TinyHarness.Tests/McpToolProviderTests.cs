@@ -957,4 +957,658 @@ public class McpToolProviderTests
             Assert.That(next.RequestCount, Is.Zero);
         });
     }
+
+    [Test]
+    public async Task TwoServersPublishingTheSameTool_AreRegisteredSeparately_AndReachTheirOwnServer()
+    {
+        await using var alpha = Start(Script(Tool("lookup")));
+        await using var beta  = Start(Script(Tool("lookup")));
+        using var fixture = new McpProviderFixture();
+        fixture.Source.Set(Server(alpha, ["lookup"], "alpha"), Server(beta, ["lookup"], "beta"));
+
+        await using var set = await fixture.DiscoverAsync().ConfigureAwait(false);
+        var alphaRun = await McpDispatch.CallAsync(set.Tools.Single(tool => tool.Definition.Name == "mcp_alpha_lookup"),
+                                                   fixture.Engine, new McpApprover(), """{"server":"alpha"}""")
+                           .ConfigureAwait(false);
+        var betaRun = await McpDispatch.CallAsync(set.Tools.Single(tool => tool.Definition.Name == "mcp_beta_lookup"),
+                                                  fixture.Engine, new McpApprover(), """{"server":"beta"}""")
+                          .ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(alphaRun.Run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(betaRun.Run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(TestAssert.Single(alpha.ToolsCalls).ArgumentsJson, Is.EqualTo("""{"server":"alpha"}"""));
+            Assert.That(TestAssert.Single(beta.ToolsCalls).ArgumentsJson, Is.EqualTo("""{"server":"beta"}"""));
+            Assert.That(McpDispatch.ToolMessage(alphaRun.History), Does.Contain("on server \"alpha\""));
+            Assert.That(McpDispatch.ToolMessage(betaRun.History), Does.Contain("on server \"beta\""));
+        });
+    }
+
+    [Test]
+    public async Task GeneratedNamesCollidingWithReservedOrSiblingNames_AreNotRegistered()
+    {
+        await using var left  = Start(Script(Tool("c")));
+        await using var right = Start(Script(Tool("b_c")));
+        using var fixture = new McpProviderFixture();
+        fixture.Source.Set(Server(left, ["c"], "a_b"), Server(right, ["b_c"], "a"));
+
+        await using var siblings = await fixture.DiscoverAsync().ConfigureAwait(false);
+        var firstPass = fixture.Sink.Text;
+        fixture.Source.Set(Server(left, ["c"]));
+
+        await using var reserved = await fixture.DiscoverAsync(runId : "run-2", reserved : ["mcp_reference_c"])
+                                           .ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            // 两个不同的原始身份折叠成同一个模型可见名称：全部不注册并各自给出诊断。
+            Assert.That(siblings.Tools, Is.Empty);
+            Assert.That(firstPass.Split("collides with another MCP tool").Length, Is.EqualTo(3));
+            // 撞上内置名：外部工具丢弃，绝不替换内置工具。
+            Assert.That(reserved.Tools, Is.Empty);
+            Assert.That(fixture.Sink.Text, Does.Contain("collides with a built-in tool"));
+            Assert.That(left.ToolsCalls.Concat(right.ToolsCalls), Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task NothingIsContacted_WithoutAnEnabledAllowlistedServer()
+    {
+        await using var server = Start(Script(Tool("search")));
+        using var fixture = new McpProviderFixture();
+        fixture.Source.Set();
+        await using (await fixture.DiscoverAsync(runId : "run-1").ConfigureAwait(false)) { }
+        fixture.Source.Set(new McpServerSettings { Id = "off", Url = server.Endpoint });
+        await using (await fixture.DiscoverAsync(runId : "run-2").ConfigureAwait(false)) { }
+        fixture.Source.Set(new McpServerSettings { Id = "empty", Enabled = true, Url = server.Endpoint });
+        await using (await fixture.DiscoverAsync(runId : "run-3").ConfigureAwait(false)) { }
+        fixture.Source.FailWith("the user config could not be read (InvalidDataException)");
+        await using (await fixture.DiscoverAsync(runId : "run-4").ConfigureAwait(false)) { }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(server.RequestCount, Is.EqualTo(0));
+            Assert.That(fixture.Sink.Text, Does.Contain("allowedTools list is empty; it was not contacted"));
+            Assert.That(fixture.Sink.Text, Does.Contain("External MCP tools were not loaded: the user config could not be read"));
+        });
+    }
+
+    [Test]
+    public async Task ReadOnlyWorkspace_DoesNotContactServers()
+    {
+        var script = Script(Tool("search"));
+        await using var server = Start(script);
+        using var fixture = new McpProviderFixture(readOnly : true);
+        fixture.AddServer(Server(server, ["search"]));
+
+        await using var set = await fixture.DiscoverAsync().ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(set.Tools, Is.Empty);
+            Assert.That(server.RequestCount, Is.EqualTo(0));
+        });
+    }
+
+    [Test]
+    public async Task ANewRunRediscovers_AndStaleToolsOfAnEarlierRunAreNotDispatched()
+    {
+        await using var server = Start(Script(Tool("search")));
+        using var fixture = new McpProviderFixture();
+        fixture.AddServer(Server(server, ["search"]));
+
+        ITool stale;
+        await using (var first = await fixture.DiscoverAsync(runId : "run-1").ConfigureAwait(false))
+        {
+            stale = TestAssert.Single(first.Tools);
+        }
+
+        await using var second = await fixture.DiscoverAsync(runId : "run-2").ConfigureAwait(false);
+        var fresh = TestAssert.Single(second.Tools);
+        var (_, staleRecorder, _) = await McpDispatch.CallAsync(stale, fixture.Engine, new McpApprover())
+                                             .ConfigureAwait(false);
+        var (run, _, _) = await McpDispatch.CallAsync(fresh, fixture.Engine, new McpApprover()).ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            // 连接与目录只在一个 Run 内复用：下个 Run 重新握手并重新读取目录。
+            Assert.That(Handshakes(server), Is.EqualTo(2));
+            Assert.That(Count(server, "tools/list"), Is.EqualTo(2));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(TestAssert.Single(staleRecorder.Results).Content,
+                        Does.Contain("was not executed: the connection to its MCP server was closed"));
+            Assert.That(server.ToolsCalls, Has.Count.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task ApprovedCall_SendsExactlyOneToolsCall_WithTheFrozenArguments_AndReturnsTheResult()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        var server = scenario.Server;
+
+        const string arguments =
+            """{"query":"tiny harness","limit":5,"flags":[1,2.5,true,null],"nested":{"a":"b"},"absent":null}""";
+        var approver = new McpApprover();
+        var (run, recorder, history) = await scenario.CallAsync(approver, arguments).ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            var call = TestAssert.Single(server.ToolsCalls);
+            Assert.That(call.ToolName, Is.EqualTo("search"));
+            // 数组、数字、布尔、对象与显式 null 原样到达 server。
+            Assert.That(JsonNode.DeepEquals(JsonNode.Parse(call.ArgumentsJson!), JsonNode.Parse(arguments)), Is.True);
+            var request = TestAssert.Single(approver.Requests);
+            Assert.That(request.RequireHumanApproval, Is.True);
+            Assert.That(request.Level, Is.EqualTo(PermissionLevel.Level3));
+            Assert.That(request.AllowedScopes, Is.EqualTo([GrantScope.SingleOperation]));
+            Assert.That(request.Preparation.Summary, Does.Contain(
+                            $"mcp call: server \"reference\" tool \"search\" -> {server.Endpoint} (external request sent " +
+                            "from this computer; the tool runs on that server under its own permissions and may change " +
+                            "external systems) arguments: {\"query\":\"tiny harness\""));
+            Assert.That(request.Preparation.TargetPaths, Is.EqualTo([server.Endpoint]));
+            var result = TestAssert.Single(recorder.Results);
+            Assert.That(result.Succeeded, Is.True);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(McpDispatch.ToolMessage(history), Does.Contain($"at {server.Endpoint}: succeeded.").And.Contain("echo:"));
+            Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
+            Assert.That(run.ToolCalls[0].SideEffects, Is.True);
+        });
+    }
+
+    [Test]
+    public async Task AiAutoReviewMode_StillRoutesMcpCallsToTheHuman()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        scenario.Fixture.Engine.SetApprovalMode(SessionApprovalMode.AIAutoReview);
+
+        var human    = new McpApprover();
+        var reviewer = new RecordingReviewer();
+        var routed   = new AiRoutedApprovalProvider(human, reviewer, () => SessionApprovalMode.AIAutoReview,
+                                                    () => ApprovalContextBuilder.Build([]));
+        var client   = new FakeChatClient();
+        client.Enqueue(FakeChatClient.ToolCall(scenario.Tool.Definition.Name, """{"query":"risky"}""", "call_1"));
+        client.Enqueue(FakeChatClient.Text("done"));
+        var loop = new AgentLoop(client, new ToolRegistry([scenario.Tool]), McpDispatch.Options(), scenario.Fixture.Engine,
+                                 routed);
+        var run  = await loop.RunAsync("sys", "use it", CancellationToken.None).ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(reviewer.Calls, Is.EqualTo(0));
+            Assert.That(TestAssert.Single(human.Requests).RequireHumanApproval, Is.True);
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task ApprovalDenied_SendsNothing_AndRemembersTheDenialForThatOperationOnly()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        var approver = new McpApprover(_ => ApprovalResolution.Denied("not this time"));
+
+        var (run, _, history) = await scenario.CallAsync(approver, """{"query":"x"}""").ConfigureAwait(false);
+        var repeated = scenario.Fixture.Engine.Evaluate(scenario.Tool.Prepare(
+            new ChatToolCall("again", scenario.Tool.Definition.Name, """{"query":"x"}""")));
+        var other = scenario.Fixture.Engine.Evaluate(scenario.Tool.Prepare(
+            new ChatToolCall("other", scenario.Tool.Definition.Name, """{"query":"y"}""")));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(approver.Requests, Has.Count.EqualTo(1));
+            Assert.That(scenario.Server.ToolsCalls, Is.Empty);
+            Assert.That(McpDispatch.ToolMessage(history), Does.Contain("Permission denied by the approver"));
+            // 拒绝写入记忆：同一操作不再询问而直接拒绝，参数不同的调用不受影响。
+            Assert.That(repeated.Decision, Is.EqualTo(PermissionDecision.Deny));
+            Assert.That(other.Decision, Is.EqualTo(PermissionDecision.Ask));
+        });
+    }
+
+    [TestCase(GrantScope.Turn)]
+    [TestCase(GrantScope.Session)]
+    public async Task ApprovalOutsideTheAllowedScope_IsRefused_NothingIsSent(GrantScope scope)
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        var approver = new McpApprover(_ => ApprovalResolution.Granted(scope));
+
+        var (run, _, history) = await scenario.CallAsync(approver).ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(approver.Requests.Single().AllowedScopes, Is.EqualTo([GrantScope.SingleOperation]));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(scenario.Server.ToolsCalls, Is.Empty);
+            Assert.That(McpDispatch.ToolMessage(history), Does.Contain($"scope {scope} outside the allowed set"));
+        });
+    }
+
+    [Test]
+    public async Task WithoutAPermissionEngineDispatch_NothingIsSent()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+
+        // 未经权限引擎的主循环直接执行：流内没有派发证据，外部调用一律不发送。
+        var (run, recorder, history) = await McpDispatch.CallAsync(scenario.Tool, null, new McpApprover())
+                                                .ConfigureAwait(false);
+        var withoutEvidence = await scenario.Tool.ExecuteAsync(
+            scenario.Tool.Prepare(new ChatToolCall("direct", scenario.Tool.Definition.Name, "{}")),
+            CancellationToken.None).ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(TestAssert.Single(recorder.Results).Content, Does.Contain("was not executed"));
+            Assert.That(withoutEvidence.Succeeded, Is.False);
+            Assert.That(withoutEvidence.Content, Does.Contain("not dispatched through an authorized permission-engine dispatch"));
+            Assert.That(scenario.Server.ToolsCalls, Is.Empty);
+            Assert.That(McpDispatch.ToolMessage(history), Does.Not.Contain("echo:"));
+        });
+    }
+
+    [Test]
+    public async Task InputRequired_AutoResendIsBlocked_LeavingAnUnknownResult()
+    {
+        await using var scenario = await Scenario.StartAsync(McpToolBehavior.InputRequired).ConfigureAwait(false);
+
+        var (run, recorder, history) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            // SDK 收到 input_required 会自动重发同一 tools/call；一次性派发装饰器把它挡在传输之前。
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.Content, Does.Contain("input_required").And.Contain("TinyHarness never re-sends a tool call automatically"));
+            Assert.That(McpDispatch.ToolMessage(history), Is.EqualTo(result.Content));
+            Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+            Assert.That(scenario.Fixture.Sink.Text, Does.Contain("automatic re-send blocked"));
+        });
+    }
+
+    [TestCase("IsError", "the server reported an error (isError)", "tool failed on purpose")]
+    [TestCase("RpcError", "JSON-RPC error (InvalidParams)", "does not re-send it automatically")]
+    public async Task ServerReportedErrors_AreKnownFailuresWithoutIncomplete(string behavior, string expected, string detail)
+    {
+        await using var scenario = await Scenario.StartAsync(Enum.Parse<McpToolBehavior>(behavior)).ConfigureAwait(false);
+
+        var (run, recorder, _) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+            // 结局已由 server 确认：是失败，但不是“结果未知”。
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.Content, Does.Contain(expected).And.Contain(detail));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
+        });
+    }
+
+    [TestCase("Http500")]
+    [TestCase("Disconnect")]
+    public async Task LostAnswers_AfterDispatch_AreUnknown_AndNeverLeakServerText(string behavior)
+    {
+        await using var scenario = await Scenario.StartAsync(Enum.Parse<McpToolBehavior>(behavior)).ConfigureAwait(false);
+
+        var (run, recorder, history) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.Content, Does.Contain("its result is unknown").And.Contain("TinyHarness never re-sends"));
+            Assert.That(result.Content, Does.Not.Contain(BodyMarker));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+            Assert.That(scenario.Fixture.Sink.Text, Does.Not.Contain(BodyMarker));
+            Assert.That(McpDispatch.ToolMessage(history), Is.EqualTo(result.Content));
+        });
+    }
+
+    [Test]
+    public async Task CallTimeout_LeavesAnUnknownTimedOutResult()
+    {
+        await using var scenario = await Scenario.StartAsync(McpToolBehavior.Slow,
+                                                             configure : script => script.SlowMilliseconds = 10_000,
+                                                             toolTimeout : TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+
+        var (run, recorder, _) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.TimedOut, Is.True);
+            Assert.That(result.Content, Does.Contain("it timed out after 1s while waiting for the server's answer"));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Failed));
+        });
+    }
+
+    [Test]
+    public async Task CallerCancellation_DuringApproval_SendsNothing_AndLeavesNoUnknownResult()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        using var caller   = new CancellationTokenSource();
+        var       approver = new McpApprover { OnPrompt = (_, _) => { caller.Cancel(); return Task.CompletedTask; } };
+
+        var (run, recorder, _) = await scenario.CallAsync(approver, cancellationToken : caller.Token)
+                                         .ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            // 审批期间取消：外部调用一次都不发送，也不留下“结果未知”的记录。
+            Assert.That(approver.Requests, Has.Count.EqualTo(1));
+            Assert.That(scenario.Server.ToolsCalls, Is.Empty);
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Cancelled));
+            Assert.That(run.ToolCalls![0].State, Is.Not.EqualTo(ToolCallExecutionState.UnknownResult));
+            Assert.That(recorder.Results, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task CallerCancellation_AfterDispatch_FollowsTheUnknownResultPath()
+    {
+        await using var scenario = await Scenario.StartAsync(McpToolBehavior.Slow,
+                                                             configure : script => script.SlowMilliseconds = 10_000)
+                                                .ConfigureAwait(false);
+        using var caller = new CancellationTokenSource();
+        using var guard  = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var pending = scenario.CallAsync(new McpApprover(), cancellationToken : caller.Token);
+        await scenario.Server.WaitForToolsCallAsync(guard.Token).ConfigureAwait(false);
+        caller.Cancel();
+        var (run, recorder, _) = await pending.ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Cancelled));
+            Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.Content, Does.Contain("cancelled while waiting for the MCP server's answer"));
+        });
+    }
+
+    [Test]
+    public async Task OversizeTransportResponse_IsUnknown_WithTheTransportLimit()
+    {
+        await using var scenario = await Scenario.StartAsync(McpToolBehavior.Oversize,
+                                                             limits : new McpClientLimits { MaxTransportResponseBytes = 4096 })
+                                                .ConfigureAwait(false);
+
+        var (run, recorder, _) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.Content, Does.Contain("exceeded the transport limit of 4096 bytes"));
+            Assert.That(result.Content.Length, Is.LessThan(2048));
+            Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+        });
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task SseResponseDistinguishesSizeLimitFromIoInterruption(bool exceedsLimit)
+    {
+        const int limit = 1024;
+        const string eventId = "received-progress";
+        const string firstEvent = "id: " + eventId + "\nretry: 1\n" +
+                                  """data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"started"}}""" +
+                                  "\n\n";
+        string? resumedEvent = null;
+        using var handler = new InMemoryMcpHandler(SearchCatalog)
+        {
+            ToolCallResponse = rpc =>
+            {
+                resumedEvent = $"data: {rpc}\n\n";
+                var response = new StreamContent(new SplitSseStream(firstEvent, limit, exceedsLimit));
+                response.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+                return response;
+            },
+            ResumeResponse = () => new StringContent(resumedEvent!, Encoding.UTF8, "text/event-stream")
+        };
+        using var fixture = new McpProviderFixture { Limits = new McpClientLimits { MaxTransportResponseBytes = limit } };
+        fixture.AddServer(HttpsEndpoint, "reference", "search");
+        await using var set = await DiscoverWithHandlerAsync(fixture, handler).ConfigureAwait(false);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var (run, recorder, _) = await McpDispatch.CallAsync(TestAssert.Single(set.Tools), fixture.Engine, new McpApprover(),
+                                                            cancellationToken : deadline.Token).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+        var call = TestAssert.Single(handler.Exchanges.Where(exchange => exchange.RpcMethod == "tools/call"));
+        var resume = handler.Exchanges.Where(exchange => exchange.Method == "GET").ToArray();
+
+        Assert.That(call.Method, Is.EqualTo("POST"));
+        if (exceedsLimit)
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(result.ExecutionIncomplete, Is.True);
+                Assert.That(result.Content, Does.Contain($"exceeded the transport limit of {limit} bytes"));
+                Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+                Assert.That(resume, Is.Empty);
+            });
+        }
+        else
+        {
+            Assert.That(TestAssert.Single(resume).Headers.GetValueOrDefault("Last-Event-ID"), Is.EqualTo(eventId));
+            Assert.That(result.Succeeded, Is.True, result.Content);
+            Assert.That(result.Content, Does.Contain("in-memory test result"));
+        }
+    }
+
+    /// <summary>
+    ///     <para>首个完整 SSE 事件独立返回，后续读取模拟超限或普通 I/O 断流。</para>
+    ///     <para>Returns the first full SSE event separately, then simulates oversize data or an I/O interruption.</para>
+    /// </summary>
+    private sealed class SplitSseStream(string firstEvent, int limit, bool exceedsLimit)
+        : MemoryStream(Encoding.UTF8.GetBytes(firstEvent + new string('x', limit)))
+    {
+        private readonly int _firstEventBytes = Encoding.UTF8.GetByteCount(firstEvent);
+
+        public override bool CanSeek => false;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Position < _firstEventBytes)
+                return base.ReadAsync(buffer[..Math.Min(buffer.Length, _firstEventBytes - (int)Position)], cancellationToken);
+
+            if (!exceedsLimit) throw new IOException("Simulated SSE connection interruption.");
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
+    [Test]
+    public async Task LargeResults_AreTruncatedWithinTheModelBudget()
+    {
+        await using var scenario = await Scenario.StartAsync(McpToolBehavior.Oversize,
+                                                             configure : script => script.OversizeCharacters = 5000,
+                                                             limits : new McpClientLimits { MaxResultCharacters = 600 })
+                                                .ConfigureAwait(false);
+
+        var (run, recorder, _) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(result.Succeeded, Is.True);
+            Assert.That(result.OutputTruncated, Is.True);
+            Assert.That(result.Content, Does.Contain("[truncated: showing ").And.Contain("of 5000 characters]"));
+            Assert.That(result.Content.Length, Is.LessThanOrEqualTo(600));
+        });
+    }
+
+    [TestCase("Structured", "structured summary",
+              """{"ok":true,"count":3,"nested":{"a":null}}""")]
+    [TestCase("MixedBlocks", "visible text",
+              "[not read] 3 content block(s) of unsupported type(s) were not fetched or included: audio x1, image x1, resource_link x1.")]
+    public async Task StructuredAndUnsupportedContent_AreRendered_WithoutReadingUnsupportedBlocks(
+        string behavior, string expected, string detail)
+    {
+        await using var scenario = await Scenario.StartAsync(Enum.Parse<McpToolBehavior>(behavior)).ConfigureAwait(false);
+
+        var (_, recorder, _) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Succeeded, Is.True);
+            Assert.That(result.Content, Does.Contain(expected).And.Contain(detail));
+            // 不支持的块只报类型与数量：其中的数据与链接不进入结果。
+            Assert.That(result.Content, Does.Not.Contain("AAAA").And.Not.Contain("BBBB").And.Not.Contain("example.invalid/secret"));
+        });
+    }
+
+    [Test]
+    public async Task AContentBlockTheSdkCannotRead_LeavesAnUnknownResult_WithoutResending()
+    {
+        await using var scenario = await Scenario.StartAsync(McpToolBehavior.UnknownBlock).ConfigureAwait(false);
+
+        var (run, recorder, _) = await scenario.CallAsync(new McpApprover()).ConfigureAwait(false);
+        var result = TestAssert.Single(recorder.Results);
+
+        Assert.Multiple(() =>
+        {
+            // 回答无法理解时不能当作成功，也不能声称 server 没有执行：按结果未知处理，且绝不重发。
+            Assert.That(scenario.Server.ToolsCalls, Has.Count.EqualTo(1));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.Content, Does.Contain("could not be obtained or understood (JsonException)"));
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(run.ToolCalls![0].State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+        });
+    }
+
+    [TestCase("disabled")]
+    [TestCase("url")]
+    [TestCase("allowlist")]
+    public async Task ConfigChangedAfterDiscovery_VoidsThePlan_NothingIsSent(string change)
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        var server   = scenario.Server;
+        var current  = scenario.Fixture.Source.Current.Settings.Servers["reference"];
+        var changed  = change switch
+        {
+            "disabled" => current with { Enabled = false },
+            "url"      => current with { Url = "https://other.example.invalid/mcp" },
+            _          => current with { AllowedTools = ["other"] }
+        };
+        scenario.Fixture.AddServer(changed);
+        var approver = new McpApprover();
+
+        var (run, _, history) = await scenario.CallAsync(approver).ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(server.ToolsCalls, Is.Empty);
+            Assert.That(McpDispatch.ToolMessage(history), Does.Contain("was not executed"));
+        });
+    }
+
+    [Test]
+    public async Task WorkspaceBecameReadOnlyAfterDiscovery_NothingIsSent()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        scenario.Fixture.Access.SetReadOnly(true);
+        var approver = new McpApprover();
+
+        var (run, _, _) = await scenario.CallAsync(approver).ConfigureAwait(false);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(approver.Requests, Is.Empty);
+            Assert.That(scenario.Server.ToolsCalls, Is.Empty);
+        });
+    }
+
+    [TestCase("""{"q":"a","q":"b"}""", "duplicate JSON key")]
+    [TestCase("""[1,2]""", "were not a JSON object")]
+    [TestCase("""{"broken":""", "not valid JSON")]
+    [TestCase("""{"q":"0123456789012345678901234567890123456789"}""", "byte limit")]
+    [TestCase("""{"a":{"b":{"c":{"d":{"e":1}}}}}""", "depth limit")]
+    public async Task Prepare_RejectsArgumentsThatCannotBeShownOrBounded(string arguments, string expected)
+    {
+        // 参数必须在审批卡上完整展示，并在体积与深度上有界：prepare 阶段即拒绝，不会进入审批。
+        await using var scenario = await Scenario.StartAsync(
+            limits : new McpClientLimits { MaxArgumentBytes = 32, MaxJsonDepth = 4 }).ConfigureAwait(false);
+
+        var error = TestAssert.Throws<InvalidDataException>(() =>
+            scenario.Tool.Prepare(new ChatToolCall("call_1", scenario.Tool.Definition.Name, arguments)));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(error.Message, Does.Contain(expected));
+            Assert.That(scenario.Server.ToolsCalls, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task Engine_TreatsMcpCallsAsLevel3Ask_WithOnlySingleOperationAllowed()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        var preparation = scenario.Tool.Prepare(new ChatToolCall("call_1", scenario.Tool.Definition.Name, """{"query":"a"}"""));
+        var evaluation  = scenario.Fixture.Engine.Evaluate(preparation);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(preparation.Capability, Is.EqualTo(ToolCapabilities.McpCall));
+            Assert.That(ToolCapabilities.IsReadOnly(preparation.Capability), Is.False);
+            Assert.That(evaluation.Decision, Is.EqualTo(PermissionDecision.Ask));
+            Assert.That(evaluation.Level, Is.EqualTo(PermissionLevel.Level3));
+            Assert.That(evaluation.Reason, Does.Contain("external MCP server"));
+            Assert.That(GrantScopeOptions.AllowedForPreparation(evaluation.Level, preparation),
+                        Is.EqualTo([GrantScope.SingleOperation]));
+        });
+    }
+
+    [Test]
+    public async Task Engine_DeniesMcpCallsOnceTheWorkspaceIsReadOnly()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        var preparation = scenario.Tool.Prepare(new ChatToolCall("call_1", scenario.Tool.Definition.Name, """{"query":"a"}"""));
+        scenario.Fixture.Access.SetReadOnly(true);
+
+        var evaluation = scenario.Fixture.Engine.Evaluate(preparation);
+
+        Assert.That(evaluation.Decision, Is.EqualTo(PermissionDecision.Deny));
+    }
+
+    [Test]
+    public async Task AnApprovalNeverCarriesOverToAnotherCall()
+    {
+        await using var scenario = await Scenario.StartAsync().ConfigureAwait(false);
+        var approver = new McpApprover();
+        await scenario.CallAsync(approver, """{"query":"same"}""").ConfigureAwait(false);
+        var again = scenario.Fixture.Engine.Evaluate(scenario.Tool.Prepare(
+            new ChatToolCall("call_2", scenario.Tool.Definition.Name, """{"query":"same"}""")));
+
+        Assert.Multiple(() =>
+        {
+            // 单次批准不落为授权：参数完全相同的下一次调用仍需重新审批。
+            Assert.That(approver.Requests, Has.Count.EqualTo(1));
+            Assert.That(again.Decision, Is.EqualTo(PermissionDecision.Ask));
+            Assert.That(scenario.Fixture.Engine.Grants.SnapshotGrants(), Is.Empty);
+        });
+    }
 }
