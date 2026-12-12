@@ -1,4 +1,6 @@
+using System.Collections.Specialized;
 using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
@@ -17,6 +19,7 @@ using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
+using TinyHarness.Tests;
 
 namespace TinyHarness.Desktop.Tests;
 
@@ -556,16 +559,19 @@ public sealed class DesktopStartupOrganizeTests
     }
 
     [Test]
-    public async Task ExceptionRoundClearsStaleIssuesAndMarksUnboundGroupsWithSummary()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            Assert.Ignore("目录 ACL 触发的整轮异常仅在 Windows 验证。");
-            return;
-        }
+    [Platform("Win")]
+    public Task ExceptionRoundClearsStaleIssuesAndMarksUnboundGroupsWithSummary() =>
+        VerifyExceptionSummaryAsync(injectFailure : false);
 
-        var fixture = await Fixture.CreateAsync();
-        var ids     = new List<string>();
+    [Test]
+    public Task InjectedExceptionRoundClearsStaleIssuesAndMarksUnboundGroupsWithSummary() =>
+        VerifyExceptionSummaryAsync(injectFailure : true);
+
+    private static async Task VerifyExceptionSummaryAsync(bool injectFailure)
+    {
+        using var temp    = new TestTempDir();
+        var       fixture = await Fixture.CreateAsync(temp);
+        var       ids     = new List<string>();
         for (var index = 0; index < 3; index++)
             ids.Add(await CommitLegacySessionAsync(fixture.Store, fixture.First));
         await using var model = fixture.Window();
@@ -577,44 +583,22 @@ public sealed class DesktopStartupOrganizeTests
             Assert.That(stale.Detail, Does.Contain("待处理："), "前置：上一轮已产生按目录明细。");
         }
 
-        // 拒绝列目录使 Core 的目录枚举整体失败：整轮以异常结束，而不是逐项失败事实。
-        var storeInfo = new DirectoryInfo(fixture.Store);
-        var deny = new FileSystemAccessRule(new NTAccount(Environment.UserDomainName, Environment.UserName),
-                                            FileSystemRights.ListDirectory, AccessControlType.Deny);
-        try
-        {
-            var acl = storeInfo.GetAccessControl();
-            acl.AddAccessRule(deny);
-            storeInfo.SetAccessControl(acl);
-            await model.RefreshAsync();
-            await WaitUntilAsync(() => model.OrganizeNotice.Contains("Cannot enumerate"), "整轮异常摘要未出现。");
-            await WaitUntilAsync(() => model
-                                      .Projects.Single(item => item.Key == PendingKey(fixture.Store, fixture.First))
-                                      .Detail?.Contains("Cannot enumerate") == true,
-                                 "异常轮未为未绑定组补标统一原因。");
-            Assert.That(model.OrganizeNotice, Does.Not.Contain("待处理"), "上一轮的摘要明细不得残留。");
-            var group = model.Projects.Single(item => item.Key == PendingKey(fixture.Store, fixture.First));
-            Assert.That(group.Name, Does.StartWith("整理未完成"));
-            Assert.That(group.Detail, Does.Not.Contain("待处理："), "上一轮的按目录明细不得残留。");
-        }
-        finally
-        {
-            var acl = storeInfo.GetAccessControl();
-            acl.RemoveAccessRule(deny);
-            storeInfo.SetAccessControl(acl);
-        }
+        await VerifyFailedRefreshAsync(model, fixture.Store, PendingKey(fixture.Store, fixture.First), injectFailure);
     }
 
     [Test]
-    public async Task ExceptionRoundAfterStoreSwitchDoesNotMarkOldStoreUnboundGroups()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            Assert.Ignore("目录 ACL 触发的整轮异常仅在 Windows 验证。");
-            return;
-        }
+    [Platform("Win")]
+    public Task ExceptionRoundAfterStoreSwitchDoesNotMarkOldStoreUnboundGroups() =>
+        VerifyStoreSwitchExceptionAsync(injectFailure : false);
 
-        var             fixture     = await Fixture.CreateAsync();
+    [Test]
+    public Task InjectedExceptionRoundAfterStoreSwitchDoesNotMarkOldStoreUnboundGroups() =>
+        VerifyStoreSwitchExceptionAsync(injectFailure : true);
+
+    private static async Task VerifyStoreSwitchExceptionAsync(bool injectFailure)
+    {
+        using var       temp        = new TestTempDir();
+        var             fixture     = await Fixture.CreateAsync(temp);
         var             secondStore = Path.Combine(Path.GetDirectoryName(fixture.Store)!, "sessions-2");
         var             oldId       = await CommitLegacySessionAsync(fixture.Store, fixture.First);
         var             newId       = await CommitLegacySessionAsync(secondStore, fixture.Second);
@@ -641,33 +625,138 @@ public sealed class DesktopStartupOrganizeTests
                              .Sessions.Single().StoreDirectory, Is.EqualTo(secondStore), "前置：新 store 的未绑定行已加载。");
         }
 
-        // 拒绝列目录使新 store 的整轮以异常结束：异常摘要只应标到新 store 的未绑定组。
-        var storeInfo = new DirectoryInfo(secondStore);
-        var deny = new FileSystemAccessRule(new NTAccount(Environment.UserDomainName, Environment.UserName),
-                                            FileSystemRights.ListDirectory, AccessControlType.Deny);
+        await VerifyFailedRefreshAsync(model, secondStore, PendingKey(secondStore, fixture.Second),
+                                       injectFailure, PendingKey(fixture.Store, fixture.First));
+    }
+
+    private static async Task VerifyFailedRefreshAsync(
+        MainWindowViewModel model, string store, string key, bool injectFailure, string? oldKey = null)
+    {
+        if (!injectFailure)
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+            await WithEnumerationDeniedAsync(store, () =>
+                VerifyPublishedIssuesAsync(model, store, key, oldKey, "Cannot enumerate"));
+            return;
+        }
+
+        var marker   = $"organize-{Guid.NewGuid():N}";
+        var injected = 0;
+        Assert.That(model.OrganizeRoundCompletion, Is.Null);
+        model.ResolveDirectoryOverride = (root, token) =>
+        {
+            // 刷新前的置顶、归档准备和尾部重载仍走真实解析，仅在后台整理占用槽位时注入。
+            if (model.OrganizeRoundCompletion is not null && Interlocked.Increment(ref injected) == 1)
+                throw new SessionStoreException(marker);
+            return SessionStoreOperations.ResolveProtectedStoreDirectoryAsync(root, model.UserConfigPath, token);
+        };
         try
         {
-            var acl = storeInfo.GetAccessControl();
-            acl.AddAccessRule(deny);
-            storeInfo.SetAccessControl(acl);
+            await VerifyPublishedIssuesAsync(model, store, key, oldKey, marker);
+            Assert.That(injected, Is.EqualTo(1));
+        }
+        finally
+        {
+            model.ResolveDirectoryOverride = null;
+        }
+    }
+
+    private static async Task VerifyPublishedIssuesAsync(
+        MainWindowViewModel model, string store, string key, string? oldKey, string reason)
+    {
+        var published = new TaskCompletionSource<(string Key, string Name, string? Detail)[]>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // 整理槽位在尾部补标前已释放。只在同一次分组重建中同步取快照，避免跨线程轮询可变集合。
+        void OnProjectsChanged(object? sender, NotifyCollectionChangedEventArgs args)
+        {
+            if (args.Action != NotifyCollectionChangedAction.Add || !model.OrganizeNotice.Contains(reason)) return;
+            var groups = model.Projects.Select(group => (group.Key, group.Name, group.Detail)).ToArray();
+            if (groups.Any(group => group.Key == key && group.Detail?.Contains(reason) == true) &&
+                (oldKey is null || groups.Any(group => group.Key == oldKey)))
+                published.TrySetResult(groups);
+        }
+
+        model.Projects.CollectionChanged += OnProjectsChanged;
+        try
+        {
             await model.RefreshAsync();
-            await WaitUntilAsync(() => model.OrganizeNotice.Contains("Cannot enumerate"), "整轮异常摘要未出现。");
-            await WaitUntilAsync(() => model
-                                      .Projects.Single(item => item.Key == PendingKey(secondStore, fixture.Second))
-                                      .Detail?.Contains("Cannot enumerate") == true,
-                                 "新 store 自身的未绑定组应获得统一原因。");
-            var marked = model.Projects.Single(item => item.Key == PendingKey(secondStore, fixture.Second));
-            Assert.That(marked.Detail, Does.Contain("Cannot enumerate"));
-            var stale = model.Projects.Single(item => item.Key == PendingKey(fixture.Store, fixture.First));
+            var groups = await published.Task.WaitAsync(TimeSpan.FromSeconds(60),
+                                                        TestContext.CurrentContext.CancellationToken);
+
+            // 枚举异常会重复包含完整路径，目录名中的“待处理”不属于上一轮的摘要或明细。
+            var notice = model.OrganizeNotice.Replace(store, "<store>");
+            Assert.That(notice, Does.Contain(reason).And.Not.Contain("待处理"));
+            var marked = groups.Single(group => group.Key == key);
+            Assert.That(marked.Name, Does.StartWith("整理未完成"));
+            Assert.That(marked.Detail?.Replace(store, "<store>"), Does.Contain(reason).And.Not.Contain("待处理："),
+                        "上一轮的按目录明细不得残留。");
+            if (oldKey is null) return;
+
+            var stale = groups.Single(group => group.Key == oldKey);
             Assert.That(stale.Detail, Is.Null, "旧 store 的未绑定组不得标上新 store 整轮的异常摘要。");
             Assert.That(stale.Name, Does.Not.StartWith("整理未完成"));
         }
         finally
         {
-            var acl = storeInfo.GetAccessControl();
-            acl.RemoveAccessRule(deny);
-            storeInfo.SetAccessControl(acl);
+            model.Projects.CollectionChanged -= OnProjectsChanged;
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static async Task WithEnumerationDeniedAsync(string store, Func<Task> verify)
+    {
+        using var identity  = WindowsIdentity.GetCurrent();
+        var       sid       = identity.User ?? throw new InvalidOperationException("无法确定当前测试身份。");
+        var       directory = new DirectoryInfo(store);
+        var       deny      = new FileSystemAccessRule(sid, FileSystemRights.ListDirectory, AccessControlType.Deny);
+        for (var entry = directory; entry is not null; entry = entry.Parent)
+            Assert.That(entry.Attributes.HasFlag(FileAttributes.ReparsePoint), Is.False, "测试路径不得经过链接。");
+
+        var acl = directory.GetAccessControl();
+        Assert.That(HasDeny(acl), Is.False);
+        var original = acl.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        var logs     = CountLogs();
+        Assert.That(logs, Is.Positive);
+        acl.AddAccessRule(deny);
+        Assert.That(HasDeny(acl), Is.True);
+        try
+        {
+            directory.SetAccessControl(acl);
+            var applied = directory.GetAccessControl();
+            try
+            {
+                var count = await Task.Run(CountLogs);
+                Assert.That(count, Is.EqualTo(logs));
+                if (!HasDeny(applied) && applied.GetSecurityDescriptorSddlForm(AccessControlSections.Access) == original)
+                    Assert.Inconclusive($"当前环境未保留拒绝列目录规则，仍可枚举 {count} 条日志，真实 ACL 路径未验收。");
+                Assert.Fail("目录 ACL 已更改，但后台仍能枚举会话日志。");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Assert.That(HasDeny(applied), Is.True, "目录枚举被拒绝，但未读回当前身份的拒绝规则。");
+            }
+
+            TestContext.Out.WriteLine("ListDirectory denied, enumeration raised UnauthorizedAccessException.");
+            await verify();
+        }
+        finally
+        {
+            var current = directory.GetAccessControl();
+            current.RemoveAccessRuleSpecific(deny);
+            directory.SetAccessControl(current);
+            Assert.That(directory.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access),
+                        Is.EqualTo(original), "测试目录 ACL 未还原。");
+            Assert.That(CountLogs(), Is.EqualTo(logs));
+            TestContext.Out.WriteLine($"ACL restored, logs={logs}.");
+        }
+
+        int CountLogs() => Directory.EnumerateFiles(store, "*" + SessionStoreWriter.LogFileSuffix).Count();
+
+        bool HasDeny(DirectorySecurity security) =>
+            security.GetAccessRules(true, false, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()
+                    .Any(rule => sid.Equals(rule.IdentityReference) && rule.AccessControlType == AccessControlType.Deny &&
+                                 rule.FileSystemRights.HasFlag(FileSystemRights.ListDirectory));
     }
 
     [Test]
@@ -891,7 +980,9 @@ public sealed class DesktopStartupOrganizeTests
         Assert.That(await condition(), Is.True, message);
     }
 
-    private sealed class Fixture() : OfflineWorkspacePair("tinyharness-startup-organize-", "work-a", "work-b")
+    private sealed class Fixture(TestTempDir? temp = null)
+        : OfflineWorkspacePair(temp is null ? "tinyharness-startup-organize-" : Path.Combine(temp.Root, "round-"),
+                               "work-a", "work-b")
     {
         public static readonly SessionModelIdentity Identity =
             new("offline", "https://offline.invalid/v1", ChatApiKind.ChatCompletions);
@@ -911,9 +1002,9 @@ public sealed class DesktopStartupOrganizeTests
             return ValueTask.CompletedTask;
         });
 
-        public static async Task<Fixture> CreateAsync()
+        public static async Task<Fixture> CreateAsync(TestTempDir? temp = null)
         {
-            var fixture = new Fixture();
+            var fixture = new Fixture(temp);
             await fixture.PrepareAsync(Identity.Endpoint);
             return fixture;
         }
