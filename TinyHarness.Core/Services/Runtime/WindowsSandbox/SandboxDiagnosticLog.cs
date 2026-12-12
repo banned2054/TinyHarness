@@ -43,30 +43,7 @@ public static class SandboxDiagnosticLog
     public static void Initialize()
     {
 #if DEBUG
-        string logFilePath;
-        lock (Gate)
-        {
-            if (_logFilePath is not null || _disabled) return;
-            try
-            {
-                var directory = LogDirectoryOverrideForTests ?? DefaultLogDirectory();
-                if (string.IsNullOrWhiteSpace(directory))
-                {
-                    _disabled = true;
-                    return;
-                }
-
-                Directory.CreateDirectory(directory);
-                logFilePath = Path.Combine(directory,
-                                           $"sandbox-diagnostic-{DateTime.UtcNow:yyyyMMdd-HHmmss}-p{Environment.ProcessId}.log");
-                _logFilePath = logFilePath;
-            }
-            catch
-            {
-                _disabled = true;
-                return;
-            }
-        }
+        if (Log.TryInitialize("sandbox-diagnostic") is not { } logFilePath) return;
 
         Event("startup",
               $"pid={Environment.ProcessId} process='{Environment.ProcessPath}' build=Debug runtime={Environment.Version} " +
@@ -87,42 +64,12 @@ public static class SandboxDiagnosticLog
     public static void Event(string category, string message)
     {
 #if DEBUG
-        lock (Gate)
-        {
-            if (_disabled || _logFilePath is null) return;
-            try
-            {
-                var run = RunId.Value;
-                var line =
-                    $"{DateTime.UtcNow:yyyy-MM-dd'T'HH:mm:ss.fff'Z'}|{Environment.ProcessId}|{_sequence++}|{category}" +
-                    (run is null ? string.Empty : $"|run={run}") + $"|{Sanitize(message)}";
-                _pendingLines ??= new Queue<string>(64);
-                if (_pendingLines.Count >= MaximumQueuedLines) return;
-                _pendingLines.Enqueue(line);
-                if (_drainTask is null || _drainTask.IsCompleted) _drainTask = DrainPendingLinesAsync(_logFilePath);
-            }
-            catch
-            {
-                _disabled = true;
-            }
-        }
+        Log.Enqueue(category, message, RunId);
 #endif
     }
 #if DEBUG
-    /// <summary>排队上限；超出直接丢弃，仅约束内存中的无界积压；单行长度由 <see cref="Sanitize" /> 限制。</summary>
-    private const int MaximumQueuedLines = 4_096;
-
-    private const int MaximumLineLength = 8_192;
-
-    private static readonly object Gate = new();
-
+    private static readonly QueuedDiagnosticLog Log   = QueuedDiagnosticLog.CreateSingleLine(8_192);
     private static readonly AsyncLocal<string?> RunId = new();
-
-    private static Queue<string>? _pendingLines;
-    private static Task?          _drainTask;
-    private static string?        _logFilePath;
-    private static bool           _disabled;
-    private static long           _sequence;
 
     /// <summary>
     ///     <para>
@@ -140,97 +87,15 @@ public static class SandboxDiagnosticLog
     ///     <para>测试注入的日志目录；为 null 时使用用户 LocalApplicationData 下的固定目录。</para>
     ///     <para>Log-directory injection for tests; null selects the fixed per-user LocalApplicationData directory.</para>
     /// </summary>
-    internal static string? LogDirectoryOverrideForTests { get; set; }
-
-    /// <summary>
-    ///     <para>每用户固定日志目录，与 sessions、windows-sandbox-home 共用 tinyharness 命名空间。</para>
-    ///     <para>The fixed per-user log directory, sharing the tinyharness namespace with sessions and windows-sandbox-home.</para>
-    /// </summary>
-    internal static string DefaultLogDirectory() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "tinyharness", "logs");
-
-    /// <summary>
-    ///     <para>折叠换行并截断超长消息，保证一行一个事件、单行长度有界。</para>
-    ///     <para>Flattens newlines and truncates overlong messages so one event stays one length-bounded line.</para>
-    /// </summary>
-    internal static string Sanitize(string message)
+    internal static string? LogDirectoryOverrideForTests
     {
-        var flat = message.Replace("\r", string.Empty, StringComparison.Ordinal)
-                          .Replace("\n", "\\n", StringComparison.Ordinal);
-        return flat.Length <= MaximumLineLength ? flat : flat[..MaximumLineLength] + "...<truncated>";
+        get => Log.LogDirectoryOverrideForTests;
+        set => Log.LogDirectoryOverrideForTests = value;
     }
 
-    /// <summary>
-    ///     <para>等待当前排空任务结束；仅测试使用，不保证此后新事件的落盘。</para>
-    ///     <para>Waits for the current drain task to finish; tests only, with no guarantee for later events.</para>
-    /// </summary>
-    internal static async Task FlushForTestsAsync()
-    {
-        while (true)
-        {
-            Task? drain;
-            lock (Gate)
-            {
-                drain = _drainTask;
-                if (drain is null) return;
-            }
+    internal static Task FlushForTestsAsync() => Log.FlushForTestsAsync();
 
-            await drain.ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>
-    ///     <para>清空全部状态供下一个测试使用；旧排空任务可能仍写旧文件，测试须各自使用独立目录。</para>
-    ///     <para>
-    ///         Resets all state for the next test; an old drain task may still write its old file, so tests must
-    ///         use separate directories.
-    ///     </para>
-    /// </summary>
-    internal static void ResetForTests()
-    {
-        lock (Gate)
-        {
-            _pendingLines = null;
-            _drainTask    = null;
-            _logFilePath  = null;
-            _disabled     = false;
-            _sequence     = 0;
-        }
-    }
-
-    private static async Task DrainPendingLinesAsync(string logFilePath)
-    {
-        try
-        {
-            while (true)
-            {
-                string line;
-                lock (Gate)
-                {
-                    if (_pendingLines is not { Count: > 0 })
-                    {
-                        _drainTask = null;
-                        return;
-                    }
-
-                    line = _pendingLines.Dequeue();
-                }
-
-                await File.AppendAllTextAsync(logFilePath, line + Environment.NewLine, CancellationToken.None)
-                          .ConfigureAwait(false);
-            }
-        }
-        catch
-        {
-            // 诊断失败只停用自身，绝不向上传播，也不重试或递归记录。
-            lock (Gate)
-            {
-                _disabled  = true;
-                _drainTask = null;
-                _pendingLines?.Clear();
-            }
-        }
-    }
+    internal static void ResetForTests() => Log.ResetForTests();
 #endif
 }
 

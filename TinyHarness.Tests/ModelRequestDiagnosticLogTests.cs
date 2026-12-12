@@ -3,6 +3,7 @@ using System.ClientModel;
 using System.ClientModel.Primitives;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Tests;
 
@@ -54,6 +55,43 @@ public sealed class ModelRequestDiagnosticLogTests
         Assert.That(content, Does.Contain("phase=end api=Responses model=test-model attempt=2 retry=true method=POST path=/v1/responses status=200"));
         Assert.That(content, Does.Not.Contain("secret-token"));
         Assert.That(content, Does.Not.Contain("top-secret-key"));
+    }
+
+    [Test]
+    public async Task ModelAndSandboxLogs_KeepIndependentSequencesRunIdsAndMessageLimits()
+    {
+        using var directory = new TestTempDir();
+        ModelRequestDiagnosticLog.ResetForTests();
+        SandboxDiagnosticLog.ResetForTests();
+        ModelRequestDiagnosticLog.LogDirectoryOverrideForTests = directory.Root;
+        SandboxDiagnosticLog.LogDirectoryOverrideForTests      = directory.Root;
+        var message = new string('x', 8193);
+        try
+        {
+            ModelRequestDiagnosticLog.Initialize();
+            SandboxDiagnosticLog.Initialize();
+            SandboxDiagnosticLog.BeginRun("sandbox-test");
+            ModelRequestDiagnosticLog.Event("model", message);
+            SandboxDiagnosticLog.Event("sandbox", message);
+        }
+        finally
+        {
+            SandboxDiagnosticLog.BeginRun(null);
+            await Task.WhenAll(ModelRequestDiagnosticLog.FlushForTestsAsync(),
+                               SandboxDiagnosticLog.FlushForTestsAsync());
+            SandboxDiagnosticLog.ResetForTests();
+            SandboxDiagnosticLog.LogDirectoryOverrideForTests = null;
+        }
+
+        var modelPath   = Directory.GetFiles(directory.Root, "model-request-diagnostic-*.log").Single();
+        var sandboxPath = Directory.GetFiles(directory.Root, "sandbox-diagnostic-*.log").Single();
+        var model       = await File.ReadAllLinesAsync(modelPath);
+        var sandbox     = await File.ReadAllLinesAsync(sandboxPath);
+        using var assertions = Assert.EnterMultipleScope();
+        Assert.That(model, Has.Length.EqualTo(3));
+        Assert.That(sandbox, Has.Length.EqualTo(3));
+        Assert.That(model.Last(), Does.EndWith($"|2|model|{message[..4096]}...<truncated>"));
+        Assert.That(sandbox.Last(), Does.EndWith($"|2|sandbox|run=sandbox-test|{message[..8192]}...<truncated>"));
     }
 
     private sealed class SequenceTransport(params int[] statuses) : PipelineTransport

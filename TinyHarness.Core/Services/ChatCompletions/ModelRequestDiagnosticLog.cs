@@ -39,30 +39,7 @@ public static class ModelRequestDiagnosticLog
     public static void Initialize()
     {
 #if DEBUG
-        string logFilePath;
-        lock (Gate)
-        {
-            if (_logFilePath is not null || _disabled) return;
-            try
-            {
-                var directory = LogDirectoryOverrideForTests ?? DefaultLogDirectory();
-                if (string.IsNullOrWhiteSpace(directory))
-                {
-                    _disabled = true;
-                    return;
-                }
-
-                Directory.CreateDirectory(directory);
-                logFilePath = Path.Combine(directory,
-                                           $"model-request-diagnostic-{DateTime.UtcNow:yyyyMMdd-HHmmss}-p{Environment.ProcessId}.log");
-                _logFilePath = logFilePath;
-            }
-            catch
-            {
-                _disabled = true;
-                return;
-            }
-        }
+        if (Log.TryInitialize("model-request-diagnostic") is not { } logFilePath) return;
 
         Event("startup",
               $"pid={Environment.ProcessId} process='{Environment.ProcessPath}' build=Debug runtime={Environment.Version}");
@@ -82,119 +59,27 @@ public static class ModelRequestDiagnosticLog
     public static void Event(string category, string message)
     {
 #if DEBUG
-        lock (Gate)
-        {
-            if (_disabled || _logFilePath is null) return;
-            try
-            {
-                var line =
-                    $"{DateTime.UtcNow:yyyy-MM-dd'T'HH:mm:ss.fff'Z'}|{Environment.ProcessId}|{_sequence++}|{category}|{Sanitize(message)}";
-                _pendingLines ??= new Queue<string>(64);
-                if (_pendingLines.Count >= MaximumQueuedLines) return;
-                _pendingLines.Enqueue(line);
-                if (_drainTask is null || _drainTask.IsCompleted)
-                {
-                    var path = _logFilePath;
-                    _drainTask = Task.Run(() => DrainPendingLinesAsync(path));
-                }
-            }
-            catch
-            {
-                _disabled = true;
-            }
-        }
+        Log.Enqueue(category, message);
 #endif
     }
 
 #if DEBUG
-    private const int MaximumQueuedLines = 4_096;
-    private const int MaximumLineLength  = 4_096;
+    private static readonly QueuedDiagnosticLog Log = QueuedDiagnosticLog.CreateBatched(4_096);
 
-    private static readonly object Gate = new();
-
-    private static Queue<string>? _pendingLines;
-    private static Task?          _drainTask;
-    private static string?        _logFilePath;
-    private static bool           _disabled;
-    private static long           _sequence;
-
-    internal static bool IsEnabled => Volatile.Read(ref _logFilePath) is not null && !Volatile.Read(ref _disabled);
+    internal static bool IsEnabled => Log.IsEnabled;
 
     /// <summary>
     ///     <para>测试注入的日志目录；为 null 时使用用户 LocalApplicationData 下的固定目录。</para>
     ///     <para>Log-directory injection for tests; null selects the fixed per-user LocalApplicationData directory.</para>
     /// </summary>
-    internal static string? LogDirectoryOverrideForTests { get; set; }
-
-    internal static string DefaultLogDirectory() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "tinyharness", "logs");
-
-    internal static string Sanitize(string message)
+    internal static string? LogDirectoryOverrideForTests
     {
-        var flat = message.Replace("\r", string.Empty, StringComparison.Ordinal)
-                          .Replace("\n", "\\n", StringComparison.Ordinal);
-        return flat.Length <= MaximumLineLength ? flat : flat[..MaximumLineLength] + "...<truncated>";
+        get => Log.LogDirectoryOverrideForTests;
+        set => Log.LogDirectoryOverrideForTests = value;
     }
 
-    internal static async Task FlushForTestsAsync()
-    {
-        while (true)
-        {
-            Task? drain;
-            lock (Gate)
-            {
-                drain = _drainTask;
-                if (drain is null) return;
-            }
+    internal static Task FlushForTestsAsync() => Log.FlushForTestsAsync();
 
-            await drain.ConfigureAwait(false);
-        }
-    }
-
-    internal static void ResetForTests()
-    {
-        lock (Gate)
-        {
-            _pendingLines = null;
-            _drainTask    = null;
-            _logFilePath  = null;
-            _disabled     = false;
-            _sequence     = 0;
-        }
-    }
-
-    private static async Task DrainPendingLinesAsync(string logFilePath)
-    {
-        while (true)
-        {
-            List<string> batch;
-            lock (Gate)
-            {
-                if (_disabled || _pendingLines is null || _pendingLines.Count == 0)
-                {
-                    _drainTask = null;
-                    return;
-                }
-
-                batch = new List<string>(_pendingLines.Count);
-                while (_pendingLines.Count > 0) batch.Add(_pendingLines.Dequeue());
-            }
-
-            try
-            {
-                await File.AppendAllLinesAsync(logFilePath, batch).ConfigureAwait(false);
-            }
-            catch
-            {
-                lock (Gate)
-                {
-                    _disabled = true;
-                    _pendingLines?.Clear();
-                    _drainTask = null;
-                    return;
-                }
-            }
-        }
-    }
+    internal static void ResetForTests() => Log.ResetForTests();
 #endif
 }
