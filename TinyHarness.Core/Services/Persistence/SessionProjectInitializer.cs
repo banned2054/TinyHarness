@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Persistence;
@@ -783,7 +782,7 @@ public static class SessionProjectInitializer
         }
 
         if (outcomes.Any(outcome => outcome.Status == SessionProjectBindingStatus.Bound))
-            await SyncPlacementProjectionQuietlyAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
+            await SessionPlacementOverlay.SyncIndexQuietlyAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
 
         var factIds    = outcomes.Select(outcome => outcome.SessionId).ToHashSet(StringComparer.Ordinal);
         var nextCursor = afterSessionId;
@@ -800,39 +799,6 @@ public static class SessionProjectInitializer
                                                       outcomes.OrderBy(outcome => outcome.SessionId,
                                                                        StringComparer.Ordinal).ToArray(),
                                                       projects);
-    }
-
-    /// <summary>
-    ///     <para>把业务库归属尽力同步到列表索引；索引缺失、不可用或写入失败只记诊断，不影响业务写入结果。</para>
-    ///     <para>
-    ///         Best-effort syncs business placements into the list index; a missing or unusable index and write failures are
-    ///         diagnostic only and never change the business outcome.
-    ///     </para>
-    /// </summary>
-    private static async Task SyncPlacementProjectionQuietlyAsync(
-        string storeDirectory, CancellationToken cancellationToken)
-    {
-        try
-        {
-            var index        = new SessionIndexStore(storeDirectory);
-            var availability = await index.GetAvailabilityAsync(cancellationToken).ConfigureAwait(false);
-            if (availability.Status != SessionIndexAvailabilityStatus.Available) return;
-            var placements = await SessionStorePlacementStore.LoadAllAsync(storeDirectory, cancellationToken)
-                                                             .ConfigureAwait(false);
-            await index.SyncPlacementProjectionAsync(placements, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is SessionIndexException
-                                      or SessionStoreException
-                                      or SessionStoreMigrationException
-                                      or IOException
-                                      or UnauthorizedAccessException)
-        {
-            Trace.TraceError("Placement projection sync for '{0}' failed: {1}", storeDirectory, ex.Message);
-        }
     }
 
     /// <summary>

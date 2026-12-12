@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Persistence;
 
 namespace TinyHarness.Core.Services.Persistence;
@@ -65,7 +67,9 @@ internal static class SessionPlacementOverlay
         SessionSummary summary, string sessionId, IReadOnlyDictionary<string, SessionStorePlacement>? placements)
     {
         if (placements is null) return summary;
-        return ApplyPlacement(summary, sessionId, placements);
+        return placements.TryGetValue(sessionId, out var placement)
+            ? ApplyPlacement(summary, placement.State, placement.ProjectId)
+            : ApplyPlacement(summary, SessionProjectAssignmentState.PendingInitialization, null);
     }
 
     /// <summary>
@@ -87,26 +91,37 @@ internal static class SessionPlacementOverlay
         if (resolution.Mode != SessionStoreMode.Migrated) return summary;
         var placement = await SessionStorePlacementStore.GetAsync(storeDirectory, sessionId, cancellationToken)
                                                        .ConfigureAwait(false);
-        return overlay(placement);
+        return ApplyPlacement(summary, placement.State, placement.ProjectId);
+    }
 
-        SessionSummary overlay(SessionStorePlacement applied) => applied.State switch
+    /// <summary>
+    ///     <para>用业务库归属刷新可用的列表索引。缺失或不可用时跳过，预期存储失败记诊断，取消继续传播。</para>
+    ///     <para>
+    ///         Refreshes the list index from business placements when available. Skips unavailable indexes, logs
+    ///         expected storage failures, and propagates cancellation.
+    ///     </para>
+    /// </summary>
+    public static async Task SyncIndexQuietlyAsync(string storeDirectory, CancellationToken cancellationToken)
+    {
+        try
         {
-            SessionProjectAssignmentState.Project => summary with
-            {
-                ProjectId              = applied.ProjectId,
-                ProjectAssignmentState = SessionProjectAssignmentState.Project
-            },
-            SessionProjectAssignmentState.NoProject => summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.NoProject
-            },
-            _ => summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
-            }
-        };
+            var index        = new SessionIndexStore(storeDirectory);
+            var availability = await index.GetAvailabilityAsync(cancellationToken).ConfigureAwait(false);
+            if (availability.Status != SessionIndexAvailabilityStatus.Available) return;
+            var placements = await SessionStorePlacementStore.LoadAllAsync(storeDirectory, cancellationToken)
+                                                             .ConfigureAwait(false);
+            await index.SyncPlacementProjectionAsync(placements, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is SessionIndexException or SessionStoreException or SessionStoreMigrationException
+                                       or IOException or UnauthorizedAccessException)
+        {
+            // 业务库归属已提交，索引投影由后台对账追平。
+            Trace.TraceError("Placement projection sync for '{0}' failed: {1}", storeDirectory, ex.Message);
+        }
     }
 
     private static PersistedSession ApplyPlacement(
@@ -141,33 +156,22 @@ internal static class SessionPlacementOverlay
     }
 
     private static SessionSummary ApplyPlacement(
-        SessionSummary summary, string sessionId,
-        IReadOnlyDictionary<string, SessionStorePlacement> placements)
+        SessionSummary summary, SessionProjectAssignmentState state, string? projectId) => state switch
     {
-        if (!placements.TryGetValue(sessionId, out var placement))
-            return summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
-            };
-
-        return placement.State switch
+        SessionProjectAssignmentState.Project => summary with
         {
-            SessionProjectAssignmentState.Project => summary with
-            {
-                ProjectId              = placement.ProjectId,
-                ProjectAssignmentState = SessionProjectAssignmentState.Project
-            },
-            SessionProjectAssignmentState.NoProject => summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.NoProject
-            },
-            _ => summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
-            }
-        };
-    }
+            ProjectId              = projectId,
+            ProjectAssignmentState = SessionProjectAssignmentState.Project
+        },
+        SessionProjectAssignmentState.NoProject => summary with
+        {
+            ProjectId              = null,
+            ProjectAssignmentState = SessionProjectAssignmentState.NoProject
+        },
+        _ => summary with
+        {
+            ProjectId              = null,
+            ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
+        }
+    };
 }

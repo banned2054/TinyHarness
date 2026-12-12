@@ -121,42 +121,8 @@ public static class SessionSummaryBuilder
                                                          return ValueTask.CompletedTask;
                                                      }, cancellationToken).ConfigureAwait(false);
         var summary = projection.ToSummary(scan.LastSequence, scan.BytesRead);
-        if (placements is not null) summary = ApplyPlacement(summary, sessionId, placements);
+        summary = SessionPlacementOverlay.Apply(summary, sessionId, placements);
         return new SessionSummaryBuild(summary, sourceLength, scan.BytesRead, sourceModified);
-    }
-
-    /// <summary>
-    ///     <para>用业务库归属覆盖摘要中的归属字段；缺行为尚未初始化，历史日志归属不再生效。</para>
-    ///     <para>Overlays the business placement fields on a summary; a missing row is not initialized and historical log ownership no longer applies.</para>
-    /// </summary>
-    private static SessionSummary ApplyPlacement(
-        SessionSummary summary, string sessionId, IReadOnlyDictionary<string, SessionStorePlacement> placements)
-    {
-        if (!placements.TryGetValue(sessionId, out var placement))
-            return summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
-            };
-
-        return placement.State switch
-        {
-            SessionProjectAssignmentState.NoProject => summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.NoProject
-            },
-            SessionProjectAssignmentState.Project => summary with
-            {
-                ProjectId              = placement.ProjectId,
-                ProjectAssignmentState = SessionProjectAssignmentState.Project
-            },
-            _ => summary with
-            {
-                ProjectId              = null,
-                ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
-            }
-        };
     }
 
     /// <summary>

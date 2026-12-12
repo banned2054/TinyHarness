@@ -320,28 +320,7 @@ public static class SessionProjectUnbinder
             await SessionStorePlacementStore.UnassignProjectAsync(directory, projectId, cancellationToken)
                                             .ConfigureAwait(false);
 
-        try
-        {
-            var index        = new SessionIndexStore(directory);
-            var availability = await index.GetAvailabilityAsync(cancellationToken).ConfigureAwait(false);
-            if (availability.Status == SessionIndexAvailabilityStatus.Available)
-            {
-                var placements = await SessionStorePlacementStore.LoadAllAsync(directory, cancellationToken)
-                                                                 .ConfigureAwait(false);
-                await index.SyncPlacementProjectionAsync(placements, cancellationToken).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is SessionIndexException or SessionStoreException
-                                       or SessionStoreMigrationException or IOException
-                                       or UnauthorizedAccessException)
-        {
-            // 归属权威已更新；索引投影由后台对账追平，不因此把解绑报告为失败。
-            Trace.TraceError("Placement projection sync for '{0}' failed: {1}", directory, ex.Message);
-        }
+        await SessionPlacementOverlay.SyncIndexQuietlyAsync(directory, cancellationToken).ConfigureAwait(false);
 
         return new SessionProjectUnassignmentResult(
                                                     sessionIds.Select(id => new SessionProjectUnassignmentOutcome(
