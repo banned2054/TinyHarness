@@ -1,4 +1,5 @@
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Session;
 
 namespace TinyHarness.Core.Services.Permissions;
 
@@ -29,6 +30,28 @@ public static class ApprovalContextBuilder
 
     /// <summary>系统窗口说明的稳定记录标识。The stable record id of the system window notice.</summary>
     public const string WindowNoticeRecordId = "system:window-notice";
+
+    /// <summary>
+    ///     <para>依次投影调用方提供的轮次、已生效补充和当前授权，再应用审核窗口。</para>
+    ///     <para>Projects the supplied turns, applied amendments and current grants in order, then applies the review window.</para>
+    /// </summary>
+    internal static ApprovalContext FromSession(ChatSession session, IReadOnlyList<SessionTurn> turns,
+                                                PermissionEngine? permissions)
+    {
+        var entries = new List<ApprovalContextEntry>();
+        for (var i = 0; i < turns.Count; i++)
+            entries.Add(new ApprovalContextEntry(turns[i].CreatedUtc, ApprovalInputSource.UserUtterance,
+                                                 $"turn-{i + 1}", turns[i].UserInput));
+
+        foreach (var amendment in session.Amendments.Where(amendment => amendment.CanonicalMessageIndex is not null))
+            entries.Add(new ApprovalContextEntry(amendment.CreatedUtc, ApprovalInputSource.EffectiveAmendment,
+                                                 $"amendment-{amendment.Id}", amendment.Text));
+
+        foreach (var grant in permissions?.Grants.SnapshotGrants() ?? [])
+            entries.Add(new ApprovalContextEntry(grant.CreatedUtc, ApprovalInputSource.GrantHistory,
+                                                 grant.GrantId, GrantHistoryEntry.Describe(grant)));
+        return Build(entries);
+    }
 
     /// <summary>
     ///     <para>

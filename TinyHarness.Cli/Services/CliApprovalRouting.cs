@@ -1,5 +1,4 @@
 using TinyHarness.Core.Models.Permissions;
-using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Session;
@@ -59,22 +58,6 @@ internal static class CliApprovalRouting
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(permissions);
 
-        var entries = new List<ApprovalContextEntry>();
-        var turns   = host.Session.Turns;
-        for (var i = 0; i < turns.Count; i++)
-            entries.Add(new ApprovalContextEntry(turns[i].CreatedUtc, ApprovalInputSource.UserUtterance,
-                                                 $"turn-{i + 1}", turns[i].UserInput));
-
-        foreach (var amendment in host.Session.Amendments.Where(amendment =>
-                                                                    amendment.CanonicalMessageIndex is not null))
-            entries.Add(new ApprovalContextEntry(amendment.CreatedUtc, ApprovalInputSource.EffectiveAmendment,
-                                                 $"amendment-{amendment.Id}", amendment.Text));
-
-        foreach (var grant in permissions.Grants.SnapshotGrants())
-            entries.Add(new ApprovalContextEntry(grant.CreatedUtc, ApprovalInputSource.GrantHistory,
-                                                 grant.GrantId,
-                                                 GrantHistoryEntry.Describe(grant)));
-
-        return ApprovalContextBuilder.Build(entries);
+        return ApprovalContextBuilder.FromSession(host.Session, host.Session.Turns, permissions);
     }
 }
