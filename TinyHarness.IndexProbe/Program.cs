@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Context;
@@ -30,11 +31,12 @@ namespace TinyHarness.IndexProbe;
 ///         模式契约（输出均为单行，进程退出码 0 表示成功）：
 ///         <c>create-log &lt;store&gt; &lt;count&gt;</c> 写入 count 份仅含会话身份批次的最小合法日志；
 ///         <c>append-log &lt;store&gt; &lt;sessionId&gt;</c> 向尚未归属的既有日志追加一条无项目归属记录；
-///         <c>reconcile &lt;store&gt;</c> 执行一轮对账并打印计数；
+///         <c>reconcile &lt;store&gt; [--diagnostics]</c> 执行一轮对账并打印计数，可附加同轮脱敏诊断；
 ///         <c>list &lt;store&gt;</c> 打印可用性、行数与默认视图摘要数；
 ///         <c>write-summary &lt;store&gt; &lt;sessionId&gt; &lt;sequence&gt; &lt;bytes&gt; &lt;title&gt;</c>
 ///         条件提交一条更新并打印是否应用；
 ///         <c>hold-lock &lt;store&gt; &lt;ms&gt;</c> 独占锁住索引数据库指定时长；
+///         <c>hold-lock-until-release &lt;store&gt; &lt;ms&gt;</c> 等待标准输入的 release 行，超时失败；
 ///         <c>corrupt-index &lt;store&gt;</c> 把索引数据库文件覆写为垃圾字节；
 ///         <c>catalog-create &lt;store&gt; &lt;workspaceRoot&gt;</c> 经 ProjectStore 创建或复用项目并打印项目 ID 与修订号；
 ///         <c>catalog-rename &lt;store&gt; &lt;projectId&gt; &lt;newName&gt;</c> 读取目录册当前修订号后改名并打印新修订号。
@@ -43,20 +45,21 @@ namespace TinyHarness.IndexProbe;
 ///         Mode contract (single-line output, exit code 0 on success):
 ///         <c>create-log &lt;store&gt; &lt;count&gt;</c> writes count minimal valid logs holding only the
 ///         session-identity batch; <c>append-log &lt;store&gt; &lt;sessionId&gt;</c> appends one no-project
-///         assignment record to an unassigned existing log; <c>reconcile &lt;store&gt;</c> runs one reconciliation round
-///         and prints counts;
+///         assignment record to an unassigned existing log; <c>reconcile &lt;store&gt; [--diagnostics]</c> runs one
+///         reconciliation round and prints counts with optional redacted diagnostics from that round;
 ///         <c>list &lt;store&gt;</c> prints availability, row count, and default-view summary count;
 ///         <c>write-summary &lt;store&gt; &lt;sessionId&gt; &lt;sequence&gt; &lt;bytes&gt; &lt;title&gt;</c>
 ///         conditionally commits one update and prints whether it applied;
 ///         <c>hold-lock &lt;store&gt; &lt;ms&gt;</c> holds an exclusive lock on the index database for the given
-///         duration; <c>corrupt-index &lt;store&gt;</c> overwrites the index database file with garbage bytes;
+///         duration; <c>hold-lock-until-release &lt;store&gt; &lt;ms&gt;</c> waits for a release line on stdin
+///         and fails on timeout; <c>corrupt-index &lt;store&gt;</c> overwrites the index database file with garbage bytes;
 ///         <c>catalog-create &lt;store&gt; &lt;workspaceRoot&gt;</c> creates or reuses a project through ProjectStore and
 ///         prints the project ID and revision;
 ///         <c>catalog-rename &lt;store&gt; &lt;projectId&gt; &lt;newName&gt;</c> renames after reading the catalog's
 ///         current revision and prints the new revision.
 ///     </para>
 /// </remarks>
-internal static class Program
+internal static partial class Program
 {
     /// <summary>
     ///     <para>按模式分发执行；未知模式与非法参数以非零退出码失败并写 stderr。</para>
@@ -75,6 +78,7 @@ internal static class Program
     /// </returns>
     private static async Task<int> Main(string[] args)
     {
+        var diagnostics = args is ["reconcile", _, "--diagnostics"];
         try
         {
             if (args.Length == 0) throw new ArgumentException("A probe mode is required.");
@@ -82,6 +86,7 @@ internal static class Program
             var requiredArgCount = args[0] switch
             {
                 "create-log" or "append-log" or "hold-lock" or "catalog-create" => 3,
+                "hold-lock-until-release"                                       => 3,
                 "write-summary"                                                 => 6,
                 "sandbox-provision-timeout"                                     => 6,
                 "reconcile" or "list" or "corrupt-index" or "sleep"             => 2,
@@ -94,11 +99,13 @@ internal static class Program
             {
                 "create-log" => await CreateLogAsync(args[1], ParsePositive(args, 2, "count")),
                 "append-log" => await AppendLogAsync(args[1], args[2]),
-                "reconcile"  => await ReconcileAsync(args[1]),
+                "reconcile"  => await ReconcileAsync(args[1], diagnostics),
                 "list"       => await ListAsync(args[1]),
                 "write-summary" => await WriteSummaryAsync(args[1], args[2], args[3], args[4],
                                                            string.Join(' ', args.Skip(5))),
-                "hold-lock"                 => await HoldLockAsync(args[1], ParsePositive(args, 2, "milliseconds")),
+                "hold-lock" or "hold-lock-until-release" =>
+                    await HoldLockAsync(args[1], ParsePositive(args, 2, "milliseconds"),
+                                        args[0] == "hold-lock-until-release"),
                 "corrupt-index"             => CorruptIndex(args[1]),
                 "catalog-create"            => await CatalogCreateAsync(args[1], args[2]),
                 "catalog-rename"            => await CatalogRenameAsync(args[1], args[2], string.Join(' ', args.Skip(3))),
@@ -108,6 +115,20 @@ internal static class Program
                                                                                   args[5]),
                 _                           => throw new ArgumentException($"Unknown probe mode '{args[0]}'.")
             };
+        }
+        catch (Exception ex) when (diagnostics)
+        {
+            // 尚未形成报告时保留异常链和栈帧，省略可能含路径或用户内容的消息与源文件信息。
+            for (Exception? error = ex; error is not null; error = error.InnerException)
+            {
+                var codes = error is SqliteException sqlite
+                    ? $" SQLite {sqlite.SqliteErrorCode}/{sqlite.SqliteExtendedErrorCode}"
+                    : "";
+                Console.Error.WriteLine($"{error.GetType().Name}{codes}");
+                Console.Error.WriteLine(new StackTrace(error, false));
+            }
+
+            return 1;
         }
         catch (Exception ex)
         {
@@ -171,16 +192,58 @@ internal static class Program
     ///     <para>执行一轮对账并打印可用性与计数报告。</para>
     ///     <para>Runs one reconciliation round and prints availability plus the count report.</para>
     /// </summary>
-    private static async Task<int> ReconcileAsync(string store)
+    private static async Task<int> ReconcileAsync(string store, bool diagnostics)
     {
         var projection = new SessionListProjection(store);
         var report = await projection.ReconcileAsync(SessionIndexReconcileOptions.Default,
                                                      CancellationToken.None).ConfigureAwait(false);
-        Console.Out.WriteLine($"availability={report.Availability.Status} sources={report.SourceCount} " +
-                              $"rebuilt={report.Rebuilt} removed={report.Removed} "                      +
-                              $"markedFailed={report.MarkedFailed} archiveSynced={report.ArchiveSynced}");
+        var output = $"availability={report.Availability.Status} sources={report.SourceCount} " +
+                     $"rebuilt={report.Rebuilt} removed={report.Removed} "                      +
+                     $"markedFailed={report.MarkedFailed} archiveSynced={report.ArchiveSynced}";
+        if (diagnostics)
+        {
+            var detail = report.Availability.Detail is { } reason ? DescribeFailure(reason) : "none";
+            var notes  = string.Join(", ", report.Notes.Select(DescribeNote));
+            output += $" unchanged={report.Unchanged} detail={detail} notes=[{notes}]";
+        }
+
+        Console.Out.WriteLine(output);
         return 0;
     }
+
+    private static string DescribeNote(string note)
+    {
+        var stage = note switch
+        {
+            _ when note.StartsWith("Reconciliation for session ", StringComparison.Ordinal) => "reconcile",
+            _ when note.StartsWith("Failed to mark session ", StringComparison.Ordinal)     => "mark",
+            _ when note.StartsWith("Failed to remove orphan ", StringComparison.Ordinal)    => "remove",
+            _ when note.StartsWith("Skipped invalid session ", StringComparison.Ordinal)    => "filename",
+            _ when note.StartsWith("Archive projection ", StringComparison.Ordinal)         => "archive",
+            _ when note.StartsWith("Placement ", StringComparison.Ordinal)                  => "placement",
+            _                                                                               => "other"
+        };
+        return $"{stage}:{DescribeFailure(note)}";
+    }
+
+    private static string DescribeFailure(string message)
+    {
+        // 报告仅保留字符串。优先取可用性检查附加的双码，否则只取 provider 主码，不回显路径或异常正文。
+        var codes = AvailabilityCodes().Match(message);
+        if (codes.Success) return codes.Groups[1].Value;
+        var primary = ProviderCode().Match(message);
+        if (primary.Success) return $"SQLite {primary.Groups[1].Value}";
+        return message.StartsWith("Session index schema version ", StringComparison.Ordinal) ||
+               message.StartsWith("Index schema version ", StringComparison.Ordinal)
+            ? "schema"
+            : "redacted";
+    }
+
+    [GeneratedRegex(@"\((SQLite [0-9]{1,3}/[0-9]{1,5})\)\z")]
+    private static partial Regex AvailabilityCodes();
+
+    [GeneratedRegex(@"(?:operation failed|could not be opened|schema version could not be read): SQLite Error ([0-9]{1,3}):")]
+    private static partial Regex ProviderCode();
 
     /// <summary>
     ///     <para>打印索引可用性、总行数与默认视图健康摘要数。</para>
@@ -249,28 +312,39 @@ internal static class Program
     }
 
     /// <summary>
-    ///     <para>对索引数据库取得独占锁并持有指定毫秒，用于验证等待有界与业务提交不被阻塞。</para>
-    ///     <para>
-    ///         Takes an exclusive lock on the index database for the given duration, proving bounded waits and
-    ///         unblocked business commits.
-    ///     </para>
+    ///     <para>定时或按请求释放独占锁。仅在回滚并关闭连接后报告 released。</para>
+    ///     <para>Releases the exclusive lock on a timer or on request. Reports released only after rollback and close.</para>
     /// </summary>
-    private static async Task<int> HoldLockAsync(string store, int milliseconds)
+    private static async Task<int> HoldLockAsync(string store, int milliseconds, bool waitForRelease)
     {
         var databasePath = SessionIndexStore.PathFor(store);
         if (OperatingSystem.IsWindows() && Path.IsPathFullyQualified(databasePath))
             databasePath = Path.GetFullPath(databasePath);
         var connectionString = SessionSqlite.ConnectionString(databasePath, SqliteOpenMode.ReadWriteCreate);
-        var connection = new SqliteConnection(connectionString);
-        await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
-        // 不使用 DbTransaction 对象：显式 BEGIN EXCLUSIVE 由命令直接执行，持锁至连接关闭。
-        var begin = connection.CreateCommand();
-        begin.CommandText = "PRAGMA busy_timeout=500; BEGIN EXCLUSIVE";
-        await begin.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
-        Console.Out.WriteLine("locked");
-        Console.Out.Flush();
-        await Task.Delay(milliseconds).ConfigureAwait(false);
-        await connection.DisposeAsync().ConfigureAwait(false);
+        await using (var connection = new SqliteConnection(connectionString))
+        {
+            await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA busy_timeout=500; BEGIN EXCLUSIVE";
+            await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            Console.Out.WriteLine("locked");
+            Console.Out.Flush();
+            if (waitForRelease)
+            {
+                // Console.In 的读取可能同步阻塞，不能让父进程失联时的超时也被阻塞。
+                var input = await Task.Run(Console.ReadLine).WaitAsync(TimeSpan.FromMilliseconds(milliseconds))
+                                      .ConfigureAwait(false);
+                if (input != "release") throw new InvalidDataException("Expected release on stdin.");
+            }
+            else
+            {
+                await Task.Delay(milliseconds).ConfigureAwait(false);
+            }
+
+            command.CommandText = "ROLLBACK";
+            await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+
         Console.Out.WriteLine("released");
         return 0;
     }

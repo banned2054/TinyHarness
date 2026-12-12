@@ -20,14 +20,16 @@ internal static class IndexProbeProcess
         using var process    = Start(root, arguments);
         var       outputTask = process.StandardOutput.ReadToEndAsync();
         var       errorTask  = process.StandardError.ReadToEndAsync();
-        using var timeout    = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var timeout    = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CurrentContext.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(60));
         try
         {
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            process.Kill(true);
+            await StopIfRunningAsync(process).ConfigureAwait(false);
+            await Task.WhenAll(outputTask, errorTask).ConfigureAwait(false);
             throw;
         }
 
@@ -35,12 +37,32 @@ internal static class IndexProbeProcess
                                   await errorTask.ConfigureAwait(false));
     }
 
-    internal static Process Start(string root, IReadOnlyList<string> arguments)
+    /// <summary>
+    ///     <para>终止仍在运行的探针并等待退出，确保测试目录释放前不再有子进程使用它。</para>
+    ///     <para>Stops a live probe and waits for exit before the test directory is disposed.</para>
+    /// </summary>
+    internal static async Task StopIfRunningAsync(Process process)
+    {
+        if (process.HasExited) return;
+        try
+        {
+            process.Kill(true);
+        }
+        catch (InvalidOperationException) when (process.HasExited)
+        {
+            // 探针在检查与终止之间自行退出。
+        }
+
+        await process.WaitForExitAsync().ConfigureAwait(false);
+    }
+
+    internal static Process Start(string root, IReadOnlyList<string> arguments, bool redirectInput = false)
     {
         var start = new ProcessStartInfo
         {
             FileName               = CopyProbeExecutable(root),
             UseShellExecute        = false,
+            RedirectStandardInput  = redirectInput,
             RedirectStandardOutput = true,
             RedirectStandardError  = true,
             WorkingDirectory       = root
