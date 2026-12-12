@@ -111,10 +111,7 @@ public sealed class WindowsSandboxStateInspector
             .. plan.Policy.TempWriteRoots, .. plan.TempRoot is { } tempRoot ? new[] { tempRoot } : []
         ]);
         var exclusions = WindowsSandboxComponentResolver.ComponentExclusionRoots(writeRoots, plan.SandboxHome);
-        var setup = WindowsSandboxComponentResolver.ValidateExecutableForUse(plan.ResolvedComponents.Setup,
-                                                                             plan.ResolvedComponents.AppBaseDirectory, exclusions);
-        var runner = WindowsSandboxComponentResolver.ValidateExecutableForUse(plan.ResolvedComponents.Runner,
-                                                                               plan.ResolvedComponents.AppBaseDirectory, exclusions);
+        var (setup, runner) = WindowsSandboxComposer.ValidateComponentExecutables(plan.ResolvedComponents, exclusions);
         var components = new WindowsSandboxComponents
         {
             SandboxHome = home.FinalPath,

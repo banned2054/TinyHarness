@@ -298,21 +298,11 @@ public sealed class WindowsSandboxProvisioner
         var (effectivePackages, effectiveScratch, bindingCacheKey) =
             WindowsSandboxStateInspector.ResolveEffectiveScratchBindings(
                 plan.TargetEnvironment);
-        IReadOnlyList<string> effectiveWriteRoots = SandboxIsolationPolicy.Deduplicate(
-        [
-            commandWorkingDirectory,
-            .. plan.Policy.EffectiveWriteRoots,
-            .. plan.Policy.TempWriteRoots,
-            .. plan.AdditionalWriteRoots,
-            .. (string.IsNullOrWhiteSpace(plan.TempRoot) ? Array.Empty<string>() : new[] { plan.TempRoot })
-        ]);
+        var effectiveWriteRoots = WindowsSandboxComposer.GetPolicyWriteRoots(plan, commandWorkingDirectory);
         // 提权前与运行时共用同一套组件与实际写根集合校验：setup 与 runner 均须存在、合法、随包不越界且落在所有写根之外。
         var componentWriteRoots = WindowsSandboxComponentResolver.ComponentExclusionRoots(effectiveWriteRoots,
                                                                                          plan.SandboxHome);
-        var setupIdentity = WindowsSandboxComponentResolver.ValidateExecutableForUse(
-            plan.ResolvedComponents.Setup, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
-        WindowsSandboxComponentResolver.ValidateExecutableForUse(
-            plan.ResolvedComponents.Runner, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
+        var (setupIdentity, _) = WindowsSandboxComposer.ValidateComponentExecutables(plan.ResolvedComponents, componentWriteRoots);
         // 运行时临时槽容器与受管 NuGet scratch 容器承载宿主独管状态：写根覆盖容器（含 home 或更上层祖先）、
         // 等于容器或落入容器（含 junction/8.3 别名）都在提权前拒绝，不依赖共享清单或容器已创建。
         WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(effectiveWriteRoots,
@@ -574,10 +564,7 @@ public sealed class WindowsSandboxProvisioner
             // 按快照写根及宿主独管容器复核两个组件的词法位置与最终落点。
             var componentWriteRoots = WindowsSandboxComponentResolver.ComponentExclusionRoots(
                 snapshotPayload.WriteRoots, plan.Components.SandboxHome);
-            WindowsSandboxComponentResolver.ValidateExecutableForUse(
-                plan.ResolvedComponents.Setup, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
-            WindowsSandboxComponentResolver.ValidateExecutableForUse(
-                plan.ResolvedComponents.Runner, plan.ResolvedComponents.AppBaseDirectory, componentWriteRoots);
+            WindowsSandboxComposer.ValidateComponentExecutables(plan.ResolvedComponents, componentWriteRoots);
             // 提权前复核快照实际下发的写根：覆盖容器（home 及以上祖先）、等于容器或落入容器
             // （含 junction/8.3 别名）都必须在本端发起 UAC 之前拒绝。
             WindowsSandboxComposer.ValidateWriteRootsAgainstRuntimeTempSlotContainer(snapshotPayload.WriteRoots,

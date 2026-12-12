@@ -237,14 +237,7 @@ public static class WindowsSandboxComposer
         // 可信组件绝不允许被目标命令写入：拒绝位于工作区、额外写根或显式静态临时写根（含 extraEnvironment 覆盖的 TEMP/TMP）内的组件。
         IReadOnlyList<string> writeRoots = [workspaceRoot, .. plan.AdditionalWriteRoots];
         // 策略实际可写面：用于与受保护资产（容器、共享清单、C1）做互斥校验，因此不含宿主管控的 scratch 容器本身。
-        IReadOnlyList<string> policyWriteRoots = SandboxIsolationPolicy.Deduplicate(
-        [
-            workspaceRoot,
-            .. plan.Policy.EffectiveWriteRoots,
-            .. plan.Policy.TempWriteRoots,
-            .. plan.AdditionalWriteRoots,
-            .. WithOptionalRoot(plan.TempRoot)
-        ]);
+        var policyWriteRoots = GetPolicyWriteRoots(plan, workspaceRoot);
         var effectiveComponentWriteRoots =
             WindowsSandboxComponentResolver.ComponentExclusionRoots(policyWriteRoots, plan.SandboxHome);
         RequireTrustedPathOutsideWriteRoots(plan.SetupExecutablePath, "setup executable", effectiveComponentWriteRoots);
@@ -328,12 +321,7 @@ public static class WindowsSandboxComposer
                                                   "every denied directory.");
 
         // 对必须存在的可执行组件做严格句柄最终路径校验、随包目录边界校验及词法/最终落点写根互斥（含实际临时写根，不回落词法）。
-        WindowsSandboxComponentResolver.ValidateExecutableForUse(plan.ResolvedComponents.Setup,
-                                                                 plan.ResolvedComponents.AppBaseDirectory,
-                                                                 effectiveComponentWriteRoots);
-        WindowsSandboxComponentResolver.ValidateExecutableForUse(plan.ResolvedComponents.Runner,
-                                                                 plan.ResolvedComponents.AppBaseDirectory,
-                                                                 effectiveComponentWriteRoots);
+        ValidateComponentExecutables(plan.ResolvedComponents, effectiveComponentWriteRoots);
 
         if (!Directory.Exists(plan.SandboxHome))
             throw new
@@ -1666,11 +1654,21 @@ public static class WindowsSandboxComposer
         string.IsNullOrWhiteSpace(path) ? "-" : SandboxCapabilitySidStore.CanonicalRootKey(path);
 
     /// <summary>
-    ///     <para>把可选根包装成零或一元列表，供既有的写根集合推导复用。</para>
-    ///     <para>Wraps an optional root as a zero-or-one list so existing write-root derivations can reuse it.</para>
+    ///     <para>按组合与部署计划的检查顺序收集实际写根。</para>
+    ///     <para>Collects effective write roots in the order used by composition and provisioning plans.</para>
     /// </summary>
-    private static IReadOnlyList<string> WithOptionalRoot(string? root) =>
-        string.IsNullOrWhiteSpace(root) ? [] : [root];
+    internal static IReadOnlyList<string> GetPolicyWriteRoots(
+        WindowsSandboxPolicyPlanner.PolicyPlan plan, string workspaceRoot) =>
+        SandboxIsolationPolicy.Deduplicate(
+        [
+            workspaceRoot, .. plan.Policy.EffectiveWriteRoots, .. plan.Policy.TempWriteRoots,
+            .. plan.AdditionalWriteRoots, .. string.IsNullOrWhiteSpace(plan.TempRoot) ? Array.Empty<string>() : [plan.TempRoot]
+        ]);
+
+    internal static (SandboxFileIdentity Setup, SandboxFileIdentity Runner) ValidateComponentExecutables(
+        WindowsSandboxComponentResolution components, IReadOnlyList<string> exclusionRoots) =>
+        (WindowsSandboxComponentResolver.ValidateExecutableForUse(components.Setup, components.AppBaseDirectory, exclusionRoots),
+         WindowsSandboxComponentResolver.ValidateExecutableForUse(components.Runner, components.AppBaseDirectory, exclusionRoots));
 
     private static void AppendRoots(StringBuilder canonical, string name, IEnumerable<string> roots)
     {
