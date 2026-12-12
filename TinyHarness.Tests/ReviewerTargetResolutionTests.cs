@@ -92,6 +92,22 @@ public class ReviewerTargetResolutionTests
         Assert.That(target!.Value.Profile.Name, Is.EqualTo("p"));
     }
 
+    [TestCase("second", "p|env:OLD_KEY", "second")]
+    [TestCase(null, "p|env:OLD|KEY", "p")]
+    [TestCase(null, "|env:OLD_KEY", null)]
+    [TestCase(null, "p", null)]
+    [TestCase(null, null, null)]
+    public void SharedIdentityAcrossProfiles_RequiresAResolvableProviderHint(
+        string? hint, string? route, string? expectedProfile)
+    {
+        var profile = Profile("p", Bound.Endpoint, Bound.ChatApi, Bound.ModelId);
+        var target = Program.ResolveReviewerTarget([profile, profile with { Name = "second" }],
+                                                   new PermissionSettings { UseCurrentModel = true }, Bound,
+                                                   Selection(hint, route));
+
+        Assert.That(target?.Profile.Name, Is.EqualTo(expectedProfile));
+    }
+
     [Test]
     public void ExplicitReviewer_IgnoresTheBoundSessionIdentity()
     {

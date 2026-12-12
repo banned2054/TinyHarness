@@ -783,29 +783,10 @@ public sealed partial class DesktopSessionFactory
     ///     </para>
     /// </summary>
     private static (UserProfile Profile, UserProfileModel Model)? FindTarget(
-        UserConfig user, SessionModelSelection? saved, SessionModelIdentity identity)
-    {
-        var name = saved?.ProfileHint;
-        if (name is null && saved?.CredentialRoute is { } route)
-        {
-            var separator           = route.IndexOf('|');
-            if (separator > 0) name = route[..separator];
-        }
-
-        if (name is not null)
-        {
-            var profile = user.Profiles.SingleOrDefault(item => item.Name == name);
-            var model   = profile?.Models.SingleOrDefault(item => item.Id == identity.ModelId);
-            return profile is not null && model is not null ? (profile, model) : null;
-        }
-
-        var matches = user
-                     .Profiles.SelectMany(profile => profile.Models.Select(model => (Profile : profile, Model : model)))
-                     .Where(item => item.Model.Id         == identity.ModelId  &&
-                                    item.Profile.Endpoint == identity.Endpoint &&
-                                    item.Profile.ChatApi  == identity.ChatApi).ToArray();
-        return matches.Length == 1 ? matches[0] : null;
-    }
+        UserConfig user, SessionModelSelection? saved, SessionModelIdentity identity) =>
+        saved?.GetProfileName() is { } name
+            ? ModelCatalogLookup.FindByName(user.Profiles, name, identity.ModelId)
+            : ModelCatalogLookup.FindUniqueByIdentity(user.Profiles, identity);
 
     private static TinyHarnessConfig SelectConfig(TinyHarnessConfig     config, UserConfig user,
                                                   DesktopSessionRequest request)

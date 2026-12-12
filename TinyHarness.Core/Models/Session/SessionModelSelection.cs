@@ -93,6 +93,17 @@ public sealed record SessionModelSelection
     public string? CredentialRoute { get; init; }
 
     /// <summary>
+    ///     <para>优先使用已记录的供应商名，旧记录可从凭据路由的首个分隔符前恢复名称。</para>
+    ///     <para>Uses the recorded provider name first, falling back to the prefix before the first legacy route separator.</para>
+    /// </summary>
+    internal string? GetProfileName()
+    {
+        if (ProfileHint is not null || CredentialRoute is not { } route) return ProfileHint;
+        var separator = route.IndexOf('|');
+        return separator > 0 ? route[..separator] : null;
+    }
+
+    /// <summary>
     ///     <para>产生本选择的网络客户端绑定身份；只包含非秘密路由指纹，null 表示旧记录或未跟踪。</para>
     ///     <para>
     ///         The network-client binding identity for this selection; a non-secret route fingerprint, with null for legacy

@@ -26,11 +26,7 @@ public sealed partial class DesktopSessionFactory
         settings.Validate();
         var target = settings.UseCurrentModel
             ? FindTarget(user, host.Session.ModelSelection, host.Session.Model)
-            : user.Profiles.Where(profile => profile.Name == settings.ReviewerProfile)
-                  .SelectMany(profile => profile.Models.Where(model => model.Id == settings.ReviewerModel)
-                                                .Select(model => ((UserProfile Profile, UserProfileModel Model)?)(
-                                                            profile, model)))
-                  .SingleOrDefault();
+            : ModelCatalogLookup.FindByName(user.Profiles, settings.ReviewerProfile, settings.ReviewerModel);
         if (target is not { } selected)
             throw new InvalidOperationException("审批供应商或模型已不存在，请在权限设置中重新选择。");
         var config = ConfigFor(new TinyHarnessConfig { WorkspaceRoot = host.Session.WorkspaceRoot },

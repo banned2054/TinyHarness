@@ -1047,37 +1047,18 @@ internal static class Program
         SessionModelSelection?     savedSelection)
     {
         if (!settings.UseCurrentModel)
-        {
-            var profile = profiles.SingleOrDefault(item => item.Name      == settings.ReviewerProfile);
-            var model   = profile?.Models.SingleOrDefault(item => item.Id == settings.ReviewerModel);
-            return profile is not null && model is not null ? (profile, model) : null;
-        }
+            return ModelCatalogLookup.FindByName(profiles, settings.ReviewerProfile, settings.ReviewerModel);
 
-        var profileName = savedSelection?.ProfileHint;
-        if (profileName is null && savedSelection?.CredentialRoute is { } route)
-        {
-            var separator                  = route.IndexOf('|');
-            if (separator > 0) profileName = route[..separator];
-        }
+        if (savedSelection?.GetProfileName() is not { } name)
+            return ModelCatalogLookup.FindUniqueByIdentity(profiles, sessionModel);
 
-        if (profileName is not null)
-        {
-            var profile = profiles.SingleOrDefault(item => item.Name      == profileName);
-            var model   = profile?.Models.SingleOrDefault(item => item.Id == sessionModel.ModelId);
-            if (profile is null                                                                   || model is null ||
-                !string.Equals(profile.Endpoint, sessionModel.Endpoint, StringComparison.Ordinal) ||
-                profile.ChatApi != sessionModel.ChatApi)
-                return null;
+        var target = ModelCatalogLookup.FindByName(profiles, name, sessionModel.ModelId);
+        if (target is not { } selected ||
+            selected.Profile.Endpoint != sessionModel.Endpoint ||
+            selected.Profile.ChatApi != sessionModel.ChatApi)
+            return null;
 
-            return (profile, model);
-        }
-
-        var matches = profiles.SelectMany(profile => profile.Models.Select(model => (Profile : profile, Model : model)))
-                              .Where(item => item.Model.Id         == sessionModel.ModelId  &&
-                                             item.Profile.Endpoint == sessionModel.Endpoint &&
-                                             item.Profile.ChatApi  == sessionModel.ChatApi)
-                              .ToArray();
-        return matches.Length == 1 ? matches[0] : null;
+        return selected;
     }
 
     /// <summary>

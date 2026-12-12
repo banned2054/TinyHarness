@@ -65,7 +65,7 @@ public sealed partial class SessionViewModel
     // 宿主已打开后标签以运行时选择为准，仅凭据失效的未绑定宿主不视为缺失，等待发送时自动刷新。
     private bool IsSavedSelectionMissing =>
         Id is not null                        && _runtime is null && _savedSelection is { } saved &&
-        SavedSelectionName(saved) is { } name &&
+        saved.GetProfileName() is { } name &&
         !ModelOptions.Any(option => option.ProfileName == name && option.ModelId == saved.Model.ModelId);
 
     public string CurrentModelNameText => IsSavedSelectionMissing
@@ -265,21 +265,6 @@ public sealed partial class SessionViewModel
         var label  = $"{selection.ProfileHint ?? ""} / {selection.Model.ModelId}";
         var effort = EffortText(selection.ReasoningEffort);
         return effort.Length == 0 ? label : $"{label} · {effort}";
-    }
-
-    /// <summary>
-    ///     <para>推导已保存选择的供应商名：优先供应商提示，其次凭据路由前缀；两者皆无返回 null。</para>
-    ///     <para>
-    ///         Derives the provider name of a saved selection: the profile hint first, then the credential-route
-    ///         prefix; null when neither is recorded.
-    ///     </para>
-    /// </summary>
-    private static string? SavedSelectionName(SessionModelSelection selection)
-    {
-        if (selection.ProfileHint is { } hint) return hint;
-        var route     = selection.CredentialRoute;
-        var separator = route is null ? -1 : route.IndexOf('|');
-        return separator > 0 ? route![..separator] : null;
     }
 
     /// <summary>

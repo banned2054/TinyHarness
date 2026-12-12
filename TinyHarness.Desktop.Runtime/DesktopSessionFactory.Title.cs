@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Desktop.Runtime;
@@ -24,11 +25,7 @@ public sealed partial class DesktopSessionFactory
             settings.Validate();
             var target = settings.UseCurrentModel
                 ? FindTarget(user, host.Session.ModelSelection, host.Session.Model)
-                : user.Profiles.Where(profile => profile.Name == settings.Profile)
-                      .SelectMany(profile => profile.Models.Where(model => model.Id == settings.Model)
-                                                    .Select(model => ((UserProfile Profile, UserProfileModel Model)?)(
-                                                                profile, model)))
-                      .SingleOrDefault();
+                : ModelCatalogLookup.FindByName(user.Profiles, settings.Profile, settings.Model);
             if (target is not { } selected)
                 throw new InvalidOperationException("自动命名供应商或模型已不存在，请在通用设置中重新选择。");
             var config = ConfigFor(new TinyHarnessConfig { WorkspaceRoot = host.Session.WorkspaceRoot },
