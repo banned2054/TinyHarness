@@ -1,10 +1,3 @@
-using Microsoft.Extensions.AI;
-using OpenAI;
-using OpenAI.Chat;
-using OpenAI.Responses;
-using System.ClientModel;
-using System.ClientModel.Primitives;
-using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -407,25 +400,12 @@ public class MicrosoftAiChatClientMcpTests
 
     private static MicrosoftAiChatClient CreateModel(HttpClient http, ChatApiKind api)
     {
-        var transport = new HttpClientPipelineTransport(http);
-        var endpoint = new Uri(ModelEndpoint);
-        var key = new ApiKeyCredential("test-key");
-        if (api == ChatApiKind.ChatCompletions)
-            return new MicrosoftAiChatClient(new ChatClient(Model, key, new OpenAIClientOptions
-            {
-                Endpoint = endpoint, Transport = transport
-            }).AsIChatClient(), api);
-
-#pragma warning disable OPENAI001
-        var options = new ResponsesClientOptions
-        {
-            Endpoint = endpoint, Transport = transport
-        };
 #if DEBUG
-        options.AddPolicy(ResponsesSseDiagnosticPolicy.Instance, PipelinePosition.PerCall);
+        var policy = api == ChatApiKind.ChatCompletions ? null : ResponsesSseDiagnosticPolicy.Instance;
+        return ModelHttpReplay.CreateClient(http, api, Model, ModelEndpoint, "test-key", policy);
+#else
+        return ModelHttpReplay.CreateClient(http, api, Model, ModelEndpoint, "test-key");
 #endif
-        return new MicrosoftAiChatClient(new ResponsesClient(key, options).AsIChatClient(Model), api);
-#pragma warning restore OPENAI001
     }
 
     private static ChatSessionHost CreateHost(
@@ -445,32 +425,28 @@ public class MicrosoftAiChatClientMcpTests
                                    mcpTools: provider);
     }
 
-    private sealed class ModelHttpScript(params string[] replies) : HttpMessageHandler
+    private sealed class ModelHttpScript(params string[] replies) : ModelHttpReplay(replies)
     {
-        public List<string> Requests { get; } = [];
 #if DEBUG
         public int ChunkSize { private get; init; }
         public string? ReadFailure { private get; init; }
 #endif
 
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Requests.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = CreateContent(replies[Requests.Count - 1]) };
-        }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Reply(await request.Content!.ReadAsStringAsync(cancellationToken));
 
-        private HttpContent CreateContent(string reply)
-        {
 #if DEBUG
+        protected override HttpContent CreateContent(string reply)
+        {
             if (ChunkSize > 0)
             {
                 var content = new StreamContent(new FragmentedSseStream(Encoding.UTF8.GetBytes(reply), ChunkSize, ReadFailure));
                 content.Headers.ContentType = new("text/event-stream");
                 return content;
             }
-#endif
-            return new StringContent(reply, Encoding.UTF8, "text/event-stream");
+            return base.CreateContent(reply);
         }
+#endif
     }
 
 #if DEBUG

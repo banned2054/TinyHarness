@@ -1,5 +1,3 @@
-using System.ClientModel;
-using System.ClientModel.Primitives;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -408,7 +406,7 @@ public class McpSessionIntegrationTests
                 return ApprovalResolution.Granted(GrantScope.SingleOperation);
             }
         };
-        using var wire = new CredentialModelWire(Round(api, localTool, "{}"), Text(api, "local result received"));
+        using var wire = new ModelHttpReplay(Round(api, localTool, "{}"), Text(api, "local result received"));
         using var http = new HttpClient(wire);
         using var model = CredentialWireClient(http, api);
         var toolApproval = new McpApprover();
@@ -522,20 +520,6 @@ public class McpSessionIntegrationTests
         }
     };
 
-    private sealed class CredentialModelWire(params string[] replies) : HttpMessageHandler
-    {
-        internal List<string> Requests { get; } = [];
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Requests.Add(await request.Content!.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(replies[Requests.Count - 1], Encoding.UTF8, "text/event-stream")
-            };
-        }
-    }
-
     private sealed record CredentialExchange(string Host, string Method, string? Authorization);
 
     private sealed class CredentialMcpWire(List<CredentialExchange> exchanges, string catalogBehavior) : DelegatingHandler
@@ -562,28 +546,8 @@ public class McpSessionIntegrationTests
         }
     }
 
-    private static MicrosoftAiChatClient CredentialWireClient(HttpClient http, ChatApiKind api)
-    {
-        var transport = new HttpClientPipelineTransport(http);
-        var endpoint = new Uri(Identity(api).Endpoint);
-        var key = new ApiKeyCredential("synthetic-model-key");
-        if (api == ChatApiKind.ChatCompletions)
-        {
-            var chat = new OpenAI.Chat.ChatClient(Model, key, new OpenAI.OpenAIClientOptions
-            {
-                Endpoint = endpoint, Transport = transport
-            });
-            return new MicrosoftAiChatClient(Microsoft.Extensions.AI.OpenAIClientExtensions.AsIChatClient(chat), api);
-        }
-
-#pragma warning disable OPENAI001
-        var responses = new OpenAI.Responses.ResponsesClient(key, new OpenAI.Responses.ResponsesClientOptions
-        {
-            Endpoint = endpoint, Transport = transport
-        });
-        return new MicrosoftAiChatClient(Microsoft.Extensions.AI.OpenAIClientExtensions.AsIChatClient(responses, Model), api);
-#pragma warning restore OPENAI001
-    }
+    private static MicrosoftAiChatClient CredentialWireClient(HttpClient http, ChatApiKind api) =>
+        ModelHttpReplay.CreateClient(http, api, Model, Identity(api).Endpoint, "synthetic-model-key");
 
     private sealed class StubMcpToolProvider(params ITool[] tools) : ISessionMcpToolProvider
     {
@@ -736,7 +700,7 @@ public class McpSessionIntegrationTests
         var rejectedReply = api == ChatApiKind.ChatCompletions
             ? ChatCompletionsRound(ToolName, arguments).Replace("data: [DONE]", usage + "\n\ndata: [DONE]", StringComparison.Ordinal)
             : ResponsesRound(ToolName, arguments, includeTerminalItem: true);
-        using var wire = new CredentialModelWire(rejectedReply, Text(api, "clean continuation"));
+        using var wire = new ModelHttpReplay(rejectedReply, Text(api, "clean continuation"));
         using var http = new HttpClient(wire);
         using var model = CredentialWireClient(http, api);
         using var fixture = new McpProviderFixture();
@@ -922,7 +886,7 @@ public class McpSessionIntegrationTests
         var approver = new McpApprover();
 
         string sessionId;
-        using (var initialWire = new CredentialModelWire(Round(api, ToolName, arguments), Text(api, "first answer")))
+        using (var initialWire = new ModelHttpReplay(Round(api, ToolName, arguments), Text(api, "first answer")))
         using (var initialHttp = new HttpClient(initialWire))
         using (var model = CredentialWireClient(initialHttp, api))
         using (var host = new ChatSessionHost(fixture.Workspace.Root, Identity(api), Options(), model, initialTools,
@@ -963,7 +927,7 @@ public class McpSessionIntegrationTests
         else knownSecrets["model"] = "unrelated-test-key";
 
         var restored = SessionResume.Restore(snapshot, fixture.Workspace.Root, systemPrompt);
-        using var wire = new CredentialModelWire(Text(api, "continued answer"));
+        using var wire = new ModelHttpReplay(Text(api, "continued answer"));
         using var http = new HttpClient(wire);
         using var continuedModel = CredentialWireClient(http, api);
         using var resumed = new ChatSessionHost(restored.Session, restored.Context, Options(), continuedModel,
