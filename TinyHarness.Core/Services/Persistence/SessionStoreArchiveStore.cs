@@ -23,9 +23,6 @@ public static class SessionStoreArchiveStore
     public const string SaveLockSuffix = ".lock";
     public const int    MaxFileBytes   = 1 << 20;
 
-    private const int SaveLockTimeoutMs = 5000;
-    private const int RetryDelayMs      = 25;
-
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     /// <summary>
@@ -219,65 +216,29 @@ public static class SessionStoreArchiveStore
             throw new SessionStoreArchiveException(
                                                    $"Serialized archive state '{filePath}' exceeds its budget of {MaxFileBytes} bytes.");
 
-        var tempPath  = filePath + ".tmp-" + Guid.NewGuid().ToString("N");
-        var created   = false;
-        var committed = false;
-        try
-        {
-            EnsureExistingStoreDirectory(filePath);
-            SessionStorePaths.EnsureStoreLeaf(Path.GetDirectoryName(filePath)!, tempPath);
-            EnsureRegularLeaf(tempPath, "Session-store archive temporary file");
-            await using (var temp = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
-                                                   FileShare.None, 4096, FileOptions.Asynchronous))
-            {
-                created = true;
-                await temp.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                await temp.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
+        var tempPath = AtomicFileReplacement.CreateTempPath(filePath);
+        EnsureExistingStoreDirectory(filePath);
+        SessionStorePaths.EnsureStoreLeaf(Path.GetDirectoryName(filePath)!, tempPath);
+        EnsureRegularLeaf(tempPath, "Session-store archive temporary file");
+        void ValidateTarget() => EnsureRegularLeaf(filePath, "Session-store archive state");
 
-            EnsureRegularLeaf(filePath, "Session-store archive state");
-            await CommitTempAsync(tempPath, filePath, cancellationToken).ConfigureAwait(false);
-            committed = true;
-        }
-        catch
-        {
-            if (created && !committed) TryDeleteTempFile(tempPath);
-            throw;
-        }
+        await AtomicFileReplacement.WriteAsync(tempPath, filePath, bytes, cancellationToken,
+                                               afterFlush : ValidateTarget, beforeAttempt : ValidateTarget).ConfigureAwait(false);
     }
 
-    private static Task CommitTempAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken) =>
-        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken,
-                                          beforeAttempt : () => EnsureRegularLeaf(filePath, "Session-store archive state"));
-
-    private static async Task<FileStream> OpenSaveLockAsync(
+    private static Task<FileStream> OpenSaveLockAsync(
         string filePath, CancellationToken cancellationToken)
     {
         var lockPath = filePath + SaveLockSuffix;
         EnsureExistingStoreDirectory(filePath);
         SessionStorePaths.EnsureStoreLeaf(Path.GetDirectoryName(filePath)!, lockPath);
         EnsureRegularLeaf(lockPath, "Session-store archive save lock");
-        var deadline = Environment.TickCount64 + SaveLockTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
-                                      FileShare.None, 1, FileOptions.Asynchronous);
-            }
-            catch (IOException) when (Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(RetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-            catch (IOException ex)
-            {
-                throw new SessionStoreArchiveException(
-                                                       $"Could not acquire archive-state save lock '{lockPath}' within {SaveLockTimeoutMs} ms; retry the operation.",
-                                                       ex);
-            }
-        }
+        return StateFileSaveLock.AcquireAsync(() => StateFileSaveLock.OpenAsyncHandle(lockPath),
+                                              Timeout, cancellationToken);
+
+        Exception Timeout(IOException ex) =>
+            new SessionStoreArchiveException($"Could not acquire archive-state save lock '{lockPath}' within " +
+                                             $"{StateFileSaveLock.TimeoutMs} ms; retry the operation.", ex);
     }
 
     private static string NormalizeStoreDirectory(string storeDirectory)
@@ -332,18 +293,6 @@ public static class SessionStoreArchiveStore
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return null;
-        }
-    }
-
-    private static void TryDeleteTempFile(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            // 临时文件清理失败时保留原始保存异常。
         }
     }
 }

@@ -85,18 +85,6 @@ internal static class SidebarPreferencesStore
     private const int MaxStoreDirectoryLength = 32_768;
 
     /// <summary>
-    ///     <para>获取保存锁的最大等待时间。</para>
-    ///     <para>The maximum wait time for acquiring the save lock.</para>
-    /// </summary>
-    private const int SaveLockTimeoutMs = 5000;
-
-    /// <summary>
-    ///     <para>获取保存锁时的重试间隔。</para>
-    ///     <para>The retry interval when acquiring the save lock.</para>
-    /// </summary>
-    private const int SaveLockRetryDelayMs = 25;
-
-    /// <summary>
     ///     <para>拒绝非法字节的严格 UTF-8 解码器。</para>
     ///     <para>A strict UTF-8 decoder that rejects invalid byte sequences.</para>
     /// </summary>
@@ -274,28 +262,11 @@ internal static class SidebarPreferencesStore
     {
         EnsureRegularLeaf(filePath, "Sidebar preferences");
 
-        var tempPath = filePath + ".tmp-" + Guid.NewGuid().ToString("N");
-        var created = false;
-        var committed = false;
-        try
-        {
-            await using (var temp = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
-                                                   FileShare.None, 4096, FileOptions.Asynchronous))
-            {
-                created = true;
-                await temp.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                await temp.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
+        var tempPath = AtomicFileReplacement.CreateTempPath(filePath);
+        void ValidateTarget() => EnsureRegularLeaf(filePath, "Sidebar preferences");
 
-            await CommitTempAsync(tempPath, filePath, cancellationToken).ConfigureAwait(false);
-            committed = true;
-        }
-        catch
-        {
-            if (created && !committed) TryDeleteTempFile(tempPath);
-
-            throw;
-        }
+        await AtomicFileReplacement.WriteAsync(tempPath, filePath, bytes, cancellationToken,
+                                               beforeAttempt : ValidateTarget).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -513,39 +484,17 @@ internal static class SidebarPreferencesStore
     ///     <para>获取侧栏偏好文件的跨进程独占锁；有限等待期间响应取消。</para>
     ///     <para>Acquires the sidebar-preferences cross-process exclusive lock with bounded, cancellable waiting.</para>
     /// </summary>
-    private static async Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
+    private static Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
     {
         var lockPath = filePath + SaveLockSuffix;
-        var deadline = Environment.TickCount64 + SaveLockTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            EnsureRegularLeaf(lockPath, "Sidebar preferences save lock");
-            try
-            {
-                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None,
-                                      1, FileOptions.Asynchronous);
-            }
-            catch (IOException) when (Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(SaveLockRetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-            catch (IOException ex)
-            {
-                throw new IOException($"Could not acquire sidebar-preferences save lock '{lockPath}' within " +
-                                      $"{SaveLockTimeoutMs} ms; another process may be saving preferences.", ex);
-            }
-        }
-    }
+        return StateFileSaveLock.AcquireAsync(() => StateFileSaveLock.OpenAsyncHandle(lockPath),
+                                              Timeout, cancellationToken,
+                                              () => EnsureRegularLeaf(lockPath, "Sidebar preferences save lock"));
 
-    /// <summary>
-    ///     <para>把已 flush 的临时文件原子提交为偏好文件，并有限重试 Windows 瞬时文件共享、锁及目标暂不可移除冲突。</para>
-    ///     <para>Atomically commits the flushed temporary file and briefly retries transient Windows sharing, lock, and target-removal conflicts.</para>
-    /// </summary>
-    private static Task CommitTempAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken) =>
-        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken,
-                                          beforeAttempt : () => EnsureRegularLeaf(filePath, "Sidebar preferences"));
+        Exception Timeout(IOException ex) =>
+            new IOException($"Could not acquire sidebar-preferences save lock '{lockPath}' within " +
+                            $"{StateFileSaveLock.TimeoutMs} ms; another process may be saving preferences.", ex);
+    }
 
     /// <summary>
     ///     <para>校验文件路径并返回绝对路径；路径必须指向文件而非根目录。</para>
@@ -613,22 +562,6 @@ internal static class SidebarPreferencesStore
     private static InvalidDataException InvalidPreferences(string filePath, string message,
                                                            Exception? innerException = null) =>
         new($"Sidebar preferences '{filePath}' are invalid: {message}", innerException);
-
-    /// <summary>
-    ///     <para>尽力删除本次保存创建但尚未提交的唯一临时文件，不覆盖原始保存错误。</para>
-    ///     <para>Best-effort deletes this save's unique, uncommitted temporary file without masking the original failure.</para>
-    /// </summary>
-    private static void TryDeleteTempFile(string tempPath)
-    {
-        try
-        {
-            File.Delete(tempPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            // 清理失败时保留原始保存异常；临时文件名独立且不参与读取。
-        }
-    }
 }
 
 /// <summary>

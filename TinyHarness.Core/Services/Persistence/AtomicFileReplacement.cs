@@ -158,6 +158,58 @@ internal static class AtomicFileReplacement
         }
     }
 
+    /// <summary>
+    ///     <para>生成同目录唯一临时文件名；所有权在独占创建成功后取得。</para>
+    ///     <para>Creates a unique sibling name. Ownership begins only after exclusive creation.</para>
+    /// </summary>
+    internal static string CreateTempPath(string destinationPath) =>
+        destinationPath + ".tmp-" + Guid.NewGuid().ToString("N");
+
+    /// <summary>
+    ///     <para>独占创建临时文件，写入并关闭后提交。失败时仅清理本次成功创建的文件。</para>
+    ///     <para>Exclusively creates, writes, closes, and commits a temporary file. Only a file created here is cleaned up on failure.</para>
+    /// </summary>
+    internal static async Task WriteAsync(
+        string tempPath, string destinationPath, byte[] bytes, CancellationToken cancellationToken,
+        Action? afterFlush = null, Action? beforeAttempt = null)
+    {
+        var created = false;
+        try
+        {
+            await using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
+                                                     FileShare.None, 4096, FileOptions.Asynchronous))
+            {
+                created = true;
+                await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            afterFlush?.Invoke();
+            await CommitAsync(tempPath, destinationPath, cancellationToken, beforeAttempt).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (created) TryDeleteTempFile(tempPath);
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     <para>尽力清理未提交的临时文件，并保留原始保存异常。</para>
+    ///     <para>Best-effort deletes an uncommitted temporary file while preserving the original save error.</para>
+    /// </summary>
+    private static void TryDeleteTempFile(string tempPath)
+    {
+        try
+        {
+            File.Delete(tempPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // 临时文件清理失败时保留原始保存异常。
+        }
+    }
+
     private static void ReplaceOrMove(string tempPath, string destinationPath, bool exists)
     {
         if (exists)

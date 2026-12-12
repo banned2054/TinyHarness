@@ -53,9 +53,6 @@ public static class ProjectStore
     /// </summary>
     public const int MaxCatalogBytes = 1 << 20;
 
-    private const int SaveLockTimeoutMs    = 5000;
-    private const int SaveLockRetryDelayMs = 25;
-
     /// <summary>
     ///     <para>瞬时共享冲突与打开竞态的有界重试时间窗口。</para>
     ///     <para>The bounded retry window for transient sharing conflicts and open races.</para>
@@ -299,7 +296,7 @@ public static class ProjectStore
         var lockPath = filePath + SaveLockSuffix;
         EnsureRegularLeaf(lockPath, "Project catalog save lock");
 
-        var deadline = Environment.TickCount64 + SaveLockTimeoutMs;
+        var deadline = Environment.TickCount64 + StateFileSaveLock.TimeoutMs;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -317,13 +314,13 @@ public static class ProjectStore
             catch (IOException) when (Environment.TickCount64 < deadline)
             {
                 // 写者正持有保存锁：短暂等待其释放，有界并响应取消。
-                await Task.Delay(SaveLockRetryDelayMs, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(StateFileSaveLock.RetryDelayMs, cancellationToken).ConfigureAwait(false);
             }
             catch (IOException ex)
             {
                 throw new
                     IOException($"Could not acquire the project-catalog save lock '{lockPath}' within " +
-                                $"{SaveLockTimeoutMs} ms; another writer may be saving the same catalog. Retry the load.",
+                                $"{StateFileSaveLock.TimeoutMs} ms; another writer may be saving the same catalog. Retry the load.",
                                 ex);
             }
         }
@@ -632,70 +629,11 @@ public static class ProjectStore
             throw new
                 ProjectStoreException($"Serialized project catalog '{filePath}' exceeds its budget of {MaxCatalogBytes} bytes; keep the file and prune projects before saving again.");
 
-        var tempPath  = filePath + ".tmp-" + Guid.NewGuid().ToString("N");
-        var created   = false;
-        var committed = false;
-        try
-        {
-            // 临时文件独占新创建：同名对象已存在（含预放置链接）时直接失败，绝不覆盖。
-            await using (var temp = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
-                                                   FileShare.None, 4096, FileOptions.Asynchronous))
-            {
-                // 只有本进程成功创建临时文件后才允许清理，绝不删除预放置的同名对象。
-                created = true;
-                await temp.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                await temp.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
+        var tempPath = AtomicFileReplacement.CreateTempPath(filePath);
+        void ValidateTarget() => EnsureRegularLeaf(filePath, "Project catalog");
 
-            // 替换前复查最终文件不是链接、reparse point 或目录占位。
-            EnsureRegularLeaf(filePath, "Project catalog");
-
-            // 已有目标 File.Replace、首次创建 File.Move 提交：不先删除或挪走目标，也没有 copy-delete 回退；
-            // 与普通 flush 一样不单独证明断电持久性。
-            await CommitTempIntoPlaceAsync(tempPath, filePath, cancellationToken).ConfigureAwait(false);
-            committed = true;
-        }
-        catch
-        {
-            // 只清理本进程成功创建、且尚未完成替换的临时文件；清理失败不得掩盖原始错误。
-            if (created && !committed) TryDeleteTempFile(tempPath);
-
-            throw;
-        }
-    }
-
-    /// <summary>
-    ///     <para>
-    ///         把已 flush 的临时文件提交为目录册：已有目标走 <c>File.Replace</c>，首次创建走 <c>File.Move</c>；
-    ///         Windows 共享、锁及目标暂不可移除冲突在有限窗口内有界重试，其他错误立即抛出。
-    ///     </para>
-    ///     <para>
-    ///         Commits the flushed temp file as the catalog: <c>File.Replace</c> over an existing target and
-    ///         <c>File.Move</c> for first creation; transient Windows sharing, lock, and target-removal conflicts retry
-    ///         within a bounded window, and everything else fails immediately.
-    ///     </para>
-    /// </summary>
-    private static Task CommitTempIntoPlaceAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken) =>
-        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken);
-
-    /// <summary>
-    ///     <para>尽力删除尚未替换的临时文件；任何清理失败都静默忽略，避免掩盖保存过程中的原始错误。</para>
-    ///     <para>
-    ///         Best-effort deletes a temp file that was not moved into place; every cleanup failure is
-    ///         silently ignored so the original save error is never masked.
-    ///     </para>
-    /// </summary>
-    private static void TryDeleteTempFile(string tempPath)
-    {
-        try
-        {
-            File.Delete(tempPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            // 清理失败不掩盖原始错误；临时文件名为 *.tmp-*，残留不影响后续保存。
-        }
+        await AtomicFileReplacement.WriteAsync(tempPath, filePath, bytes, cancellationToken,
+                                               afterFlush : ValidateTarget).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -771,31 +709,17 @@ public static class ProjectStore
     ///         <c>SessionStorePaths.ResolveProtected</c>). A leftover regular lock file is always acquirable.
     ///     </para>
     /// </remarks>
-    private static async Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
+    private static Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
     {
         var lockPath = filePath + SaveLockSuffix;
         EnsureRegularLeaf(lockPath, "Project catalog save lock");
 
-        var deadline = Environment.TickCount64 + SaveLockTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException) when (Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(SaveLockRetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-            catch (IOException ex)
-            {
-                throw new
-                    IOException($"Could not acquire the project-catalog save lock '{lockPath}' within " +
-                                $"{SaveLockTimeoutMs} ms; another writer may be saving the same catalog. Retry the save.",
-                                ex);
-            }
-        }
+        return StateFileSaveLock.AcquireAsync(() => new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None),
+                                              Timeout, cancellationToken);
+
+        Exception Timeout(IOException ex) =>
+            new IOException($"Could not acquire the project-catalog save lock '{lockPath}' within " +
+                            $"{StateFileSaveLock.TimeoutMs} ms; another writer may be saving the same catalog. Retry the save.", ex);
     }
 
     /// <summary>

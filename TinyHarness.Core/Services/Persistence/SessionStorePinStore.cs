@@ -58,9 +58,6 @@ public static class SessionStorePinStore
     /// </summary>
     public const int MaxIdentifierLength = SessionStorePins.MaxIdentifierLength;
 
-    private const int SaveLockTimeoutMs    = 5000;
-    private const int SaveLockRetryDelayMs = 25;
-
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     /// <summary>
@@ -488,68 +485,28 @@ public static class SessionStorePinStore
             throw new SessionStorePinException(
                                                $"Serialized pin state '{filePath}' exceeds its budget of {MaxFileBytes} bytes; reduce stored pin entries.");
 
-        var tempPath  = filePath + ".tmp-" + Guid.NewGuid().ToString("N");
-        var created   = false;
-        var committed = false;
-        try
-        {
-            EnsureRegularLeaf(tempPath, "Session-store pin-state temporary file");
-            await using (var temp = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
-                                                   FileShare.None, 4096, FileOptions.Asynchronous))
-            {
-                created = true;
-                await temp.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                await temp.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
+        var tempPath = AtomicFileReplacement.CreateTempPath(filePath);
+        EnsureRegularLeaf(tempPath, "Session-store pin-state temporary file");
+        void ValidateTarget() => EnsureRegularLeaf(filePath, "Session-store pin state");
 
-            EnsureRegularLeaf(filePath, "Session-store pin state");
-            await CommitTempAsync(tempPath, filePath, cancellationToken).ConfigureAwait(false);
-            committed = true;
-        }
-        catch
-        {
-            if (created && !committed) TryDeleteTempFile(tempPath);
-            throw;
-        }
+        await AtomicFileReplacement.WriteAsync(tempPath, filePath, bytes, cancellationToken,
+                                               afterFlush : ValidateTarget, beforeAttempt : ValidateTarget).ConfigureAwait(false);
     }
-
-    /// <summary>
-    ///     <para>以替换或移动提交临时文件，并短暂重试瞬时共享、锁及目标暂不可移除冲突。</para>
-    ///     <para>Commits the temporary file by replace or move, briefly retrying transient sharing, lock, and target-removal conflicts.</para>
-    /// </summary>
-    private static Task CommitTempAsync(
-        string tempPath, string filePath, CancellationToken cancellationToken) =>
-        AtomicFileReplacement.CommitAsync(tempPath, filePath, cancellationToken,
-                                          beforeAttempt : () => EnsureRegularLeaf(filePath, "Session-store pin state"));
 
     /// <summary>
     ///     <para>在有限期限内获取独占保存锁。</para>
     ///     <para>Acquires the exclusive save lock within a bounded timeout.</para>
     /// </summary>
-    private static async Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
+    private static Task<FileStream> OpenSaveLockAsync(string filePath, CancellationToken cancellationToken)
     {
         var lockPath = filePath + SaveLockSuffix;
         EnsureRegularLeaf(lockPath, "Session-store pin-state save lock");
-        var deadline = Environment.TickCount64 + SaveLockTimeoutMs;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
-                                      FileShare.None, 1, FileOptions.Asynchronous);
-            }
-            catch (IOException) when (Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(SaveLockRetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-            catch (IOException ex)
-            {
-                throw new SessionStorePinException(
-                                                   $"Could not acquire pin-state save lock '{lockPath}' within {SaveLockTimeoutMs} ms; retry the operation.",
-                                                   ex);
-            }
-        }
+        return StateFileSaveLock.AcquireAsync(() => StateFileSaveLock.OpenAsyncHandle(lockPath),
+                                              Timeout, cancellationToken);
+
+        Exception Timeout(IOException ex) =>
+            new SessionStorePinException($"Could not acquire pin-state save lock '{lockPath}' within " +
+                                         $"{StateFileSaveLock.TimeoutMs} ms; retry the operation.", ex);
     }
 
     /// <summary>
@@ -612,22 +569,6 @@ public static class SessionStorePinStore
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return null;
-        }
-    }
-
-    /// <summary>
-    ///     <para>尽力清理未提交的临时文件，并保留原始保存异常。</para>
-    ///     <para>Best-effort deletes an uncommitted temporary file while preserving the original save error.</para>
-    /// </summary>
-    private static void TryDeleteTempFile(string tempPath)
-    {
-        try
-        {
-            File.Delete(tempPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            // 临时文件清理失败时保留原始保存异常。
         }
     }
 }
