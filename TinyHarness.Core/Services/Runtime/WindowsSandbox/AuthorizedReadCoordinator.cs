@@ -598,10 +598,9 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend, IWorks
         {
             // 门按开窗时锁定的物理源目录键控，不复用可变别名；等待复用授权窗口已取得的 token；超时（null）
             // 与等待失败（含取消）都由现有 catch 转为禁用语义，绝不无门恢复。
-            ISandboxDenyReadRefreshGateHandle? gate =
-                await _denyReadRefreshGate
-                      .TryAcquireAsync(windowHome.CanonicalPath, _denyReadGateTimeout, cancellationToken)
-                      .ConfigureAwait(false)
+            using var gate = await SandboxRefreshGateLease.TryAcquireAsync(_denyReadRefreshGate, windowHome.CanonicalPath,
+                                                                           _denyReadGateTimeout, cancellationToken)
+                                                          .ConfigureAwait(false)
                 ?? throw new
                     InvalidOperationException("The recovery refresh could not acquire the deny-read refresh gate " +
                                               $"(home '{windowHome.CanonicalPath}') within {(int)_denyReadGateTimeout.TotalSeconds}s; " +
@@ -639,49 +638,20 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend, IWorks
                     verifiedLegacyPath = expectedLegacyPath;
                 }
 
-                // 钉住已验证物理源目录（不含 FILE_SHARE_DELETE），使保护路径校验、簿记读取与 helper 均直接作用于该目录。
-                string? pinBlockReason = null;
-                using var pinnedHomeHandle = OperatingSystem.IsWindows()
-                    ? AuthorizedReadDisableFile.TryPinVerifiedWindowHome(
-                        windowHome, "recovery", out pinBlockReason, lockedState.ActiveEntries)
-                    : null;
-                if (OperatingSystem.IsWindows() && pinnedHomeHandle is null)
-                {
-                    SandboxDiagnosticLog.Event("authorized-read", "recovery home pin failed inside deny-read gate");
-                    throw NonRecoverableDisabledException(
-                        lockedState,
-                        pinBlockReason ??
-                        $"Could not pin the verified recovery sandbox home '{windowHome.CanonicalPath}' before refreshing.");
-                }
-
-                payload = BuildRestorePayload(execution, windowHome.CanonicalPath);
-                await _restoreInvoker.RefreshAsync(payload, CancellationToken.None)
-                                     .ConfigureAwait(false);
-
-                // 刷新返回后、清除禁用前仍在门内复核目标源目录身份：无法确认刷新确实作用于该目录时保留禁用。
-                if (!AuthorizedReadDisableFile.VerifyPostRefreshWindowHome(
-                        windowHome, pinnedHomeHandle, payload, _captureHomeIdentity, "recovery",
-                        out var postBlockReason))
-                {
-                    SandboxDiagnosticLog.Event("authorized-read", "recovery post-refresh home identity mismatch");
-                    throw NonRecoverableDisabledException(lockedState, postBlockReason);
-                }
+                using var pinnedHome = PinRestoreHome(windowHome, "recovery",
+                    detail => NonRecoverableDisabledException(lockedState, detail ??
+                        $"Could not pin the verified recovery sandbox home '{windowHome.CanonicalPath}' before refreshing."),
+                    lockedState);
+                payload = await RefreshPinnedHomeAsync(execution, windowHome, pinnedHome, "recovery",
+                                                       detail => NonRecoverableDisabledException(lockedState, detail))
+                                .ConfigureAwait(false);
             }
             catch (Exception ex) when (SandboxRefreshExitUncertainty.TryGetConfirmation(ex, out var confirmation))
             {
-                // helper 退出状态未知：门经 ReleaseWhenConfirmed 转入后台确认后释放（fail-closed），
-                // 所有权在此移交并置空，finally 不再 Dispose；异常继续流向既有恢复失败 catch。
                 SandboxDiagnosticLog.Event("authorized-read",
                                            $"helper-exit-uncertain phase=recovery type={ex.GetType().Name}");
                 gate.ReleaseWhenConfirmed(confirmation!);
-                gate = null;
                 throw;
-            }
-            finally
-            {
-                // RefreshAsync 返回或超时/取消路径确认退出即 helper 不再写簿记，此刻释放门安全；
-                // 退出未确认时门已移交 ReleaseWhenConfirmed，由后台确认任务在 helper 退出后才释放。
-                gate?.Dispose();
             }
         }
         catch (ProcessExecutionStartException)
@@ -914,6 +884,34 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend, IWorks
         }
     }
 
+    private static SafeFileHandle? PinRestoreHome(
+        AuthorizedReadWindowHome windowHome, string phase, Func<string?, Exception> pinFailure,
+        AuthorizedReadDisableState? recoveryState = null)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+
+        var pinned = AuthorizedReadDisableFile.TryPinVerifiedWindowHome(windowHome, phase, out var reason,
+                                                                        recoveryState?.ActiveEntries);
+        if (pinned is not null) return pinned;
+
+        SandboxDiagnosticLog.Event("authorized-read", $"{phase} home pin failed inside deny-read gate");
+        throw pinFailure(reason);
+    }
+
+    private async Task<SandboxSetupPayload> RefreshPinnedHomeAsync(
+        PreparedProcessExecution execution, AuthorizedReadWindowHome windowHome, SafeFileHandle? pinnedHome,
+        string phase, Func<string?, Exception> verificationFailure)
+    {
+        var payload = BuildRestorePayload(execution, windowHome.CanonicalPath);
+        await _restoreInvoker.RefreshAsync(payload, CancellationToken.None).ConfigureAwait(false);
+        if (AuthorizedReadDisableFile.VerifyPostRefreshWindowHome(windowHome, pinnedHome, payload, _captureHomeIdentity,
+                                                                 phase, out var reason))
+            return payload;
+
+        SandboxDiagnosticLog.Event("authorized-read", $"{phase} post-refresh home identity mismatch");
+        throw verificationFailure(reason);
+    }
+
     private async Task<(bool RestoreSucceeded, Exception? PersistError)> RestoreAndCapturePersistErrorAsync(
         PreparedProcessExecution execution,
         AuthorizedReadWindowHome windowHome,
@@ -924,61 +922,32 @@ public sealed class AuthorizedReadCoordinator : IProcessExecutionBackend, IWorks
         {
             // 门按开窗时锁定的物理源目录键控，等待用 None（恢复刷新不随用户取消，有缺省 90s 上界）；
             // 超时或门内物理源身份校验/钉住/后刷新复核失败均落入下方 catch 转为持久化禁用，绝不放行 ClearAsync。
-            ISandboxDenyReadRefreshGateHandle? gate =
-                await _denyReadRefreshGate
-                      .TryAcquireAsync(windowHome.CanonicalPath, _denyReadGateTimeout, CancellationToken.None)
-                      .ConfigureAwait(false)
+            using var gate = await SandboxRefreshGateLease.TryAcquireAsync(_denyReadRefreshGate, windowHome.CanonicalPath,
+                                                                           _denyReadGateTimeout, CancellationToken.None)
+                                                          .ConfigureAwait(false)
                 ?? throw new
                     InvalidOperationException("The restore refresh could not acquire the deny-read refresh gate " +
                                               $"(home '{windowHome.CanonicalPath}') within {(int)_denyReadGateTimeout.TotalSeconds}s; " +
                                               "the gate wait timed out and no refresh was executed.");
             try
             {
-                string? pinBlockReason = null;
-                using var pinnedHomeHandle = OperatingSystem.IsWindows()
-                    ? AuthorizedReadDisableFile.TryPinVerifiedWindowHome(
-                        windowHome, "exit restore", out pinBlockReason)
-                    : null;
-                if (OperatingSystem.IsWindows() && pinnedHomeHandle is null)
-                {
-                    SandboxDiagnosticLog.Event("authorized-read", "exit restore home pin failed inside deny-read gate");
-                    throw new InvalidOperationException(
-                        pinBlockReason ??
-                        $"Could not pin the originating sandbox home '{windowHome.CanonicalPath}' before exit restore.");
-                }
-
-                var payload = BuildRestorePayload(execution, windowHome.CanonicalPath);
-                await _restoreInvoker.RefreshAsync(payload, CancellationToken.None)
-                                     .ConfigureAwait(false);
-
-                if (!AuthorizedReadDisableFile.VerifyPostRefreshWindowHome(
-                        windowHome, pinnedHomeHandle, payload, _captureHomeIdentity, "exit restore",
-                        out var postBlockReason))
-                {
-                    SandboxDiagnosticLog.Event("authorized-read", "exit restore post-refresh home identity mismatch");
-                    throw new InvalidOperationException(
-                        postBlockReason ??
-                        $"The exit restore refresh could not be confirmed on '{windowHome.CanonicalPath}'.");
-                }
+                using var pinnedHome = PinRestoreHome(windowHome, "exit restore", detail =>
+                    new InvalidOperationException(detail ??
+                        $"Could not pin the originating sandbox home '{windowHome.CanonicalPath}' before exit restore."));
+                await RefreshPinnedHomeAsync(execution, windowHome, pinnedHome, "exit restore", detail =>
+                    new InvalidOperationException(detail ??
+                        $"The exit restore refresh could not be confirmed on '{windowHome.CanonicalPath}'."))
+                    .ConfigureAwait(false);
 
                 SandboxDiagnosticLog.Event("authorized-read", "restore ok");
                 return (true, null);
             }
             catch (Exception ex) when (SandboxRefreshExitUncertainty.TryGetConfirmation(ex, out var confirmation))
             {
-                // helper 退出状态未知：门经 ReleaseWhenConfirmed 转入后台确认后释放（fail-closed），
-                // 所有权在此移交并置空，finally 不再 Dispose；异常继续流向既有禁用 catch。
                 SandboxDiagnosticLog.Event("authorized-read",
                                            $"helper-exit-uncertain phase=restore type={ex.GetType().Name}");
                 gate.ReleaseWhenConfirmed(confirmation!);
-                gate = null;
                 throw;
-            }
-            finally
-            {
-                // RefreshAsync 返回或超时/取消路径确认退出即 helper 不再写簿记，此刻释放门安全；
-                // 退出未确认时门已移交 ReleaseWhenConfirmed，由后台确认任务在 helper 退出后才释放。
-                gate?.Dispose();
             }
         }
         catch (Exception failure)

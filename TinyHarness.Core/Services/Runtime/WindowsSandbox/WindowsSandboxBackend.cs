@@ -1315,17 +1315,16 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
 
         var stopwatch = Stopwatch.StartNew();
         // 诊断只输出本地 phase 与异常类型；ex.Message 可携带 setup_error.json 的任意 helper 文本，不属白名单。
-        var phase     = "deny-read-gate";
-        ISandboxDenyReadRefreshGateHandle? gate = null;
+        var phase = "deny-read-gate";
         try
         {
             // 门限时获取：超时抛启动期异常（inner=TimeoutException），命令保持未启动，绝不无门
             // refresh——否则后到的旧 payload 会撤销另一端刚同步的共享主体 deny。就绪检查与
             // payload 构造同入门内（见上），不改变任何检查语义。
-            gate = await _denyReadRefreshGate
-                         .TryAcquireAsync(effectiveHome, _limits.DenyReadRefreshGateTimeout,
-                                          cancellationToken).ConfigureAwait(false)
-                   ?? throw new
+            var lease = await SandboxRefreshGateLease.TryAcquireAsync(_denyReadRefreshGate, effectiveHome,
+                                                                     _limits.DenyReadRefreshGateTimeout, cancellationToken)
+                                                    .ConfigureAwait(false)
+                ?? throw new
                        ProcessExecutionStartException($"The deny-read refresh gate for sandbox home '{effectiveHome}' " +
                                                       $"was not acquired within {(int)_limits.DenyReadRefreshGateTimeout.TotalSeconds}s; " +
                                                       "the command was not started, so no stale refresh can revoke deny entries " +
@@ -1433,21 +1432,15 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
             }
             catch (Exception ex) when (SandboxRefreshExitUncertainty.TryGetConfirmation(ex, out var confirmation))
             {
-                // helper 退出状态未知：门经 ReleaseWhenConfirmed 转入后台确认后释放（fail-closed），
-                // 此处立即移交所有权并置空，finally 不再 Dispose；异常按原有语义继续上抛。
                 SandboxDiagnosticLog.Event("refresh",
                                            $"helper-exit-uncertain type={ex.GetType().Name} elapsedMs={stopwatch.ElapsedMilliseconds}");
-                gate.ReleaseWhenConfirmed(confirmation!);
-                gate = null;
+                lease.ReleaseWhenConfirmed(confirmation!);
                 throw;
             }
             finally
             {
-                // RefreshAsync 的三种退出状态：返回或超时/取消路径确认退出即 helper 不再写簿记，
-                // 此刻释放门安全；退出未确认（终止或确认等待失败）时门已移交 ReleaseWhenConfirmed，
-                // 由后台确认任务在 helper 退出后才释放，此处不再 Dispose。读根就绪校验留在门外，
-                // 不延长门的持有时间。
-                gate?.Dispose();
+                // 后续读写根校验在门外运行。
+                lease.Dispose();
             }
 
             stopwatch.Restart();
@@ -2506,3 +2499,29 @@ internal sealed record RunnerHandshake(uint? ProcessId, RunnerErrorPayload? Erro
 ///     </para>
 /// </summary>
 internal sealed record RunnerExitOutcome(int? ExitCode, bool TimedOut, string? FailureMessage);
+
+/// <summary>
+///     <para>持有按 home 获取的刷新门，直到离开刷新范围或将释放责任移交给 helper 退出确认任务。</para>
+///     <para>Owns the home refresh gate until scope exit or transfer to the helper exit confirmation task.</para>
+/// </summary>
+internal sealed class SandboxRefreshGateLease : IDisposable
+{
+    private ISandboxDenyReadRefreshGateHandle? _handle;
+
+    private SandboxRefreshGateLease(ISandboxDenyReadRefreshGateHandle handle) => _handle = handle;
+
+    internal static async Task<SandboxRefreshGateLease?> TryAcquireAsync(
+        ISandboxDenyReadRefreshGate gate, string home, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var handle = await gate.TryAcquireAsync(home, timeout, cancellationToken).ConfigureAwait(false);
+        return handle is null ? null : new SandboxRefreshGateLease(handle);
+    }
+
+    internal void ReleaseWhenConfirmed(Task<bool> confirmation)
+    {
+        _handle!.ReleaseWhenConfirmed(confirmation);
+        _handle = null;
+    }
+
+    public void Dispose() => _handle?.Dispose();
+}
