@@ -65,6 +65,7 @@
 | [M16 交付证据核查](m16-verification.md) | 已收口阶段的核查矩阵、工程与模型样本 | [历史总计划](PAST_PLAN.md#m12-m17) |
 | [Session 列表索引验收](session-list-index-design.md) | 阶段 E 综合验收：矩阵证据、基准对比、NativeAOT 与隔离 smoke、验收发现 | [设计契约](session-list-index-design.md#2-设计契约仍然有效) |
 | [SQLite 独占锁与 MCP stdio 离线验收故障](sqlite-exclusive-lock-and-mcp-stdio-test-failures.md) | 2026-12-12 归档。保留首次对账失败样本、探针释放对照和原筛选器。普通宿主已通过 MCP 验收，受限环境仍无法连接命名管道 | [MCP stdio 验收脚本](../../Scripts/test-mcp-stdio.ps1) |
+| [Windows 受限宿主下 Desktop 测试写入 ACL 未生效](windows-restricted-acl-write-no-effect.md) | 2026-12-12 归档。普通非管理员宿主 4/4 通过。受限宿主仅两项异常注入通过，两项真实 ACL 未验收，写入未生效的底层原因未确定 | [仓库验证策略](../../AGENTS.md#验证策略) |
 | [Windows 沙箱验收](windows-sandbox-verification.md) | M11、目录授权、PriceLab 和 TCP／UDP／DNS 专项 | [沙箱管理与验证边界](windows-sandbox-management.md) |
 | [10 月本地验证记录补充](local-validation-records-2026-10.md) | Desktop 取消/SDK/调试器中断、CLI Ctrl+C、格式化经验；重复原件的归并去向 | [Desktop 迁移](desktop-migration-plan.md) |
 | [11 月本地验证记录补充](local-validation-records-2026-11.md) | .NET 11、删除提示、延迟沙箱、自动命名与 S3 的历史验证边界；后续产物清理与证据去向 | [活动计划入口](../../PLAN.md) |
