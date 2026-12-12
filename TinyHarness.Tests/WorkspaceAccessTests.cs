@@ -15,11 +15,6 @@ using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
-using IWorkspaceAclGrant = TinyHarness.Cli.Services.IWorkspaceAclGrant;
-using ProcessWorkspaceAclGrant = TinyHarness.Cli.Services.ProcessWorkspaceAclGrant;
-using WorkspaceGrantOutcome = TinyHarness.Cli.Services.WorkspaceGrantOutcome;
-using WorkspaceGrantChannel = TinyHarness.Cli.Services.WorkspaceGrantChannel;
-using WorkspaceGrantFailureException = TinyHarness.Core.Services.Runtime.WorkspaceGrantFailureException;
 
 namespace TinyHarness.Tests;
 
@@ -281,6 +276,7 @@ public class WorkspaceAccessTests
         using var output        = new StringWriter();
         using var coordinator = new WorkspaceAccessCoordinator(state, new WorkspaceTrustStore(trustPath, [workspacePath]),
                                                              permissions, input, output, true, true, grant,
+                                                             grant.ValidatePreparationScope,
                                                              _ => Task.FromResult((
                                                                  new ShellTool(new Workspace(workspacePath)) as ITool,
                                                                  ProcessExecutionPolicy.Host())));
@@ -959,6 +955,7 @@ public class WorkspaceAccessTests
                                                resourcePolicy : new TestResourcePolicy(Workspace.Root));
             Coordinator = new WorkspaceAccessCoordinator(State, new WorkspaceTrustStore(TrustPath, [Workspace.Root]),
                                                          Permissions, Input, Output, interactive, true, Grant,
+                                                         Grant.ValidatePreparationScope,
                                                          grants =>
                                                          {
                                                              Activations++;

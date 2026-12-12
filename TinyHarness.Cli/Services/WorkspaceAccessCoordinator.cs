@@ -25,6 +25,7 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
     };
 
     private readonly Func<GrantRegistry, Task<(ITool Tool, ProcessExecutionPolicy Policy)>> _activate;
+    private readonly Action<WorkspaceDirectoryIdentity>                                    _validatePreparationScope;
 
     private readonly Lock                        _cacheLock = new();
     private readonly ShellTool                   _disabledShell;
@@ -52,6 +53,7 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
                                       PermissionEngine     permissions, TextReader          input, TextWriter output,
                                       bool                 interactive,
                                       bool                 requiresAcl, IWorkspaceAclGrant grant,
+                                      Action<WorkspaceDirectoryIdentity> validatePreparationScope,
                                       Func<GrantRegistry, Task<(ITool Tool, ProcessExecutionPolicy Policy)>>
                                           activate)
     {
@@ -64,6 +66,7 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
         _requiresAcl = requiresAcl;
         _grant       = grant;
         _activate    = activate;
+        _validatePreparationScope = validatePreparationScope;
         _disabledShell = new ShellTool(new Workspace(state.Identity.Path), processBackend : new DisabledBackend(),
                                        executionPolicy : Policy);
         Shell = _disabledShell;
@@ -130,7 +133,7 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
                 }
 
                 stage = "scope-validation";
-                _grant.ValidatePreparationScope(State.Identity);
+                _validatePreparationScope(State.Identity);
 
                 stage = "normal-privilege-preparation";
                 await _grant.PrepareWithoutElevationAsync(State.Identity, cancellationToken).ConfigureAwait(false);
@@ -339,7 +342,7 @@ internal sealed class WorkspaceAccessCoordinator : IDisposable
             acquired = true;
 
             State.Identity.EnsureUnchanged();
-            _grant.ValidatePreparationScope(State.Identity);
+            _validatePreparationScope(State.Identity);
 
             if (await _grant.IsReadyAsync(State.Identity, cancellationToken).ConfigureAwait(false))
             {

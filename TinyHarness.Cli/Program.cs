@@ -30,7 +30,6 @@ using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using TinyHarness.Core.Services.Worker;
 using WindowsCredentialStore = TinyHarness.Core.Services.Runtime.WindowsCredentialStore;
-using ProcessWorkspaceAclGrant = TinyHarness.Cli.Services.ProcessWorkspaceAclGrant;
 
 namespace TinyHarness.Cli;
 
@@ -1275,6 +1274,7 @@ internal static class Program
                                                frozenScopeReader : FrozenCapabilityScopeReader.FromPreparation,
                                                commandRules : commandRules);
 
+        var grant = new ProcessWorkspaceAclGrant(protectedPaths, writeRoots, settings, appBaseDirectory);
         WindowsSandboxExecution?    sandbox = null;
         WorkspaceAccessCoordinator? access  = null;
         access = new WorkspaceAccessCoordinator(accessState, new WorkspaceTrustStore(trustPath, writeRoots),
@@ -1282,8 +1282,7 @@ internal static class Program
                                                 Console.Out, !Console.IsInputRedirected,
                                                 OperatingSystem.IsWindows() && settings is
                                                     { Enabled: true, Policy: SandboxPolicyKind.WorkspaceWrite },
-                                                new ProcessWorkspaceAclGrant(protectedPaths, writeRoots, settings,
-                                                                             appBaseDirectory),
+                                                grant, grant.ValidatePreparationScope,
                                                 activeGrants =>
                                                 {
                                                     // 组合门禁：基线读保护计划与沙箱同点组合（信任激活
