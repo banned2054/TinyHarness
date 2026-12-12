@@ -18,9 +18,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
 {
     private readonly string             _path;
     private readonly Func<Task>         _refresh;
-    private readonly SemaphoreSlim      _saveGate = new(1, 1);
-    private          long               _autoSaveRevision;
-    private          Task               _autoSaveTask = Task.CompletedTask;
+    private readonly SettingsSaveQueue  _autoSave = new();
     private          UserConfig         _baseline     = new();
     private          bool               _configMigrationPending;
     private          PermissionModeRow? _default;
@@ -45,7 +43,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
         SaveCommand = new AsyncCommand(() =>
         {
             QueueAutoSave();
-            return _autoSaveTask;
+            return _autoSave.WaitAsync();
         }, exception => Notice = exception.Message);
         ConfirmMigrationCommand = new AsyncCommand(ConfirmMigrationAsync,
                                                    exception => MigrationError = exception.Message);
@@ -171,7 +169,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
     ///     <para>只读加载设置与模型目录，不读取凭据或请求模型。</para>
     ///     <para>Loads settings and the model catalog without credentials or model requests.</para>
     /// </summary>
-    public Task LoadAsync() => AfterAutoSaveAsync(LoadCoreAsync);
+    public Task LoadAsync() => ExecuteAsync(LoadCoreAsync);
 
     private async Task LoadCoreAsync()
     {
@@ -257,7 +255,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
     private void QueueAutoSave()
     {
         if (!_hasLoaded || _isUpdating) return;
-        _autoSaveTask = AutoSaveAsync(_autoSaveTask, ++_autoSaveRevision);
+        _autoSave.Enqueue(AutoSaveAsync);
     }
 
     /// <summary>
@@ -268,7 +266,8 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
     {
         await Task.Yield();
         await previous;
-        if (revision != _autoSaveRevision) return;
+        // 在等锁前选定此次保存；等锁期间到达的编辑另行排队。
+        if (revision != _autoSave.Revision) return;
         HasAutoSaveError = false;
         if (DefaultMode is null || (!UseCurrentModel && ReviewerModel is null))
         {
@@ -279,7 +278,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
         Notice = "正在保存…";
         try
         {
-            await RunSerializedAsync(SaveCoreAsync);
+            await _autoSave.RunSerializedAsync(SaveCoreAsync);
         }
         catch (Exception exception)
         {
@@ -292,40 +291,19 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
     ///     <para>等待当前已排队的自动保存完成，供离线验证使用。</para>
     ///     <para>Waits for currently queued automatic saves for offline verification.</para>
     /// </summary>
-    internal Task WaitForAutoSaveAsync() => _autoSaveTask;
+    internal Task WaitForAutoSaveAsync() => _autoSave.WaitAsync();
 
-    /// <summary>
-    ///     <para>加载或显式操作先等待已排队的保存，避免覆盖尚未提交的选择。</para>
-    ///     <para>Loads and explicit operations wait for queued saves before proceeding.</para>
-    /// </summary>
-    private async Task AfterAutoSaveAsync(Func<Task> operation)
+    private async Task ExecuteAsync(Func<Task> operation)
     {
-        await _autoSaveTask;
-        await RunSerializedAsync(operation);
-    }
-
-    /// <summary>
-    ///     <para>串行处理设置写入与常设授权操作，保留最新配置基线。</para>
-    ///     <para>Serializes setting writes and standing-authorization operations against the latest baseline.</para>
-    /// </summary>
-    private async Task RunSerializedAsync(Func<Task> operation)
-    {
-        await _saveGate.WaitAsync();
-        try
-        {
-            await operation();
-        }
-        finally
-        {
-            _saveGate.Release();
-        }
+        await _autoSave.WaitAsync();
+        await _autoSave.RunSerializedAsync(operation);
     }
 
     /// <summary>
     ///     <para>带基线校验保存；默认模式始终可见，失败保留编辑内容。</para>
     ///     <para>Saves with baseline checking, keeping the default visible and retaining edits on failure.</para>
     /// </summary>
-    public Task SaveAsync() => AfterAutoSaveAsync(SaveCoreAsync);
+    public Task SaveAsync() => ExecuteAsync(SaveCoreAsync);
 
     private async Task SaveCoreAsync()
     {
@@ -372,7 +350,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
     ///         state clears only after success.
     ///     </para>
     /// </summary>
-    public Task ConfirmMigrationAsync() => AfterAutoSaveAsync(ConfirmMigrationCoreAsync);
+    public Task ConfirmMigrationAsync() => ExecuteAsync(ConfirmMigrationCoreAsync);
 
     private async Task ConfirmMigrationCoreAsync()
     {
@@ -419,7 +397,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
     ///         record (time and scope revision); the persistent-authorization state starts only after success.
     ///     </para>
     /// </summary>
-    public Task ConfirmStandingTrustAsync() => AfterAutoSaveAsync(ConfirmStandingTrustCoreAsync);
+    public Task ConfirmStandingTrustAsync() => ExecuteAsync(ConfirmStandingTrustCoreAsync);
 
     private async Task ConfirmStandingTrustCoreAsync()
     {
@@ -466,7 +444,7 @@ public sealed class PermissionSettingsViewModel : SettingsSectionViewModel
     ///         write roots are cleared together with the confirmation record; additional read roots stay unchanged.
     ///     </para>
     /// </summary>
-    public Task RevokeStandingTrustAsync() => AfterAutoSaveAsync(RevokeStandingTrustCoreAsync);
+    public Task RevokeStandingTrustAsync() => ExecuteAsync(RevokeStandingTrustCoreAsync);
 
     private async Task RevokeStandingTrustCoreAsync()
     {

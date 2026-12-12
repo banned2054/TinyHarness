@@ -4,6 +4,7 @@ using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Desktop.ViewModels;
+using TinyHarness.Tests;
 
 namespace TinyHarness.Desktop.Tests;
 
@@ -87,6 +88,47 @@ public sealed class PermissionSettingsAutoSaveTests
     }
 
     [Test]
+    public async Task EditAcceptedWhileExplicitSaveHoldsLockStillSavesAfterAnotherEdit()
+    {
+        using var temp = new TestTempDir();
+        var (path, _) = await CreateConfigAsync(temp.Root);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var saves = 0;
+        var editor = new PermissionSettingsViewModel(path, async () =>
+        {
+            if (Interlocked.Increment(ref saves) != 1) return;
+            entered.SetResult();
+            await release.Task;
+        });
+        await editor.LoadAsync();
+        editor.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(editor.Notice) && editor.Notice == "正在保存…") accepted.TrySetResult();
+        };
+
+        var explicitSave = editor.SaveAsync();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            editor.DefaultMode = editor.Modes.Single(mode => mode.Mode == SessionApprovalMode.AIAutoReview);
+            await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            editor.DefaultMode = editor.Modes.Single(mode => mode.Mode == SessionApprovalMode.HumanApproval);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await Task.WhenAll(explicitSave, editor.WaitForAutoSaveAsync()).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Assert.That(saves, Is.EqualTo(3));
+        Assert.That(editor.HasAutoSaveError, Is.False, editor.Notice);
+        var saved = await UserConfigStore.LoadAsync(path, default);
+        Assert.That(saved.Settings!.Permissions!.DefaultApprovalMode, Is.EqualTo(SessionApprovalMode.HumanApproval));
+    }
+
+    [Test]
     public async Task ReopeningSettingsWaitsForPendingAutoSave()
     {
         var (path, _) = await CreateConfigAsync();
@@ -153,9 +195,9 @@ public sealed class PermissionSettingsAutoSaveTests
         Assert.That(saved.Settings.WindowsSandbox.AdditionalWriteRoots, Is.Empty);
     }
 
-    private static async Task<(string Path, UserConfig Baseline)> CreateConfigAsync()
+    private static async Task<(string Path, UserConfig Baseline)> CreateConfigAsync(string? root = null)
     {
-        var root = Path.Combine(Path.GetTempPath(), "tinyharness-permission-autosave-" + Guid.NewGuid().ToString("N"));
+        root ??= Path.Combine(Path.GetTempPath(), "tinyharness-permission-autosave-" + Guid.NewGuid().ToString("N"));
         var path = Path.Combine(root, "config.json");
         var baseline = new UserConfig
         {
