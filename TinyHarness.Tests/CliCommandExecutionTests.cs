@@ -1,6 +1,4 @@
-using System.Text;
 using TinyHarness.Cli.Commands;
-using TinyHarness.Cli.Services;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
@@ -543,43 +541,6 @@ public sealed class CliCommandExecutionTests
             Credentials    = Credentials,
             UserConfigPath = UserConfigPath
         };
-    }
-
-    private sealed class FakeCliConsole(IReadOnlyList<string>? input) : ICliConsole
-    {
-        private readonly StringBuilder  _error  = new();
-        private readonly Queue<string?> _input  = new(input ?? []);
-        private readonly StringBuilder  _output = new();
-
-        public string Output => _output.ToString();
-
-        public string Error => _error.ToString();
-
-        public bool IsInteractive => false;
-
-        public Task WriteAsync(string text, CancellationToken cancellationToken)
-        {
-            _output.Append(text);
-            return Task.CompletedTask;
-        }
-
-        public Task WriteLineAsync(string text, CancellationToken cancellationToken)
-        {
-            _output.AppendLine(text);
-            return Task.CompletedTask;
-        }
-
-        public Task WriteErrorLineAsync(string text, CancellationToken cancellationToken)
-        {
-            _error.AppendLine(text);
-            return Task.CompletedTask;
-        }
-
-        public Task<string?> ReadLineAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(_input.Count > 0 ? _input.Dequeue() : null);
-
-        public Task<string?> ReadHiddenLineAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(_input.Count > 0 ? _input.Dequeue() : null);
     }
 
     private sealed class FakeCredentialStore : ICredentialStore
