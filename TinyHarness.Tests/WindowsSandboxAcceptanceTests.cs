@@ -1033,14 +1033,14 @@ public sealed class WindowsSandboxAcceptanceTests
         TestAssert.Contains("settings.windowsSandbox", fixture.Io.Error, StringComparison.Ordinal);
     }
 
-    // ---- CLI 侧输出捕获 ----
+    // ---- verify-worker 的输出捕获 ----
 
     [Test]
     public async Task VerifyOutputCapture_TruncatesAndKeepsTheArtifact()
     {
         using var directory    = new TestTempDir();
         var       artifactPath = Path.Combine(directory.Root, "out.txt");
-        var       capture      = new VerifyOutputCapture(artifactPath, 100);
+        var       capture      = new ProcessOutputCapture(artifactPath, 100, []);
 
         foreach (var chunk in new[] { new string('a', 60), new string('b', 60), new string('c', 60) })
             await capture.AppendAsync(chunk.AsMemory(), CancellationToken.None);
@@ -1060,7 +1060,7 @@ public sealed class WindowsSandboxAcceptanceTests
     {
         using var directory    = new TestTempDir();
         var       artifactPath = Path.Combine(directory.Root, "out.txt");
-        var       capture      = new VerifyOutputCapture(artifactPath, 100);
+        var       capture      = new ProcessOutputCapture(artifactPath, 100, []);
 
         await capture.AppendAsync("hello".AsMemory(), CancellationToken.None);
         capture.Discard();

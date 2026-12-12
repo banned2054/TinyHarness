@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text;
 using TinyHarness.Cli.Models;
 using TinyHarness.Cli.Services;
 using TinyHarness.Core.Exceptions;
@@ -45,6 +44,7 @@ internal static class SandboxVerifyCommand
     private const int WorkerRunnerStartupDelaySeconds = 5;
     private const int WorkerSleeperDurationSeconds    = 600;
     private const int WorkerCleanupGraceSeconds       = 10;
+    private const int WorkerOutputCharacterLimit      = 16 * 1024;
 
     public static async Task<int> ExecuteAsync(
         CommandContext                context,
@@ -318,9 +318,12 @@ internal static class SandboxVerifyCommand
                                                         $"th-{Guid.NewGuid():N}"
                                                     ],
                                                     workspaceRoot, WorkerSleeperDurationSeconds + 60, false, null);
-            var       artifactDirectory = Path.GetDirectoryName(Path.GetFullPath(markerPath))!;
-            var       stdout = new VerifyOutputCapture(Path.Combine(artifactDirectory, "worker.stdout.txt"));
-            var       stderr = new VerifyOutputCapture(Path.Combine(artifactDirectory, "worker.stderr.txt"));
+            var artifactDirectory = Path.GetDirectoryName(Path.GetFullPath(markerPath))!;
+            var stdout = new ProcessOutputCapture(Path.Combine(artifactDirectory, "worker.stdout.txt"),
+                                                  WorkerOutputCharacterLimit, []);
+            var stderr = new ProcessOutputCapture(Path.Combine(artifactDirectory, "worker.stderr.txt"),
+                                                  WorkerOutputCharacterLimit, []);
+
             using var workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var       runTask = execution.Backend.ExecuteAsync(plan, stdout, stderr, workerCancellation.Token);
 
@@ -678,97 +681,6 @@ internal static class SandboxVerifyCommand
         public void Kill()
         {
             process.Kill();
-        }
-    }
-}
-
-/// <summary>
-///     CLI 侧的轻量输出捕获（Core 的 internal <c>ProcessOutputCapture</c> 对 CLI 不可见）：增量接收
-///     每个输出块、把完整输出流式写入 artifact 文件、在内存中只保留 head+tail 的有界模型视图，并记录
-///     原始字符数与截断方式。供 verify-worker 使用；不做跨块脱敏（worker 上下文没有已知 secret）。
-///     A lightweight CLI-side output capture (Core's internal
-///     <c>ProcessOutputCapture</c> is invisible to the CLI): it receives every
-///     chunk incrementally, streams the full output to an artifact file, keeps
-///     only a bounded head+tail model view in memory, and records the original
-///     character count and the truncation mode. Used by verify-worker; no
-///     cross-chunk redaction (the worker context has no known secrets).
-/// </summary>
-internal sealed class VerifyOutputCapture(string artifactPath, int modelCharacterLimit = 16 * 1024)
-    : IProcessOutputCapture
-{
-    private readonly int           _headLimit = modelCharacterLimit / 2;
-    private readonly int           _tailLimit = modelCharacterLimit - modelCharacterLimit / 2;
-    private readonly StringBuilder _view      = new(modelCharacterLimit);
-    private          FileStream?   _artifactStream;
-    private          StreamWriter? _artifactWriter;
-    private          long          _totalCharacters;
-    private          bool          _truncated;
-
-    public async ValueTask AppendAsync(ReadOnlyMemory<char> chunk, CancellationToken cancellationToken)
-    {
-        if (chunk.IsEmpty) return;
-
-        if (_artifactWriter is null)
-        {
-            _artifactStream = new FileStream(artifactPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read,
-                                             16 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            _artifactWriter = new StreamWriter(_artifactStream, new UTF8Encoding(false));
-        }
-
-        await _artifactWriter.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
-        _totalCharacters += chunk.Length;
-        if (!_truncated)
-        {
-            _view.Append(chunk.Span);
-            if (_view.Length <= _headLimit + _tailLimit) return;
-
-            _truncated = true;
-            _view.Remove(_headLimit, _view.Length - _headLimit - _tailLimit);
-            return;
-        }
-
-        _view.Append(chunk.Span);
-        if (_view.Length > _headLimit + _tailLimit) _view.Remove(_headLimit, _view.Length - _headLimit - _tailLimit);
-    }
-
-    public CapturedProcessOutput Complete()
-    {
-        CloseArtifact();
-        if (!_truncated)
-        {
-            TryDeleteArtifact();
-            return new CapturedProcessOutput(_view.ToString(), false, _totalCharacters, null);
-        }
-
-        var omitted = Math.Max(0, _totalCharacters - _view.Length);
-        var content = _view.ToString(0, _headLimit)                                           +
-                      $"\n... [truncated {omitted} chars; full output: {artifactPath}] ...\n" +
-                      _view.ToString(_view.Length - _tailLimit, _tailLimit);
-        return new CapturedProcessOutput(content, true, _totalCharacters, artifactPath);
-    }
-
-    public void Discard()
-    {
-        CloseArtifact();
-        TryDeleteArtifact();
-    }
-
-    private void CloseArtifact()
-    {
-        _artifactWriter?.Dispose();
-        _artifactWriter = null;
-        _artifactStream = null;
-    }
-
-    private void TryDeleteArtifact()
-    {
-        try
-        {
-            File.Delete(artifactPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // 留下陈旧的临时 artifact 比掩盖命令结果更安全。
         }
     }
 }
