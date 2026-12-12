@@ -139,14 +139,12 @@ public class McpToolProviderTests
 
             var result = method switch
             {
-                "server/discover" => """
-                    {"supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{}},"ttlMs":60000,"cacheScope":"private"}
-                    """,
+                "server/discover" => McpRpcReply.Discovery,
                 "tools/list" => $$"""{"tools":{{toolsJson}},"ttlMs":60000,"cacheScope":"private"}""",
                 "tools/call" => toolResultJson ?? """{"content":[{"type":"text","text":"in-memory test result"}]}""",
                 _ => throw new InvalidDataException("Unexpected MCP method in the in-memory test.")
             };
-            var rpc = $$"""{"jsonrpc":"2.0","id":{{message!["id"]!.ToJsonString()}},"result":{{result}}}""";
+            var rpc = McpRpcReply.Encode(message!, result);
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = method == "tools/call" && ToolCallResponse is { } streamResponse

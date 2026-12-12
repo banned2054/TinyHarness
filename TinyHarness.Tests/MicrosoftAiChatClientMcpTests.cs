@@ -526,18 +526,12 @@ public class MicrosoftAiChatClientMcpTests
 
             var result = method switch
             {
-                "server/discover" => """
-                    {"supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{}},"ttlMs":60000,"cacheScope":"private"}
-                    """,
+                "server/discover" => McpRpcReply.Discovery,
                 "tools/list" => $$"""{"tools":[{"name":"search","inputSchema":{{SearchSchema}} },{"name":"closed","inputSchema":{{ClosedSchema}} }],"ttlMs":60000,"cacheScope":"private"}""",
                 "tools/call" => """{"content":[{"type":"text","text":"echo: docs"}]}""",
                 _ => throw new InvalidDataException($"Unexpected MCP method in the script: {method}.")
             };
-            var rpc = $$"""{"jsonrpc":"2.0","id":{{message["id"]!.ToJsonString()}},"result":{{result}}}""";
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(rpc, Encoding.UTF8, "application/json")
-            };
+            return McpRpcReply.Success(message, result);
         }
     }
 

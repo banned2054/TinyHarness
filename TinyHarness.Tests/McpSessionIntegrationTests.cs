@@ -553,18 +553,12 @@ public class McpSessionIntegrationTests
                 : catalogBehavior == "filtered" ? $$"""[{"name":"unlisted","inputSchema":{{SearchSchema}} }]""" : "[]";
             var result = method switch
             {
-                "server/discover" => """
-                    {"supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{}},"ttlMs":60000,"cacheScope":"private"}
-                    """,
+                "server/discover" => McpRpcReply.Discovery,
                 "tools/list" => $$"""{"tools":{{tools}},"ttlMs":60000,"cacheScope":"private"}""",
                 "tools/call" => """{"content":[{"type":"text","text":"unexpected call"}]}""",
                 _ => throw new InvalidDataException($"Unexpected MCP method in credential test: {method}.")
             };
-            var rpc = $$"""{"jsonrpc":"2.0","id":{{message["id"]!.ToJsonString()}},"result":{{result}}}""";
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(rpc, Encoding.UTF8, "application/json")
-            };
+            return McpRpcReply.Success(message, result);
         }
     }
 
