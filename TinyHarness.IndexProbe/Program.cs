@@ -258,12 +258,10 @@ internal static class Program
     private static async Task<int> HoldLockAsync(string store, int milliseconds)
     {
         var databasePath = SessionIndexStore.PathFor(store);
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            Mode       = SqliteOpenMode.ReadWriteCreate,
-            Pooling    = false
-        }.ToString());
+        if (OperatingSystem.IsWindows() && Path.IsPathFullyQualified(databasePath))
+            databasePath = Path.GetFullPath(databasePath);
+        var connectionString = SessionSqlite.ConnectionString(databasePath, SqliteOpenMode.ReadWriteCreate);
+        var connection = new SqliteConnection(connectionString);
         await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
         // 不使用 DbTransaction 对象：显式 BEGIN EXCLUSIVE 由命令直接执行，持锁至连接关闭。
         var begin = connection.CreateCommand();

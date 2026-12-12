@@ -847,17 +847,11 @@ public sealed class SessionIndexStore
     private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
     {
         SessionStorePaths.EnsureStoreLeaf(StoreDirectory, DatabasePath);
-        var builder = new SqliteConnectionStringBuilder
-        {
-            DataSource     = DatabasePath,
-            Mode           = SqliteOpenMode.ReadWriteCreate,
-            Cache          = SqliteCacheMode.Shared,
-            Pooling        = false,
-            // provider 会在命令超时内反复重试 SQLITE_BUSY，默认 30 秒；与 busy_timeout 对齐为 3 秒，
-            // 锁等待才真正有界，业务提交也不因他人持锁被拖长。
-            DefaultTimeout = BusyTimeoutMs / 1000
-        };
-        var connection = new SqliteConnection(builder.ToString());
+        // provider 会在命令超时内反复重试 SQLITE_BUSY，默认 30 秒；与 busy_timeout 对齐为 3 秒，
+        // 锁等待才真正有界，业务提交也不因他人持锁被拖长。
+        var connectionString = SessionSqlite.ConnectionString(DatabasePath, SqliteOpenMode.ReadWriteCreate,
+                                                              BusyTimeoutMs / 1000, SqliteCacheMode.Shared);
+        var connection = new SqliteConnection(connectionString);
         try
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);

@@ -1064,14 +1064,7 @@ public sealed class SessionStoreDatabase
         // 业务库不使用共享缓存（Cache 保持默认的私有缓存）：WAL 已提供跨连接可见性，共享缓存反而
         // 引入额外的跨连接锁失败面。provider 默认会在命令超时内反复重试 SQLITE_BUSY（30 秒），
         // 与 busy_timeout 对齐才真正有界。
-        var builder = new SqliteConnectionStringBuilder
-        {
-            DataSource     = DatabasePath,
-            Mode           = mode,
-            Pooling        = false,
-            DefaultTimeout = BusyTimeoutMs / 1000
-        };
-        var connection = new SqliteConnection(builder.ToString());
+        var connection = new SqliteConnection();
         try
         {
             // 打开前补完中断的恢复：隔离名下的旧日志不在 SQLite 的视野里，直接打开等于读到缺少最新数据的旧主库。
@@ -1084,6 +1077,7 @@ public sealed class SessionStoreDatabase
             // 叶子校验只在这里做一次：它可能在目录逃逸、链接或占位时拒绝，必须落在下面的包装内，
             // 否则 SessionStoreException 会绕过本类型的异常契约和可用性分类。
             SessionStorePaths.EnsureStoreLeaf(StoreDirectory, DatabasePath);
+            connection.ConnectionString = SessionSqlite.ConnectionString(DatabasePath, mode, BusyTimeoutMs / 1000);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             var pragma = connection.CreateCommand();
             // busy_timeout 必须先于 journal_mode：空库首开并发时 WAL 切换语句自身也可能争锁。

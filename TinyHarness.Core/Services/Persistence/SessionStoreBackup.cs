@@ -189,13 +189,8 @@ public static class SessionStoreBackup
         {
             await using var source = await database.OpenExistingForInternalUseAsync(cancellationToken)
                                                    .ConfigureAwait(false);
-            var builder = new SqliteConnectionStringBuilder
-            {
-                DataSource = backupPath,
-                Mode       = SqliteOpenMode.ReadWriteCreate,
-                Pooling    = false
-            };
-            await using (var destination = new SqliteConnection(builder.ToString()))
+            var connectionString = SessionSqlite.ConnectionString(backupPath, SqliteOpenMode.ReadWriteCreate);
+            await using (var destination = new SqliteConnection(connectionString))
             {
                 await destination.OpenAsync(cancellationToken).ConfigureAwait(false);
                 created = true;
@@ -871,14 +866,8 @@ public static class SessionStoreBackup
     private static async Task VerifyPendingCopyAsync(
         string tempPath, string backupFile, CancellationToken cancellationToken)
     {
-        var builder = new SqliteConnectionStringBuilder
-        {
-            DataSource     = tempPath,
-            Mode           = SqliteOpenMode.ReadWrite,
-            Pooling        = false,
-            DefaultTimeout = 5
-        };
-        await using var connection = new SqliteConnection(builder.ToString());
+        var connectionString = SessionSqlite.ConnectionString(tempPath, SqliteOpenMode.ReadWrite, defaultTimeout: 5);
+        await using var connection = new SqliteConnection(connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         var integrity = await SessionStoreDatabase.RunIntegrityCheckAsync(connection, cancellationToken)
                                                  .ConfigureAwait(false);
