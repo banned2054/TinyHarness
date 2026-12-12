@@ -293,7 +293,14 @@ public static class ProjectInstructionRenderer
     ///     <para>验证版本、相对路径、顺序、字节身份及所有固定预算，不访问文件系统。</para>
     ///     <para>Validates versions, relative paths, ordering, byte identity, and all fixed budgets without filesystem access.</para>
     /// </summary>
-    public static void Validate(ProjectInstructionSnapshot snapshot)
+    public static void Validate(ProjectInstructionSnapshot snapshot) => Validate(snapshot, null);
+
+    /// <summary>
+    ///     <para>使用本次校验已核实的不可变正文身份，继续校验来源、预算与渲染。</para>
+    ///     <para>Reuses immutable document identities verified during this validation while checking sources, budgets, and rendering.</para>
+    /// </summary>
+    internal static void Validate(ProjectInstructionSnapshot snapshot,
+                                  ProjectInstructionContentVerifier? contentVerifier)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var legacy = snapshot.RendererVersion == LegacyRendererVersion;
@@ -343,25 +350,18 @@ public static class ProjectInstructionRenderer
             var documentLimit = legacy ? 32 * 1024 : ProjectInstructionLimits.MaxDocumentBytes;
             if (document.Content.Length > documentLimit)
                 throw new InvalidDataException("A project instruction document exceeds its byte budget.");
-            byte[] contentBytes;
             try
             {
-                contentBytes = StrictUtf8.GetBytes(document.Content);
+                if (document.Content.Length == 0 ||
+                    !ProjectInstructionContentVerifier.Matches(document, documentLimit, contentVerifier))
+                    throw new InvalidDataException("Project instruction byte count, BOM, or raw-byte hash is invalid.");
             }
             catch (EncoderFallbackException ex)
             {
                 throw new InvalidDataException("Invalid project instruction UTF-8 content.", ex);
             }
 
-            var rawBytes = document.HasUtf8Bom
-                ? new byte[] { 0xEF, 0xBB, 0xBF }.Concat(contentBytes).ToArray()
-                : contentBytes;
-            if (contentBytes.Length == 0 || rawBytes.Length > documentLimit ||
-                rawBytes.Length != document.ByteCount ||
-                !string.Equals(Convert.ToHexString(SHA256.HashData(rawBytes)), document.ContentHash,
-                               StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Project instruction byte count, BOM, or raw-byte hash is invalid.");
-            totalBytes += rawBytes.Length;
+            totalBytes += document.ByteCount;
         }
 
         foreach (var omission in snapshot.Omissions)
@@ -404,11 +404,18 @@ public static class ProjectInstructionRenderer
     /// </summary>
     private static void ValidatePath(string path, bool allowRoot)
     {
-        if (allowRoot && path == ".") return;
-        if (string.IsNullOrWhiteSpace(path) || path.Contains('\\') || path.Contains(':') || Path.IsPathRooted(path) ||
-            path.Any(char.IsControl) || path.Split('/').Any(part => part is "" or "." or ".."))
+        if (!IsNormalizedRelativePath(path, allowRoot))
             throw new InvalidDataException("Project instruction paths must be normalized relative paths.");
     }
+
+    internal static bool IsNormalizedRelativePath(string path, bool allowRoot) =>
+        (allowRoot && path == ".") ||
+        (!string.IsNullOrWhiteSpace(path) &&
+         !path.Contains('\\') &&
+         !path.Contains(':') &&
+         !Path.IsPathRooted(path) &&
+         !path.Any(char.IsControl) &&
+         !path.Split('/').Any(part => part is "" or "." or ".."));
 
     private static int Depth(string path) => path == "." ? 0 : path.Count(character => character == '/') + 1;
 
@@ -430,6 +437,20 @@ public static class ProjectInstructionRenderer
         foreach (var field in fields)
             text.Append(field.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(field).Append('\n');
         return HashText(text.ToString());
+    }
+
+    /// <summary>
+    ///     <para>重建含原始 BOM 的 UTF-8 字节，核对预算、字节数和 SHA-256。</para>
+    ///     <para>Reconstructs UTF-8 bytes with the original BOM, checking the byte limit, count, and SHA-256.</para>
+    /// </summary>
+    internal static bool MatchesRawBytes(ProjectInstructionDocument document, int maxBytes)
+    {
+        var bytes = StrictUtf8.GetBytes(document.Content);
+        if (document.HasUtf8Bom) bytes = [0xEF, 0xBB, 0xBF, .. bytes];
+        return bytes.Length <= maxBytes &&
+               bytes.Length == document.ByteCount &&
+               string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), document.ContentHash,
+                             StringComparison.OrdinalIgnoreCase);
     }
 
     private static string HashText(string text) => Convert.ToHexString(SHA256.HashData(StrictUtf8.GetBytes(text)));
@@ -480,5 +501,23 @@ public sealed class InstructionCoverage
         if (!_directories.Contains(_workspace.ToDisplay(full)))
             throw new
                 InvalidDataException($"Directory '{_workspace.ToDisplay(full)}' is not covered by project instruction preflight.");
+    }
+}
+
+/// <summary>
+///     <para>仅在日志与渲染器连续校验时，按引用保存已核实的不可变正文。</para>
+///     <para>Remembers verified immutable documents by reference across the log and renderer checks.</para>
+/// </summary>
+internal sealed class ProjectInstructionContentVerifier
+{
+    private readonly HashSet<ProjectInstructionDocument> _verified = new(ReferenceEqualityComparer.Instance);
+
+    internal static bool Matches(ProjectInstructionDocument document, int maxBytes,
+                                 ProjectInstructionContentVerifier? verifier)
+    {
+        if (verifier?._verified.Contains(document) == true) return document.ByteCount <= maxBytes;
+        if (!ProjectInstructionRenderer.MatchesRawBytes(document, maxBytes)) return false;
+        verifier?._verified.Add(document);
+        return true;
     }
 }

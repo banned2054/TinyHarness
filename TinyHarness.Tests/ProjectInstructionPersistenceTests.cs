@@ -480,6 +480,7 @@ public class ProjectInstructionPersistenceTests
     [TestCase("hash-format")]
     [TestCase("source-traversal")]
     [TestCase("scope-mismatch")]
+    [TestCase("scope-case-and-stale-revision")]
     [TestCase("byte-count")]
     [TestCase("rendered-hash-null")]
     [TestCase("renderer-version-null")]
@@ -528,6 +529,11 @@ public class ProjectInstructionPersistenceTests
             case "hash-format": documentNode["contentHash"] = "not-a-sha256"; break;
             case "source-traversal": documentNode["sourcePath"] = "nested/../AGENTS.md"; break;
             case "scope-mismatch": documentNode["scopeDirectory"] = "other"; break;
+            case "scope-case-and-stale-revision":
+                documentNode["sourcePath"] = "Docs/AGENTS.md";
+                documentNode["scopeDirectory"] = "docs";
+                payload["revision"] = "stale";
+                break;
             case "byte-count": documentNode["byteCount"] = -1; break;
             case "rendered-hash-null": snapshotNode["renderedHash"] = null; break;
             case "renderer-version-null": snapshotNode["rendererVersion"] = null; break;
@@ -541,6 +547,8 @@ public class ProjectInstructionPersistenceTests
                                                                                 CancellationToken.None));
         Assert.That(error.Message, Does.Contain(logPath));
         Assert.That(error.Message, Does.Contain(session.Id));
+        if (field == "scope-case-and-stale-revision")
+            Assert.That(error.Message, Does.Contain("source 'Docs/AGENTS.md' does not match scope 'docs'"));
     }
 
     [TestCase(false)]

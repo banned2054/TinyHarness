@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1822,9 +1821,9 @@ public static class SessionStoreReader
                             Documents = previousInstructionRecord.Snapshot.Documents
                         }
                     };
+                    ValidateProjectInstructionSnapshot(instructionRecord.Snapshot, true);
                 }
 
-                ValidateProjectInstructionSnapshot(instructionRecord.Snapshot, true);
                 var prior = previousInstructionRecord;
                 switch (instructionRecord.Action)
                 {
@@ -1908,6 +1907,9 @@ public static class SessionStoreReader
                 ValidateRelativePath(directory, "probed directory", true);
             }
 
+            var contentVerifier = validateRenderer && snapshot.Documents.Count > 0
+                ? new ProjectInstructionContentVerifier()
+                : null;
             foreach (var document in snapshot.Documents)
             {
                 if (document is null)
@@ -1935,36 +1937,26 @@ public static class SessionStoreReader
                     throw
                         InvalidProjectInstruction($"source '{document.SourcePath}' does not match scope '{document.ScopeDirectory}'");
 
-                if (document.ContentHash.Length != 64 ||
-                    document.ContentHash.Any(character =>
-                                                 character is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')
-                                                 and not (>= 'A' and <= 'F')))
+                if (document.ContentHash.Length != 64 || !document.ContentHash.All(char.IsAsciiHexDigit))
                     throw InvalidProjectInstruction($"source '{document.SourcePath}' " +
                                                     "has a malformed SHA-256 content hash");
 
-                byte[] contentBytes;
                 try
                 {
-                    contentBytes = new UTF8Encoding(false, true).GetBytes(document.Content);
+                    if (!ProjectInstructionContentVerifier.Matches(document, int.MaxValue, contentVerifier))
+                        throw InvalidProjectInstruction($"source '{document.SourcePath}' does not match " +
+                                                        "its raw-byte hash or byte count");
                 }
                 catch (EncoderFallbackException ex)
                 {
                     throw InvalidProjectInstruction($"source '{document.SourcePath}' contains invalid UTF-16 text", ex);
                 }
-
-                if (document.HasUtf8Bom)
-                    contentBytes = [0xEF, 0xBB, 0xBF, .. contentBytes];
-                var actualHash = Convert.ToHexString(SHA256.HashData(contentBytes));
-                if (document.ByteCount != contentBytes.Length ||
-                    !string.Equals(actualHash, document.ContentHash, StringComparison.OrdinalIgnoreCase))
-                    throw InvalidProjectInstruction($"source '{document.SourcePath}' does not match " +
-                                                    "its raw-byte hash or byte count");
             }
 
             if (!validateRenderer) return;
             try
             {
-                ProjectInstructionRenderer.Validate(snapshot);
+                ProjectInstructionRenderer.Validate(snapshot, contentVerifier);
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or InvalidDataException or
                                              FormatException or OverflowException)
@@ -1984,14 +1976,7 @@ public static class SessionStoreReader
 
         private void ValidateRelativePath(string path, string field, bool allowRoot = false)
         {
-            if (allowRoot && path == ".") return;
-            if (string.IsNullOrWhiteSpace(path) ||
-                path.StartsWith('/')            ||
-                path.Contains('\\')             ||
-                path.Contains(':')              ||
-                path.Any(char.IsControl)        ||
-                Path.IsPathRooted(path)         ||
-                path.Split('/').Any(segment => segment is "" or "." or ".."))
+            if (!ProjectInstructionRenderer.IsNormalizedRelativePath(path, allowRoot))
                 throw InvalidProjectInstruction($"{field} '{path}' is not a normalized workspace-relative path");
         }
 
