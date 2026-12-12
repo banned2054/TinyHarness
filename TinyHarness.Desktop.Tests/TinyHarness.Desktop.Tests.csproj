@@ -16,6 +16,7 @@
     <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../TinyHarness.Tests/IndexProbeProcess.cs" Link="TestSupport/IndexProbeProcess.cs" />
     <Compile Include="../TinyHarness.Tests/McpHostEntryFixture.cs" Link="TestSupport/McpHostEntryFixture.cs" />
     <Compile Include="../TinyHarness.Tests/McpLoopbackTestServer.cs" Link="TestSupport/McpLoopbackTestServer.cs" />
     <Compile Include="../TinyHarness.Tests/McpStdioHostFixture.cs" Link="TestSupport/McpStdioHostFixture.cs" />
