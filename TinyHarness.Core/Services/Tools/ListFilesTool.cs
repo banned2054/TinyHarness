@@ -77,11 +77,7 @@ public sealed class ListFilesTool(
         if (!recursive && maxDepth is not null)
             throw new InvalidDataException("Tool argument 'maxDepth' requires 'recursive' to be true.");
 
-        var absolute = workspace.ResolveInside(rawPath, "path");
-        workerPolicy?.EnsureLexicalAccessAllowed(absolute);
-        // 统一资源分类：权限系统保护路径在此硬拒；其余类别只作为注记进入准备计划。
-        var classification = resourcePolicy?.Evaluate(absolute, "path");
-        args["path"] = absolute; // Normalized plan value; Execute never re-resolves raw input.
+        var (absolute, classification) = WorkspaceFileToolPolicy.FreezeReadTarget(workspace, rawPath, args, workerPolicy, resourcePolicy);
         return new ToolPreparation
         {
             ToolName        = Definition.Name,
@@ -128,30 +124,10 @@ public sealed class ListFilesTool(
         var recursive = JsonArgs.OptionalBool(preparation.Arguments, "recursive", false);
         var maxDepth  = JsonArgs.OptionalInt(preparation.Arguments, "maxDepth");
 
-        // 枚举结果按策略逐项过滤；被排除目录不下降，因此不会出现在结果里。
-        // 敏感后代不因普通父目录的基线广泛读而出现在列举结果：本次准备档不是敏感档时，
-        // 遍历发现的敏感命中按计数排除（不下降、不显示名字），访问须经 L2 审批。
-        // Enumeration results are filtered by the policy; excluded directories are never
-        // descended into. Sensitive descendants never surface through a normal parent's
-        // baseline broad read: while the prepared strictest class is not the sensitive one,
-        // sensitive hits found by the walk are excluded with a count only (never descended,
-        // never named); accessing them requires L2 approval.
-        var                 sensitiveSkipped = 0;
-        Func<string, bool>? excludeEntry     = null;
-        if (workerPolicy is not null || resourcePolicy is not null)
-            excludeEntry = child =>
-            {
-                if (workerPolicy is not null && !workerPolicy.IsEntryAllowed(child)) return true;
-
-                if (resourcePolicy is not null &&
-                    resourcePolicy.RequiresApprovalForRecursiveRead(child, preparation.ResourceClassification))
-                {
-                    sensitiveSkipped++;
-                    return true;
-                }
-
-                return false;
-            };
+        var sensitiveSkipped = 0;
+        var excludeEntry = WorkspaceFileToolPolicy.CreateReadEntryExclusion(workerPolicy, resourcePolicy,
+                                                                           preparation.ResourceClassification,
+                                                                           () => sensitiveSkipped++);
         var result = DirectoryWalker.CollectEntries(absolute, recursive, maxDepth, MaxEntries, cancellationToken,
                                                     excludeEntry);
         if (result.Entries.Count == 0)

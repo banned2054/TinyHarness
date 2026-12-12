@@ -187,11 +187,7 @@ public sealed class SearchTextTool(
                      caseSensitive);
         if (mode == "regex") CompileRegex(pattern, caseSensitive);
 
-        var absolute = workspace.ResolveInside(rawPath, "path");
-        workerPolicy?.EnsureLexicalAccessAllowed(absolute);
-        // 统一资源分类：权限系统保护路径在此硬拒；其余类别只作为注记进入准备计划。
-        var classification = resourcePolicy?.Evaluate(absolute, "path");
-        args["path"] = absolute; // Normalized plan value; Execute never re-resolves raw input.
+        var (absolute, classification) = WorkspaceFileToolPolicy.FreezeReadTarget(workspace, rawPath, args, workerPolicy, resourcePolicy);
         return new ToolPreparation
         {
             ToolName               = Definition.Name,
@@ -258,32 +254,9 @@ public sealed class SearchTextTool(
         }
         else
         {
-            // 枚举结果按策略逐项过滤；被排除目录不下降，因此不会进入扫描列表。
-            // 敏感后代不因普通父目录的基线广泛读而进入扫描集：本次准备档不是敏感档时，
-            // 遍历发现的敏感命中在入口即排除（不下降、不计数名字），读取须经 L2 审批。
-            // Enumeration results are filtered by the policy; excluded directories are never
-            // descended into, so they never reach the scan list. Sensitive descendants do not
-            // enter the scan set through a normal parent's baseline broad read: while the
-            // prepared strictest class is not the sensitive one, sensitive hits found by the
-            // walk are excluded at the entry (never descended, never named); reading them
-            // requires L2 approval.
-            Func<string, bool>? excludeEntry = null;
-            if (workerPolicy is not null || resourcePolicy is not null)
-                excludeEntry = child =>
-                {
-                    if (workerPolicy is not null && !workerPolicy.IsEntryAllowed(child)) return true;
-
-                    if (resourcePolicy is not null &&
-                        resourcePolicy.RequiresApprovalForRecursiveRead(child,
-                                                                        preparation.ResourceClassification))
-                    {
-                        sensitiveSkipped++;
-                        return true;
-                    }
-
-                    return false;
-                };
-
+            var excludeEntry = WorkspaceFileToolPolicy.CreateReadEntryExclusion(workerPolicy, resourcePolicy,
+                                                                               preparation.ResourceClassification,
+                                                                               () => sensitiveSkipped++);
             var walk = DirectoryWalker.CollectFiles(absolute, MaxFilesScanned, cancellationToken, excludeEntry);
             files.AddRange(walk.Entries);
             walkLimited = walk.Truncated;

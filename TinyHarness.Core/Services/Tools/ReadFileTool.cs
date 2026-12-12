@@ -125,11 +125,7 @@ public sealed class ReadFileTool(
         if (limit is < 1 or > AbsoluteMaxLines)
             throw new InvalidDataException($"Tool argument 'limit' must be between 1 and {AbsoluteMaxLines}.");
 
-        var absolute = workspace.ResolveInside(rawPath, "path");
-        workerPolicy?.EnsureLexicalAccessAllowed(absolute);
-        // 统一资源分类：权限系统保护路径在此硬拒；其余类别只作为注记进入准备计划。
-        var classification = resourcePolicy?.Evaluate(absolute, "path");
-        args["path"] = absolute; // Normalized plan value; Execute never re-resolves raw input.
+        var (absolute, classification) = WorkspaceFileToolPolicy.FreezeReadTarget(workspace, rawPath, args, workerPolicy, resourcePolicy);
         return new ToolPreparation
         {
             ToolName        = Definition.Name,

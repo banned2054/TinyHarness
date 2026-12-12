@@ -1,4 +1,6 @@
+using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
+using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
 namespace TinyHarness.Core.Services.Tools;
@@ -34,5 +36,32 @@ internal static class WorkspaceFileToolPolicy
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         return "backend=workspace-file-tool\nworkspace=" +
                SandboxCapabilitySidStore.CanonicalRootKey(workspaceRoot);
+    }
+
+    internal static (string AbsolutePath, ResourceClassification? Classification) FreezeReadTarget(
+        Workspace workspace, string rawPath, JsonObject args, WorkerReadPolicy? workerPolicy, ResourceAccessPolicy? resourcePolicy)
+    {
+        var absolute = workspace.ResolveInside(rawPath, "path");
+        workerPolicy?.EnsureLexicalAccessAllowed(absolute);
+        var classification = resourcePolicy?.Evaluate(absolute, "path");
+        args["path"] = absolute;
+        return (absolute, classification);
+    }
+
+    internal static Func<string, bool>? CreateReadEntryExclusion(
+        WorkerReadPolicy? workerPolicy, ResourceAccessPolicy? resourcePolicy,
+        ResourceClassification? classification, Action countSensitive)
+    {
+        if (workerPolicy is null && resourcePolicy is null) return null;
+
+        return child =>
+        {
+            // worker 不可见的条目连计数也不公开。
+            if (workerPolicy is not null && !workerPolicy.IsEntryAllowed(child)) return true;
+            if (resourcePolicy?.RequiresApprovalForRecursiveRead(child, classification) != true) return false;
+
+            countSensitive();
+            return true;
+        };
     }
 }
