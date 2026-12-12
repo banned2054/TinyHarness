@@ -1,19 +1,14 @@
 using System.Runtime.CompilerServices;
 using NUnit.Framework;
 using TinyHarness.Core.Exceptions;
-using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
-using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
-using TinyHarness.Core.Services.ChatCompletions.Configuration;
-using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
-using TinyHarness.Core.Services.Tools;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.Services;
 using TinyHarness.Desktop.ViewModels;
@@ -411,36 +406,13 @@ public sealed class DesktopArchivedSessionDeletionTests
         {
             var session = new ChatSession(Guid.NewGuid().ToString("N"), Workspace, Identity, null, null,
                                           SessionProjectAssignmentState.NoProject);
-            using (var writer = new SessionStoreWriter(Store, session.Id))
-            using (var host = new ChatSessionHost(session, new ConversationContext(new ContextOptions()),
-                                                  new AgentOptions
-                                                  {
-                                                      Model                     = "offline", MaxAgentSteps = 10,
-                                                      DefaultToolTimeoutSeconds = 30
-                                                  }, new OfflineClient(),
-                                                  new ToolRegistry([]), "session deletion tests",
-                                                  sessionWriter : writer))
-            {
-                await host.SubmitTurnAsync("seed archived session", CancellationToken.None);
-            }
+            await DesktopSessionHistory.SubmitAsync(Store, session, new OfflineClient(), "session deletion tests",
+                                                   "seed archived session", CancellationToken.None);
 
             await new SessionIndexReconciler(new SessionIndexStore(Store)).ReconcileAsync(CancellationToken.None);
             await SessionStoreArchiveStore.SetArchivedAsync(Store, session.Id, true, CancellationToken.None);
             await SessionStorePinStore.SetSessionPinnedAsync(Store, session.Id, true, CancellationToken.None);
-            await UserConfigStore.SaveAsync(Config, new UserConfig
-            {
-                DefaultProfile = "offline",
-                Profiles =
-                [
-                    new UserProfile
-                    {
-                        Name         = "offline", Endpoint = Identity.Endpoint, ApiKeyCredentialTarget = "fixture",
-                        DefaultModel = "offline",
-                        Models       = [new UserProfileModel { Id = "offline", ContextWindowTokens = 128_000 }]
-                    }
-                ],
-                Settings = new UserConfigSettings { SessionStoreDirectory = Store }
-            }, CancellationToken.None);
+            await DesktopOfflineConfig.SaveAsync(Config, Store, Identity.Endpoint);
             return session.Id;
         }
 
@@ -452,34 +424,11 @@ public sealed class DesktopArchivedSessionDeletionTests
         {
             var session = new ChatSession(Guid.NewGuid().ToString("N"), Workspace, Identity, null, null,
                                           SessionProjectAssignmentState.NoProject);
-            using (var writer = new SessionStoreWriter(Store, session.Id))
-            using (var host = new ChatSessionHost(session, new ConversationContext(new ContextOptions()),
-                                                  new AgentOptions
-                                                  {
-                                                      Model                     = "offline", MaxAgentSteps = 10,
-                                                      DefaultToolTimeoutSeconds = 30
-                                                  }, new OfflineClient(),
-                                                  new ToolRegistry([]), "session deletion tests",
-                                                  sessionWriter : writer))
-            {
-                await host.SubmitTurnAsync("seed unpinned session", CancellationToken.None);
-            }
+            await DesktopSessionHistory.SubmitAsync(Store, session, new OfflineClient(), "session deletion tests",
+                                                   "seed unpinned session", CancellationToken.None);
 
             await new SessionIndexReconciler(new SessionIndexStore(Store)).ReconcileAsync(CancellationToken.None);
-            await UserConfigStore.SaveAsync(Config, new UserConfig
-            {
-                DefaultProfile = "offline",
-                Profiles =
-                [
-                    new UserProfile
-                    {
-                        Name         = "offline", Endpoint = Identity.Endpoint, ApiKeyCredentialTarget = "fixture",
-                        DefaultModel = "offline",
-                        Models       = [new UserProfileModel { Id = "offline", ContextWindowTokens = 128_000 }]
-                    }
-                ],
-                Settings = new UserConfigSettings { SessionStoreDirectory = Store }
-            }, CancellationToken.None);
+            await DesktopOfflineConfig.SaveAsync(Config, Store, Identity.Endpoint);
             return session.Id;
         }
     }

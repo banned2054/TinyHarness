@@ -2,23 +2,16 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using NUnit.Framework;
-using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
-using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Models.Session;
-using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
-using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
-using TinyHarness.Core.Services.Session;
-using TinyHarness.Core.Services.Tools;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
 
@@ -518,7 +511,7 @@ public sealed class DesktopSidebarBenchmarkTests
         public required List<string> ShortIds     { get; init; }
         public required List<string> LongIds      { get; init; }
 
-        private DesktopSessionFactory Factory => new((_, _) => new ScriptedClient(), new FixtureCredentials(),
+        private DesktopSessionFactory Factory => new((_, _) => new QueuedChatClient(), new FixtureCredentials(),
                                                      Config);
 
         public MainWindowViewModel Window() => new(Factory, Config, action =>
@@ -642,16 +635,9 @@ public sealed class DesktopSidebarBenchmarkTests
                                           projectId is null
                                               ? SessionProjectAssignmentState.NoProject
                                               : SessionProjectAssignmentState.Project);
-            var       client = new ScriptedClient();
+            var       client = new QueuedChatClient();
             using var writer = new SessionStoreWriter(store, session.Id);
-            using var host = new ChatSessionHost(session, new ConversationContext(new ContextOptions()),
-                                                 new AgentOptions
-                                                 {
-                                                     Model                     = "offline", MaxAgentSteps = 10,
-                                                     DefaultToolTimeoutSeconds = 30
-                                                 },
-                                                 client, new ToolRegistry([]), "benchmark harness",
-                                                 sessionWriter : writer);
+            using var host = DesktopSessionHistory.CreateHost(session, writer, client, "benchmark harness");
             for (var turn = 0; turn < turnCount; turn++)
             {
                 // 无审批方时工具调用走准备失败路径，仍产生工具事实与历史条目的字节量。
@@ -681,26 +667,6 @@ public sealed class DesktopSidebarBenchmarkTests
                 ToolCallArgumentsDelta = argumentsJson
             }
         ];
-    }
-
-    /// <summary>脚本化假模型客户端：按队列逐次应答，驱动宿主的 Agent 主循环。</summary>
-    private sealed class ScriptedClient : IChatCompletionClient
-    {
-        private readonly Queue<IReadOnlyList<ChatStreamEvent>> _responses = new();
-
-        public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
-            ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            if (_responses.Count == 0) throw new InvalidOperationException("No scripted response for the request.");
-            foreach (var item in _responses.Dequeue())
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                yield return item;
-                await Task.Yield();
-            }
-        }
-
-        public void Enqueue(params ChatStreamEvent[] events) => _responses.Enqueue(events);
     }
 
     private sealed class FixtureCredentials : ICredentialStore

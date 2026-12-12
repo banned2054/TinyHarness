@@ -1,17 +1,7 @@
 using NUnit.Framework;
-using TinyHarness.Core.Models.Agent;
-using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
-using TinyHarness.Core.Models.Context;
-using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
-using TinyHarness.Core.Services.ChatCompletions;
-using TinyHarness.Core.Services.ChatCompletions.Configuration;
-using TinyHarness.Core.Services.Context;
-using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
-using TinyHarness.Core.Services.Session;
-using TinyHarness.Core.Services.Tools;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
 
@@ -183,16 +173,7 @@ public sealed class DesktopArchiveNavigationTests
             Directory.CreateDirectory(firstRoot);
             Directory.CreateDirectory(secondRoot);
             var config = Path.Combine(root, "user.json");
-            await UserConfigStore.SaveAsync(config, new UserConfig
-            {
-                DefaultProfile = "offline",
-                Profiles = [new UserProfile
-                {
-                    Name = "offline", Endpoint = Identity.Endpoint, ApiKeyCredentialTarget = "fixture",
-                    DefaultModel = "offline", Models = [new UserProfileModel { Id = "offline", ContextWindowTokens = 128_000 }]
-                }],
-                Settings = new UserConfigSettings { SessionStoreDirectory = store }
-            }, CancellationToken.None);
+            await DesktopOfflineConfig.SaveAsync(config, store, Identity.Endpoint);
             return new Fixture(firstRoot, store, config, secondRoot);
         }
 
@@ -200,13 +181,9 @@ public sealed class DesktopArchiveNavigationTests
         {
             var session = new ChatSession(Guid.NewGuid().ToString("N"), workspaceRoot, Identity);
             var client = new OfflineClient();
-            client.Enqueue(new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "offline" },
-                           new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" });
-            using var writer = new SessionStoreWriter(Store, session.Id);
-            using var host = new ChatSessionHost(session, new ConversationContext(new ContextOptions()),
-                new AgentOptions { Model = "offline", MaxAgentSteps = 10, DefaultToolTimeoutSeconds = 30 },
-                client, new ToolRegistry([]), "archive navigation tests", sessionWriter: writer);
-            await host.SubmitTurnAsync("seed session", CancellationToken.None);
+            client.EnqueueText("offline");
+            await DesktopSessionHistory.SubmitAsync(Store, session, client, "archive navigation tests",
+                                                  "seed session", CancellationToken.None);
             return session.Id;
         }
     }
@@ -219,22 +196,8 @@ public sealed class DesktopArchiveNavigationTests
         public bool Delete(string targetName) => throw new NotSupportedException();
     }
 
-    private sealed class OfflineClient : IChatCompletionClient
+    private sealed class OfflineClient : QueuedChatClient
     {
-        private readonly Queue<IReadOnlyList<ChatStreamEvent>> _responses = new();
-
-        public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
-            ChatCompletionRequest request, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            if (_responses.Count == 0) throw new InvalidOperationException("No scripted response.");
-            foreach (var item in _responses.Dequeue())
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                yield return item;
-                await Task.Yield();
-            }
-        }
-
-        public void Enqueue(params ChatStreamEvent[] events) => _responses.Enqueue(events);
+        protected override string EmptyQueueMessage => "No scripted response.";
     }
 }
