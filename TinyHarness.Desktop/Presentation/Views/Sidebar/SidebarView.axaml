@@ -228,8 +228,8 @@
                                 Classes.menu-open="{Binding IsActionsMenuOpen}"
                                 ContextRequested="OnProjectHeaderContextRequested"
                                 DragDrop.AllowDrop="True"
-                                DragDrop.DragOver="OnProjectHeaderDragOver"
-                                DragDrop.Drop="OnProjectHeaderDrop">
+                                DragDrop.DragOver="OnReorderDragOver"
+                                DragDrop.Drop="OnReorderDrop">
                             <Grid ColumnDefinitions="*,Auto" HorizontalAlignment="Stretch">
                                 <Button Grid.Column="0" Classes="group-header" Margin="0"
                                         HorizontalAlignment="Stretch"
@@ -388,8 +388,8 @@
                         <!-- 选择按钮铺满整行；归档和置顶按钮叠放在行内，避免嵌套 Button。 -->
                         <Grid Classes="session-row-container"
                               DragDrop.AllowDrop="True"
-                              DragDrop.DragOver="OnSessionRowDragOver"
-                              DragDrop.Drop="OnSessionRowDrop">
+                              DragDrop.DragOver="OnReorderDragOver"
+                              DragDrop.Drop="OnReorderDrop">
                             <Button x:Name="SessionRowButton" Classes="session-row" Padding="20,0,4,0"
                                     Classes.current="{Binding IsSelected}"
                                     Classes.menu-open="{Binding IsActionsMenuOpen}"

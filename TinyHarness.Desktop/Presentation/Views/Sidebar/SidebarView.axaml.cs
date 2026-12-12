@@ -25,15 +25,8 @@ public sealed partial class SidebarView : UserControl
     private static readonly DataFormat<SessionViewModel> SessionReorderDataFormat =
         DataFormat.CreateInProcessFormat<SessionViewModel>("TinyHarness.SessionViewModel");
 
-    private Button? _projectReorderClickToSuppress;
-
-    private (Button Button, ProjectViewModel Project, PointerPressedEventArgs Pressed, Point Start)?
-        _projectReorderGesture;
-
-    private Button? _sessionReorderClickToSuppress;
-
-    private (Button Button, SessionViewModel Session, PointerPressedEventArgs Pressed, Point Start)?
-        _sessionReorderGesture;
+    private readonly ReorderGesture<ProjectViewModel> _projectGesture = new(ProjectReorderDataFormat, p => p.CanReorder);
+    private readonly ReorderGesture<SessionViewModel> _sessionGesture = new(SessionReorderDataFormat, s => s.CanReorder);
 
     public SidebarView()
     {
@@ -59,55 +52,13 @@ public sealed partial class SidebarView : UserControl
     ///     <para>记录三点按钮上的鼠标按下，移动超过拖动阈值时仍可重排项目。</para>
     ///     <para>Records a mouse press on the ellipsis button so dragging beyond the threshold can still reorder projects.</para>
     /// </summary>
-    private void OnProjectActionsPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        _projectReorderGesture         = null;
-        _projectReorderClickToSuppress = null;
-        if (sender is not Button button                               ||
-            e.Pointer.Type != PointerType.Mouse                       ||
-            !e.GetCurrentPoint(button).Properties.IsLeftButtonPressed ||
-            button.DataContext is not ProjectViewModel { CanReorder: true } project)
-            return;
-
-        _projectReorderGesture = (button, project, e, e.GetPosition(button));
-    }
+    private void OnProjectActionsPointerPressed(object? sender, PointerPressedEventArgs e) => _projectGesture.Press(sender, e);
 
     /// <summary>
     ///     <para>三点按钮保持点击开菜单；鼠标移动超过阈值时启动项目重排。</para>
     ///     <para>A click opens the actions menu; moving the mouse beyond the threshold starts project reordering.</para>
     /// </summary>
-    private async void OnProjectActionsPointerMoved(object? sender, PointerEventArgs e)
-    {
-        if (_projectReorderGesture is not { } gesture ||
-            !ReferenceEquals(sender, gesture.Button)  ||
-            !ReferenceEquals(e.Pointer, gesture.Pressed.Pointer))
-            return;
-
-        if (!gesture.Project.CanReorder || !e.GetCurrentPoint(gesture.Button).Properties.IsLeftButtonPressed)
-        {
-            _projectReorderGesture = null;
-            return;
-        }
-
-        var offset = e.GetPosition(gesture.Button) - gesture.Start;
-        if (offset.X * offset.X + offset.Y * offset.Y < 25) return;
-
-        _projectReorderGesture         = null;
-        _projectReorderClickToSuppress = gesture.Button;
-        e.Handled                      = true;
-        if (DataContext is not MainWindowViewModel viewModel) return;
-
-        try
-        {
-            var transfer = new DataTransfer();
-            transfer.Add(DataTransferItem.Create(ProjectReorderDataFormat, gesture.Project));
-            await DragDrop.DoDragDropAsync(gesture.Pressed, transfer, DragDropEffects.Move);
-        }
-        catch (Exception exception)
-        {
-            viewModel.Notice = exception.Message;
-        }
-    }
+    private void OnProjectActionsPointerMoved(object? sender, PointerEventArgs e) => _projectGesture.Move(this, sender, e);
 
     /// <summary>
     ///     <para>鼠标点击三点按钮时切换项目操作菜单；拖动手势不打开菜单。</para>
@@ -118,11 +69,7 @@ public sealed partial class SidebarView : UserControl
         if (sender is not Button { DataContext: ProjectViewModel project } button ||
             DataContext is not MainWindowViewModel viewModel)
             return;
-        if (ReferenceEquals(_projectReorderClickToSuppress, button))
-        {
-            _projectReorderClickToSuppress = null;
-            return;
-        }
+        if (_projectGesture.ConsumeClick(button)) return;
 
         project.ActionsMenuHorizontalOffset = 0;
         project.ActionsMenuVerticalOffset   = 4;
@@ -243,91 +190,25 @@ public sealed partial class SidebarView : UserControl
     ///     <para>释放三点按钮上的鼠标时结束尚未启动重排的手势，并清理拖动后的点击抑制状态。</para>
     ///     <para>Ends an unstarted reorder gesture on release and clears click suppression after dragging.</para>
     /// </summary>
-    private void OnProjectActionsPointerReleased(object? sender, PointerReleasedEventArgs e)
-    {
-        if (sender is not Button button) return;
-        if (_projectReorderGesture is { } gesture && ReferenceEquals(button, gesture.Button))
-            _projectReorderGesture = null;
-        if (!ReferenceEquals(_projectReorderClickToSuppress, button)) return;
-
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (ReferenceEquals(_projectReorderClickToSuppress, button))
-                _projectReorderClickToSuppress = null;
-        });
-    }
+    private void OnProjectActionsPointerReleased(object? sender, PointerReleasedEventArgs e) => _projectGesture.Release(sender);
 
     /// <summary>
     ///     <para>记录空闲会话行上的鼠标按下，移动超过拖动阈值时可调整顺序。</para>
     ///     <para>Records a mouse press on an idle session row so a drag beyond the threshold can reorder it.</para>
     /// </summary>
-    private void OnSessionRowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        _sessionReorderGesture         = null;
-        _sessionReorderClickToSuppress = null;
-        if (sender is not Button button                               ||
-            e.Pointer.Type != PointerType.Mouse                       ||
-            !e.GetCurrentPoint(button).Properties.IsLeftButtonPressed ||
-            button.DataContext is not SessionViewModel { CanReorder: true } session)
-            return;
-
-        _sessionReorderGesture = (button, session, e, e.GetPosition(button));
-    }
+    private void OnSessionRowPointerPressed(object? sender, PointerPressedEventArgs e) => _sessionGesture.Press(sender, e);
 
     /// <summary>
     ///     <para>普通点击仍选择会话；鼠标移动超过阈值时启动会话重排。</para>
     ///     <para>A click still selects the session; moving the mouse beyond the threshold starts reordering.</para>
     /// </summary>
-    private async void OnSessionRowPointerMoved(object? sender, PointerEventArgs e)
-    {
-        if (_sessionReorderGesture is not { } gesture ||
-            !ReferenceEquals(sender, gesture.Button)  ||
-            !ReferenceEquals(e.Pointer, gesture.Pressed.Pointer))
-            return;
-
-        if (!gesture.Session.CanReorder || !e.GetCurrentPoint(gesture.Button).Properties.IsLeftButtonPressed)
-        {
-            _sessionReorderGesture = null;
-            return;
-        }
-
-        var offset = e.GetPosition(gesture.Button) - gesture.Start;
-        if (offset.X * offset.X + offset.Y * offset.Y < 25) return;
-
-        _sessionReorderGesture         = null;
-        _sessionReorderClickToSuppress = gesture.Button;
-        e.Handled                      = true;
-        if (DataContext is not MainWindowViewModel viewModel) return;
-
-        try
-        {
-            var transfer = new DataTransfer();
-            transfer.Add(DataTransferItem.Create(SessionReorderDataFormat, gesture.Session));
-            await DragDrop.DoDragDropAsync(gesture.Pressed, transfer, DragDropEffects.Move);
-        }
-        catch (Exception exception)
-        {
-            viewModel.Notice = exception.Message;
-        }
-    }
+    private void OnSessionRowPointerMoved(object? sender, PointerEventArgs e) => _sessionGesture.Move(this, sender, e);
 
     /// <summary>
     ///     <para>释放会话行时结束尚未启动的手势，并清理拖动后的点击抑制状态。</para>
     ///     <para>Ends an unstarted session gesture on release and clears click suppression after dragging.</para>
     /// </summary>
-    private void OnSessionRowPointerReleased(object? sender, PointerReleasedEventArgs e)
-    {
-        if (sender is not Button button) return;
-        if (_sessionReorderGesture is { } gesture && ReferenceEquals(button, gesture.Button))
-            _sessionReorderGesture = null;
-        if (!ReferenceEquals(_sessionReorderClickToSuppress, button)) return;
-
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (ReferenceEquals(_sessionReorderClickToSuppress, button))
-                _sessionReorderClickToSuppress = null;
-        });
-    }
+    private void OnSessionRowPointerReleased(object? sender, PointerReleasedEventArgs e) => _sessionGesture.Release(sender);
 
     /// <summary>
     ///     <para>抑制拖动手势结束时的误选；普通点击仍执行会话选择命令。</para>
@@ -339,10 +220,9 @@ public sealed partial class SidebarView : UserControl
             DataContext is not MainWindowViewModel viewModel)
             return;
 
-        if (ReferenceEquals(_sessionReorderClickToSuppress, button))
+        if (_sessionGesture.ConsumeClick(button))
         {
-            _sessionReorderClickToSuppress = null;
-            e.Handled                      = true;
+            e.Handled = true;
             return;
         }
 
@@ -350,54 +230,67 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>
-    ///     <para>只接受当前同一分类内可重排的空闲会话。</para>
-    ///     <para>Accepts only idle sessions that can be reordered within their current category.</para>
+    ///     <para>按目标行的类型检查拖动数据与排序资格。</para>
+    ///     <para>Checks the drag data and reorder eligibility for the target row type.</para>
     /// </summary>
-    private void OnSessionRowDragOver(object? sender, DragEventArgs e)
+    private void OnReorderDragOver(object? sender, DragEventArgs e)
     {
         try
         {
-            e.DragEffects = sender is Grid targetRow                         &&
-                            targetRow.DataContext is SessionViewModel target &&
-                            DataContext is MainWindowViewModel viewModel     &&
-                            TryGetSessionMove(e, target, viewModel, out _)
-                ? DragDropEffects.Move
-                : DragDropEffects.None;
+            var allowed = sender switch
+            {
+                Border { DataContext: ProjectViewModel target } => CanMoveProject(e, target, out _),
+                Grid { DataContext: SessionViewModel target } when DataContext is MainWindowViewModel vm =>
+                    TryGetSessionMove(e, target, vm, out _),
+                _ => false
+            };
+            e.DragEffects = allowed ? DragDropEffects.Move : DragDropEffects.None;
             e.Handled = true;
         }
         catch (Exception exception)
         {
             e.DragEffects = DragDropEffects.None;
-            e.Handled     = true;
+            e.Handled = true;
             if (DataContext is MainWindowViewModel viewModel) viewModel.Notice = exception.Message;
         }
     }
 
     /// <summary>
-    ///     <para>按指针位于会话行中线的前后，将会话插入目标之前或之后。</para>
-    ///     <para>Inserts the session before or after the target based on the pointer's position relative to its midpoint.</para>
+    ///     <para>将来源行插在同类目标行的中线之前或之后。</para>
+    ///     <para>Moves the source before or after a target of the same kind according to its midpoint.</para>
     /// </summary>
-    private void OnSessionRowDrop(object? sender, DragEventArgs e)
+    private void OnReorderDrop(object? sender, DragEventArgs e)
     {
         e.DragEffects = DragDropEffects.None;
-        e.Handled     = true;
+        e.Handled = true;
         try
         {
-            if (sender is not Grid targetRow                             ||
-                targetRow.DataContext is not SessionViewModel target     ||
-                DataContext is not MainWindowViewModel viewModel         ||
-                !TryGetSessionMove(e, target, viewModel, out var source) || source is null)
-                return;
+            switch (sender)
+            {
+                case Border { DataContext: ProjectViewModel project } header
+                    when CanMoveProject(e, project, out var sourceProject) &&
+                         sourceProject is not null &&
+                         DataContext is MainWindowViewModel projectHost:
+                    projectHost.MoveProject(sourceProject, project, IsAfterMidpoint(header));
+                    break;
+                case Grid { DataContext: SessionViewModel session } row
+                    when DataContext is MainWindowViewModel sessionHost &&
+                         TryGetSessionMove(e, session, sessionHost, out var sourceSession) &&
+                         sourceSession is not null:
+                    sessionHost.MoveSession(sourceSession, session, IsAfterMidpoint(row));
+                    break;
+                default:
+                    return;
+            }
 
-            var pointerPosition = e.GetPosition(targetRow);
-            var insertAfter     = pointerPosition.Y >= targetRow.Bounds.Height / 2;
-            viewModel.MoveSession(source, target, insertAfter);
             e.DragEffects = DragDropEffects.Move;
         }
         catch (Exception exception)
         {
             if (DataContext is MainWindowViewModel viewModel) viewModel.Notice = exception.Message;
         }
+
+        bool IsAfterMidpoint(Control row) => e.GetPosition(row).Y >= row.Bounds.Height / 2;
     }
 
     /// <summary>
@@ -492,55 +385,6 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>
-    ///     <para>只接受同一置顶类别中可编辑且允许手动排序的项目。</para>
-    ///     <para>Accepts only editable projects that can be manually reordered in the same pinned category.</para>
-    /// </summary>
-    private void OnProjectHeaderDragOver(object? sender, DragEventArgs e)
-    {
-        try
-        {
-            e.DragEffects = sender is Border targetHeader                       &&
-                            targetHeader.DataContext is ProjectViewModel target &&
-                            CanMoveProject(e, target, out _)
-                ? DragDropEffects.Move
-                : DragDropEffects.None;
-            e.Handled = true;
-        }
-        catch (Exception exception)
-        {
-            e.DragEffects = DragDropEffects.None;
-            e.Handled     = true;
-            if (DataContext is MainWindowViewModel viewModel) viewModel.Notice = exception.Message;
-        }
-    }
-
-    /// <summary>
-    ///     <para>按指针位于项目行中线的前后，将项目插入目标之前或之后。</para>
-    ///     <para>Inserts the project before or after the target based on the pointer's position relative to its midpoint.</para>
-    /// </summary>
-    private void OnProjectHeaderDrop(object? sender, DragEventArgs e)
-    {
-        e.DragEffects = DragDropEffects.None;
-        e.Handled     = true;
-        try
-        {
-            if (sender is not Border targetHeader                       ||
-                targetHeader.DataContext is not ProjectViewModel target ||
-                !CanMoveProject(e, target, out var source)              || source is null ||
-                DataContext is not MainWindowViewModel viewModel) return;
-
-            var pointerPosition = e.GetPosition(targetHeader);
-            var insertAfter     = pointerPosition.Y >= targetHeader.Bounds.Height / 2;
-            viewModel.MoveProject(source, target, insertAfter);
-            e.DragEffects = DragDropEffects.Move;
-        }
-        catch (Exception exception)
-        {
-            if (DataContext is MainWindowViewModel viewModel) viewModel.Notice = exception.Message;
-        }
-    }
-
-    /// <summary>
     ///     <para>检查拖动数据、项目可编辑性、手动排序状态和置顶类别是否兼容。</para>
     ///     <para>Checks whether drag data, editability, manual sorting, and pinned categories are compatible.</para>
     /// </summary>
@@ -599,5 +443,77 @@ public sealed partial class SidebarView : UserControl
 
         e.Handled = true;
         viewModel.CancelProjectRenameCommand.Execute(null);
+    }
+
+    /// <summary>
+    ///     <para>跟踪一种侧栏行的鼠标手势与拖动后的点击抑制。</para>
+    ///     <para>Tracks mouse gestures and post-drag click suppression for one kind of sidebar row.</para>
+    /// </summary>
+    private sealed class ReorderGesture<T>(DataFormat<T> format, Func<T, bool> canReorder) where T : class
+    {
+        private (Button Button, T Item, PointerPressedEventArgs Pressed, Point Start)? _gesture;
+        private Button? _suppressedClick;
+
+        internal void Press(object? sender, PointerPressedEventArgs e)
+        {
+            _gesture = null;
+            _suppressedClick = null;
+            if (sender is not Button button ||
+                e.Pointer.Type != PointerType.Mouse ||
+                !e.GetCurrentPoint(button).Properties.IsLeftButtonPressed ||
+                button.DataContext is not T item ||
+                !canReorder(item))
+                return;
+
+            _gesture = (button, item, e, e.GetPosition(button));
+        }
+
+        internal async void Move(SidebarView view, object? sender, PointerEventArgs e)
+        {
+            if (_gesture is not { } gesture ||
+                !ReferenceEquals(sender, gesture.Button) ||
+                !ReferenceEquals(e.Pointer, gesture.Pressed.Pointer))
+                return;
+
+            if (!canReorder(gesture.Item) || !e.GetCurrentPoint(gesture.Button).Properties.IsLeftButtonPressed)
+            {
+                _gesture = null;
+                return;
+            }
+
+            var offset = e.GetPosition(gesture.Button) - gesture.Start;
+            if (offset.X * offset.X + offset.Y * offset.Y < 25) return;
+
+            _gesture = null;
+            _suppressedClick = gesture.Button;
+            e.Handled = true;
+            if (view.DataContext is not MainWindowViewModel viewModel) return;
+
+            try
+            {
+                var transfer = new DataTransfer();
+                transfer.Add(DataTransferItem.Create(format, gesture.Item));
+                await DragDrop.DoDragDropAsync(gesture.Pressed, transfer, DragDropEffects.Move);
+            }
+            catch (Exception exception)
+            {
+                viewModel.Notice = exception.Message;
+            }
+        }
+
+        internal void Release(object? sender)
+        {
+            if (sender is not Button button) return;
+            if (ReferenceEquals(button, _gesture?.Button)) _gesture = null;
+            if (ReferenceEquals(_suppressedClick, button))
+                Dispatcher.UIThread.Post(() => ConsumeClick(button));
+        }
+
+        internal bool ConsumeClick(Button button)
+        {
+            if (!ReferenceEquals(_suppressedClick, button)) return false;
+            _suppressedClick = null;
+            return true;
+        }
     }
 }

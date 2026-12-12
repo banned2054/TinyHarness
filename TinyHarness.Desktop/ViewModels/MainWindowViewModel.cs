@@ -2558,16 +2558,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
         var moved = ApplyStoreOrganizationChange(store, preferences =>
         {
-            var order       = preferences.ManualProjectOrder.ToList();
-            var sourceIndex = order.IndexOf(source.Key);
-            var targetIndex = order.IndexOf(target.Key);
-            if (sourceIndex < 0 || targetIndex < 0) return preferences;
-
-            order.RemoveAt(sourceIndex);
-            var insertIndex = targetIndex + (insertAfter ? 1 : 0);
-            if (sourceIndex < insertIndex) insertIndex--;
-            order.Insert(Math.Clamp(insertIndex, 0, order.Count), source.Key);
-            return preferences with { ManualProjectOrder = order };
+            var order = preferences.ManualProjectOrder.ToList();
+            return SidebarOrder.TryMove(order, source.Key, target.Key, insertAfter)
+                ? preferences with { ManualProjectOrder = order }
+                : preferences;
         });
         if (!moved) return;
 
@@ -2613,30 +2607,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
         var changed = ApplyStoreOrganizationChange(store, preferences =>
         {
-            var order    = preferences.ManualSessionOrder.ToList();
+            var order = preferences.ManualSessionOrder.ToList();
             var original = order.ToArray();
-            var known    = order.ToHashSet(StringComparer.Ordinal);
-            var missing = Sessions.Where(session => session.Id is not null                     &&
-                                                    session.StoreDirectory is { } sessionStore &&
-                                                    ProjectRoots.AreEqual(sessionStore, store))
-                                  .OrderByDescending(session => session.LastActivityUtc)
-                                  .Select(session => session.Id!)
-                                  .Where(known.Add)
-                                  .Take(Math.Max(0, SidebarPreferencesStore.MaxSessionOrderEntries - order.Count))
-                                  .ToArray();
-            if (order.Count == 0) order.InsertRange(0, missing);
-            else order.AddRange(missing);
-
-            var sourceIndex = order.IndexOf(sourceId);
-            var targetIndex = order.IndexOf(targetId);
-            if (sourceIndex >= 0 && targetIndex >= 0)
-            {
-                order.RemoveAt(sourceIndex);
-                var insertIndex = targetIndex + (insertAfter ? 1 : 0);
-                if (sourceIndex < insertIndex) insertIndex--;
-                order.Insert(Math.Clamp(insertIndex, 0, order.Count), sourceId);
-            }
-
+            AppendMissingSessions(order, Sessions.Where(session => session.Id is not null &&
+                                                                   session.StoreDirectory is { } sessionStore &&
+                                                                   ProjectRoots.AreEqual(sessionStore, store)));
+            SidebarOrder.TryMove(order, sourceId, targetId, insertAfter);
             return order.SequenceEqual(original, StringComparer.Ordinal)
                 ? preferences
                 : preferences with { ManualSessionOrder = order };
@@ -3258,16 +3234,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             // 迁移后的手动顺序来自业务库导入结果：不再用"当前可见会话"补种，避免覆盖导入顺序。
             if (UsesBusinessOrganization(storeSessions.Key)) continue;
             var order = StoreSidebarPreferences(storeSessions.Key).ManualSessionOrder.ToList();
-            var known = order.ToHashSet(StringComparer.Ordinal);
-            var missing = storeSessions.OrderByDescending(session => session.LastActivityUtc)
-                                       .Select(session => session.Id!)
-                                       .Where(known.Add)
-                                       .Take(Math.Max(0, SidebarPreferencesStore.MaxSessionOrderEntries - order.Count))
-                                       .ToArray();
-            if (missing.Length == 0) continue;
+            if (!AppendMissingSessions(order, storeSessions)) continue;
 
-            if (order.Count == 0) order.InsertRange(0, missing);
-            else order.AddRange(missing);
             ApplyStoreOrganizationChange(storeSessions.Key, preferences => preferences with
             {
                 ManualSessionOrder = order
@@ -3276,6 +3244,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
 
         return changed;
+    }
+
+    private static bool AppendMissingSessions(List<string> order, IEnumerable<SessionViewModel> sessions)
+    {
+        var known = order.ToHashSet(StringComparer.Ordinal);
+        var missing = sessions.OrderByDescending(session => session.LastActivityUtc)
+                              .Select(session => session.Id!).Where(known.Add)
+                              .Take(Math.Max(0, SidebarPreferencesStore.MaxSessionOrderEntries - order.Count))
+                              .ToArray();
+        order.AddRange(missing);
+        return missing.Length > 0;
     }
 
     /// <summary>

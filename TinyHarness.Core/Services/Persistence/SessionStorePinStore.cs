@@ -295,16 +295,10 @@ public static class SessionStorePinStore
         return await UpdateAsync(storeDirectory, sourceProjectId, (pins, sourceId) =>
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(targetProjectId);
-            var projectIds  = pins.PinnedProjectIds.ToList();
-            var sourceIndex = projectIds.IndexOf(sourceId);
-            var targetIndex = projectIds.IndexOf(targetProjectId);
-            if (sourceIndex < 0 || targetIndex < 0) return pins;
-
-            projectIds.RemoveAt(sourceIndex);
-            var insertIndex = targetIndex + (insertAfter ? 1 : 0);
-            if (sourceIndex < insertIndex) insertIndex--;
-            projectIds.Insert(Math.Clamp(insertIndex, 0, projectIds.Count), sourceId);
-            return pins with { PinnedProjectIds = projectIds };
+            var projectIds = pins.PinnedProjectIds.ToList();
+            return SidebarOrder.TryMove(projectIds, sourceId, targetProjectId, insertAfter)
+                ? pins with { PinnedProjectIds = projectIds }
+                : pins;
         }, cancellationToken).ConfigureAwait(false);
     }
 

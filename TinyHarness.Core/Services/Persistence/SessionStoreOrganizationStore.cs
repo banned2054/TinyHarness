@@ -129,16 +129,10 @@ public static class SessionStoreOrganizationStore
         MutateAsync(storeDirectory, (connection, transaction, state) =>
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(targetProjectId);
-            var ids         = state.PinnedProjectIds.ToList();
-            var sourceIndex = ids.IndexOf(sourceProjectId);
-            var targetIndex = ids.IndexOf(targetProjectId);
-            if (sourceIndex < 0 || targetIndex < 0) return null;
-
-            ids.RemoveAt(sourceIndex);
-            var insertIndex = targetIndex + (insertAfter ? 1 : 0);
-            if (sourceIndex < insertIndex) insertIndex--;
-            ids.Insert(Math.Clamp(insertIndex, 0, ids.Count), sourceProjectId);
-            return state with { PinnedProjectIds = ids };
+            var ids = state.PinnedProjectIds.ToList();
+            return SidebarOrder.TryMove(ids, sourceProjectId, targetProjectId, insertAfter)
+                ? state with { PinnedProjectIds = ids }
+                : null;
         }, cancellationToken);
 
     /// <summary>
