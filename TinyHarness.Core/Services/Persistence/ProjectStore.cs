@@ -425,30 +425,11 @@ public static class ProjectStore
         await using var saveLock = await OpenSaveLockAsync(filePath, cancellationToken).ConfigureAwait(false);
         var             catalog  = await LoadCoreAsync(filePath, false, cancellationToken).ConfigureAwait(false);
 
-        var index = -1;
-        for (var i = 0; i < catalog.Projects.Count; i++)
-            if (catalog.Projects[i].Id == projectId)
-            {
-                index = i;
-                break;
-            }
-
+        var index = IndexOf(catalog.Projects, projectId);
         if (index < 0)
             throw new ProjectStoreException($"Project '{projectId}' was not found in the catalog '{filePath}'.");
 
-        var project = catalog.Projects[index];
-        if (project.IsDeleting)
-            throw new ProjectStoreException($"Project '{projectId}' is being deleted and cannot be renamed.");
-        if (project.Revision != expectedRevision)
-            throw new
-                ProjectStoreException($"Project '{projectId}' in '{filePath}' changed while it was being edited (stored revision {project.Revision}, expected {expectedRevision}); reload it and retry.");
-
-        var renamed = project with
-        {
-            Name = name,
-            Revision = project.Revision + 1,
-            UpdatedUtc = utcNow ?? DateTimeOffset.UtcNow
-        };
+        var renamed = ProjectLifecycle.Rename(catalog.Projects[index], name, expectedRevision, utcNow, filePath);
         await SaveAsync(filePath,
                         catalog with
                         {
@@ -514,17 +495,9 @@ public static class ProjectStore
             throw new ProjectStoreException($"Project '{projectId}' was not found in the catalog '{filePath}'.");
 
         var project = catalog.Projects[index];
-        if (project.IsDeleting) return project;
-        if (project.Revision != expectedRevision)
-            throw new ProjectStoreException(
-                                            $"Project '{projectId}' in '{filePath}' changed while deletion was being confirmed (stored revision {project.Revision}, expected {expectedRevision}); reload it and retry.");
+        var deleting = ProjectLifecycle.BeginDeletion(project, expectedRevision, utcNow, filePath);
+        if (ReferenceEquals(deleting, project)) return project;
 
-        var deleting = project with
-        {
-            IsDeleting = true,
-            Revision = project.Revision + 1,
-            UpdatedUtc = utcNow ?? DateTimeOffset.UtcNow
-        };
         await SaveAsync(filePath,
                         catalog with
                         {
@@ -583,12 +556,7 @@ public static class ProjectStore
         var             index    = IndexOf(catalog.Projects, projectId);
         if (index < 0) return;
 
-        var project = catalog.Projects[index];
-        if (!project.IsDeleting)
-            throw new ProjectStoreException($"Project '{projectId}' is not marked for deletion.");
-        if (project.Revision != expectedRevision)
-            throw new ProjectStoreException(
-                                            $"Project '{projectId}' in '{filePath}' changed while deletion was being completed (stored revision {project.Revision}, expected {expectedRevision}); reload and retry.");
+        ProjectLifecycle.EnsureDeletionCanComplete(catalog.Projects[index], expectedRevision, filePath);
 
         await SaveAsync(filePath,
                         catalog with

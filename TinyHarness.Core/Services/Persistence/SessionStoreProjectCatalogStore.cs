@@ -136,18 +136,7 @@ public static class SessionStoreProjectCatalogStore
                          .ConfigureAwait(false)
                    ?? throw new ProjectStoreException($"Project '{projectId}' was not found in the business " +
                                                       $"catalog of '{Path.GetFullPath(storeDirectory)}'.");
-        if (project.IsDeleting)
-            throw new ProjectStoreException($"Project '{projectId}' is being deleted and cannot be renamed.");
-        if (project.Revision != expectedRevision)
-            throw new ProjectStoreException($"Project '{projectId}' changed while it was being edited (stored " +
-                                            $"revision {project.Revision}, expected {expectedRevision}); reload it and retry.");
-
-        var renamed = project with
-        {
-            Name = name,
-            Revision = project.Revision + 1,
-            UpdatedUtc = utcNow ?? DateTimeOffset.UtcNow
-        };
+        var renamed = ProjectLifecycle.Rename(project, name, expectedRevision, utcNow);
         await UpdateAsync(connection, transaction, renamed, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return renamed;
@@ -170,24 +159,9 @@ public static class SessionStoreProjectCatalogStore
                          .ConfigureAwait(false)
                    ?? throw new ProjectStoreException($"Project '{projectId}' was not found in the business " +
                                                       $"catalog of '{Path.GetFullPath(storeDirectory)}'.");
-        if (project.IsDeleting)
-        {
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return project;
-        }
-
-        if (project.Revision != expectedRevision)
-            throw new ProjectStoreException($"Project '{projectId}' changed while deletion was being confirmed "   +
-                                            $"(stored revision {project.Revision}, expected {expectedRevision}); " +
-                                            "reload it and retry.");
-
-        var deleting = project with
-        {
-            IsDeleting = true,
-            Revision = project.Revision + 1,
-            UpdatedUtc = utcNow ?? DateTimeOffset.UtcNow
-        };
-        await UpdateAsync(connection, transaction, deleting, cancellationToken).ConfigureAwait(false);
+        var deleting = ProjectLifecycle.BeginDeletion(project, expectedRevision, utcNow);
+        if (!ReferenceEquals(deleting, project))
+            await UpdateAsync(connection, transaction, deleting, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return deleting;
     }
@@ -257,20 +231,9 @@ public static class SessionStoreProjectCatalogStore
                    ?? throw new ProjectStoreException($"Project '{projectId}' was not found in the business " +
                                                       $"catalog of '{Path.GetFullPath(storeDirectory)}'.");
 
-        if (!project.IsDeleting)
-        {
-            if (project.Revision != expectedRevision)
-                throw new ProjectStoreException($"Project '{projectId}' changed while deletion was being "  +
-                                                $"confirmed (stored revision {project.Revision}, expected " +
-                                                $"{expectedRevision}); reload it and retry.");
-            project = project with
-            {
-                IsDeleting = true,
-                Revision = project.Revision + 1,
-                UpdatedUtc = utcNow ?? DateTimeOffset.UtcNow
-            };
-            await UpdateAsync(connection, transaction, project, cancellationToken).ConfigureAwait(false);
-        }
+        var deleting = ProjectLifecycle.BeginDeletion(project, expectedRevision, utcNow);
+        if (!ReferenceEquals(deleting, project))
+            await UpdateAsync(connection, transaction, deleting, cancellationToken).ConfigureAwait(false);
 
         // 先读出确切的归属会话再解绑：宿主需要这份名单更新现存行投影，只给计数会让未打开 runtime 的行
         // 继续显示已删除的项目。
@@ -308,7 +271,7 @@ public static class SessionStoreProjectCatalogStore
         clear.Parameters.AddWithValue("$project_id", projectId);
         await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return new SessionProjectDeletionStart(project, unassigned, [.. roster]);
+        return new SessionProjectDeletionStart(deleting, unassigned, [.. roster]);
     }
 
     /// <summary>
@@ -410,10 +373,7 @@ public static class SessionStoreProjectCatalogStore
             return;
         }
 
-        if (!project.IsDeleting) throw new ProjectStoreException($"Project '{projectId}' is not marked for deletion.");
-        if (project.Revision != expectedRevision)
-            throw new ProjectStoreException($"Project '{projectId}' changed while deletion was being completed " +
-                                            $"(stored revision {project.Revision}, expected {expectedRevision}); reload and retry.");
+        ProjectLifecycle.EnsureDeletionCanComplete(project, expectedRevision);
 
         var delete = connection.CreateCommand();
         delete.Transaction = transaction;
