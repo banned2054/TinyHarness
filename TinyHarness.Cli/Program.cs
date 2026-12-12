@@ -281,18 +281,8 @@ internal static class Program
 
         // 审批通过单一读取器接收，避免多个循环争抢 stdin。
         ChatSessionHost? activeHost = null;
-        var approver = CliApprovalRouting.Create(
-                                                 new ConsoleApprovalProvider(reader, Console.Out,
-                                                                             composition.KnownSecrets,
-                                                                             input.Interactive),
-                                                 () => activeHost ??
-                                                       throw new
-                                                           InvalidOperationException("The session host is not ready."),
-                                                 composition.Permissions,
-                                                 token => CreateReviewerAsync(activeHost ??
-                                                                              throw new
-                                                                                  InvalidOperationException("The session host is not ready."),
-                                                                              composition.KnownSecrets, token));
+        var approver = CreateSessionApprover(reader, Console.Out, composition.KnownSecrets, input.Interactive,
+                                             composition.Permissions, () => activeHost);
         var instructionLoader   = new ProjectInstructionLoader(new Workspace(composition.Config.WorkspaceRoot));
         var initialInstructions = await instructionLoader.LoadAsync(null, [], cts.Token).ConfigureAwait(false);
 
@@ -498,19 +488,8 @@ internal static class Program
                                            : null);
             ChatSessionHost? createdHost = null;
             var              newStack    = CreateChatExecutionStack(composition);
-            var newApprover = CliApprovalRouting.Create(
-                                                        new ConsoleApprovalProvider(reader, Console.Out,
-                                                            composition.KnownSecrets,
-                                                            !Console.IsInputRedirected),
-                                                        () => createdHost ??
-                                                              throw new
-                                                                  InvalidOperationException("The session host is not ready."),
-                                                        newStack.Permissions,
-                                                        token => CreateReviewerAsync(
-                                                         createdHost ??
-                                                         throw new
-                                                             InvalidOperationException("The session host is not ready."),
-                                                         composition.KnownSecrets, token));
+            var newApprover = CreateSessionApprover(reader, Console.Out, composition.KnownSecrets,
+                                                    !Console.IsInputRedirected, newStack.Permissions, () => createdHost);
             try
             {
                 if (draft is not null)
@@ -593,19 +572,8 @@ internal static class Program
                 await SessionProjectBinding.BindRestoredAsync(composition.SessionStoreDirectory!, restored.Session,
                                                               writer, token).ConfigureAwait(false);
                 var resumeStack = CreateChatExecutionStack(composition);
-                var resumeApprover = CliApprovalRouting.Create(
-                                                               new ConsoleApprovalProvider(reader, Console.Out,
-                                                                   composition.KnownSecrets,
-                                                                   !Console.IsInputRedirected),
-                                                               () => host ??
-                                                                     throw new
-                                                                         InvalidOperationException("The session host is not ready."),
-                                                               resumeStack.Permissions,
-                                                               approvalToken => CreateReviewerAsync(
-                                                                host ??
-                                                                throw new
-                                                                    InvalidOperationException("The session host is not ready."),
-                                                                composition.KnownSecrets, approvalToken));
+                var resumeApprover = CreateSessionApprover(reader, Console.Out, composition.KnownSecrets,
+                                                           !Console.IsInputRedirected, resumeStack.Permissions, () => host);
 
                 // 再解析可执行目标：默认最后已提交选择；失效、歧义或能力不再支持时不悄悄改用全局默认。
                 var outcome =
@@ -621,44 +589,17 @@ internal static class Program
                     await
                         Console.Out
                                .WriteLineAsync("  rewound    : the last incomplete tool round was dropped from the model view");
-                if (outcome.Target is not { } target)
-                {
-                    // 目标不可解析：以未绑定宿主接管已恢复历史与写入端，等待用户显式选择后再发送。
-                    host = new ChatSessionHost(restored.Session, restored.Context, composition.Options,
-                                               null, resumeStack.Tools, systemPrompt,
-                                               resumeStack.Permissions,
-                                               resumeApprover,
-                                               events, sessionWriter : writer,
-                                               needsInspection : restored.NeedsInspection,
-                                               instructionLoader : instructionLoader,
-                                               knownSecrets : composition.KnownSecrets,
-                                               compositionGuard : composition.CompositionGuard,
-                                               mcpTools : CreateMcpToolProvider(resumeStack.Permissions,
-                                                                                composition.Access.State, events))
-                    {
-                        EnsureMcpStdioSandboxReadyAsync = Console.IsInputRedirected ? null
-                            : token => CheckMcpStdioSandboxReadyAsync(composition, token)
-                    };
-                    await Console.Out.WriteLineAsync("  model     : " + outcome.ReselectionReason);
-                    await Console.Out.WriteLineAsync(
-                                                     "  model     : the session history stays resumable; select a model with " +
-                                                     "'/models use <model-id> [--provider <profile>] [--effort <id>]' before sending.");
-                    await composition.Access.BindSessionAsync(resumeStack.Permissions, token).ConfigureAwait(false);
-                    return host;
-                }
-
-                resolved = target;
-                // 启动客户端归组合根进程生命周期持有（借用）；目录解析构造的新客户端随宿主转交释放。
-                host = new ChatSessionHost(restored.Session, restored.Context, target.Options, target.Client,
-                                           resumeStack.Tools, systemPrompt, resumeStack.Permissions,
-                                           resumeApprover,
-                                           events, sessionWriter : writer,
+                resolved = outcome.Target;
+                var client = resolved?.Client;
+                // 启动客户端由组合根持有；恢复时创建的客户端在宿主构造成功后转交。
+                host = new ChatSessionHost(restored.Session, restored.Context, resolved?.Options ?? composition.Options,
+                                           client, resumeStack.Tools, systemPrompt, resumeStack.Permissions,
+                                           resumeApprover, events, sessionWriter : writer,
                                            needsInspection : restored.NeedsInspection,
                                            instructionLoader : instructionLoader,
                                            knownSecrets : composition.KnownSecrets,
-                                           ownsModelClient : !ReferenceEquals(target.Client, composition.Model),
-                                           modelTimeouts : (target.Client as MicrosoftAiChatClient)
-                                         ?.EffectiveTimeouts,
+                                           ownsModelClient : resolved is null || !ReferenceEquals(client, composition.Model),
+                                           modelTimeouts : (client as MicrosoftAiChatClient)?.EffectiveTimeouts,
                                            compositionGuard : composition.CompositionGuard,
                                            mcpTools : CreateMcpToolProvider(resumeStack.Permissions,
                                                                             composition.Access.State, events))
@@ -666,6 +607,15 @@ internal static class Program
                     EnsureMcpStdioSandboxReadyAsync = Console.IsInputRedirected ? null
                         : token => CheckMcpStdioSandboxReadyAsync(composition, token)
                 };
+                if (resolved is not { } target)
+                {
+                    await Console.Out.WriteLineAsync("  model     : " + outcome.ReselectionReason);
+                    await Console.Out.WriteLineAsync(
+                                                     "  model     : the session history stays resumable; select a model with " +
+                                                     "'/models use <model-id> [--provider <profile>] [--effort <id>]' before sending.");
+                    await composition.Access.BindSessionAsync(resumeStack.Permissions, token).ConfigureAwait(false);
+                    return host;
+                }
 
                 // 恢复不经过会话内切换入口：把本次实际使用的客户端路由交给 Core 核对；
                 // 不一致时按选择事务采纳当前路由并开启新 epoch，隔离旧路由产生的 opaque 推理。
@@ -1028,6 +978,19 @@ internal static class Program
 
         static string FormatPaths(IReadOnlyList<string>? paths) =>
             paths is { Count: > 0 } ? string.Join(", ", paths.Select(path => TerminalDisplay.Format(path))) : "(none)";
+    }
+
+    /// <summary>
+    ///     <para>为本次执行栈装配审批路由；首次审核时才取得已绑定的宿主。</para>
+    ///     <para>Builds approval routing for this execution stack and resolves its host on demand.</para>
+    /// </summary>
+    private static IApprovalProvider CreateSessionApprover(
+        TextReader reader, TextWriter output, IReadOnlyDictionary<string, string> knownSecrets, bool interactive,
+        PermissionEngine permissions, Func<ChatSessionHost?> getHost)
+    {
+        ChatSessionHost Host() => getHost() ?? throw new InvalidOperationException("The session host is not ready.");
+        return CliApprovalRouting.Create(new ConsoleApprovalProvider(reader, output, knownSecrets, interactive),
+                                         Host, permissions, token => CreateReviewerAsync(Host(), knownSecrets, token));
     }
 
     /// <summary>
