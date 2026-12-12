@@ -44,6 +44,24 @@ public sealed record SessionIndexAvailability(SessionIndexAvailabilityStatus Sta
     ///     <para>The singleton result for an available index.</para>
     /// </summary>
     public static readonly SessionIndexAvailability Ok = new(SessionIndexAvailabilityStatus.Available, null);
+
+    /// <summary>
+    ///     <para>仅将非法版本或 SQLite 明确报告的损坏归为 Damaged，说明保留主码与扩展码。</para>
+    ///     <para>
+    ///         Only invalid versions and explicit SQLite corruption indicate damage. Keep both SQLite codes
+    ///         in the failure detail.
+    ///     </para>
+    /// </summary>
+    internal static SessionIndexAvailability FromFailure(SessionIndexException error)
+    {
+        var damaged = error.InnerException is FormatException or OverflowException ||
+                      SessionStoreDatabase.IndicatesDamage(error);
+        var detail = error.InnerException is SqliteException sqlite
+            ? $"{error.Message} (SQLite {sqlite.SqliteErrorCode}/{sqlite.SqliteExtendedErrorCode})"
+            : error.Message;
+        var status = damaged ? SessionIndexAvailabilityStatus.Damaged : SessionIndexAvailabilityStatus.Failed;
+        return new SessionIndexAvailability(status, detail);
+    }
 }
 
 /// <summary>
@@ -181,14 +199,9 @@ public sealed class SessionIndexStore
                                                        $"Index schema version {version.Value} is older than supported version {CurrentSchemaVersion}; rebuild it from the session logs.")
                         : SessionIndexAvailability.Ok;
         }
-        catch (SessionIndexException ex) when (ex.InnerException is IOException or UnauthorizedAccessException
-                                                or NotSupportedException or PathTooLongException)
-        {
-            return new SessionIndexAvailability(SessionIndexAvailabilityStatus.Failed, ex.Message);
-        }
         catch (SessionIndexException ex)
         {
-            return new SessionIndexAvailability(SessionIndexAvailabilityStatus.Damaged, ex.Message);
+            return SessionIndexAvailability.FromFailure(ex);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
                                       or PathTooLongException)
@@ -881,34 +894,51 @@ public sealed class SessionIndexStore
         (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
     /// <summary>
-    ///     <para>读取 schema 版本；表尚未建立时返回 null，损坏文件包装为索引异常。</para>
+    ///     <para>仅在元数据表或版本行缺失时返回 null，非法版本与查询失败均以索引异常报告。</para>
     ///     <para>
-    ///         Reads the schema version; null when the tables do not exist yet, and damaged files surface as index
-    ///         exceptions.
+    ///         Returns null only for an absent metadata table or version row. Invalid versions and query
+    ///         failures surface as index exceptions.
     ///     </para>
     /// </summary>
-    private static async Task<int?> ReadSchemaVersionAsync(
+    /// <remarks>
+    ///     <para>连接须已打开且无活动事务。两次查询共享只读快照，返回前释放。</para>
+    ///     <para>
+    ///         Requires an open connection without a transaction. Both queries share a read snapshot
+    ///         released before return.
+    ///     </para>
+    /// </remarks>
+    internal static async Task<int?> ReadSchemaVersionAsync(
         SqliteConnection connection, CancellationToken cancellationToken)
     {
-        var command = connection.CreateCommand();
-        command.CommandText = "SELECT value FROM index_meta WHERE key = 'schema_version'";
         try
         {
+            // 重建可能在两次查询之间提交删表。延迟事务固定快照，同时允许 WAL 写者继续提交。
+            cancellationToken.ThrowIfCancellationRequested();
+            await using var transaction = connection.BeginTransaction(deferred: true);
+            await using var command     = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                SELECT 1 FROM sqlite_schema
+                WHERE name = 'index_meta' COLLATE NOCASE AND type IN ('table', 'view')
+                """;
+            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null) return null;
+
+            command.CommandText = "SELECT value FROM index_meta WHERE key = 'schema_version'";
             var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-            return result is string value ? int.Parse(value, CultureInfo.InvariantCulture) : null;
-        }
-        catch (SqliteException ex) when (ex.SqliteErrorCode == 1)
-        {
-            // SQLITE_ERROR（错误码 1）覆盖 "no such table"：文件存在但尚未初始化。
-            return null;
+            return result switch
+            {
+                null         => null,
+                string value => int.Parse(value, CultureInfo.InvariantCulture),
+                _            => throw new FormatException("Session index schema version must be stored as text.")
+            };
         }
         catch (SqliteException ex)
         {
-            throw new SessionIndexException($"Session index database is damaged: {ex.Message}", ex);
+            throw new SessionIndexException($"Session index schema version could not be read: {ex.Message}", ex);
         }
-        catch (FormatException ex)
+        catch (Exception ex) when (ex is FormatException or OverflowException)
         {
-            throw new SessionIndexException($"Session index schema version is not an integer: {ex.Message}", ex);
+            throw new SessionIndexException("Session index schema version is not a valid integer.", ex);
         }
     }
 

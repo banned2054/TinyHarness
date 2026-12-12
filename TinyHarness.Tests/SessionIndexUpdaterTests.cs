@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
@@ -252,6 +253,59 @@ public class SessionIndexUpdaterTests
         Assert.That(row.SourceLength,
                     Is.EqualTo(new FileInfo(Path.Combine(dir.Root,
                                                          sessionId + SessionStoreWriter.LogFileSuffix)).Length));
+    }
+
+    /// <summary>
+    ///     <para>首次读取版本遇到表锁时保留提交，解锁后同一更新器在下一批追平日志。</para>
+    ///     <para>
+    ///         A table lock on the first version read leaves the commit intact. The same updater catches up
+    ///         on the next batch once the lock is released.
+    ///     </para>
+    /// </summary>
+    [TestCase(false, TestName = nameof(Updater_LockedSchemaVersion_RecoversOnNextCommit))]
+    [TestCase(true, IncludePlatform = "Win")]
+    public async Task Updater_LockedSchemaVersion_RecoversOnNextCommit(bool longPath)
+    {
+        using var dir   = new TestTempDir();
+        var       store = longPath ? dir.CreateDirectory(new string('s', 190)) : dir.Root;
+        var       index = new SessionIndexStore(store);
+        if (longPath) Assert.That(index.DatabasePath.Length, Is.GreaterThanOrEqualTo(252));
+        await index.InitializeAsync(CancellationToken.None);
+        var updater = new SessionIndexUpdater(index);
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), store, Identity, DateTimeOffset.UtcNow);
+        var context = new ConversationContext(new ContextOptions());
+        using var writer = new SessionStoreWriter(store, session.Id, null, updater.HandleBatchCommittedAsync);
+
+        // 持锁连接与更新器必须使用相同的文件名和 VFS，才能共享缓存并用表写锁阻塞版本查询。
+        var connectionString = SessionSqlite.ConnectionString(index.DatabasePath, SqliteOpenMode.ReadWriteCreate,
+                                                              cache: SqliteCacheMode.Shared);
+        await using (var connection = new SqliteConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                BEGIN IMMEDIATE;
+                UPDATE index_meta SET value = value WHERE key = 'schema_version';
+                """;
+            await command.ExecuteNonQueryAsync();
+
+            await writer.CommitAsync(session, context, CancellationToken.None);
+            Assert.That(writer.IsHealthy, Is.True);
+            Assert.That(writer.CommitSequence, Is.EqualTo(1));
+            Assert.That(updater.LastFailure,
+                        Does.Contain("SQLite 6/262").And.Not.Contain("Session index database is damaged:"));
+        }
+
+        Assert.That(await index.GetRowAsync(session.Id, CancellationToken.None), Is.Null);
+        session.AddTurn(new SessionTurn("turn-1", "after unlock"));
+        await writer.CommitAsync(session, context, CancellationToken.None);
+        Assert.That(updater.LastFailure, Is.Null);
+        var stored = await SessionStoreReader.ReadAsync(store, session.Id, CancellationToken.None);
+        var row    = await index.GetRowAsync(session.Id, CancellationToken.None);
+        Assert.That(stored!.CommitSequence, Is.EqualTo(2));
+        Assert.That(row!.State, Is.EqualTo(SessionIndexEntryState.Current));
+        Assert.That(row.Summary!.CommitSequence, Is.EqualTo(stored.CommitSequence));
+        Assert.That(row.Summary.Title, Is.EqualTo("after unlock"));
     }
 
     /// <summary>

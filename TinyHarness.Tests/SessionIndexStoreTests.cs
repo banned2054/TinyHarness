@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
@@ -51,6 +53,129 @@ public class SessionIndexStoreTests
     }
 
     /// <summary>
+    ///     <para>另一连接首次建表时，读取方只看到提交前的空库或提交后的当前版本。</para>
+    ///     <para>
+    ///         The index appears empty until another connection commits the first schema, then exposes
+    ///         the current version.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Availability_DuringFirstSchemaCommit_SeesOnlyCommittedMetadata()
+    {
+        using var dir   = new TestTempDir();
+        var       store = new SessionIndexStore(dir.Root);
+        // 独立缓存模拟另一进程，避免同进程共享缓存的 schema 写锁阻塞读取。
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = store.DatabasePath, Cache = SqliteCacheMode.Private, Pooling = false
+        };
+        await using var writer = new SqliteConnection(builder.ToString());
+        await writer.OpenAsync();
+        await using var command = writer.CreateCommand();
+        command.CommandText = "PRAGMA journal_mode=WAL";
+        await command.ExecuteNonQueryAsync();
+
+        await using var transaction = (SqliteTransaction)await writer.BeginTransactionAsync();
+        command.Transaction = transaction;
+        command.CommandText = """
+            CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+            INSERT INTO index_meta (key, value) VALUES ('schema_version', $version);
+            """;
+        command.Parameters.AddWithValue("$version",
+                                        SessionIndexStore.CurrentSchemaVersion.ToString(CultureInfo.InvariantCulture));
+        await command.ExecuteNonQueryAsync();
+
+        // 捕获后再查表会与并发提交竞争。即使提交前最终返回 NeedsSchema，也不应先触发缺表错误。
+        var reading = new AsyncLocal<bool> { Value = true };
+        SqliteException? queryError = null;
+        void ObserveQueryError(object? sender, FirstChanceExceptionEventArgs args)
+        {
+            if (reading.Value && args.Exception is SqliteException { SqliteErrorCode: 1 } error)
+                queryError = error;
+        }
+
+        SessionIndexAvailability before;
+        AppDomain.CurrentDomain.FirstChanceException += ObserveQueryError;
+        try
+        {
+            before = await store.GetAvailabilityAsync(CancellationToken.None);
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= ObserveQueryError;
+            reading.Value = false;
+        }
+
+        Assert.That(before.Status, Is.EqualTo(SessionIndexAvailabilityStatus.NeedsSchema), before.Detail);
+        Assert.That(queryError, Is.Null);
+        await transaction.CommitAsync();
+        Assert.That(await store.GetAvailabilityAsync(CancellationToken.None), Is.EqualTo(SessionIndexAvailability.Ok));
+    }
+
+    /// <summary>
+    ///     <para>重建在查表期间提交删表时，当前读者仍能读取旧版本，下一次查询才看到缺表。</para>
+    ///     <para>
+    ///         When a rebuild drops the table during schema lookup, the reader still sees the old version.
+    ///         Only the next query sees the missing table.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task ReadSchemaVersion_ConcurrentDrop_KeepsOneSnapshotUntilReturn()
+    {
+        using var dir   = new TestTempDir();
+        var       store = await NewInitializedStoreAsync(dir.Root);
+        await store.SetMetaAsync("schema_version", "1", CancellationToken.None);
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = store.DatabasePath, Cache = SqliteCacheMode.Private, Pooling = false, DefaultTimeout = 3
+        };
+        await using var writer = new SqliteConnection(builder.ToString());
+        await writer.OpenAsync();
+        builder.Mode  = SqliteOpenMode.ReadOnly;
+        builder.Cache = SqliteCacheMode.Shared;
+        await using var reader = new SqliteConnection(builder.ToString());
+        await reader.OpenAsync();
+
+        await using var drop    = writer.BeginTransaction(deferred: true);
+        await using var command = writer.CreateCommand();
+        command.Transaction = drop;
+        command.CommandText = "DROP TABLE session_summary; DROP TABLE index_meta;";
+        await command.ExecuteNonQueryAsync();
+
+        // 仅本连接在 sqlite_schema 命中表名时暂停，确保删表在下一条 SELECT 前提交。
+        var       timeout = TimeSpan.FromSeconds(10);
+        var       matched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume  = new ManualResetEventSlim();
+        var       resumed = false;
+        reader.CreateCollation("NOCASE", (left, right) =>
+        {
+            var result = StringComparer.OrdinalIgnoreCase.Compare(left, right);
+            if (result == 0 && matched.TrySetResult()) resumed = resume.Wait(timeout);
+            return result;
+        });
+
+        var read = Task.Run(() => SessionIndexStore.ReadSchemaVersionAsync(reader, CancellationToken.None));
+        int? version;
+        try
+        {
+            await matched.Task.WaitAsync(timeout);
+            await drop.CommitAsync();
+        }
+        finally
+        {
+            resume.Set();
+            version = await read;
+        }
+
+        Assert.That(resumed, Is.True, "删表提交前读者已超时");
+        Assert.That(version, Is.EqualTo(1));
+        Assert.That(await SessionIndexStore.ReadSchemaVersionAsync(reader, CancellationToken.None), Is.Null);
+        await reader.CloseAsync();
+        await store.InitializeAsync(CancellationToken.None);
+        Assert.That(await store.GetAvailabilityAsync(CancellationToken.None), Is.EqualTo(SessionIndexAvailability.Ok));
+    }
+
+    /// <summary>
     ///     <para>更高版本被拒绝且不被清空；损坏文件按 Damaged 报告。</para>
     ///     <para>A newer version is refused without being cleared; a damaged file reports Damaged.</para>
     /// </summary>
@@ -77,6 +202,112 @@ public class SessionIndexStoreTests
         await File.WriteAllBytesAsync(damagedStore.DatabasePath, [0x50, 0x4b, 0x03, 0x04, 1, 2, 3]);
         Assert.That((await damagedStore.GetAvailabilityAsync(CancellationToken.None)).Status,
                     Is.EqualTo(SessionIndexAvailabilityStatus.Damaged));
+    }
+
+    /// <summary>
+    ///     <para>按 SQLite 主码区分运行失败与损坏，说明保留原始操作上下文和扩展码。</para>
+    ///     <para>
+    ///         The primary SQLite code distinguishes operational errors from corruption. The detail retains
+    ///         the original operation context and extended code.
+    ///     </para>
+    /// </summary>
+    [TestCase(5, 5, SessionIndexAvailabilityStatus.Failed)]
+    [TestCase(6, 262, SessionIndexAvailabilityStatus.Failed)]
+    [TestCase(8, 8, SessionIndexAvailabilityStatus.Failed)]
+    [TestCase(10, 1546, SessionIndexAvailabilityStatus.Failed)]
+    [TestCase(14, 14, SessionIndexAvailabilityStatus.Failed)]
+    [TestCase(11, 11, SessionIndexAvailabilityStatus.Damaged)]
+    [TestCase(26, 26, SessionIndexAvailabilityStatus.Damaged)]
+    public void Availability_ClassifiesSqliteFailures(
+        int code, int extendedCode, SessionIndexAvailabilityStatus expected)
+    {
+        var sqlite = new SqliteException("sqlite failure", code, extendedCode);
+        var error  = new SessionIndexException("could not open index", sqlite);
+        var result = SessionIndexAvailability.FromFailure(error);
+
+        Assert.That(result.Status, Is.EqualTo(expected));
+        Assert.That(result.Detail, Does.Contain(error.Message).And.Contain($"SQLite {code}/{extendedCode}"));
+    }
+
+    /// <summary>
+    ///     <para>非法或溢出的版本号按损坏报告，初始化与重建均不得覆盖原值。</para>
+    ///     <para>Invalid or overflowing versions report damage and survive refused initialization and rebuilds.</para>
+    /// </summary>
+    [TestCase("invalid")]
+    [TestCase("2147483648")]
+    public async Task Availability_InvalidSchemaVersion_RefusesOverwrite(string version)
+    {
+        using var dir   = new TestTempDir();
+        var       store = await NewInitializedStoreAsync(dir.Root);
+        await store.SetMetaAsync("schema_version", version, CancellationToken.None);
+
+        var availability = await store.GetAvailabilityAsync(CancellationToken.None);
+        Assert.That(availability.Status, Is.EqualTo(SessionIndexAvailabilityStatus.Damaged));
+        await Assert.ThrowsAsync<SessionIndexException>(() => store.InitializeAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<SessionIndexException>(() => store.RebuildSchemaAsync(CancellationToken.None));
+        Assert.That(await store.GetMetaAsync("schema_version", CancellationToken.None), Is.EqualTo(version));
+    }
+
+    /// <summary>
+    ///     <para>即使 BLOB 字节恰好表示当前版本，初始化与重建也不得覆盖它。</para>
+    ///     <para>Initialization and rebuild must preserve even a BLOB encoding the current version.</para>
+    /// </summary>
+    [Test]
+    public async Task Availability_BlobSchemaVersion_RefusesOverwrite()
+    {
+        using var dir   = new TestTempDir();
+        var       store = await NewInitializedStoreAsync(dir.Root);
+        const string read = "SELECT value FROM index_meta WHERE key = 'schema_version'";
+        await ExecuteMetaSqlAsync(store,
+                                  "UPDATE index_meta SET value = CAST(value AS BLOB) WHERE key = 'schema_version'");
+        var original = await ExecuteMetaSqlAsync(store, read);
+        Assert.That(original, Is.TypeOf<byte[]>());
+
+        var availability = await store.GetAvailabilityAsync(CancellationToken.None);
+        Assert.That(availability.Status, Is.EqualTo(SessionIndexAvailabilityStatus.Damaged));
+        await Assert.ThrowsAsync<SessionIndexException>(() => store.InitializeAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<SessionIndexException>(() => store.RebuildSchemaAsync(CancellationToken.None));
+        Assert.That(await ExecuteMetaSqlAsync(store, read), Is.EqualTo(original));
+    }
+
+    /// <summary>
+    ///     <para>缺列引起的查询失败保留 SQLite 错误码，禁止将已有表当作空库重建。</para>
+    ///     <para>A missing column retains the SQLite failure codes and prevents rebuilding an existing table.</para>
+    /// </summary>
+    [Test]
+    public async Task Availability_MissingMetaColumn_ReportsFailureAndPreservesTable()
+    {
+        using var dir   = new TestTempDir();
+        var       store = await NewInitializedStoreAsync(dir.Root);
+        await ExecuteMetaSqlAsync(store, "ALTER TABLE index_meta RENAME COLUMN value TO previous_value");
+
+        var availability = await store.GetAvailabilityAsync(CancellationToken.None);
+        Assert.That(availability.Status, Is.EqualTo(SessionIndexAvailabilityStatus.Failed));
+        Assert.That(availability.Detail, Does.Contain("SQLite 1/1"));
+        await Assert.ThrowsAsync<SessionIndexException>(() => store.InitializeAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<SessionIndexException>(() => store.RebuildSchemaAsync(CancellationToken.None));
+        var version =
+            await ExecuteMetaSqlAsync(store, "SELECT previous_value FROM index_meta WHERE key = 'schema_version'");
+        Assert.That(version, Is.EqualTo(SessionIndexStore.CurrentSchemaVersion.ToString(CultureInfo.InvariantCulture)));
+    }
+
+    /// <summary>
+    ///     <para>元数据表缺少版本行时可补齐版本并保留其他元数据。</para>
+    ///     <para>Initialization restores an absent version row without replacing other metadata.</para>
+    /// </summary>
+    [Test]
+    public async Task Availability_MissingVersionRow_InitializesWithoutClearingMetadata()
+    {
+        using var dir   = new TestTempDir();
+        var       store = await NewInitializedStoreAsync(dir.Root);
+        await store.SetMetaAsync("build_state", "partial", CancellationToken.None);
+        await ExecuteMetaSqlAsync(store, "DELETE FROM index_meta WHERE key = 'schema_version'");
+
+        var availability = await store.GetAvailabilityAsync(CancellationToken.None);
+        Assert.That(availability.Status, Is.EqualTo(SessionIndexAvailabilityStatus.NeedsSchema));
+        await store.InitializeAsync(CancellationToken.None);
+        Assert.That(await store.GetAvailabilityAsync(CancellationToken.None), Is.EqualTo(SessionIndexAvailability.Ok));
+        Assert.That(await store.GetMetaAsync("build_state", CancellationToken.None), Is.EqualTo("partial"));
     }
 
     /// <summary>
@@ -589,6 +820,23 @@ public class SessionIndexStoreTests
     private static string Id(int index) => index.ToString("x2").PadLeft(32, '0');
 
     private static string HexId(char seed) => new(seed, 32);
+
+    /// <summary>
+    ///     <para>直接读写现有元数据表，以构造并核实索引接口无法表示的状态。</para>
+    ///     <para>Accesses existing metadata directly to create and verify states outside the index API.</para>
+    /// </summary>
+    private static async Task<object?> ExecuteMetaSqlAsync(SessionIndexStore store, string sql)
+    {
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = store.DatabasePath, Mode = SqliteOpenMode.ReadWrite, Pooling = false
+        };
+        await using var connection = new SqliteConnection(builder.ToString());
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        return await command.ExecuteScalarAsync();
+    }
 
     private static async Task<SessionIndexStore> NewInitializedStoreAsync(string directory)
     {
