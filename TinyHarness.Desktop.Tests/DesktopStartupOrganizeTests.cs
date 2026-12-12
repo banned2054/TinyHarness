@@ -891,15 +891,11 @@ public sealed class DesktopStartupOrganizeTests
         Assert.That(await condition(), Is.True, message);
     }
 
-    private sealed class Fixture
+    private sealed class Fixture() : OfflineWorkspacePair("tinyharness-startup-organize-", "work-a", "work-b")
     {
         public static readonly SessionModelIdentity Identity =
             new("offline", "https://offline.invalid/v1", ChatApiKind.ChatCompletions);
 
-        public required string      First       { get; init; }
-        public required string      Second      { get; init; }
-        public required string      Store       { get; init; }
-        public required string      Config      { get; init; }
         public          Credentials Credentials { get; } = new();
         public          int         Models      { get; private set; }
 
@@ -917,29 +913,8 @@ public sealed class DesktopStartupOrganizeTests
 
         public static async Task<Fixture> CreateAsync()
         {
-            var root = Path.Combine(Path.GetTempPath(), "tinyharness-startup-organize-" + Guid.NewGuid().ToString("N"));
-            var fixture = new Fixture
-            {
-                First  = Path.Combine(root, "work-a"),
-                Second = Path.Combine(root, "work-b"),
-                Store  = Path.Combine(root, "sessions"),
-                Config = Path.Combine(root, "user.json")
-            };
-            Directory.CreateDirectory(fixture.First);
-            Directory.CreateDirectory(fixture.Second);
-            await UserConfigStore.SaveAsync(fixture.Config, new UserConfig
-            {
-                DefaultProfile = "offline", Profiles =
-                [
-                    new UserProfile
-                    {
-                        Name         = "offline", Endpoint = Identity.Endpoint, ApiKeyCredentialTarget = "fixture",
-                        DefaultModel = "offline",
-                        Models       = [new UserProfileModel { Id = "offline", ContextWindowTokens = 128_000 }]
-                    }
-                ],
-                Settings = new UserConfigSettings { SessionStoreDirectory = fixture.Store }
-            }, CancellationToken.None);
+            var fixture = new Fixture();
+            await fixture.PrepareAsync(Identity.Endpoint);
             return fixture;
         }
     }
