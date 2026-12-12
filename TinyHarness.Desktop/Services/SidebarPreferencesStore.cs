@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using TinyHarness.Core.Services.Persistence;
@@ -28,67 +27,19 @@ internal static class SidebarPreferencesStore
     ///     <para>偏好文件的最大字节数。</para>
     ///     <para>The maximum sidebar-preferences file size in bytes.</para>
     /// </summary>
-    private const int MaxFileBytes = 1 << 20;
-
-    /// <summary>
-    ///     <para>单个文件允许保存的存储目录数上限。</para>
-    ///     <para>The maximum number of store directories allowed in one file.</para>
-    /// </summary>
-    private const int MaxStores = 1000;
-
-    /// <summary>
-    ///     <para>每个项目顺序列表的条目上限。</para>
-    ///     <para>The entry limit for each project-order list.</para>
-    /// </summary>
-    private const int MaxProjectsPerOrder = 1000;
-
-    /// <summary>
-    ///     <para>每个存储目录的置顶会话数上限。</para>
-    ///     <para>The pinned-session limit per store directory.</para>
-    /// </summary>
-    private const int MaxPinnedSessionsPerStore = 10_000;
+    private const int MaxFileBytes = SidebarPreferencesFormat.MaxFileBytes;
 
     /// <summary>
     ///     <para>每个存储目录的手动会话顺序条目上限。</para>
     ///     <para>The manual-session-order entry limit per store directory.</para>
     /// </summary>
-    internal const int MaxSessionOrderEntries = 10_000;
-
-    /// <summary>
-    ///     <para>每个存储目录的折叠项目组键上限。</para>
-    ///     <para>The collapsed-project-group key limit per store directory.</para>
-    /// </summary>
-    private const int MaxCollapsedGroupKeys = 10_000;
+    internal const int MaxSessionOrderEntries = SidebarPreferencesFormat.MaxSessionOrderEntries;
 
     /// <summary>
     ///     <para>固定侧栏分类折叠键的上限。</para>
     ///     <para>The maximum number of collapsed fixed-sidebar category keys.</para>
     /// </summary>
     private const int MaxCollapsedCategoryKeys = 100;
-
-    /// <summary>
-    ///     <para>单个文件中排序 ID 与折叠状态键的总条目上限。</para>
-    ///     <para>The total ordering ID and collapsed-state key limit per file.</para>
-    /// </summary>
-    private const int MaxTotalEntries = 50_000;
-
-    /// <summary>
-    ///     <para>偏好标识键的最大字符数。</para>
-    ///     <para>The maximum character count for a preference key.</para>
-    /// </summary>
-    private const int MaxIdentifierLength = 256;
-
-    /// <summary>
-    ///     <para>存储目录路径的最大字符数。</para>
-    ///     <para>The maximum character count for a store-directory path.</para>
-    /// </summary>
-    private const int MaxStoreDirectoryLength = 32_768;
-
-    /// <summary>
-    ///     <para>拒绝非法字节的严格 UTF-8 解码器。</para>
-    ///     <para>A strict UTF-8 decoder that rejects invalid byte sequences.</para>
-    /// </summary>
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     /// <summary>
     ///     <para>返回与用户配置文件同目录的侧栏偏好文件绝对路径。</para>
@@ -142,6 +93,7 @@ internal static class SidebarPreferencesStore
         // 读取与可能的修复写回必须和所有保存共享同一把跨进程锁。
         await using var loadSaveLock = await OpenSaveLockAsync(fullPath, cancellationToken).ConfigureAwait(false);
 
+        var format = FormatFor(fullPath);
         byte[] bytes;
         try
         {
@@ -151,11 +103,7 @@ internal static class SidebarPreferencesStore
             await using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read,
                                                     FileShare.Read | FileShare.Delete, 4096,
                                                     FileOptions.Asynchronous);
-            if (stream.Length > MaxFileBytes)
-                throw InvalidPreferences(fullPath,
-                                         $"The file exceeds its budget of {MaxFileBytes} bytes; keep it and inspect it manually.");
-
-            bytes = await ReadBoundedAsync(stream, fullPath, cancellationToken).ConfigureAwait(false);
+            bytes = await format.ReadBoundedAsync(stream, cancellationToken).ConfigureAwait(false);
         }
         catch (FileNotFoundException)
         {
@@ -174,7 +122,7 @@ internal static class SidebarPreferencesStore
             throw new UnauthorizedAccessException($"Could not load sidebar preferences '{fullPath}': {ex.Message}", ex);
         }
 
-        var preferences = DeserializePreferences(bytes, fullPath);
+        var preferences = format.Deserialize(bytes, SidebarPreferencesJsonContext.Default.SidebarPreferences);
 
         var (normalized, repaired) = NormalizeNullLists(preferences);
         ValidatePreferences(normalized, fullPath);
@@ -270,109 +218,38 @@ internal static class SidebarPreferencesStore
     }
 
     /// <summary>
-    ///     <para>读取至多 1 MiB 加一个字节，以检测文件在长度检查后增长的情况。</para>
-    ///     <para>Reads at most 1 MiB plus one byte to detect growth after the initial length check.</para>
-    /// </summary>
-    private static async Task<byte[]> ReadBoundedAsync(
-        FileStream stream, string filePath, CancellationToken cancellationToken)
-    {
-        var buffer = new byte[MaxFileBytes + 1];
-        var length = 0;
-        while (length < buffer.Length)
-        {
-            var read = await stream.ReadAsync(buffer.AsMemory(length), cancellationToken).ConfigureAwait(false);
-            if (read == 0) break;
-
-            length += read;
-        }
-
-        if (length > MaxFileBytes)
-            throw InvalidPreferences(filePath,
-                                     $"The file exceeds its budget of {MaxFileBytes} bytes; keep it and inspect it manually.");
-
-        return buffer.AsSpan(0, length).ToArray();
-    }
-
-    /// <summary>
-    ///     <para>使用严格 UTF-8 与源生成元数据反序列化偏好对象。</para>
-    ///     <para>Deserializes preferences with strict UTF-8 and source-generated metadata.</para>
-    /// </summary>
-    private static SidebarPreferences DeserializePreferences(byte[] bytes, string filePath)
-    {
-        string json;
-        try
-        {
-            json = StrictUtf8.GetString(bytes);
-        }
-        catch (DecoderFallbackException ex)
-        {
-            throw InvalidPreferences(filePath, $"The file is not valid UTF-8: {ex.Message}", ex);
-        }
-
-        if (json.Length > 0 && json[0] == '\uFEFF') json = json[1..];
-
-        SidebarPreferences? preferences;
-        try
-        {
-            preferences = JsonSerializer.Deserialize(json, SidebarPreferencesJsonContext.Default.SidebarPreferences);
-        }
-        catch (JsonException ex)
-        {
-            throw InvalidPreferences(filePath, $"The file contains invalid JSON: {ex.Message}", ex);
-        }
-
-        return preferences ?? throw InvalidPreferences(filePath, "The file must contain a JSON object.");
-    }
-
-    /// <summary>
     ///     <para>校验 schema、存储目录、列表内容、重复项和条目预算。</para>
     ///     <para>Validates the schema, store directories, list contents, duplicates, and entry budgets.</para>
     /// </summary>
     private static void ValidatePreferences(SidebarPreferences preferences, string filePath)
     {
-        if (preferences.Schema is null)
-            throw InvalidPreferences(filePath, "Field 'schema' must not be null.");
-
-        if (preferences.Schema != "tinyharness.desktop-sidebar/1")
-            throw InvalidPreferences(filePath,
-                                     $"Unsupported schema '{preferences.Schema}'; expected 'tinyharness.desktop-sidebar/1'.");
+        var format = FormatFor(filePath);
+        format.ValidateSchema(preferences.Schema);
 
         if (preferences.Stores is null)
             throw InvalidPreferences(filePath, "Field 'stores' must not be null.");
 
-        if (preferences.Stores.Count > MaxStores)
-            throw InvalidPreferences(filePath, $"The file exceeds its budget of {MaxStores} stores.");
+        if (preferences.Stores.Count > SidebarPreferencesFormat.MaxStores)
+            throw InvalidPreferences(filePath, $"The file exceeds its budget of {SidebarPreferencesFormat.MaxStores} stores.");
 
-        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var storeDirectories = new HashSet<string>(pathComparer);
-        var totalEntries = ValidateIds(preferences.CollapsedCategoryKeys, MaxCollapsedCategoryKeys,
-                                       "collapsedCategoryKeys", filePath);
+        var storeDirectories = new HashSet<string>(SidebarPreferencesFormat.DirectoryComparer);
+        var totalEntries = format.ValidateIds(preferences.CollapsedCategoryKeys, MaxCollapsedCategoryKeys,
+                                              "collapsedCategoryKeys");
         for (var i = 0; i < preferences.Stores.Count; i++)
         {
             var store = preferences.Stores[i];
             if (store is null)
                 throw InvalidPreferences(filePath, $"Field 'stores[{i}]' must not be null.");
 
-            var normalizedStoreDirectory = NormalizeStoreDirectory(store.StoreDirectory, filePath, i);
-            if (!storeDirectories.Add(normalizedStoreDirectory))
-                throw InvalidPreferences(filePath,
-                                         $"The file contains duplicate store directory '{store.StoreDirectory}'.");
-
-            totalEntries += ValidateIds(store.ManualProjectOrder, MaxProjectsPerOrder,
-                                        $"stores[{i}].manualProjectOrder", filePath);
-            totalEntries += ValidateIds(store.ManualSessionOrder, MaxSessionOrderEntries,
-                                        $"stores[{i}].manualSessionOrder", filePath);
-            totalEntries += ValidateIds(store.CollapsedGroupKeys, MaxCollapsedGroupKeys,
-                                        $"stores[{i}].collapsedGroupKeys", filePath);
-            totalEntries += ValidateIds(store.LegacyPinnedProjectOrder, MaxProjectsPerOrder,
-                                        $"stores[{i}].pinnedProjectOrder", filePath);
-            totalEntries += ValidateIds(store.LegacyPinnedSessionIds, MaxPinnedSessionsPerStore,
-                                        $"stores[{i}].pinnedSessionIds", filePath);
-
-            if (totalEntries > MaxTotalEntries)
-                throw InvalidPreferences(filePath, $"The file exceeds its budget of {MaxTotalEntries} total entries.");
+            totalEntries = format.ValidateStore(i, storeDirectories, totalEntries, store.StoreDirectory,
+                                                store.ManualProjectOrder, store.ManualSessionOrder,
+                                                store.CollapsedGroupKeys, store.LegacyPinnedProjectOrder,
+                                                store.LegacyPinnedSessionIds);
         }
     }
+
+    private static SidebarPreferencesFormat FormatFor(string filePath) =>
+        new((message, inner) => InvalidPreferences(filePath, message, inner));
 
     /// <summary>
     ///     <para>将可恢复的 null 列表归一化为空列表，并报告是否需要回写文件。</para>
@@ -419,65 +296,6 @@ internal static class SidebarPreferencesStore
             CollapsedCategoryKeys = preferences.CollapsedCategoryKeys ?? [],
             Stores = stores
         }, true);
-    }
-
-    /// <summary>
-    ///     <para>校验并规范化一个偏好记录中的会话存储目录。</para>
-    ///     <para>Validates and normalizes a session-store directory in a preference entry.</para>
-    /// </summary>
-    private static string NormalizeStoreDirectory(string? storeDirectory, string filePath, int index)
-    {
-        if (string.IsNullOrWhiteSpace(storeDirectory))
-            throw InvalidPreferences(filePath, $"Field 'stores[{index}].storeDirectory' must not be blank.");
-
-        if (storeDirectory.Length > MaxStoreDirectoryLength)
-            throw InvalidPreferences(filePath,
-                                     $"Field 'stores[{index}].storeDirectory' exceeds its {MaxStoreDirectoryLength}-character budget.");
-
-        try
-        {
-            if (!Path.IsPathFullyQualified(storeDirectory))
-                throw InvalidPreferences(filePath,
-                                         $"Field 'stores[{index}].storeDirectory' must be an absolute path.");
-
-            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(storeDirectory));
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            throw InvalidPreferences(filePath,
-                                     $"Field 'stores[{index}].storeDirectory' is not a valid path: {ex.Message}", ex);
-        }
-    }
-
-    /// <summary>
-    ///     <para>校验 ID 列表的数量、非空值、长度和唯一性，并返回条目数。</para>
-    ///     <para>Validates an ID list's count, nonblank values, lengths, and uniqueness, then returns its entry count.</para>
-    /// </summary>
-    private static int ValidateIds(
-        IReadOnlyList<string>? values, int maxCount, string field, string filePath)
-    {
-        if (values is null)
-            throw InvalidPreferences(filePath, $"Field '{field}' must not be null.");
-
-        if (values.Count > maxCount)
-            throw InvalidPreferences(filePath, $"Field '{field}' exceeds its budget of {maxCount} entries.");
-
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        for (var i = 0; i < values.Count; i++)
-        {
-            var id = values[i];
-            if (string.IsNullOrWhiteSpace(id))
-                throw InvalidPreferences(filePath, $"Field '{field}[{i}]' must not be blank.");
-
-            if (id.Length > MaxIdentifierLength)
-                throw InvalidPreferences(filePath,
-                                         $"Field '{field}[{i}]' exceeds its {MaxIdentifierLength}-character budget.");
-
-            if (!ids.Add(id))
-                throw InvalidPreferences(filePath, $"Field '{field}' contains duplicate ID '{id}'.");
-        }
-
-        return values.Count;
     }
 
     /// <summary>

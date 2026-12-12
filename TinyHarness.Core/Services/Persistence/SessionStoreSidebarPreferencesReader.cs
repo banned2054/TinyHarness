@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using TinyHarness.Core.Exceptions;
@@ -86,23 +85,6 @@ internal static class SessionStoreSidebarPreferencesReader
     /// </summary>
     public const string FileName = "desktop-sidebar.json";
 
-    private const int MaxFileBytes = 1 << 20;
-
-    private const int MaxStores               = 1000;
-    private const int MaxProjectsPerOrder     = 1000;
-    private const int MaxSessionOrderEntries  = 10_000;
-    private const int MaxCollapsedGroupKeys   = 10_000;
-    private const int MaxPinnedSessions       = 10_000;
-    private const int MaxTotalEntries         = 50_000;
-    private const int MaxIdentifierLength     = 256;
-    private const int MaxStoreDirectoryLength = 32_768;
-
-    /// <summary>
-    ///     <para>拒绝非法字节的严格 UTF-8 解码器。</para>
-    ///     <para>A strict UTF-8 decoder that rejects invalid byte sequences.</para>
-    /// </summary>
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-
     /// <summary>
     ///     <para>
     ///         读取并严格校验侧栏偏好；目标 store 没有条目时返回空偏好。文件缺失、不可读、编码非法、
@@ -137,6 +119,7 @@ internal static class SessionStoreSidebarPreferencesReader
     {
         var preferencesPath = NormalizeFilePath(sidebarPreferencesPath);
         var storePath       = NormalizeStoreDirectory(storeDirectory);
+        var format = new SidebarPreferencesFormat((message, inner) => Damaged(preferencesPath, message, inner));
         byte[] bytes;
         try
         {
@@ -144,10 +127,7 @@ internal static class SessionStoreSidebarPreferencesReader
             await using var stream = new FileStream(preferencesPath, FileMode.Open, FileAccess.Read,
                                                     FileShare.Read | FileShare.Delete, 4096,
                                                     FileOptions.Asynchronous);
-            if (stream.Length > MaxFileBytes)
-                throw Damaged(preferencesPath,
-                              $"The file exceeds its budget of {MaxFileBytes} bytes; keep it and inspect it manually.");
-            bytes = await ReadBoundedAsync(stream, preferencesPath, cancellationToken).ConfigureAwait(false);
+            bytes = await format.ReadBoundedAsync(stream, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -175,11 +155,11 @@ internal static class SessionStoreSidebarPreferencesReader
                                                     SessionStoreErrorClassifier.Classify(ex), ex);
         }
 
-        var document = Deserialize(bytes, preferencesPath);
-        ValidateDocument(document, preferencesPath);
+        var document = format.Deserialize(bytes, SessionStoreSidebarPreferencesJsonContext.Default.SidebarPreferencesDocument);
+        ValidateDocument(document, preferencesPath, format);
         if (document.Stores is null) return SessionStoreSidebarPreferences.Empty();
 
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var comparer = SidebarPreferencesFormat.DirectoryComparer;
         foreach (var store in document.Stores)
         {
             if (store is null || store.StoreDirectory is null) continue;
@@ -197,154 +177,33 @@ internal static class SessionStoreSidebarPreferencesReader
     }
 
     /// <summary>
-    ///     <para>用严格 UTF-8 与源生成元数据反序列化偏好文档；未知成员被忽略。</para>
-    ///     <para>Deserializes the preferences document with strict UTF-8 and source-generated metadata, ignoring unknown members.</para>
-    /// </summary>
-    private static SidebarPreferencesDocument Deserialize(byte[] bytes, string preferencesPath)
-    {
-        string json;
-        try
-        {
-            json = StrictUtf8.GetString(bytes);
-        }
-        catch (DecoderFallbackException ex)
-        {
-            throw Damaged(preferencesPath, $"The file is not valid UTF-8: {ex.Message}", ex);
-        }
-
-        if (json.Length > 0 && json[0] == '\uFEFF') json = json[1..];
-        SidebarPreferencesDocument? document;
-        try
-        {
-            document = JsonSerializer.Deserialize(json,
-                                                  SessionStoreSidebarPreferencesJsonContext.Default
-                                                     .SidebarPreferencesDocument);
-        }
-        catch (JsonException ex)
-        {
-            throw Damaged(preferencesPath, $"The file contains invalid JSON: {ex.Message}", ex);
-        }
-
-        return document ?? throw Damaged(preferencesPath, "The file must contain a JSON object.");
-    }
-
-    /// <summary>
     ///     <para>校验 schema、store 条目、存储目录与各列表的预算、空白值和重复项。</para>
     ///     <para>Validates the schema, store entries, store directories, and each list's budget, blank values, and duplicates.</para>
     /// </summary>
-    private static void ValidateDocument(SidebarPreferencesDocument document, string preferencesPath)
+    private static void ValidateDocument(SidebarPreferencesDocument document, string preferencesPath,
+                                         SidebarPreferencesFormat format)
     {
-        if (document.Schema is null)
-            throw Damaged(preferencesPath, "Field 'schema' must not be null.");
-        if (document.Schema != CurrentSchema)
-            throw Damaged(preferencesPath,
-                          $"Unsupported schema '{document.Schema}'; expected '{CurrentSchema}'.");
+        format.ValidateSchema(document.Schema);
         if (document.Stores is null) return;
-        if (document.Stores.Count > MaxStores)
-            throw Damaged(preferencesPath, $"The file exceeds its budget of {MaxStores} stores.");
+        if (document.Stores.Count > SidebarPreferencesFormat.MaxStores)
+            throw Damaged(preferencesPath, $"The file exceeds its budget of {SidebarPreferencesFormat.MaxStores} stores.");
 
-        var comparer         = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var storeDirectories = new HashSet<string>(comparer);
+        var storeDirectories = new HashSet<string>(SidebarPreferencesFormat.DirectoryComparer);
         var totalEntries     = 0;
+        IReadOnlyList<string> emptyIds = Array.Empty<string>();
         for (var index = 0; index < document.Stores.Count; index++)
         {
             var store = document.Stores[index];
             if (store is null)
                 throw Damaged(preferencesPath, $"Field 'stores[{index}]' must not be null.");
 
-            var normalizedDirectory = NormalizeStoreDocumentDirectory(store.StoreDirectory, preferencesPath, index);
-            if (!storeDirectories.Add(normalizedDirectory))
-                throw Damaged(preferencesPath,
-                              $"The file contains duplicate store directory '{store.StoreDirectory}'.");
-
-            totalEntries += ValidateIds(store.ManualProjectOrder, MaxProjectsPerOrder,
-                                        $"stores[{index}].manualProjectOrder", preferencesPath);
-            totalEntries += ValidateIds(store.ManualSessionOrder, MaxSessionOrderEntries,
-                                        $"stores[{index}].manualSessionOrder", preferencesPath);
-            totalEntries += ValidateIds(store.CollapsedGroupKeys, MaxCollapsedGroupKeys,
-                                        $"stores[{index}].collapsedGroupKeys", preferencesPath);
-            totalEntries += ValidateIds(store.LegacyPinnedProjectOrder, MaxProjectsPerOrder,
-                                        $"stores[{index}].pinnedProjectOrder", preferencesPath);
-            totalEntries += ValidateIds(store.LegacyPinnedSessionIds, MaxPinnedSessions,
-                                        $"stores[{index}].pinnedSessionIds", preferencesPath);
-            if (totalEntries > MaxTotalEntries)
-                throw Damaged(preferencesPath,
-                              $"The file exceeds its budget of {MaxTotalEntries} total entries.");
+            totalEntries = format.ValidateStore(index, storeDirectories, totalEntries, store.StoreDirectory,
+                                                store.ManualProjectOrder ?? emptyIds,
+                                                store.ManualSessionOrder ?? emptyIds,
+                                                store.CollapsedGroupKeys ?? emptyIds,
+                                                store.LegacyPinnedProjectOrder ?? emptyIds,
+                                                store.LegacyPinnedSessionIds ?? emptyIds);
         }
-    }
-
-    /// <summary>
-    ///     <para>校验一个 ID 列表的条目数、空白值、长度和唯一性，并返回条目数；null 按空列表处理。</para>
-    ///     <para>Validates one id list's count, blank values, lengths, and uniqueness, returning its entry count; null is treated as empty.</para>
-    /// </summary>
-    private static int ValidateIds(
-        List<string>? values, int maxCount, string field, string preferencesPath)
-    {
-        if (values is null) return 0;
-        if (values.Count > maxCount)
-            throw Damaged(preferencesPath, $"Field '{field}' exceeds its budget of {maxCount} entries.");
-
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        for (var index = 0; index < values.Count; index++)
-        {
-            var id = values[index];
-            if (string.IsNullOrWhiteSpace(id))
-                throw Damaged(preferencesPath, $"Field '{field}[{index}]' must not be blank.");
-            if (id.Length > MaxIdentifierLength)
-                throw Damaged(preferencesPath,
-                              $"Field '{field}[{index}]' exceeds its {MaxIdentifierLength}-character budget.");
-            if (!ids.Add(id))
-                throw Damaged(preferencesPath, $"Field '{field}' contains duplicate ID '{id}'.");
-        }
-
-        return values.Count;
-    }
-
-    /// <summary>
-    ///     <para>规范化 store 条目中的目录，用于与目标 store 做平台路径比较。</para>
-    ///     <para>Normalizes the directory of a store entry for platform path comparison with the target store.</para>
-    /// </summary>
-    private static string NormalizeStoreDocumentDirectory(string? storeDirectory, string preferencesPath, int index)
-    {
-        if (string.IsNullOrWhiteSpace(storeDirectory))
-            throw Damaged(preferencesPath, $"Field 'stores[{index}].storeDirectory' must not be blank.");
-        if (storeDirectory.Length > MaxStoreDirectoryLength)
-            throw Damaged(preferencesPath,
-                          $"Field 'stores[{index}].storeDirectory' exceeds its {MaxStoreDirectoryLength}-character budget.");
-        try
-        {
-            if (!Path.IsPathFullyQualified(storeDirectory))
-                throw Damaged(preferencesPath,
-                              $"Field 'stores[{index}].storeDirectory' must be an absolute path.");
-            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(storeDirectory));
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            throw Damaged(preferencesPath,
-                          $"Field 'stores[{index}].storeDirectory' is not a valid path: {ex.Message}", ex);
-        }
-    }
-
-    /// <summary>
-    ///     <para>读取至多 1 MiB 加一个字节，以发现长度检查后继续增长的文件。</para>
-    ///     <para>Reads at most 1 MiB plus one byte to detect a file that kept growing after the length check.</para>
-    /// </summary>
-    private static async Task<byte[]> ReadBoundedAsync(
-        FileStream stream, string preferencesPath, CancellationToken cancellationToken)
-    {
-        var buffer = new byte[MaxFileBytes + 1];
-        var length = 0;
-        while (length < buffer.Length)
-        {
-            var read = await stream.ReadAsync(buffer.AsMemory(length), cancellationToken).ConfigureAwait(false);
-            if (read == 0) break;
-            length += read;
-        }
-
-        if (length > MaxFileBytes)
-            throw Damaged(preferencesPath,
-                          $"The file exceeds its budget of {MaxFileBytes} bytes; keep it and inspect it manually.");
-        return buffer.AsSpan(0, length).ToArray();
     }
 
     /// <summary>
