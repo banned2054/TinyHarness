@@ -2436,6 +2436,67 @@ internal static class SandboxManagedNuGetScratchInitializer
         }
     }
 
+    private static (Dictionary<string, string> Keys, bool Truncated, bool Ambiguous)? EnumerateRefreshKeys(
+        SafeFileHandle containerHandle, string containerPath, string truncationReason,
+        List<string> problems, CancellationToken cancellationToken)
+    {
+        var enumeratedEntries = 0;
+        List<string> names;
+        bool         truncated;
+        try
+        {
+            (names, truncated) = SandboxRuntimeTempSlotNative.EnumerateChildNames(
+                containerHandle, containerPath, MaximumRefreshEntries, ref enumeratedEntries, cancellationToken);
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidDataException or PlatformNotSupportedException)
+        {
+            problems.Add($"the managed NuGet scratch container '{containerPath}' could not be enumerated: {ex.Message}");
+            return null;
+        }
+
+        if (truncated)
+            problems.Add($"the managed NuGet scratch container '{containerPath}' holds more than " +
+                         $"{MaximumRefreshEntries} entries; {truncationReason}");
+
+        var enumeratedNames = RefreshKeyNamesTransformForTests?.Invoke(names) ?? names;
+        var problemCount    = problems.Count;
+        var keyNames        = CanonicalizeRefreshedKeyNames(enumeratedNames, containerPath, problems);
+        return (keyNames, truncated, problems.Count > problemCount);
+    }
+
+    private static SandboxManagedNuGetScratchAclSpec CreateRefreshKeySpec(
+        SandboxManagedNuGetScratchAclSpec spec, string canonicalKey) =>
+        SandboxManagedNuGetScratchAclSpec.Create(spec.HostOwner, spec.ManagementSids, spec.SandboxSharedSids,
+                                                 spec.SandboxAccountSids,
+                                                 SandboxManagedNuGetScratchLayout.CapabilitySid(canonicalKey));
+
+    private static SafeFileHandle? OpenRefreshKey(
+        SafeFileHandle containerHandle, string name, string childPath, string failureDetail, List<string> problems)
+    {
+        var handle = SandboxRuntimeTempSlotNative.OpenChild(containerHandle, name, InitAccess, out var error,
+                                                            SandboxRuntimeTempSlotNative.FileShareReadWrite);
+        if (handle is null)
+            problems.Add($"managed NuGet scratch key '{childPath}' could not be opened (Win32 error {error}); {failureDetail}");
+        return handle;
+    }
+
+    private static SandboxManagedNuGetScratchException? CheckRefreshKey(
+        SafeFileHandle handle, string path, SandboxManagedNuGetScratchAclSpec spec,
+        out SandboxRuntimeTempSlotIdentity identity)
+    {
+        SandboxRuntimeTempSlotNative.RequireDirectory(handle, path, out _);
+        identity = SandboxRuntimeTempSlotIdentity.Capture(handle, path);
+        try
+        {
+            SandboxManagedNuGetScratchContract.ValidateRootHandle(handle, path, spec, identity);
+            return null;
+        }
+        catch (SandboxManagedNuGetScratchException failure)
+        {
+            return failure;
+        }
+    }
+
     /// <summary>
     ///     <para>
     ///         按规范 key 合并刷新枚举结果：实际磁盘名保留用于打开句柄，规范小写 key 用于派生 SID 与判重；同一
@@ -2508,60 +2569,30 @@ internal static class SandboxManagedNuGetScratchInitializer
             allCurrent = false;
         }
 
-        var enumeratedEntries = 0;
-        List<string> names;
-        bool         truncated;
-        try
-        {
-            (names, truncated) = SandboxRuntimeTempSlotNative.EnumerateChildNames(
-                containerHandle, containerPath, MaximumRefreshEntries, ref enumeratedEntries, cancellationToken);
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidDataException or PlatformNotSupportedException)
-        {
-            problems.Add($"the managed NuGet scratch container '{containerPath}' could not be enumerated: {ex.Message}");
+        if (EnumerateRefreshKeys(containerHandle, containerPath,
+                                 "the missing record cannot be reseeded without verifying every key directory.",
+                                 problems, cancellationToken) is not { } entries)
             return new SandboxManagedNuGetScratchRefreshResult(null, problems);
-        }
+        if (entries.Truncated) allCurrent = false;
 
-        if (truncated)
-        {
-            problems.Add($"the managed NuGet scratch container '{containerPath}' holds more than " +
-                         $"{MaximumRefreshEntries} entries; the missing record cannot be reseeded without verifying " +
-                         "every key directory.");
-            allCurrent = false;
-        }
-
-        var enumeratedNames = RefreshKeyNamesTransformForTests?.Invoke(names) ?? names;
-        var keyNames = CanonicalizeRefreshedKeyNames(enumeratedNames, containerPath, problems);
         SandboxManagedNuGetScratch? current = null;
-        foreach (var (canonicalKey, name) in keyNames)
+        foreach (var (canonicalKey, name) in entries.Keys)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             var childPath = Path.Combine(containerPath, name);
-            var childSpec = SandboxManagedNuGetScratchAclSpec.Create(
-                spec.HostOwner, spec.ManagementSids, spec.SandboxSharedSids, spec.SandboxAccountSids,
-                SandboxManagedNuGetScratchLayout.CapabilitySid(canonicalKey));
+            var childSpec = CreateRefreshKeySpec(spec, canonicalKey);
             SafeFileHandle? childHandle = null;
             try
             {
-                childHandle = SandboxRuntimeTempSlotNative.OpenChild(
-                    containerHandle, name, InitAccess, out var openError,
-                    SandboxRuntimeTempSlotNative.FileShareReadWrite);
+                childHandle = OpenRefreshKey(containerHandle, name, childPath, "the missing record was not reseeded.", problems);
                 if (childHandle is null)
                 {
-                    problems.Add($"managed NuGet scratch key '{childPath}' could not be opened " +
-                                 $"(Win32 error {openError}); the missing record was not reseeded.");
                     allCurrent = false;
                     continue;
                 }
 
-                SandboxRuntimeTempSlotNative.RequireDirectory(childHandle, childPath, out _);
-                var identity = SandboxRuntimeTempSlotIdentity.Capture(childHandle, childPath);
-                try
-                {
-                    SandboxManagedNuGetScratchContract.ValidateRootHandle(childHandle, childPath, childSpec, identity);
-                }
-                catch (SandboxManagedNuGetScratchException ex)
+                if (CheckRefreshKey(childHandle, childPath, childSpec, out var identity) is { } ex)
                 {
                     problems.AddRange(ex.Problems.Select(problem => $"{childPath}: {problem}"));
                     allCurrent = false;
@@ -3099,66 +3130,32 @@ internal static class SandboxManagedNuGetScratchInitializer
             }
         }
 
-        var enumeratedEntries = 0;
-        List<string> names;
-        bool         truncated;
-        try
-        {
-            (names, truncated) = SandboxRuntimeTempSlotNative.EnumerateChildNames(
-                containerHandle, containerPath, MaximumRefreshEntries, ref enumeratedEntries, cancellationToken);
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidDataException or PlatformNotSupportedException)
-        {
-            problems.Add($"the managed NuGet scratch container '{containerPath}' could not be enumerated: {ex.Message}");
+        if (EnumerateRefreshKeys(containerHandle, containerPath,
+                                 "the refresh stopped early and the remaining key directories were not verified.",
+                                 problems, cancellationToken) is not { } entries)
             return new SandboxManagedNuGetScratchRefreshResult(null, problems);
-        }
-
-        if (truncated)
-        {
-            problems.Add($"the managed NuGet scratch container '{containerPath}' holds more than " +
-                         $"{MaximumRefreshEntries} entries; the refresh stopped early and the remaining key " +
-                         "directories were not verified.");
-            migrationBlocked = true;
-        }
-
-        var enumeratedNames = RefreshKeyNamesTransformForTests?.Invoke(names) ?? names;
-        var problemCount    = problems.Count;
-        var keyNames        = CanonicalizeRefreshedKeyNames(enumeratedNames, containerPath, problems);
-        var keyAmbiguous    = problems.Count > problemCount;
-        if (keyAmbiguous) migrationBlocked = true;
+        if (entries.Truncated || entries.Ambiguous) migrationBlocked = true;
 
         SandboxManagedNuGetScratch? current = null;
-        foreach (var (canonicalKey, name) in keyAmbiguous
+        foreach (var (canonicalKey, name) in entries.Ambiguous
                                                   ? Enumerable.Empty<KeyValuePair<string, string>>()
-                                                  : keyNames)
+                                                  : entries.Keys)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             var childPath = Path.Combine(containerPath, name);
-            var childSpec = SandboxManagedNuGetScratchAclSpec.Create(
-                spec.HostOwner, spec.ManagementSids, spec.SandboxSharedSids, spec.SandboxAccountSids,
-                SandboxManagedNuGetScratchLayout.CapabilitySid(canonicalKey));
+            var childSpec = CreateRefreshKeySpec(spec, canonicalKey);
             SafeFileHandle? childHandle = null;
             try
             {
-                childHandle = SandboxRuntimeTempSlotNative.OpenChild(
-                    containerHandle, name, InitAccess, out var openError,
-                    SandboxRuntimeTempSlotNative.FileShareReadWrite);
+                childHandle = OpenRefreshKey(containerHandle, name, childPath, "it was left untouched.", problems);
                 if (childHandle is null)
                 {
-                    problems.Add($"managed NuGet scratch key '{childPath}' could not be opened " +
-                                 $"(Win32 error {openError}); it was left untouched.");
                     migrationBlocked = true;
                     continue;
                 }
 
-                SandboxRuntimeTempSlotNative.RequireDirectory(childHandle, childPath, out _);
-                var identity = SandboxRuntimeTempSlotIdentity.Capture(childHandle, childPath);
-                try
-                {
-                    SandboxManagedNuGetScratchContract.ValidateRootHandle(childHandle, childPath, childSpec, identity);
-                }
-                catch (SandboxManagedNuGetScratchException keyFailure)
+                if (CheckRefreshKey(childHandle, childPath, childSpec, out var identity) is { } keyFailure)
                 {
                     if (!TryReadScratchKeySharedPrincipals(childHandle, childPath, childSpec, identity,
                                                            out var observedShared, out var legacyRootDacl))
