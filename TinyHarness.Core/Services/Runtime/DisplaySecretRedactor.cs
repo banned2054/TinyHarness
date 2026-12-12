@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace TinyHarness.Cli.Services;
+namespace TinyHarness.Core.Services.Runtime;
 
 /// <summary>
 ///     <para>诊断和显式脱敏出口使用的已知密钥替换器，普通本地正文不默认经过此类。</para>

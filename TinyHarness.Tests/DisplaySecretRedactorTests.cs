@@ -1,4 +1,4 @@
-using TinyHarness.Cli.Services;
+using TinyHarness.Core.Services.Runtime;
 
 namespace TinyHarness.Tests;
 

@@ -7,6 +7,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Runtime;
 
 namespace TinyHarness.Cli.Commands;
 

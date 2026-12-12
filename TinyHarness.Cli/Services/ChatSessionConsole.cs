@@ -4,6 +4,7 @@ using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Cli.Services;

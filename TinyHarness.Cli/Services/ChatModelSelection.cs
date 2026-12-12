@@ -5,6 +5,7 @@ using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
+using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Cli.Services;

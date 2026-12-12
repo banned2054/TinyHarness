@@ -1,6 +1,7 @@
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
+using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Cli.Services;
