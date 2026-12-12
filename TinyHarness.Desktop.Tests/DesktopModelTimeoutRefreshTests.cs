@@ -362,8 +362,6 @@ public sealed class DesktopModelTimeoutRefreshTests
 
         public int DisposeCount { get; private set; }
 
-        public bool Disposed => DisposeCount > 0;
-
         public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
             ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
         {

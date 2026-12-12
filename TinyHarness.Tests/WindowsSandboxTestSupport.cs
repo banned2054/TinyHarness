@@ -263,8 +263,6 @@ internal sealed class FakeSandboxRunnerLauncher : ISandboxRunnerLauncher
         ///         Dispose), and a detached job belongs to the caller (the backend or the background tracker).
         ///     </para>
         /// </summary>
-        internal override SandboxProcessTreeJob? ProcessTree => _processTree;
-
         internal override SandboxProcessTreeJob? DetachProcessTree() =>
             Interlocked.Exchange(ref _processTree, null);
 
@@ -716,18 +714,6 @@ internal sealed class FakeRuntimeTempSlotPool(
     /// </summary>
     public FakeRuntimeTempSlotLease? Lease { get; private set; }
 
-    /// <summary>
-    ///     <para>按调用顺序记录的等待期限。</para>
-    ///     <para>The wait deadlines recorded in call order.</para>
-    /// </summary>
-    public IReadOnlyList<TimeSpan> WaitTimeouts
-    {
-        get
-        {
-            lock (_gate) return [.. _waitTimeouts];
-        }
-    }
-
     public TimeSpan? LastWaitTimeout
     {
         get
@@ -910,8 +896,6 @@ internal sealed class ProcessTreeFakeRunnerLauncher : ISandboxRunnerLauncher
 
         public void StartBody(Func<Stream, Stream, CancellationToken, Task> body) =>
             _body = Task.Run(() => body(Downstream, Upstream, _endSource.Token));
-
-        internal override SandboxProcessTreeJob? ProcessTree => _processTree;
 
         internal override SandboxProcessTreeJob? DetachProcessTree()
         {

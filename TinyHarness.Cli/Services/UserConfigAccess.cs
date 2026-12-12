@@ -24,16 +24,6 @@ internal static class UserConfigAccess
     }
 
     /// <summary>
-    ///     <para>保存用户配置并输出文件路径。</para>
-    ///     <para>Saves the user config and reports the file path.</para>
-    /// </summary>
-    public static async Task SaveAsync(CommandContext context, UserConfig config, CancellationToken cancellationToken)
-    {
-        var path = context.ResolveUserConfigPath();
-        await UserConfigStore.SaveAsync(path, config, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
     ///     <para>按名称查找 profile。</para>
     ///     <para>Finds a profile by name.</para>
     /// </summary>

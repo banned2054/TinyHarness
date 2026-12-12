@@ -30,9 +30,6 @@ namespace TinyHarness.Tests;
 /// </summary>
 public class SandboxTopLevelReadProtectionTests
 {
-    private static string ProfileRoot =>
-        Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-
     private static WindowsSandboxSettings TrustedSettingsIn(TestTempDir home) => new()
     {
         Enabled              = true,

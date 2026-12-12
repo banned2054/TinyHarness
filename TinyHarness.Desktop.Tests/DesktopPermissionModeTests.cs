@@ -877,16 +877,6 @@ public sealed class DesktopPermissionModeTests
         return fixture;
     }
 
-    private static ChatToolCall HostShellCall(string command) => new(Guid.NewGuid().ToString("N"), "shell",
-                                                                     new JsonObject
-                                                                     {
-                                                                         ["mode"] = "shell",
-                                                                         ["shell"] =
-                                                                             OperatingSystem.IsWindows() ? "cmd" : "sh",
-                                                                         ["command"]        = command,
-                                                                         ["executionScope"] = "host"
-                                                                     }.ToJsonString());
-
     private static string ReviewJson(string decision, string reason) =>
         new JsonObject
         {
@@ -911,10 +901,6 @@ public sealed class DesktopPermissionModeTests
         PayloadOf(request)["context"]!.AsArray()
                                       .Where(node => node!["source"]!.GetValue<string>() == "userUtterance")
                                       .Select(node => node!["text"]!.GetValue<string>()).ToArray();
-
-    private static IReadOnlyList<string> ContextSources(ChatCompletionRequest request) =>
-        PayloadOf(request)["context"]!.AsArray()
-                                      .Select(node => node!["source"]!.GetValue<string>()).ToArray();
 
     private sealed record Fixture(string Root, string Store, string Config)
     {

@@ -22,7 +22,6 @@ public static class GrantHistoryEntry
     private const int MaxTargets              = 6;
     private const int MaxTargetCharacters     = 120;
     private const int MaxConstraintCharacters = 160;
-    private const int MaxPolicyCharacters     = 96;
 
     /// <summary>
     ///     <para>

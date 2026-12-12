@@ -18,10 +18,6 @@ internal static class ProviderModelDiscovery
 {
     private const int MaxResponseBytes = 4 * 1024 * 1024;
 
-    internal static Task<IReadOnlyList<string>> FetchAsync(
-        string endpoint, string? apiKey, CancellationToken cancellationToken) =>
-        FetchAsync(endpoint, apiKey, null, null, null, cancellationToken);
-
     internal static async Task<IReadOnlyList<string>> FetchAsync(
         string endpoint, string? apiKey, NetworkSettings? networkSettings, NetworkRoute? providerNetwork,
         ICredentialStore? credentials, CancellationToken cancellationToken)

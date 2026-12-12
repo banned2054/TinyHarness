@@ -51,7 +51,6 @@ internal static partial class SandboxRuntimeTempSlotNative
     internal const uint OpenExisting = 3;
     internal const uint FileOpen     = 1;
     internal const uint FileCreate   = 2;
-    internal const uint FileOpenIf   = 3;
     private const  long IoStatusFileCreated = 2;
 
     internal const uint FileDirectoryFile          = 0x0000_0001;
@@ -148,29 +147,6 @@ internal static partial class SandboxRuntimeTempSlotNative
 
         return handle;
     }
-
-    /// <summary>
-    ///     <para>
-    ///         在已校验的父目录句柄下以 <c>FILE_OPEN_IF | FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT</c>
-    ///         打开或创建直接子目录并返回其句柄（全程不经绝对路径解析）；失败抛出带路径的异常。
-    ///     </para>
-    ///     <para>
-    ///         Opens or creates a direct child directory under a validated parent directory handle with
-    ///         <c>FILE_OPEN_IF | FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT</c> and returns its handle
-    ///         (never resolving by absolute path); failures throw with the path.
-    ///     </para>
-    /// </summary>
-    internal static SafeFileHandle OpenOrCreateChildDirectory(
-        SafeFileHandle              parent,
-        string                      name,
-        uint                        desiredAccess,
-        uint                        shareMode,
-        string                      fullPath,
-        string                      context,
-        out bool                    created,
-        IReadOnlyList<RawAclEntry>? initialProtectedDacl = null) =>
-        CreateRelativeDirectory(parent, name, desiredAccess, shareMode, FileOpenIf, fullPath, context,
-                                initialProtectedDacl, out created);
 
     /// <summary>
     ///     <para>

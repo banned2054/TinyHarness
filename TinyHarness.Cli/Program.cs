@@ -1706,40 +1706,6 @@ internal static class Program
     }
 
     /// <summary>
-    ///     <para>通过共享的 <see cref="SandboxCliComposition" /> 从可信用户设置组合 Windows 沙箱。</para>
-    ///     <para>
-    ///         Composes the Windows sandbox from trusted user settings through the shared
-    ///         <see cref="SandboxCliComposition" />.
-    ///     </para>
-    /// </summary>
-    /// <remarks>
-    ///     <para>显式启用后的组合失败向上传播，由入口报告失败；绝不回退宿主执行。</para>
-    ///     <para>
-    ///         Composition failures after explicit enablement propagate to the entry point; host execution is never a
-    ///         fallback.
-    ///     </para>
-    /// </remarks>
-    /// <returns>
-    ///     <para>启用时返回沙箱执行要素；未启用时返回 null，使用明确标注无 OS 隔离的宿主执行。</para>
-    ///     <para>
-    ///         Sandbox execution components when enabled; otherwise null for host execution
-    ///         explicitly marked as having no OS isolation.
-    ///     </para>
-    /// </returns>
-    private static async Task<WindowsSandboxExecution?> TryComposeWindowsSandboxAsync(
-        TinyHarnessConfig config, IReadOnlyDictionary<string, string> knownSecrets, CancellationToken cancellationToken,
-        string?           sessionStoreDirectory = null)
-    {
-        var userConfig = await UserConfigStore.LoadAsync(UserConfigStore.DefaultFilePath(), cancellationToken)
-                                              .ConfigureAwait(false);
-        var standingTrust = StandingTrustEvaluation.Evaluate(userConfig.Settings?.WindowsSandbox,
-                                                             userConfig.Settings?.Permissions);
-        return SandboxCliComposition.TryCompose(userConfig.Settings?.WindowsSandbox, config.WorkspaceRoot,
-                                                knownSecrets, sessionStoreDirectory,
-                                                userConfig.Settings?.Network, null, standingTrust);
-    }
-
-    /// <summary>
     ///     <para>使用脚本模型与临时工作区，离线检查读写工具闭环、审批流程与会话索引读回。</para>
     ///     <para>
     ///         Uses a scripted model and disposable workspace to exercise the read/write tool loop,
@@ -2130,17 +2096,6 @@ internal static class Program
 /// </summary>
 internal static class SandboxCliComposition
 {
-    /// <summary>
-    ///     <para>从固定默认位置的用户配置加载 settings.windowsSandbox。</para>
-    ///     <para>Loads settings.windowsSandbox from user configuration at the fixed default location.</para>
-    /// </summary>
-    public static async Task<WindowsSandboxSettings?> LoadSettingsAsync(CancellationToken cancellationToken)
-    {
-        var userConfig = await UserConfigStore.LoadAsync(UserConfigStore.DefaultFilePath(), cancellationToken)
-                                              .ConfigureAwait(false);
-        return userConfig.Settings?.WindowsSandbox;
-    }
-
     /// <summary>
     ///     <para>显式启用时校验存储边界并组合沙箱；失败不回退宿主执行。networkSettings 传入组合器供沙箱代理解析。</para>
     ///     <para>

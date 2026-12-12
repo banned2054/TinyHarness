@@ -916,13 +916,6 @@ public sealed class SessionStoreDatabase
         OpenAsync(SqliteOpenMode.ReadWrite, true, cancellationToken);
 
     /// <summary>
-    ///     <para>供迁移在首次建库事务前打开或创建业务库。</para>
-    ///     <para>Opens or creates the business database for the migration's first creation step.</para>
-    /// </summary>
-    internal Task<SqliteConnection> OpenOrCreateForInternalUseAsync(CancellationToken cancellationToken) =>
-        OpenAsync(SqliteOpenMode.ReadWriteCreate, true, cancellationToken);
-
-    /// <summary>
     ///     <para>读取元数据表中一个键的值；行缺失或值不是文本时返回 null。</para>
     ///     <para>Reads one metadata value; null when the row is missing or the value is not text.</para>
     /// </summary>

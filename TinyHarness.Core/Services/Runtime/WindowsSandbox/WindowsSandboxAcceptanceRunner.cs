@@ -1157,9 +1157,6 @@ public sealed partial class WindowsSandboxAcceptanceRunner
                       stopwatch);
     }
 
-    private async Task<SandboxAcceptanceCaseResult> GrantIdentityChangesAsync(CancellationToken cancellationToken) =>
-        await Task.Run(() => GrantIdentityChanges(cancellationToken), cancellationToken).ConfigureAwait(false);
-
     /// <summary>
     ///     <para>
     ///         grant 策略身份离线断言：不同 grant 根产生不同身份、同一 grant 身份稳定、

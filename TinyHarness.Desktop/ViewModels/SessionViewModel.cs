@@ -231,8 +231,6 @@ public sealed partial class SessionViewModel : ObservableObject
     public bool CanDeleteArchived => CanPin && IsArchived && !IsRunning && !_opening && !_changing &&
                                      !_archiveMutationPending && !_deleteMutationPending;
 
-    internal bool IsDeleteMutationPending => _deleteMutationPending;
-
     public bool IsActionsMenuOpen
     {
         get => _isActionsMenuOpen;

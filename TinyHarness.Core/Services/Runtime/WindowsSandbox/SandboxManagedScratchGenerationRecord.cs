@@ -939,31 +939,6 @@ internal static class SandboxManagedScratchGenerationRecordStore
 
     /// <summary>
     ///     <para>
-    ///         在记录内容（除记录时刻外）未变化时跳过写入：组合期每次都会确保记录，比较后跳过可避免无意义的
-    ///         文件替换；内容变化时原子写入。写入失败原样抛出，由调用方转换为问题或失败。
-    ///     </para>
-    ///     <para>
-    ///         Skips the write when the record content (except the recording instant) is unchanged: composition
-    ///         ensures the record on every run, and comparing first avoids pointless file replacement; changed content
-    ///         is written atomically. Write failures propagate so callers can turn them into problems or failures.
-    ///     </para>
-    /// </summary>
-    internal static void WriteIfChanged(
-        string containerPath, string normalizedHome, SandboxRuntimeTempSlotIdentity containerIdentity,
-        SandboxManagedScratchGenerationRecord candidate)
-    {
-        ArgumentNullException.ThrowIfNull(containerIdentity);
-        ArgumentNullException.ThrowIfNull(candidate);
-        var existing = TryRead(containerPath, normalizedHome, containerIdentity);
-        if (existing is { Status: SandboxManagedScratchGenerationRecordStatus.Valid, Record: { } current } &&
-            HasSameGenerationState(current, candidate))
-            return;
-
-        Write(containerPath, candidate);
-    }
-
-    /// <summary>
-    ///     <para>
     ///         原子写入代际记录：同目录唯一临时文件写完后覆盖移动到目标路径；临时文件清理是尽力而为，不影响写入
     ///         结论。容器目录缺失时抛出 <see cref="DirectoryNotFoundException" />，绝不在此以继承 DACL 现建目录。
     ///     </para>

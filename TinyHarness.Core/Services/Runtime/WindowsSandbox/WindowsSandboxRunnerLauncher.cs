@@ -104,19 +104,6 @@ public abstract class SandboxRunnerConnection(Stream downstream, Stream upstream
     public abstract void Kill();
 
     /// <summary>
-    ///     <para>
-    ///         外层 Job 追踪器；未启用外层 Job 时为 null。普通模式应在释放连接前调用
-    ///         <see cref="DetachProcessTree" />，让后台后代继续存活并由独立追踪器负责清空判定。
-    ///     </para>
-    ///     <para>
-    ///         The outer-job tracker, or null when no outer job is enabled. Ordinary mode should call
-    ///         <see cref="DetachProcessTree" /> before disposing the connection so background descendants keep
-    ///         running while a dedicated tracker owns the drain decision.
-    ///     </para>
-    /// </summary>
-    internal virtual SandboxProcessTreeJob? ProcessTree => null;
-
-    /// <summary>
     ///     <para>移交外层 Job 的所有权并返回它；移交后连接不再释放该句柄。</para>
     ///     <para>
     ///         Transfers ownership of the outer job and returns it; after the transfer the connection no longer
@@ -446,10 +433,6 @@ public sealed partial class WindowsSandboxRunnerLauncher(TimeSpan? connectTimeou
         SandboxProcessTreeJob? processTree) : SandboxRunnerConnection(downstream, upstream)
     {
         private SandboxProcessTreeJob? _processTree = processTree;
-
-        public uint RunnerProcessId => process.ProcessId;
-
-        internal override SandboxProcessTreeJob? ProcessTree => _processTree;
 
         internal override SandboxProcessTreeJob? DetachProcessTree()
         {

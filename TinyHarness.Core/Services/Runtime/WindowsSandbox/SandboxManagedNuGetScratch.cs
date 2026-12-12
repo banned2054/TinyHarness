@@ -3634,25 +3634,6 @@ internal static class SandboxManagedNuGetScratchInitializer
 
     /// <summary>
     ///     <para>
-    ///         观测容器 DACL 中除管理主体以外的全部 SID，并用它们构造替代容器模板做完整结构校验。只有结构、owner、
-    ///         deny 与白名单全部通过时才返回 true（观测集合为空即宿主专用骨架）；宽泛主体或任何结构异常返回
-    ///         false，调用方据此既不迁移也不当作骨架。
-    ///     </para>
-    ///     <para>
-    ///         Observes every non-management SID in the container DACL and fully validates an alternative container
-    ///         template built from them. True means structure, owner, deny, and allowlist checks all passed (an empty
-    ///         observed set is the host-only skeleton); broad principals and structural anomalies return false so the
-    ///         caller neither migrates nor treats the DACL as a skeleton.
-    ///     </para>
-    /// </summary>
-    private static bool TryReadScratchContainerSharedPrincipals(
-        SafeFileHandle containerHandle, string containerPath, SandboxManagedNuGetScratchContainerAclSpec spec,
-        out string[] observedShared) =>
-        TryReadScratchContainerSharedPrincipals(containerHandle, containerPath, spec,
-                                                out observedShared, out _);
-
-    /// <summary>
-    ///     <para>
     ///         带失败原因的容器主体观测：任何结构、owner、deny 或白名单不符都返回 false 并给出可进入问题列表的
     ///         原因，供记录读取之前确认受管边界。
     ///     </para>

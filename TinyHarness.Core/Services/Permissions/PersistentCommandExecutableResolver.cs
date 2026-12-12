@@ -497,10 +497,6 @@ public static class PersistentCommandExecutableResolver
         return true;
     }
 
-    private static bool TryVerifyCandidate(
-        string fullPath, out ResolvedCommandExecutable? resolved, out string? error) =>
-        TryVerifyCandidate(fullPath, true, out resolved, out error);
-
     /// <summary>
     ///     <para>
     ///         读取准入判定：对实际句柄解析出的最终落点调用；返回 false 时不得读取内容。
@@ -513,11 +509,6 @@ public static class PersistentCommandExecutableResolver
     ///     </para>
     /// </summary>
     public delegate bool ReadAdmissionCheck(string finalPath);
-
-    private static bool TryVerifyCandidate(
-        string fullPath, bool enforceDisallowed,
-        out ResolvedCommandExecutable? resolved, out string? error) =>
-        TryVerifyCandidate(fullPath, enforceDisallowed, null, out resolved, out error);
 
     private static bool TryVerifyCandidate(
         string fullPath, bool enforceDisallowed, ReadAdmissionCheck? readAllowed,
@@ -573,25 +564,6 @@ public static class PersistentCommandExecutableResolver
         finally
         {
             handle?.Dispose();
-        }
-    }
-
-    private static bool TryComputeFileSha256(string path, out string? digest, out string? error)
-    {
-        digest = null;
-        error  = null;
-        try
-        {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-                                              FileShare.ReadWrite | FileShare.Delete);
-            var hash = SHA256.HashData(stream);
-            digest = "sha256:" + Convert.ToHexStringLower(hash);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            error = $"Could not read executable '{path}' for identity verification: {ex.Message}";
-            return false;
         }
     }
 

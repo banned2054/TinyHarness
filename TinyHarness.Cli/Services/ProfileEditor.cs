@@ -10,12 +10,6 @@ namespace TinyHarness.Cli.Services;
 internal static class ProfileEditor
 {
     /// <summary>
-    ///     凭据存储中 TinyHarness API key 的目标名称前缀。
-    ///     Target-name prefix for TinyHarness API keys inside the credential store.
-    /// </summary>
-    public const string CredentialTargetPrefix = "TinyHarness:";
-
-    /// <summary>
     ///     默认 API key 环境变量名。
     ///     The default API key environment variable name.
     /// </summary>
