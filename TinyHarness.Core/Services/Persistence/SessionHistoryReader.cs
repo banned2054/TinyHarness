@@ -82,85 +82,132 @@ public sealed class SessionHistoryReader
         var lastSequence            = cursor?.LastSequence    ?? 0;
         var lastRecordIndex         = cursor?.LastRecordIndex ?? -1;
 
+        var userHistory = new SessionUserHistoryProjection();
+
         var pageScan = await SessionLogScanner.ScanAsync(path, sessionId, null, upperSequence, cursor is null,
                                                          (batch, token) =>
                                                          {
                                                              token.ThrowIfCancellationRequested();
-                                                             if (pageSealed) return ValueTask.CompletedTask;
-                                                             for (var index = 0; index < batch.Records.Count; index++)
-                                                             {
-                                                                 var record = batch.Records[index];
-                                                                 if (cursor is not null                    &&
-                                                                     batch.Sequence == cursor.LastSequence &&
-                                                                     index          == cursor.LastRecordIndex)
-                                                                 {
-                                                                     if (record.Kind != "history")
-                                                                         throw new
-                                                                             SessionStoreException("The history cursor position does not identify a history record.");
-                                                                     cursorPositionValidated = true;
-                                                                 }
-
-                                                                 if (record.Kind != "history") continue;
-                                                                 if (cursor is not null &&
-                                                                     Compare(batch.Sequence, index, cursor.LastSequence,
-                                                                             cursor.LastRecordIndex) <= 0)
-                                                                     continue;
-                                                                 if (items.Count == limit)
-                                                                 {
-                                                                     pageSealed = true;
-                                                                     return ValueTask.CompletedTask;
-                                                                 }
-
-                                                                 var item =
-                                                                     record.Payload
-                                                                           .Deserialize(SessionHistoryJsonContext
-                                                                                        .Default.SessionHistoryItem)
-                                                                  ?? throw new
-                                                                         SessionStoreException($"Session '{sessionId}' has an empty history item at sequence {batch.Sequence}.");
-                                                                 serializedItem.Clear();
-                                                                 using (var jsonWriter =
-                                                                        new Utf8JsonWriter(serializedItem))
-                                                                 {
-                                                                     JsonSerializer.Serialize(jsonWriter, item,
-                                                                              SessionHistoryJsonContext.Default
-                                                                                 .SessionHistoryItem);
-                                                                 }
-
-                                                                 var size = serializedItem.WrittenCount;
-                                                                 if (size > MaxPageBytes - pageBytes)
-                                                                 {
-                                                                     if (items.Count == 0)
-                                                                         throw new
-                                                                             SessionStoreException($"A single history item exceeds the {MaxPageBytes:N0}-byte page budget; it cannot be returned without omission.");
-                                                                     pageSealed     = true;
-                                                                     exceededBudget = true;
-                                                                     return ValueTask.CompletedTask;
-                                                                 }
-
-                                                                 items.Add(item);
-                                                                 pageBytes       += size;
-                                                                 lastSequence    =  batch.Sequence;
-                                                                 lastRecordIndex =  index;
-                                                             }
-
+                                                             userHistory.FindImageSources(batch);
+                                                             ReadBatch(batch, projectInputs: false);
                                                              return ValueTask.CompletedTask;
                                                          }, cancellationToken).ConfigureAwait(false);
 
         if (upperSequence is not null && pageScan.LastSequence != upperSequence)
-            throw new
-                SessionStoreException($"Session log '{path}' did not reach the cursor's fixed upper sequence {upperSequence}.");
-        if (!cursorPositionValidated)
-            throw new SessionStoreException("The history cursor position does not exist in its bound batch.");
-        upperSequence =   pageScan.LastSequence;
-        warning       ??= pageScan.Warning;
+            throw new SessionStoreException($"Session log '{path}' did not reach the cursor's fixed upper sequence {upperSequence}.");
 
+        var bytesRead = pageScan.BytesRead;
+        if (userHistory.HasImages)
+        {
+            // 先确定含图范围，再在同一可靠前缀内对账。纯文字日志只扫描一次。
+            var indexedScan = await SessionLogScanner.ScanAsync(path, sessionId, pageScan.CapturedLength,
+                pageScan.LastSequence, false, (batch, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    userHistory.Track(batch);
+                    return ValueTask.CompletedTask;
+                }, cancellationToken).ConfigureAwait(false);
+            CheckReplay(indexedScan);
+            bytesRead += indexedScan.BytesRead;
+        }
+
+        if (userHistory.RequiresRecovery)
+        {
+            items.Clear();
+            pageBytes = 0;
+            pageSealed = false;
+            exceededBudget = false;
+            cursorPositionValidated = cursor is null;
+            var recoveredScan = await SessionLogScanner.ScanAsync(path, sessionId, pageScan.CapturedLength,
+                                                                  pageScan.LastSequence, false,
+                                                                  (batch, token) =>
+                                                                  {
+                                                                      token.ThrowIfCancellationRequested();
+                                                                      ReadBatch(batch, projectInputs: true);
+                                                                      return ValueTask.CompletedTask;
+                                                                  }, cancellationToken).ConfigureAwait(false);
+            CheckReplay(recoveredScan);
+            bytesRead += recoveredScan.BytesRead;
+        }
+
+        if (!cursorPositionValidated)
+            throw new SessionStoreException("The history cursor position does not identify a history record or user input.");
+
+        warning ??= pageScan.Warning;
         var nextCursor = pageSealed && items.Count > 0
-            ? new SessionHistoryCursor(sessionId, upperSequence.Value, lastSequence, lastRecordIndex, warning)
+            ? new SessionHistoryCursor(sessionId, pageScan.LastSequence, lastSequence, lastRecordIndex, warning)
             : null;
         if (exceededBudget && warning is null)
             warning = $"Page stopped at the {MaxPageBytes:N0}-byte UTF-8 item budget; continue with NextCursor.";
-        return new SessionHistoryPage(items, nextCursor, upperSequence.Value, pageScan.LastSequence, pageScan.BytesRead,
-                                      warning);
+        return new SessionHistoryPage(items, nextCursor, pageScan.LastSequence, pageScan.LastSequence, bytesRead, warning);
+
+        void CheckReplay(SessionLogScanResult scan)
+        {
+            if (scan.LastSequence != pageScan.LastSequence)
+                throw new SessionStoreException($"Session log '{path}' changed during user history recovery.");
+        }
+
+        void ReadBatch(SessionLogBatch batch, bool projectInputs)
+        {
+            if (pageSealed) return;
+            for (var index = 0; index < batch.Records.Count; index++)
+            {
+                var record = batch.Records[index];
+                var input = projectInputs && userHistory.HasInput(batch.Sequence, index);
+                var history = record.Kind == "history" &&
+                              (!projectInputs || !userHistory.ReplacesHistory(batch.Sequence, index));
+                if (!input && !history) continue;
+
+                if (!IsAfterCursor(batch.Sequence, index)) continue;
+                if (PageIsFull()) return;
+
+                var item = input
+                    ? userHistory.ProjectInput(batch, index)
+                    : record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                   ?? throw new SessionStoreException($"Session '{sessionId}' has an empty history item at sequence {batch.Sequence}.");
+                if (!TryAddItem(item, batch.Sequence, index)) return;
+            }
+        }
+
+        bool IsAfterCursor(long sequence, int index)
+        {
+            if (cursor is null) return true;
+            var position = Compare(sequence, index, cursor.LastSequence, cursor.LastRecordIndex);
+            if (position == 0) cursorPositionValidated = true;
+            return position > 0;
+        }
+
+        bool PageIsFull()
+        {
+            pageSealed = items.Count == limit;
+            return pageSealed;
+        }
+
+        bool TryAddItem(SessionHistoryItem item, long sequence, int index)
+        {
+            item = item.WithImageInputDisplayId();
+            serializedItem.Clear();
+            using (var jsonWriter = new Utf8JsonWriter(serializedItem))
+            {
+                JsonSerializer.Serialize(jsonWriter, item, SessionHistoryJsonContext.Default.SessionHistoryItem);
+            }
+
+            var size = serializedItem.WrittenCount;
+            if (size > MaxPageBytes - pageBytes)
+            {
+                if (items.Count == 0)
+                    throw new SessionStoreException($"A single history item exceeds the {MaxPageBytes:N0}-byte page budget; it cannot be returned without omission.");
+                pageSealed = true;
+                exceededBudget = true;
+                return false;
+            }
+
+            items.Add(item);
+            pageBytes += size;
+            lastSequence = sequence;
+            lastRecordIndex = index;
+            return true;
+        }
     }
 
     /// <summary>

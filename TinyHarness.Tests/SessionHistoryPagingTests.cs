@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
+using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
@@ -52,6 +53,180 @@ public sealed class SessionHistoryPagingTests
                     Is.EqualTo(Enumerable.Range(0, 1000).Select(i => $"item-{i:D4}")));
         Assert.That(allOriginal.Select(item => item.Id).Distinct(StringComparer.Ordinal).Count(), Is.EqualTo(1000));
         Assert.That(allOriginal.Any(item => item.Text == "appended-after-first-page"), Is.False);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ReadPage_TextOnlyFactsDoNotReplaceLegacyHistory(bool saveHistory)
+    {
+        using var store = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), store.Root,
+                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                               ChatApiKind.ChatCompletions));
+        var turn = new SessionTurn(Guid.NewGuid().ToString("N"), "legacy question");
+        var run = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
+        turn.AddRun(run);
+        session.AddTurn(turn);
+        using var writer = new SessionStoreWriter(store.Root, session.Id);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+
+        var supplemental = new RunAmendment
+        {
+            Id = Guid.NewGuid().ToString("N"), TurnId = turn.Id, RunId = run.Id,
+            Text = "text-only amendment", DisplayText = "text-only amendment"
+        };
+        await writer.AppendRecordsAsync([
+            new SessionLogRecord("", "run-amendment",
+                                 JsonSerializer.SerializeToElement(supplemental, SessionLogJsonContext.Default.RunAmendment))
+        ], token);
+
+        var storedId = string.Empty;
+        if (saveHistory)
+        {
+            var item = new SessionHistoryItem
+            {
+                Id = "", SessionId = session.Id, TurnId = turn.Id, RunId = run.Id,
+                Kind = SessionHistoryKind.Process, Text = "legacy progress"
+            };
+            var written = await writer.AppendRecordsAsync([
+                new SessionLogRecord("", "history",
+                                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem))
+            ], token);
+            storedId = written.Single().Id;
+        }
+
+        var page = await new SessionHistoryReader().ReadPageAsync(store.Root, session.Id, 1, null, token);
+        Assert.That(page.BytesRead, Is.EqualTo(new FileInfo(writer.SnapshotPath).Length));
+        Assert.That(page.NextCursor, Is.Null);
+        if (saveHistory)
+        {
+            var item = page.Items.Single();
+            Assert.That(item.Id, Is.EqualTo(storedId));
+            Assert.That(item.Sequence, Is.EqualTo(writer.CommitSequence));
+            Assert.That(item.Kind, Is.EqualTo(SessionHistoryKind.Process));
+        }
+        else Assert.That(page.Items, Is.Empty);
+    }
+
+    [TestCase(false, false, true)]
+    [TestCase(false, true, true)]
+    [TestCase(true, false, true)]
+    [TestCase(true, true, true)]
+    [TestCase(false, true, false)]
+    public async Task ReadPage_MixedTurnAndAmendmentsUseFactOrderAcrossLateHistoryAppend(
+        bool imageFirst, bool writeInitialHistory, bool keepMissingTextAmendment)
+    {
+        using var store = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var sessionId = Guid.NewGuid().ToString("N");
+        var turnId = Guid.NewGuid().ToString("N");
+        var runId = Guid.NewGuid().ToString("N");
+        var nextTurnId = Guid.NewGuid().ToString("N");
+        var nextRunId = Guid.NewGuid().ToString("N");
+        var amendmentId = Guid.NewGuid().ToString("N");
+        var prepared = MultimodalWireTests.SingleImageInput();
+        var image = new SessionImageInputFact(SessionImageInputFact.SchemaName, turnId,
+                                              imageFirst ? null : amendmentId, 0, prepared.Input);
+        const string text = "same wording";
+        var imageText = image.ValidateAndGetText();
+        var initialText = imageFirst ? imageText : text;
+        var amendmentText = imageFirst ? text : imageText;
+        var session = new ChatSession(sessionId, store.Root,
+                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                               ChatApiKind.ChatCompletions));
+        var turn = new SessionTurn(turnId, initialText) { ImageInput = imageFirst ? image : null };
+        turn.AddRun(new SessionRun(runId, sessionId, turnId));
+        session.AddTurn(turn);
+        var context = new ConversationContext();
+        using var writer = new SessionStoreWriter(store.Root, sessionId);
+        await writer.SaveImagesAsync(prepared, token);
+        await writer.CommitAsync(session, context, token);
+
+        var accepted = new RunAmendment
+        {
+            Id = amendmentId, TurnId = turnId, RunId = runId, Text = amendmentText, DisplayText = amendmentText,
+            ImageInputId = imageFirst ? null : prepared.Input.Id
+        };
+        var records = new List<SessionLogRecord>();
+        if (!imageFirst) records.Add(image.ToRecord());
+        records.Add(AmendmentRecord(accepted));
+        if (keepMissingTextAmendment)
+            records.Add(AmendmentRecord(accepted with
+            {
+                Id = Guid.NewGuid().ToString("N"), Text = text, DisplayText = text, ImageInputId = null
+            }));
+        await writer.AppendRecordsAsync(records, token);
+
+        var initial = History(initialText, imageFirst ? prepared.Input : null);
+        var amendment = History(amendmentText, imageFirst ? null : prepared.Input);
+        var process = History("assistant progress", null) with { Kind = SessionHistoryKind.Process };
+        var existingItem = writeInitialHistory ? initial : amendment;
+        var lateItem = writeInitialHistory ? amendment : initial;
+        var written = await writer.AppendRecordsAsync([HistoryRecord(existingItem), HistoryRecord(process)], token);
+        var nextTurn = new SessionTurn(nextTurnId, text);
+        nextTurn.AddRun(new SessionRun(nextRunId, sessionId, nextTurnId));
+        session.AddTurn(nextTurn);
+        await writer.CommitAsync(session, context, token);
+        var nextUser = History(text, null) with { TurnId = nextTurnId, RunId = nextRunId };
+        var nextWritten = (await writer.AppendRecordsAsync([HistoryRecord(nextUser)], token)).Single();
+        var reader = new SessionHistoryReader();
+        var first = await reader.ReadPageAsync(store.Root, sessionId, 1, null, token);
+        Assert.That(first.Items.Single().Text, Is.EqualTo(initialText));
+
+        var late = (await writer.AppendRecordsAsync([HistoryRecord(lateItem)], token)).Single();
+        var expected = keepMissingTextAmendment
+            ? new[] { initialText, amendmentText, text, process.Text, text }
+            : new[] { initialText, amendmentText, process.Text, text };
+        var paged = new List<SessionHistoryItem>(first.Items);
+        var cursor = first.NextCursor;
+        for (var index = 1; index < expected.Length; index++)
+        {
+            Assert.That(cursor, Is.Not.Null);
+            var page = await reader.ReadPageAsync(store.Root, sessionId, 1, cursor, token);
+            Assert.That(page.UpperSequence, Is.EqualTo(first.UpperSequence));
+            paged.Add(page.Items.Single());
+            cursor = page.NextCursor;
+        }
+
+        Assert.That(cursor, Is.Null);
+        Assert.That(paged.Select(item => item.Text), Is.EqualTo(expected));
+        Assert.That(paged.Select(item => item.RunId),
+                    Is.EqualTo(Enumerable.Repeat(runId, expected.Length - 1).Append(nextRunId)));
+        Assert.That(paged.Select(item => item.Id).Distinct().Count(), Is.EqualTo(expected.Length));
+        Assert.That(paged[^1].Id, Is.EqualTo(nextWritten.Id));
+        var imageIndex = imageFirst ? 0 : 1;
+        Assert.That(paged[imageIndex].ImageInput?.Id, Is.EqualTo(prepared.Input.Id));
+        Assert.That(paged.Count(item => item.ImageInput is not null), Is.EqualTo(1));
+        var savedDisplay = written[0].Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!
+                                     .WithImageInputDisplayId();
+        var pagedDisplay = paged[writeInitialHistory ? 0 : 1];
+        Assert.That(JsonElement.DeepEquals(
+                        JsonSerializer.SerializeToElement(pagedDisplay, SessionHistoryJsonContext.Default.SessionHistoryItem),
+                        JsonSerializer.SerializeToElement(savedDisplay, SessionHistoryJsonContext.Default.SessionHistoryItem)),
+                    Is.True);
+        Assert.That(paged.Any(item => item.Id == late.Id), Is.False);
+
+        var fresh = await reader.ReadPageAsync(store.Root, sessionId, 10, null, token);
+        Assert.That(fresh.Items.Select(item => item.Text), Is.EqualTo(paged.Select(item => item.Text)));
+        Assert.That(fresh.Items[imageIndex].Id, Is.EqualTo(paged[imageIndex].Id));
+        var lateIndex = writeInitialHistory ? 1 : 0;
+        Assert.That(paged[lateIndex].Sequence, Is.LessThanOrEqualTo(first.UpperSequence));
+        Assert.That(fresh.Items[lateIndex].Sequence, Is.EqualTo(writer.CommitSequence));
+        if (lateItem.ImageInput is null)
+            Assert.That(fresh.Items[lateIndex].Id, Is.EqualTo(late.Id));
+
+        SessionHistoryItem History(string body, UserImageInput? pictures) => new()
+        {
+            Id = string.Empty, SessionId = sessionId, TurnId = turnId, RunId = runId,
+            Kind = SessionHistoryKind.User, Text = body, ImageInput = pictures
+        };
+
+        static SessionLogRecord HistoryRecord(SessionHistoryItem item) =>
+            new(string.Empty, "history", JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+
+        static SessionLogRecord AmendmentRecord(RunAmendment item) =>
+            new(string.Empty, "run-amendment", JsonSerializer.SerializeToElement(item, SessionLogJsonContext.Default.RunAmendment));
     }
 
     /// <summary>

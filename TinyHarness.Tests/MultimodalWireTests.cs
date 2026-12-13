@@ -135,6 +135,212 @@ public sealed class MultimodalWireTests
         Assert.That(sent.Body, Does.Contain($"data:image/png;base64,{FirstPng}"));
     }
 
+    [TestCase(ChatApiKind.ChatCompletions)]
+    [TestCase(ChatApiKind.Responses)]
+    public async Task NativeImageTurn_RestoresOriginalsAndResendsInRecordedOrder(ChatApiKind api)
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var cancellation = TestContext.CurrentContext.CancellationToken;
+        const string modelName = "offline-vision";
+        const string endpoint = "http://127.0.0.1/v1/";
+        var identity = new SessionModelIdentity(modelName, endpoint, api);
+        var options = new AgentOptions { Model = modelName, MaxAgentSteps = 8, DefaultToolTimeoutSeconds = 30 };
+        var a = Attachment(FirstPng, "image/png", 1);
+        var b = Attachment(SecondJpeg, "image/jpeg", 2);
+        var c = Attachment(ThirdPng, "image/png", 3);
+        var content = new UserImageInput(Guid.NewGuid(),
+                                        [UserInputPart.FromText("期望 "), UserInputPart.FromImage(c.Image.Id),
+                                         UserInputPart.FromText("\n对照 "), UserInputPart.FromImage(a.Image.Id),
+                                         UserInputPart.FromText("、"), UserInputPart.FromImage(b.Image.Id),
+                                         UserInputPart.FromImage(c.Image.Id)],
+                                        [a.Image, b.Image, c.Image]);
+        var input = new PreparedUserImageInput(content, new[] { a, b, c }
+            .ToImmutableDictionary(pair => pair.Image.Id, pair => pair.Bytes));
+        var response = api == ChatApiKind.Responses
+            ? MicrosoftAiChatClientResponsesTests.TextSse("done")
+            : MicrosoftAiChatClientTests.CompleteTextSse("done");
+        using var replay = new ModelHttpReplay(response, response);
+        using var http = new HttpClient(replay, disposeHandler: false);
+        string sessionId;
+
+        using (var client = ModelHttpReplay.CreateClient(http, api, modelName, endpoint, "test-key"))
+        using (var host = new ChatSessionHost(workspace.Root, identity, options, client, new ToolRegistry([]), "sys",
+                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id)))
+        {
+            sessionId = host.Session.Id;
+            await host.ChangeModelAsync(new SessionModelBinding(identity, client, null, null, ownsClient: false)
+            {
+                SupportsImageInput = true
+            }, cancellation);
+            var run = await host.SubmitTurnAsync(input, cancellation);
+            Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed), run.Result?.Error);
+            Assert.That(host.PersistenceWarning, Is.Null);
+        }
+
+        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, sessionId, cancellation))!;
+        var restored = SessionResume.Restore(snapshot, workspace.Root, identity, "sys");
+        Assert.That(restored.Session.Turns.Single().ImageInput!.Input.Matches(content), Is.True);
+        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, sessionId, 20, null, cancellation);
+        Assert.That(history.Items.Single(item => item.Kind == "user").ImageInput!.Matches(content), Is.True);
+        var journal = await File.ReadAllTextAsync(Path.Combine(store.Root, sessionId + SessionStoreWriter.LogFileSuffix),
+                                                   cancellation);
+        Assert.That(journal, Does.Contain("\"kind\":\"user-input\"").And.Not.Contain("data:image/"));
+        Assert.That(journal, Does.Not.Contain(FirstPng).And.Not.Contain(SecondJpeg).And.Not.Contain(ThirdPng));
+
+        using (var client = ModelHttpReplay.CreateClient(http, api, modelName, endpoint, "test-key"))
+        using (var host = new ChatSessionHost(restored.Session, restored.Context, options, client, new ToolRegistry([]),
+                                             "sys", sessionWriter:
+                                             await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null, cancellation)))
+        {
+            await host.ChangeModelAsync(new SessionModelBinding(identity, client, null, null, ownsClient: false)
+            {
+                SupportsImageInput = true
+            }, cancellation);
+            var run = await host.SubmitTurnAsync("follow up", cancellation);
+            Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed), run.Result?.Error);
+        }
+
+        Assert.That(replay.Requests, Has.Count.EqualTo(2));
+        foreach (var request in replay.Requests)
+        {
+            using var json = JsonDocument.Parse(request);
+            var messages = json.RootElement.GetProperty(api == ChatApiKind.Responses ? "input" : "messages");
+            var images = messages.EnumerateArray().Where(message => message.TryGetProperty("role", out var role) &&
+                                                                    role.GetString() == "user")
+                                 .SelectMany(message => message.GetProperty("content").ValueKind == JsonValueKind.Array
+                                     ? message.GetProperty("content").EnumerateArray().ToArray() : [])
+                                 .Where(part => part.TryGetProperty("image_url", out _))
+                                 .Select(part => part.GetProperty("image_url"))
+                                 .Select(value => (value.ValueKind == JsonValueKind.String ? value : value.GetProperty("url"))
+                                                  .GetString()!.Split(',')[1]).ToArray();
+            Assert.That(images, Is.EqualTo(new[] { ThirdPng, FirstPng, SecondJpeg, ThirdPng }));
+        }
+
+        var originals = Path.Combine(store.Root, sessionId + ".images");
+        Assert.That(Directory.EnumerateFiles(originals).Count(), Is.EqualTo(3));
+        await SessionStoreDeletion.DeleteAsync(store.Root, workspace.Root, sessionId, cancellation);
+        Assert.That(Directory.Exists(originals), Is.False);
+    }
+
+    [Test]
+    public async Task ImageProjection_OldTargetImagesStayTextOnNewVisualTarget()
+    {
+        var options = ImageBudgetOptions(encodedByteLimit: false);
+        var context = new ConversationContext(options.Context);
+        var oldImage = BudgetImageMessage(3400, 1);
+        context.Append(ChatMessage.System("sys"));
+        context.Append(oldImage);
+        context.Append(ChatMessage.Assistant("previous visual answer"));
+
+        var recent = SingleImageInput();
+        var client = new FakeChatClient();
+        client.Enqueue(FakeChatClient.Text("done"));
+        var loop = new AgentLoop(client, new ToolRegistry([]), options, null, null, context: context)
+        {
+            ImageProjection = new UserImageRequestProjection(2, (image, _) =>
+                Task.FromResult(recent.Originals[image.Id].ToArray()))
+        };
+
+        var result = await loop.RunTurnAsync("sys", ImageMessage(recent.Input, 2),
+                                             TestContext.CurrentContext.CancellationToken);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
+        Assert.That(result.Compactions, Is.Zero);
+        var request = TestAssert.Single(client.RequestLog);
+        Assert.That(request.Messages[1].Content, Does.StartWith(oldImage.Content).And.Contain("were not sent"));
+        Assert.That(request.Messages[1].ImageInput, Is.Null);
+        Assert.That(TestAssert.Single(request.UserContent!).Key, Is.EqualTo(3));
+        Assert.That(context.Messages[1], Is.SameAs(oldImage));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task HostImageBudget_SeparatesRejectedOrFailedInputAcrossReopen(bool summaryFails)
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var identity = new SessionModelIdentity("offline-vision", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
+        var options = ImageBudgetOptions(encodedByteLimit: true);
+        var originals = LargeImageBytes();
+        var first = TwoLargeImages(originals);
+        var overBudget = TwoLargeImages(originals);
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("first answer"));
+        if (summaryFails)
+        {
+            model.Enqueue(FakeChatClient.Text("second answer"));
+            model.Enqueue(FakeChatClient.Text("third answer"));
+            model.Enqueue(FakeChatClient.Text(string.Empty));
+        }
+        model.Enqueue(FakeChatClient.Text("continued in the same host"));
+
+        string id;
+        using (var host = new ChatSessionHost(workspace.Root, identity, options, model, new ToolRegistry([]), "sys",
+                                             sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId)))
+        {
+            id = host.Session.Id;
+            await host.ChangeModelAsync(new SessionModelBinding(identity, model, options.Context, null, ownsClient: false)
+            {
+                SupportsImageInput = true
+            }, token);
+            Assert.That((await host.SubmitTurnAsync(first, token)).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+            if (summaryFails)
+            {
+                Assert.That((await host.SubmitTurnAsync("second question", token)).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+                Assert.That((await host.SubmitTurnAsync("third question", token)).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+                var failed = await host.SubmitTurnAsync(overBudget, token);
+                Assert.That(failed.Result?.Status, Is.EqualTo(AgentStatus.Failed));
+                Assert.That(failed.Result?.Error, Does.Contain("encoded image limit"));
+                Assert.That(model.RequestLog[3].Messages[^1].Content, Does.Contain("CONTEXT CHECKPOINT COMPACTION"));
+                Assert.That(model.RequestLog[3].UserContent, Is.Null);
+            }
+            else
+            {
+                var error = await TestAssert.ThrowsAsync<InvalidDataException>(() => host.SubmitTurnAsync(overBudget, token));
+                Assert.That(error.Message, Does.Contain("encoded image limit"));
+                Assert.That(host.Session.Turns, Has.Count.EqualTo(1));
+                Assert.That(model.Requests, Is.EqualTo(1));
+            }
+
+            var continued = await host.SubmitTurnAsync("keep going with text", token);
+            Assert.That(continued.Result?.Status, Is.EqualTo(AgentStatus.Completed), continued.Result?.Error);
+            Assert.That(model.Requests, Is.EqualTo(summaryFails ? 5 : 2));
+        }
+
+        using var reopened = await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, token);
+        var snapshot = reopened.LoadedSnapshot!;
+        Guid[] expectedIds = summaryFails ? [first.Input.Id, overBudget.Input.Id] : [first.Input.Id];
+        var canonicalIds = snapshot.Conversation!.Messages.Where(message => message.ImageInputId.HasValue)
+                                   .Select(message => message.ImageInputId!.Value);
+        Assert.That(canonicalIds, Is.EqualTo(expectedIds));
+        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, id, 100, null, token);
+        Assert.That(history.Items.Where(item => item.ImageInput is not null).Select(item => item.ImageInput!.Id),
+                    Is.EqualTo(expectedIds));
+        var imageDirectory = Path.Combine(store.Root, id + ".images");
+        Assert.That(Directory.EnumerateFiles(imageDirectory).Count(), Is.EqualTo(summaryFails ? 4 : 2));
+
+        var restored = SessionResume.Restore(snapshot, workspace.Root, identity, "sys");
+        var resumedModel = new FakeChatClient();
+        resumedModel.Enqueue(FakeChatClient.Text("continued after reopen"));
+        using var resumed = new ChatSessionHost(restored.Session, restored.Context, options, resumedModel,
+                                                new ToolRegistry([]), "sys", sessionWriter: reopened);
+        await resumed.ChangeModelAsync(new SessionModelBinding(identity, resumedModel, options.Context, null, ownsClient: false)
+        {
+            SupportsImageInput = true
+        }, token);
+        var result = await resumed.SubmitTurnAsync("keep going after reopen", token);
+        Assert.That(result.Result?.Status, Is.EqualTo(AgentStatus.Completed), result.Result?.Error);
+        var request = TestAssert.Single(resumedModel.RequestLog);
+        Assert.That(request.Messages.Where(message => message.ImageInput is not null)
+                           .Select(message => message.ImageInput!.Input.Id), Is.EqualTo(new[] { first.Input.Id }));
+        Assert.That(TestAssert.Single(request.UserContent!).Value.OfType<ProjectedUserContent.Image>().Count(), Is.EqualTo(2));
+        var imageLabels = first.Input.ValidateAndGetText();
+        Assert.That(request.Messages.Count(message => message.Role == ChatRole.User && message.Content == imageLabels), Is.EqualTo(1));
+        Assert.That(request.Messages.Any(message => message.Content.Contains("were not sent", StringComparison.Ordinal)), Is.False);
+    }
+
     internal static ImmutableArray<byte> LargeImageBytes()
     {
         var bytes = new byte[UserImageInput.MaxImageBytes];

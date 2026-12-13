@@ -149,6 +149,137 @@ public class SessionStoreTombstoneTests
                     Is.True);
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Delete_ImageCleanupFailureCanRetryWithoutTouchingAdjacentSession(bool migrated)
+    {
+        using var temp = new TestTempDir();
+        var workspace = temp.CreateDirectory("workspace");
+        var store = temp.CreateDirectory("sessions");
+        var token = TestContext.CurrentContext.CancellationToken;
+        if (migrated) await CreateMigratedStoreAsync(store);
+
+        var sessionId = await CommitSessionAsync(store, workspace);
+        var adjacentId = await CommitSessionAsync(store, workspace);
+        var image = MultimodalWireTests.SingleImageInput();
+        foreach (var id in new[] { sessionId, adjacentId })
+        {
+            using var writer = await SessionStoreWriter.OpenExistingAsync(store, id, null, token);
+            await writer.SaveImagesAsync(image, token);
+        }
+
+        var imageDirectory = Path.Combine(store, sessionId + ".images");
+        var adjacentOriginal = Path.Combine(store, adjacentId + ".images", $"{image.Input.Attachments[0].Id:N}.original");
+        var log = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
+        var adjacentLog = Path.Combine(store, adjacentId + SessionStoreWriter.LogFileSuffix);
+        var adjacentLogBytes = await File.ReadAllBytesAsync(adjacentLog, token);
+        var unexpectedEntry = Path.Combine(imageDirectory, "unexpected.txt");
+        await File.WriteAllTextAsync(unexpectedEntry, "simulated cleanup failure", token);
+        var operations = new SessionStoreOperations();
+
+        var error = await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => operations.DeleteSessionPermanentlyAsync(store, workspace, sessionId, token));
+        Assert.That(error.Message, Does.Contain("Unexpected entry"));
+        Assert.That(File.Exists(log), Is.False);
+        Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.EqualTo(!migrated));
+        Assert.That(File.Exists(unexpectedEntry), Is.True);
+        Assert.That(File.Exists(adjacentOriginal), Is.True);
+        if (migrated)
+        {
+            var pending = await SessionStoreTombstoneStore.ListPendingAsync(store, token);
+            Assert.That(pending.Select(item => item.SessionId), Is.EqualTo(new[] { sessionId }));
+        }
+
+        File.Delete(unexpectedEntry);
+        var issues = await operations.RecoverPendingSessionDeletionsAsync(store, token);
+
+        Assert.That(issues, Is.Empty);
+        Assert.That(File.Exists(log), Is.False);
+        Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.False);
+        Assert.That(Directory.Exists(imageDirectory), Is.False);
+        Assert.That(await File.ReadAllBytesAsync(adjacentLog, token), Is.EqualTo(adjacentLogBytes));
+        Assert.That(await File.ReadAllBytesAsync(adjacentOriginal, token),
+                    Is.EqualTo(image.Originals[image.Input.Attachments[0].Id].ToArray()));
+        if (migrated)
+        {
+            Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, token), Is.Empty);
+            Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, sessionId, token), Is.True);
+            Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, adjacentId, token), Is.False);
+        }
+    }
+
+    [Test]
+    [Platform("Win")]
+    public async Task LegacyDelete_ReaderBlocksStagingThenPartialImageCleanupStaysPending()
+    {
+        using var temp = new TestTempDir();
+        var workspace = temp.CreateDirectory("workspace");
+        var store = temp.CreateDirectory("sessions");
+        var token = TestContext.CurrentContext.CancellationToken;
+        var sessionId = await CommitSessionAsync(store, workspace);
+        var adjacentId = await CommitSessionAsync(store, workspace);
+        var images = Enumerable.Range(0, 3).Select(_ => MultimodalWireTests.SingleImageInput()).ToArray();
+        foreach (var id in new[] { sessionId, adjacentId })
+        {
+            using var writer = await SessionStoreWriter.OpenExistingAsync(store, id, null, token);
+            foreach (var image in images) await writer.SaveImagesAsync(image, token);
+        }
+        await BuildIndexAsync(store);
+
+        var log = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
+        var originals = OriginalPaths(sessionId);
+        var adjacentOriginals = OriginalPaths(adjacentId);
+        var operations = new SessionStoreOperations();
+        // 与历史扫描器相同的读共享模式，允许 writer 持锁，但阻止移动或删除该日志。
+        using (File.Open(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            await TestAssert.ThrowsAsync<SessionStoreException>(
+                () => operations.DeleteSessionPermanentlyAsync(store, workspace, sessionId, token));
+            Assert.That(File.Exists(log), Is.True);
+            Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.False);
+            Assert.That(originals.All(File.Exists), Is.True);
+            Assert.That(await SessionStoreReader.ReadAsync(store, sessionId, token), Is.Not.Null);
+        }
+
+        using (File.Open(originals[0], FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (File.Open(originals[1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            var failure = await TestAssert.ThrowsAsync<SessionStoreException>(
+                () => operations.DeleteSessionPermanentlyAsync(store, workspace, sessionId, token));
+            Assert.That(failure.Message, Does.Contain("2 image file(s)"));
+            Assert.That(File.Exists(log), Is.False);
+            Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.True);
+            Assert.That(File.Exists(originals[0]) && File.Exists(originals[1]), Is.True);
+            Assert.That(File.Exists(originals[2]), Is.False);
+            await TestAssert.ThrowsAsync<SessionStoreException>(() => SessionStoreReader.ReadAsync(store, sessionId, token));
+            await TestAssert.ThrowsAsync<SessionStoreException>(
+                () => new SessionHistoryReader().ReadPageAsync(store, sessionId, 10, null, token));
+            Assert.Throws<SessionStoreException>(() =>
+            {
+                using var reused = new SessionStoreWriter(store, sessionId);
+            });
+            var summaries = await new SessionListProjection(store).ListSummariesAsync(new SessionSummaryQuery(), token);
+            Assert.That(summaries.Select(item => item.Id), Is.EqualTo(new[] { adjacentId }));
+            Assert.That(await operations.RecoverPendingSessionDeletionsAsync(store, token), Has.Count.EqualTo(1));
+            Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.True);
+        }
+
+        Assert.That(await operations.RecoverPendingSessionDeletionsAsync(store, token), Is.Empty);
+        Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.False);
+        Assert.That(Directory.Exists(Path.GetDirectoryName(originals[0])), Is.False);
+        for (var index = 0; index < images.Length; index++)
+        {
+            var attachment = images[index].Input.Attachments[0];
+            Assert.That(await File.ReadAllBytesAsync(adjacentOriginals[index], token),
+                        Is.EqualTo(images[index].Originals[attachment.Id].ToArray()));
+        }
+        Assert.That(await SessionStoreReader.ReadAsync(store, adjacentId, token), Is.Not.Null);
+
+        string[] OriginalPaths(string id) =>
+            images.Select(image => Path.Combine(store, id + ".images", $"{image.Input.Attachments[0].Id:N}.original"))
+                  .ToArray();
+    }
+
     [Test]
     public async Task Reads_ExcludeSessionWhoseDeletionIsStillPending()
     {
