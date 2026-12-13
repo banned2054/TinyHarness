@@ -1,15 +1,19 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 
@@ -101,6 +105,759 @@ public class SessionRunControlTests
         Assert.That(script.Requests, Is.EqualTo(2));
         Assert.That(host.PersistenceWarning, Is.Null);
     }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task MultimodalAmendment_RestoresOnlyAppliedImagesInCanonicalOrder(bool apply)
+    {
+        using var store = new TestTempDir();
+        var script = new FakeChatClient();
+        script.Enqueue(FakeChatClient.Text("initial answer"));
+        script.Enqueue(FakeChatClient.Text("follow-up answer"));
+        var model = new GateModel(script);
+        using var host = Host(model, directory: store.Root);
+        var token = TestContext.CurrentContext.CancellationToken;
+        await host.ChangeModelAsync(new SessionModelBinding(Identity, model, null, null, ownsClient: false)
+        {
+            SupportsImageInput = true
+        }, token);
+        var running = host.SubmitTurnAsync("initial question", token);
+        await model.Entered.Task.WaitAsync(TestTimeout, token);
+        var input = MultimodalWireTests.SingleImageInput();
+        var queued = await host.QueueAmendmentAsync(input, token);
+        var before = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        Assert.That(before.Amendments.Single().CanonicalMessageIndex, Is.Null);
+        Assert.That(before.Conversation!.Messages.Any(message => message.ImageInputId == input.Input.Id), Is.False);
+        if (apply) model.Release.TrySetResult();
+        else host.CancelRun();
+        var run = await running.WaitAsync(TestTimeout, token);
+        Assert.That(run.Result?.Status, Is.EqualTo(apply ? AgentStatus.Completed : AgentStatus.Cancelled), run.Result?.Error);
+
+        var stored = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        var amendment = stored.Amendments.Single();
+        Assert.That(amendment.Id, Is.EqualTo(queued.Id));
+        Assert.That(amendment.CanonicalMessageIndex.HasValue, Is.EqualTo(apply));
+        Assert.That(amendment.ImageInput?.Input.Id, Is.EqualTo(input.Input.Id));
+        Assert.That(stored.Conversation!.Messages.Count(message => message.ImageInputId == input.Input.Id),
+                    Is.EqualTo(apply ? 1 : 0));
+        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, host.Session.Id, 200, null, token);
+        Assert.That(history.Items.Where(item => item.Kind == "user").Select(item => item.Text),
+                    Is.EqualTo(new[] { "initial question", "[图1]" }));
+        Assert.That(script.RequestLog.Count(request => request.UserContent is { Count: > 0 }), Is.EqualTo(apply ? 1 : 0));
+    }
+
+    [TestCase("pause")]
+    [TestCase("amendment")]
+    [TestCase("cancel")]
+    public async Task ImageRead_RechecksRunControlBeforeDispatch(string change)
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("done"));
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var sink = new CallbackSink(value =>
+        {
+            if (value.Kind == HostEventKind.RunControlChanged && Equals(value.Payload, "paused")) paused.TrySetResult();
+            return Task.CompletedTask;
+        });
+        using var host = new ChatSessionHost(workspace.Root, Identity, Options with { MaxAgentSteps = 1 }, model,
+                                             new ToolRegistry([]), "sys", events: sink,
+                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id))
+        {
+            BeforeImageReadForTests = async (_, cancellation) =>
+            {
+                if (Interlocked.Increment(ref reads) != 1) return;
+                read.TrySetResult();
+                await release.Task.WaitAsync(cancellation);
+            }
+        };
+        await EnableImagesAsync(host, model, token);
+        var running = host.SubmitTurnAsync(MultimodalWireTests.SingleImageInput(), token);
+        try
+        {
+            await read.Task.WaitAsync(TestTimeout, token);
+            if (change == "pause") Assert.That(host.RequestPause(), Is.True);
+            if (change == "amendment") await host.QueueAmendmentAsync("updated while loading the image", token);
+            if (change == "cancel") Assert.That(host.CancelRun(), Is.True);
+            release.TrySetResult();
+            if (change == "pause")
+            {
+                await paused.Task.WaitAsync(TestTimeout, token);
+                Assert.That(model.RequestLog, Is.Empty);
+                Assert.That(host.ResumeRun(), Is.True);
+            }
+
+            var result = (await running.WaitAsync(TestTimeout, token)).Result!;
+            if (change == "cancel")
+            {
+                Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled));
+                Assert.That(model.RequestLog, Is.Empty);
+                Assert.That(reads, Is.EqualTo(1));
+                return;
+            }
+
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
+            Assert.That(result.Steps, Is.EqualTo(1));
+            Assert.That(reads, Is.EqualTo(2));
+            var request = TestAssert.Single(model.RequestLog);
+            Assert.That(request.UserContent, Has.Count.EqualTo(1));
+            Assert.That(request.Messages[^1].Content,
+                        Is.EqualTo(change == "amendment" ? "updated while loading the image" : "[图1]"));
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (!running.IsCompleted) host.CancelRun();
+            await running.WaitAsync(TestTimeout);
+        }
+    }
+
+    [Test]
+    public async Task ImageRead_UnknownAmendmentCommitStopsWritesAndModelDispatch()
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var model = new FakeChatClient();
+        SessionStoreWriter writer = null!;
+        using var host = new ChatSessionHost(workspace.Root, Identity, Options, model, new ToolRegistry([]), "sys",
+                                             sessionWriterFactory: id => writer = new SessionStoreWriter(store.Root, id)
+        {
+            InjectWriteFault = (batch, phase) =>
+            {
+                if (phase == "after-flush" && batch.Records.Any(record => record.Kind == "run-amendment"))
+                    throw new IOException("indeterminate amendment append");
+            }
+        })
+        {
+            BeforeImageReadForTests = async (_, cancellation) =>
+            {
+                read.TrySetResult();
+                await release.Task.WaitAsync(cancellation);
+            }
+        };
+        await EnableImagesAsync(host, model, token);
+        var input = MultimodalWireTests.SingleImageInput();
+        var running = host.SubmitTurnAsync(input, token);
+        try
+        {
+            await read.Task.WaitAsync(TestTimeout, token);
+            var sequence = writer.CommitSequence;
+            const string amendment = "possibly committed, never sent";
+            await TestAssert.ThrowsAsync<SessionStoreException>(() => host.QueueAmendmentAsync(amendment, token));
+            Assert.That(writer.IsHealthy, Is.False);
+            var length = new FileInfo(writer.SnapshotPath).Length;
+            release.TrySetResult();
+
+            var result = (await running.WaitAsync(TestTimeout, token)).Result!;
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(result.Error, Does.Contain("journal is unhealthy"));
+            Assert.That(host.PersistenceWarning, Does.Contain("indeterminate amendment append"));
+            Assert.That(model.RequestLog, Is.Empty);
+            Assert.That(writer.CommitSequence, Is.EqualTo(sequence));
+            Assert.That(new FileInfo(writer.SnapshotPath).Length, Is.EqualTo(length));
+            await TestAssert.ThrowsAsync<InvalidOperationException>(() => host.SubmitTurnAsync("continue", token));
+
+            var snapshot = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+            var recovered = TestAssert.Single(snapshot.Amendments);
+            Assert.That(recovered.Text, Is.EqualTo(amendment));
+            Assert.That(recovered.CanonicalMessageIndex, Is.Null);
+            Assert.That(snapshot.Conversation!.Messages.Any(message => message.Content == amendment), Is.False);
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (!running.IsCompleted) host.CancelRun();
+            await running.WaitAsync(TestTimeout);
+        }
+    }
+
+    [TestCase("after-line")]
+    [TestCase("after-flush")]
+    public async Task UnknownAmendmentDuringToolStart_NeverEntersOrdinaryTool(string faultPhase)
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.ToolCall("probe", "{}"));
+        var tool = new FakeTool("probe");
+        var sink = new CallbackSink(async value =>
+        {
+            if (value.Kind != HostEventKind.ToolStarted) return;
+            started.TrySetResult();
+            await releaseStart.Task.WaitAsync(token);
+        });
+        SessionStoreWriter writer = null!;
+        using var host = new ChatSessionHost(workspace.Root, Identity, Options, model, new ToolRegistry([tool]), "sys",
+                                             events: sink, sessionWriterFactory: id => writer = new SessionStoreWriter(store.Root, id)
+        {
+            InjectWriteFault = (batch, phase) =>
+            {
+                if (phase != faultPhase || !batch.Records.Any(record => record.Kind == "run-amendment")) return;
+                writing.TrySetResult();
+                releaseWrite.Task.WaitAsync(TestTimeout, token).GetAwaiter().GetResult();
+                throw new IOException("indeterminate amendment during tool dispatch");
+            }
+        });
+        var run = host.SubmitTurnAsync("initial", token);
+        Task<RunAmendment>? enqueue = null;
+        try
+        {
+            await started.Task.WaitAsync(TestTimeout, token);
+            var queued = Task.Run(() => host.QueueAmendmentAsync("only discuss", token), token);
+            enqueue = queued;
+            await writing.Task.WaitAsync(TestTimeout, token);
+            var sequence = writer.CommitSequence;
+            releaseStart.TrySetResult();
+            releaseWrite.TrySetResult();
+            await TestAssert.ThrowsAsync<SessionStoreException>(() => queued);
+            var result = (await run.WaitAsync(TestTimeout, token)).Result!;
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(result.Error, Does.Contain("journal is unhealthy"));
+            Assert.That(result.PersistenceWarning, Does.Contain("indeterminate amendment during tool dispatch"));
+            Assert.That(TestAssert.Single(result.ToolCalls!).State, Is.EqualTo(ToolCallExecutionState.KnownNotStarted));
+            Assert.That(result.ToolExecutions, Is.Zero);
+            Assert.That(tool.ExecuteCount, Is.Zero);
+            Assert.That(model.Requests, Is.EqualTo(1));
+            Assert.That(writer.IsHealthy, Is.False);
+            Assert.That(writer.CommitSequence, Is.EqualTo(sequence));
+        }
+        finally
+        {
+            releaseStart.TrySetResult();
+            releaseWrite.TrySetResult();
+            if (!run.IsCompleted) host.CancelRun();
+            await run.WaitAsync(TestTimeout);
+            if (enqueue is not null)
+                try { await enqueue.WaitAsync(TestTimeout); }
+                catch (SessionStoreException) { }
+        }
+    }
+
+    [Test]
+    public async Task ImageAmendment_DiscoveryUsesInitialInputBudgetBeforePersisting()
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("initial answer"));
+        var originals = MultimodalWireTests.LargeImageBytes();
+        var first = MultimodalWireTests.TwoLargeImages(originals);
+        var extra = MultimodalWireTests.TwoLargeImages(originals);
+        var discovery = new GatedDiscovery(fail: false);
+        using var host = new ChatSessionHost(workspace.Root, Identity, Options, model, new ToolRegistry([]), "sys",
+                    new PermissionEngine(workspace.Root, resourcePolicy: new TestResourcePolicy(workspace.Root)),
+                    mcpTools: discovery, sessionWriterFactory: id => new SessionStoreWriter(store.Root, id));
+        await EnableImagesAsync(host, model, token);
+        var running = host.SubmitTurnAsync(first, token);
+        try
+        {
+            await discovery.Entered.Task.WaitAsync(TestTimeout, token);
+            var error = await TestAssert.ThrowsAsync<InvalidDataException>(() => host.QueueAmendmentAsync(extra, token));
+            Assert.That(error.Message, Does.Contain("encoded image limit"));
+            Assert.That(extra.Input.Attachments.Any(image => File.Exists(OriginalPath(store.Root, host.Session.Id, image.Id))),
+                        Is.False);
+        }
+        finally
+        {
+            discovery.Release.TrySetResult();
+            await running.WaitAsync(TestTimeout);
+        }
+
+        Assert.That((await running).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(host.Session.Amendments, Is.Empty);
+        Assert.That(model.Requests, Is.EqualTo(1));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ImageAdmission_CountsKnownToolOrPermissionCostBeforeSaving(bool permissionCost)
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var context = new ContextOptions { ContextWindowTokens = 1000, ReservedOutputTokens = 32 };
+        var options = Options with { Context = context };
+        var permissions = new PermissionEngine(workspace.Root, resourcePolicy: new TestResourcePolicy(workspace.Root));
+        if (permissionCost) permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+        var tools = new ToolRegistry(permissionCost ? [] : [new FakeTool("large-schema", new string('s', 1600))]);
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("text answer"));
+        using var host = new ChatSessionHost(workspace.Root, Identity, options, model, tools, "sys", permissions,
+                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id));
+        await EnableImagesAsync(host, model, token, context);
+        var input = ImageWithLongText(1380);
+
+        var rejection = await TestAssert.ThrowsAsync<InvalidDataException>(() => host.SubmitTurnAsync(input, token));
+
+        Assert.That(rejection.Message, Does.Contain("exceed the model window"));
+        Assert.That(host.Session.Turns, Is.Empty);
+        Assert.That(model.RequestLog, Is.Empty);
+        Assert.That(input.Input.Attachments.Any(image => File.Exists(OriginalPath(store.Root, host.Session.Id, image.Id))),
+                    Is.False);
+        var continued = await host.SubmitTurnAsync("short text", token);
+        Assert.That(continued.Result?.Status, Is.EqualTo(AgentStatus.Completed), continued.Result?.Error);
+    }
+
+    [TestCase("initial-over-budget")]
+    [TestCase("legacy-log")]
+    [TestCase("initial-over-budget-with-amendment")]
+    [TestCase("only-combined-over-budget")]
+    public async Task ImageRejectedAfterDiscovery_OnlyOmitsAnIndependentlyOversizedInitialInput(string scenario)
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var context = new ContextOptions { ContextWindowTokens = 2400, ReservedOutputTokens = 32 };
+        var options = Options with { Context = context };
+        var initialOverBudget = scenario != "only-combined-over-budget";
+        var queueAmendment = scenario is "initial-over-budget-with-amendment" or "only-combined-over-budget";
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("first image delivered"));
+        model.Enqueue(FakeChatClient.Text("continued in the same host"));
+        var discovery = new GatedDiscovery(fail: false, tools: [new FakeTool("large-schema", new string('s', 5600))],
+                                            gateRequest: 2);
+        var accepted = MultimodalWireTests.SingleImageInput();
+        var initial = ImageWithLongText(initialOverBudget ? 3600 : 160);
+        var initialText = initial.Input.ValidateAndGetText();
+        var amendment = MultimodalWireTests.SingleImageInput();
+        var permissions = new PermissionEngine(workspace.Root, resourcePolicy: new TestResourcePolicy(workspace.Root));
+        string id;
+        using (var host = new ChatSessionHost(workspace.Root, Identity, options, model, new ToolRegistry([]), "sys", permissions,
+                                             mcpTools: discovery, sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId)))
+        {
+            id = host.Session.Id;
+            await EnableImagesAsync(host, model, token, context);
+            Assert.That((await host.SubmitTurnAsync(accepted, token)).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+            var running = host.SubmitTurnAsync(initial, token);
+            SessionRun failedRun;
+            try
+            {
+                await discovery.Entered.Task.WaitAsync(TestTimeout, token);
+                if (queueAmendment) await host.QueueAmendmentAsync(amendment, token);
+            }
+            finally
+            {
+                discovery.Release.TrySetResult();
+                failedRun = await running.WaitAsync(TestTimeout, token);
+            }
+
+            var failed = failedRun.Result!;
+            Assert.That(failed.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(failed.Error, Does.Contain("the model window"));
+            AssertRejection(failed.Budget);
+            Assert.That(model.Requests, Is.EqualTo(1));
+            var continued = await host.SubmitTurnAsync("continue with text", token);
+            Assert.That(continued.Result?.Status, Is.EqualTo(AgentStatus.Completed), continued.Result?.Error);
+            AssertProjectedHistory(model.RequestLog[^1]);
+        }
+
+        using var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, token);
+        var snapshot = writer.LoadedSnapshot!;
+        AssertRejection(snapshot.Turns[1].Runs[0].Budget);
+        Assert.That(snapshot.Conversation!.Messages.Any(message => message.ImageInputId == initial.Input.Id), Is.True);
+        Assert.That(snapshot.Conversation.Messages.Any(message => message.ImageInputId == amendment.Input.Id), Is.False);
+        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, id, 100, null, token);
+        Assert.That(history.Items.Any(item => item.ImageInput?.Id == initial.Input.Id && item.Text == initialText), Is.True);
+        if (queueAmendment)
+        {
+            var savedAmendment = TestAssert.Single(snapshot.Amendments);
+            Assert.That(savedAmendment.ImageInput?.Input.Id, Is.EqualTo(amendment.Input.Id));
+            Assert.That(savedAmendment.CanonicalMessageIndex, Is.Null);
+            Assert.That(history.Items.Any(item => item.ImageInput?.Id == amendment.Input.Id), Is.True);
+        }
+        if (scenario == "legacy-log")
+        {
+            var turns = snapshot.Turns.ToArray();
+            var failed = turns[1].Runs[0];
+            turns[1] = turns[1] with { Runs = [failed with { Budget = failed.Budget! with { UndispatchedImageInputIds = null } }] };
+            snapshot = snapshot with { Turns = turns };
+        }
+        var restored = SessionResume.Restore(snapshot, workspace.Root, Identity, "sys");
+        var resumedModel = new FakeChatClient();
+        resumedModel.Enqueue(FakeChatClient.Text("resumed"));
+        using var resumed = new ChatSessionHost(restored.Session, restored.Context, options, resumedModel,
+                                                new ToolRegistry([]), "sys", permissions, sessionWriter: writer, mcpTools: discovery);
+        await EnableImagesAsync(resumed, resumedModel, token, context);
+        var resumedRun = await resumed.SubmitTurnAsync("text after reopening", token);
+        Assert.That(resumedRun.Result?.Status, Is.EqualTo(AgentStatus.Completed), resumedRun.Result?.Error);
+        AssertProjectedHistory(TestAssert.Single(resumedModel.RequestLog));
+
+        void AssertRejection(RunBudgetSnapshot? budget)
+        {
+            Assert.That(budget, Is.Not.Null);
+            if (initialOverBudget)
+                Assert.That(budget!.UndispatchedImageInputIds, Is.EqualTo(new[] { initial.Input.Id }));
+            else
+                Assert.That(budget!.UndispatchedImageInputIds, Is.Null);
+        }
+
+        void AssertProjectedHistory(ChatCompletionRequest request)
+        {
+            Assert.That(request.Messages.Any(message => message.Content.Contains(initialText, StringComparison.Ordinal)),
+                        Is.EqualTo(!initialOverBudget));
+            Assert.That(request.Messages.Where(message => message.ImageInput is not null)
+                               .Select(message => message.ImageInput!.Input.Id), Is.EqualTo(new[] { accepted.Input.Id }));
+        }
+    }
+
+    private static PreparedUserImageInput ImageWithLongText(int length)
+    {
+        var image = MultimodalWireTests.SingleImageInput();
+        var text = UserInputPart.FromText(new string('u', length));
+        return image with { Input = image.Input with { Parts = [text, .. image.Input.Parts] } };
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ImageAmendment_ImpossibleBudgetNeverAddsCanonicalInput(bool beforeDispatch)
+    {
+        using var store = new TestTempDir();
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("first answer"));
+        model.Enqueue(FakeChatClient.Text("second answer"));
+        model.Enqueue(FakeChatClient.Text("continued"));
+        var gatedModel = new GateModel(model, gateRequest: 2);
+        IChatCompletionClient client = beforeDispatch ? model : gatedModel;
+        var originals = MultimodalWireTests.LargeImageBytes();
+        var first = MultimodalWireTests.TwoLargeImages(originals);
+        var amendment = MultimodalWireTests.TwoLargeImages(originals);
+        using var host = new ChatSessionHost(workspace.Root, Identity, Options, client, new ToolRegistry([]), "sys",
+                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id));
+        await EnableImagesAsync(host, client, token);
+        Assert.That((await host.SubmitTurnAsync(first, token)).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (beforeDispatch)
+            host.BeforeImageReadForTests = async (_, cancellation) =>
+            {
+                read.TrySetResult();
+                await release.Task.WaitAsync(cancellation);
+            };
+        var running = host.SubmitTurnAsync("next question", token);
+        try
+        {
+            await (beforeDispatch ? read.Task : gatedModel.Entered.Task).WaitAsync(TestTimeout, token);
+            RunAmendment? queued = null;
+            if (beforeDispatch)
+            {
+                var rejection = await TestAssert.ThrowsAsync<InvalidDataException>(() => host.QueueAmendmentAsync(amendment, token));
+                Assert.That(rejection.Message, Does.Contain("encoded image limit"));
+            }
+            else
+            {
+                queued = await host.QueueAmendmentAsync(amendment, token);
+            }
+
+            release.TrySetResult();
+            gatedModel.Release.TrySetResult();
+            var result = (await running.WaitAsync(TestTimeout, token)).Result!;
+            Assert.That(result.Status, Is.EqualTo(beforeDispatch ? AgentStatus.Completed : AgentStatus.Failed), result.Error);
+            if (!beforeDispatch) Assert.That(result.Error, Does.Contain("encoded image limit"));
+            Assert.That(model.Requests, Is.EqualTo(2));
+            Assert.That(host.PersistenceWarning, Is.Null);
+
+            var snapshot = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+            if (queued is null) Assert.That(snapshot.Amendments, Is.Empty);
+            else
+            {
+                var saved = TestAssert.Single(snapshot.Amendments);
+                Assert.That(saved.Id, Is.EqualTo(queued.Id));
+                Assert.That(saved.CanonicalMessageIndex, Is.Null);
+            }
+            Assert.That(snapshot.Conversation!.Messages.Any(message => message.ImageInputId == amendment.Input.Id), Is.False);
+            var history = await new SessionHistoryReader().ReadPageAsync(store.Root, host.Session.Id, 50, null, token);
+            Assert.That(history.Items.Any(item => item.ImageInput?.Id == amendment.Input.Id), Is.EqualTo(!beforeDispatch));
+            Assert.That(amendment.Input.Attachments.All(image =>
+                File.Exists(OriginalPath(store.Root, host.Session.Id, image.Id)) == !beforeDispatch), Is.True);
+
+            host.BeforeImageReadForTests = null;
+            var continued = await host.SubmitTurnAsync("continue in text", token);
+            Assert.That(continued.Result?.Status, Is.EqualTo(AgentStatus.Completed), continued.Result?.Error);
+        }
+        finally
+        {
+            release.TrySetResult();
+            gatedModel.Release.TrySetResult();
+            if (!running.IsCompleted) host.CancelRun();
+            await running.WaitAsync(TestTimeout);
+        }
+    }
+
+    [TestCase(false, null)]
+    [TestCase(true, null)]
+    [TestCase(true, "early-amendment")]
+    [TestCase(true, "recorder")]
+    public async Task ImageTurn_StartupFailureKeepsAcceptedInputsInLiveAndPagedHistory(bool queueEarly, string? fault)
+    {
+        using var temp = new TestTempDir();
+        var workspace = temp.CreateDirectory("workspace");
+        var store = temp.CreateDirectory("sessions");
+        var token = TestContext.CurrentContext.CancellationToken;
+        var model = new FakeChatClient();
+        var discovery = new GatedDiscovery(fail: fault != "recorder");
+        var live = new List<SessionHistoryItem>();
+        var sink = new CallbackSink(value =>
+        {
+            if (value.Payload is SessionHistoryItem { Kind: SessionHistoryKind.User } item) live.Add(item);
+            return Task.CompletedTask;
+        });
+        var initial = MultimodalWireTests.SingleImageInput();
+        var amendment = MultimodalWireTests.SingleImageInput();
+        var secondAmendment = MultimodalWireTests.SingleImageInput();
+        IReadOnlyList<SessionHistoryItem> provisional = [];
+        string id;
+        string runId;
+        using (var host = new ChatSessionHost(workspace, Identity, Options, model, new ToolRegistry([]), "sys",
+                   new PermissionEngine(workspace, resourcePolicy: new TestResourcePolicy(workspace)), events: sink,
+                   mcpTools: discovery, sessionWriterFactory: sessionId => new SessionStoreWriter(store, sessionId)
+                   {
+                       InjectWriteFault = (batch, phase) =>
+                       {
+                           if (phase != "after-flush") return;
+                           var earlyAmendment = fault == "early-amendment" &&
+                                                batch.Records.Any(record => record.Kind == "run-amendment");
+                           var recorderStart = fault == "recorder" &&
+                                               batch.Records.Any(record => record.Kind == "audit" &&
+                                                   record.Payload.GetProperty("kind").GetString() == "run.started");
+                           if (earlyAmendment || recorderStart)
+                               throw new IOException("injected startup error after flush");
+                       }
+                   }))
+        {
+            id = host.Session.Id;
+            await EnableImagesAsync(host, model, token);
+            var running = host.SubmitTurnAsync(initial, token);
+            SessionRun run;
+            try
+            {
+                await discovery.Entered.Task.WaitAsync(TestTimeout, token);
+                if (fault == "early-amendment")
+                    await TestAssert.ThrowsAsync<SessionStoreException>(() => host.QueueAmendmentAsync(amendment, token));
+                else if (queueEarly)
+                    await host.QueueAmendmentAsync(amendment, token);
+                if (fault == "recorder") await host.QueueAmendmentAsync(secondAmendment, token);
+                if (fault is null)
+                    provisional = (await new SessionHistoryReader().ReadPageAsync(store, id, 10, null, token)).Items;
+            }
+            finally
+            {
+                discovery.Release.TrySetResult();
+                run = await running.WaitAsync(TestTimeout, token);
+            }
+            runId = run.Id;
+            Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
+            if (fault != "recorder") Assert.That(run.Result?.Error, Does.Contain("discovery failed"));
+        }
+
+        var expected = new List<Guid> { initial.Input.Id };
+        if (queueEarly) expected.Add(amendment.Input.Id);
+        if (fault == "recorder") expected.Add(secondAmendment.Input.Id);
+        var reader = new SessionHistoryReader();
+        var first = await reader.ReadPageAsync(store, id, 1, null, token);
+        Assert.That(first.Items.Single().ImageInput?.Id, Is.EqualTo(initial.Input.Id));
+        Assert.That(first.Items.Single().RunId, Is.EqualTo(runId));
+        var paged = new List<SessionHistoryItem>(first.Items);
+        var cursor = first.NextCursor;
+        for (var index = 1; index < expected.Count; index++)
+        {
+            Assert.That(cursor, Is.Not.Null);
+            var page = await reader.ReadPageAsync(store, id, 1, cursor, token);
+            paged.Add(page.Items.Single());
+            cursor = page.NextCursor;
+        }
+        Assert.That(cursor, Is.Null);
+        Assert.That(paged.Select(item => item.ImageInput?.Id), Is.EqualTo(expected));
+        if (fault is null)
+        {
+            Assert.That(live.Select(item => item.Id), Is.EqualTo(paged.Select(item => item.Id)));
+            Assert.That(provisional.Select(item => item.Id), Is.EqualTo(paged.Select(item => item.Id)));
+        }
+
+        var snapshot = (await SessionStoreReader.ReadAsync(store, id, token))!;
+        Assert.That(snapshot.Amendments, Has.Count.EqualTo(expected.Count - 1));
+        Assert.That(snapshot.Amendments.All(item => item.CanonicalMessageIndex is null), Is.True);
+        var canonicalImages = snapshot.Conversation!.Messages.Where(message => message.ImageInputId.HasValue)
+                                      .Select(message => message.ImageInputId!.Value);
+        Assert.That(canonicalImages, Is.EqualTo(fault == "recorder" ? new[] { initial.Input.Id } : Array.Empty<Guid>()));
+        Assert.That(model.Requests, Is.Zero);
+    }
+
+    [Test]
+    public async Task ImageTurn_ProjectInstructionsFailBeforeRecorderStillPublishesInitialInput()
+    {
+        using var workspace = new TestTempDir();
+        using var store = new TestTempDir();
+        workspace.CreateDirectory("AGENTS.md");
+        var token = TestContext.CurrentContext.CancellationToken;
+        var model = new FakeChatClient();
+        var live = new List<SessionHistoryItem>();
+        var sink = new CallbackSink(value =>
+        {
+            if (value.Payload is SessionHistoryItem { Kind: SessionHistoryKind.User } item) live.Add(item);
+            return Task.CompletedTask;
+        });
+        using var host = new ChatSessionHost(workspace.Root, Identity, Options, model, new ToolRegistry([]), "sys",
+                                             events: sink, instructionLoader: new ProjectInstructionLoader(workspace.Workspace),
+                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id));
+        await EnableImagesAsync(host, model, token);
+        var input = MultimodalWireTests.SingleImageInput();
+        var run = await host.SubmitTurnAsync(input, token);
+
+        Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
+        Assert.That(run.Result?.Error, Does.Contain("AGENTS.md"));
+        Assert.That(model.Requests, Is.Zero);
+        var item = live.Single();
+        Assert.That(item.ImageInput?.Id, Is.EqualTo(input.Input.Id));
+        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, host.Session.Id, 10, null, token);
+        Assert.That(history.Items.Single().Id, Is.EqualTo(item.Id));
+    }
+
+    [TestCase("after-line")]
+    [TestCase("after-flush")]
+    public async Task ImageTurn_UncertainFirstCommitReopensByInputIdWithoutDispatchOrRetry(string failurePhase)
+    {
+        using var store = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var model = new FakeChatClient();
+        var input = MultimodalWireTests.SingleImageInput();
+        SessionStoreWriter writer = null!;
+        string id;
+        using (var host = new ChatSessionHost(Path.GetTempPath(), Identity, Options, model, new ToolRegistry([]), "sys",
+                   sessionWriterFactory: sessionId => writer = new SessionStoreWriter(store.Root, sessionId)
+                   {
+                       InjectWriteFault = (batch, phase) =>
+                       {
+                           if (phase == failurePhase && batch.Records.Any(record => record.Kind == "user-input"))
+                               throw new IOException("injected initial image write failure");
+                       }
+                   }))
+        {
+            id = host.Session.Id;
+            await EnableImagesAsync(host, model, token);
+            var sequence = writer.CommitSequence;
+            await TestAssert.ThrowsAsync<SessionStoreException>(() => host.SubmitTurnAsync(input, token));
+            Assert.That(writer.IsHealthy, Is.False);
+            Assert.That(writer.CommitSequence, Is.EqualTo(sequence));
+            Assert.That(host.Session.Turns, Is.Empty);
+            Assert.That(File.Exists(OriginalPath(store.Root, id, input.Input.Attachments[0].Id)), Is.True);
+        }
+
+        using var reopened = await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, token);
+        var snapshot = reopened.LoadedSnapshot!;
+        var persistedTurn = snapshot.Turns.Single();
+        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, id, 10, null, token);
+        var item = history.Items.Single();
+        Assert.That(item.ImageInput?.Id, Is.EqualTo(input.Input.Id));
+        Assert.That(item.TurnId, Is.EqualTo(persistedTurn.Id));
+        Assert.That(item.RunId, Is.EqualTo(persistedTurn.Runs.Single().Id));
+        Assert.That(snapshot.Conversation!.Messages.All(message => message.ImageInputId is null), Is.True);
+        Assert.That(await reopened.ReadImageAsync(input.Input.Attachments[0], token),
+                    Is.EqualTo(input.Originals[input.Input.Attachments[0].Id].ToArray()));
+
+        var restored = SessionResume.Restore(snapshot, Path.GetTempPath(), Identity, "sys");
+        using var resumed = new ChatSessionHost(restored.Session, restored.Context, Options, model,
+                                                new ToolRegistry([]), "sys", sessionWriter: reopened);
+        await EnableImagesAsync(resumed, model, token);
+        var duplicate = await TestAssert.ThrowsAsync<InvalidOperationException>(() => resumed.SubmitTurnAsync(input, token));
+        Assert.That(duplicate.Message, Does.Contain("已经保存"));
+        Assert.That(resumed.Session.Turns, Has.Count.EqualTo(1));
+        Assert.That(model.Requests, Is.Zero);
+    }
+
+    [TestCase("before-write", false)]
+    [TestCase("after-line", true)]
+    [TestCase("after-flush", true)]
+    public async Task ImageAmendment_WriteFaultOnlyRollsBackNewOriginalsWhenUncommitted(
+        string failurePhase, bool mayHaveCommitted)
+    {
+        using var store = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var script = new FakeChatClient();
+        var model = new GateModel(script);
+        var initial = MultimodalWireTests.SingleImageInput();
+        var fresh = MultimodalWireTests.SingleImageInput();
+        var existing = initial.Input.Attachments[0];
+        var added = fresh.Input.Attachments[0] with { Number = 2 };
+        var amendment = fresh with
+        {
+            Input = fresh.Input with
+            {
+                Parts = [UserInputPart.FromImage(existing.Id), UserInputPart.FromImage(added.Id)],
+                Attachments = [existing, added]
+            },
+            Originals = fresh.Originals.Add(existing.Id, initial.Originals[existing.Id])
+        };
+        SessionStoreWriter writer = null!;
+        string id;
+        using (var host = new ChatSessionHost(Path.GetTempPath(), Identity, Options, model, new ToolRegistry([]), "sys",
+                   sessionWriterFactory: sessionId => writer = new SessionStoreWriter(store.Root, sessionId)
+                   {
+                       InjectWriteFault = (batch, phase) =>
+                       {
+                           if (phase == failurePhase && batch.Records.Any(record => record.Kind == "run-amendment"))
+                               throw new IOException("injected image amendment write failure");
+                       }
+                   }))
+        {
+            id = host.Session.Id;
+            await EnableImagesAsync(host, model, token);
+            var running = host.SubmitTurnAsync(initial, token);
+            try
+            {
+                await model.Entered.Task.WaitAsync(TestTimeout, token);
+                var sequence = writer.CommitSequence;
+                await TestAssert.ThrowsAsync<SessionStoreException>(() => host.QueueAmendmentAsync(amendment, token));
+                Assert.That(writer.IsHealthy, Is.False);
+                Assert.That(writer.CommitSequence, Is.EqualTo(sequence));
+                Assert.That(host.Session.Amendments, Is.Empty);
+                Assert.That(File.Exists(OriginalPath(store.Root, id, existing.Id)), Is.True);
+                Assert.That(File.Exists(OriginalPath(store.Root, id, added.Id)), Is.EqualTo(mayHaveCommitted));
+            }
+            finally
+            {
+                host.CancelRun();
+                await running.WaitAsync(TestTimeout, token);
+            }
+        }
+
+        using var reopened = await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, token);
+        var snapshot = reopened.LoadedSnapshot!;
+        Assert.That(snapshot.Amendments, Has.Count.EqualTo(mayHaveCommitted ? 1 : 0));
+        Assert.That(snapshot.Amendments.All(item => item.CanonicalMessageIndex is null), Is.True);
+        Assert.That(snapshot.Conversation!.Messages.Any(message => message.ImageInputId == amendment.Input.Id), Is.False);
+        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, id, 10, null, token);
+        var acceptedIds = history.Items.Where(item => item.Kind == SessionHistoryKind.User).Select(item => item.ImageInput?.Id);
+        var expected = mayHaveCommitted ? new[] { initial.Input.Id, amendment.Input.Id } : new[] { initial.Input.Id };
+        Assert.That(acceptedIds, Is.EqualTo(expected));
+        Assert.That(script.Requests, Is.Zero);
+    }
+
+    private static Task EnableImagesAsync(ChatSessionHost host, IChatCompletionClient model, CancellationToken token,
+                                          ContextOptions? context = null) =>
+        host.ChangeModelAsync(new SessionModelBinding(Identity, model, context, null, ownsClient: false)
+        {
+            SupportsImageInput = true
+        }, token);
+
+    private static string OriginalPath(string store, string sessionId, Guid attachmentId) =>
+        Path.Combine(store, sessionId + ".images", $"{attachmentId:N}.original");
 
     [Test]
     public async Task AmendmentAfterFirstTool_PreservesConfirmedFactAndDefersTheRest()
@@ -257,15 +1014,39 @@ public class SessionRunControlTests
             await action(value);
     }
 
-    private sealed class GateModel(IChatCompletionClient inner) : IChatCompletionClient
+    private sealed class GatedDiscovery(bool fail, IReadOnlyList<ITool>? tools = null, int gateRequest = 1)
+        : ISessionMcpToolProvider, ISessionMcpToolSet
     {
+        private int _requests;
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public IReadOnlyList<ITool> Tools => tools ?? [];
+
+        public async Task<ISessionMcpToolSet> CreateAsync(
+            SessionMcpToolRequest request, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _requests) == gateRequest)
+            {
+                Entered.TrySetResult();
+                await Release.Task.WaitAsync(cancellationToken);
+            }
+            if (fail) throw new InvalidOperationException("injected discovery failed");
+            return this;
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class GateModel(IChatCompletionClient inner, int gateRequest = 1) : IChatCompletionClient
+    {
+        private int _requests;
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
             ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            if (!Entered.Task.IsCompleted)
+            if (Interlocked.Increment(ref _requests) == gateRequest)
             {
                 Entered.TrySetResult();
                 await Release.Task.WaitAsync(cancellationToken);

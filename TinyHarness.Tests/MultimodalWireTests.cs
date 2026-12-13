@@ -223,6 +223,121 @@ public sealed class MultimodalWireTests
         Assert.That(Directory.Exists(originals), Is.False);
     }
 
+    [TestCase(false, TestName = "ImageTokenBudget_FoldsOldGroupWithTextOnlySummary")]
+    [TestCase(true, TestName = "EncodedImageBudget_FoldsOldGroupWithTextOnlySummary")]
+    public async Task ImageBudget_FoldsOldGroupWithTextOnlySummary(bool encodedByteLimit)
+    {
+        var options = ImageBudgetOptions(encodedByteLimit);
+        var context = new ConversationContext(options.Context);
+        var oldImage = BudgetImageMessage(encodedByteLimit ? 1 : 3400, encodedByteLimit ? 3 : 1);
+        var oldCall = new ChatToolCall("old_call", "lookup", "{}");
+        context.Append(ChatMessage.System("sys"));
+        context.Append(oldImage);
+        context.Append(ChatMessage.Assistant(string.Empty, [oldCall]));
+        context.Append(ChatMessage.Tool("lookup", oldCall.Id, "old tool result"));
+        if (encodedByteLimit) context.Append(BudgetImageMessage(1, 1));
+        context.Append(ChatMessage.Assistant("inspection answer"));
+        context.Append(ChatMessage.User("recent question"));
+        context.Append(ChatMessage.Assistant("recent answer"));
+
+        var recent = SingleImageInput();
+        var readImages = new List<Guid>();
+        var client = new FakeChatClient();
+        // 字节超限时即使交接使 token 估算增长，删除旧原图也能让请求容纳。
+        client.Enqueue(FakeChatClient.Text(encodedByteLimit ? new string('s', 6800) : "Previous inspection recorded."));
+        client.Enqueue(FakeChatClient.Text("done"));
+        var events = new TestHostEventSink();
+        var loop = new AgentLoop(client, new ToolRegistry([]), options, null, null, events: events, context: context)
+        {
+            ImageProjection = new UserImageRequestProjection(1, (image, _) =>
+            {
+                readImages.Add(image.Id);
+                return Task.FromResult(recent.Originals[image.Id].ToArray());
+            })
+        };
+
+        var result = await loop.RunTurnAsync("sys", ImageMessage(recent.Input, 1),
+                                             TestContext.CurrentContext.CancellationToken);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
+        Assert.That(result.Compactions, Is.EqualTo(1));
+        var change = TestAssert.Single(events.Compactions());
+        if (encodedByteLimit)
+        {
+            var budget = options.Context!;
+            Assert.That(change.BeforeTokens + budget.ReservedOutputTokens, Is.LessThan(budget.ContextWindowTokens * 0.9));
+            Assert.That(change.AfterTokens, Is.GreaterThan(change.BeforeTokens));
+        }
+        Assert.That(client.RequestLog, Has.Count.EqualTo(2));
+        var summary = client.RequestLog[0];
+        Assert.That(summary.UserContent, Is.Null);
+        Assert.That(summary.Messages.All(message => message.ImageInput is null), Is.True);
+        Assert.That(summary.Messages[1].Content, Is.EqualTo(oldImage.Content));
+        Assert.That(summary.Messages[2].ToolCalls!.Single().Id, Is.EqualTo(oldCall.Id));
+        Assert.That(summary.Messages[3].ToolCallId, Is.EqualTo(oldCall.Id));
+        Assert.That(summary.Messages[^1].Content, Does.Contain("CONTEXT CHECKPOINT COMPACTION"));
+
+        var request = client.RequestLog[1];
+        Assert.That(request.Messages.Any(message => message.ToolCallId == oldCall.Id || message.ToolCalls is not null),
+                    Is.False);
+        Assert.That(request.Messages.TakeLast(4).Select(message => message.Content),
+                    Is.EqualTo(new[] { "inspection answer", "recent question", "recent answer", "[图1]" }));
+        var projected = TestAssert.Single(request.UserContent!);
+        Assert.That(projected.Key, Is.EqualTo(request.Messages.Count - 1));
+        Assert.That(TestAssert.Single(projected.Value), Is.TypeOf<ProjectedUserContent.Image>());
+        Assert.That(readImages, Is.EqualTo(new[] { recent.Input.Attachments[0].Id }));
+        Assert.That(context.Messages[1], Is.SameAs(oldImage));
+    }
+
+    [Test]
+    public async Task OversizedActiveImageTokens_AreRejectedBeforeReadingOrSending()
+    {
+        var client = new FakeChatClient();
+        var loop = new AgentLoop(client, new ToolRegistry([]), ImageBudgetOptions(encodedByteLimit: false))
+        {
+            ImageProjection = new UserImageRequestProjection(1, (_, _) =>
+                throw new AssertionException("Oversized images should be rejected before reading originals."))
+        };
+
+        var result = await loop.RunTurnAsync("sys", BudgetImageMessage(3400, 1),
+                                             TestContext.CurrentContext.CancellationToken);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Failed));
+        Assert.That(result.Error, Does.Contain("exceeds the model window"));
+        Assert.That(client.RequestLog, Is.Empty);
+    }
+
+    [Test]
+    public async Task EncodedImageBudget_StillOversizedAfterFoldRejectsOrdinaryRequest()
+    {
+        var options = ImageBudgetOptions(encodedByteLimit: true);
+        var context = new ConversationContext(options.Context);
+        context.Append(ChatMessage.System("sys"));
+        context.Append(BudgetImageMessage(1, 1));
+        context.Append(ChatMessage.Assistant("older answer"));
+        context.Append(ChatMessage.User("middle question"));
+        context.Append(ChatMessage.Assistant("middle answer"));
+        context.Append(BudgetImageMessage(1, 2));
+        context.Append(ChatMessage.Assistant("recent answer"));
+        var client = new FakeChatClient();
+        client.Enqueue(FakeChatClient.Text("Older inspection summarized."));
+        var loop = new AgentLoop(client, new ToolRegistry([]), options, null, null, context: context)
+        {
+            ImageProjection = new UserImageRequestProjection(1, (_, _) =>
+                throw new AssertionException("Oversized images should be rejected before reading originals."))
+        };
+
+        var result = await loop.RunTurnAsync("sys", BudgetImageMessage(1, 2),
+                                             TestContext.CurrentContext.CancellationToken);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Failed));
+        Assert.That(result.Compactions, Is.EqualTo(1));
+        Assert.That(result.Error, Does.Contain("encoded image limit"));
+        var summary = TestAssert.Single(client.RequestLog);
+        Assert.That(summary.Messages[^1].Content, Does.Contain("CONTEXT CHECKPOINT COMPACTION"));
+        Assert.That(summary.UserContent, Is.Null);
+    }
+
     [Test]
     public async Task ImageProjection_OldTargetImagesStayTextOnNewVisualTarget()
     {
@@ -252,6 +367,52 @@ public sealed class MultimodalWireTests
         Assert.That(request.Messages[1].ImageInput, Is.Null);
         Assert.That(TestAssert.Single(request.UserContent!).Key, Is.EqualTo(3));
         Assert.That(context.Messages[1], Is.SameAs(oldImage));
+    }
+
+    [Test]
+    public async Task UnavailableImageNotice_CanTriggerFoldBeforeTextRequest()
+    {
+        var history = new[]
+        {
+            ChatMessage.System("sys"),
+            BudgetImageMessage(1, 1),
+            ChatMessage.Assistant(new string('a', 800)),
+            ChatMessage.User("middle question"),
+            ChatMessage.Assistant(new string('b', 1200)),
+            ChatMessage.User("recent question"),
+            ChatMessage.Assistant("recent answer")
+        };
+        const int reserved = 32;
+        const string followUp = "continue via text";
+        var window = TokenEstimator.EstimateMessages(history.Append(ChatMessage.User(followUp))) + reserved + 4;
+        var options = ImageBudgetOptions(encodedByteLimit: false) with
+        {
+            Context = new ContextOptions
+            {
+                ContextWindowTokens = window,
+                CompactionThresholdTokens = window,
+                ReservedOutputTokens = reserved,
+                SummaryTokens = 80,
+                RetainedUserMessageTokens = 0
+            }
+        };
+        var context = new ConversationContext(options.Context);
+        foreach (var message in history) context.Append(message);
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("Previous answer summarized."));
+        model.Enqueue(FakeChatClient.Text("done"));
+        var loop = new AgentLoop(model, new ToolRegistry([]), options, null, null, context: context);
+
+        var result = await loop.RunTurnAsync("sys", followUp, TestContext.CurrentContext.CancellationToken);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
+        Assert.That(result.Compactions, Is.EqualTo(1));
+        Assert.That(model.RequestLog, Has.Count.EqualTo(2));
+        Assert.That(model.RequestLog[0].Messages[1].Content, Does.Contain("were not sent"));
+        Assert.That(model.RequestLog[0].UserContent, Is.Null);
+        Assert.That(model.RequestLog[1].Messages[^1].Content, Is.EqualTo(followUp));
+        Assert.That(TokenEstimator.EstimateMessages(model.RequestLog[1].Messages) + reserved, Is.LessThanOrEqualTo(window));
+        Assert.That(context.Messages[1], Is.SameAs(history[1]));
     }
 
     [TestCase(false)]
