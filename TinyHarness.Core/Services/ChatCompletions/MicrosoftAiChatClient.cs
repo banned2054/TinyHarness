@@ -174,6 +174,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         var responseCalls = _api == ChatApiKind.Responses && mcpValidators.Count > 0
             ? new Dictionary<int, ResponseCallObservation>()
             : null;
+        using var imageBodyScope = ModelImageBodyLimitHandler.ForRequest(request.UserContent is { Count: > 0 });
         var messages = ToMicrosoftMessages(request);
         var options  = ToChatOptions(request, mcpTools);
 
@@ -879,7 +880,16 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     {
         var result = new List<ChatMessage>(request.Messages.Count);
 
-        foreach (var message in request.Messages)
+        if (request.UserContent is { } projected)
+            foreach (var (index, parts) in projected)
+                if ((uint)index >= (uint)request.Messages.Count ||
+                    request.Messages[index].Role != InternalChatRole.User ||
+                    parts.Count == 0)
+                    throw new InvalidDataException("Projected user content must target an existing user message.");
+
+        for (var index = 0; index < request.Messages.Count; index++)
+        {
+            var message = request.Messages[index];
             switch (message.Role)
             {
                 case InternalChatRole.System :
@@ -887,7 +897,20 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                     break;
 
                 case InternalChatRole.User :
-                    result.Add(new ChatMessage(ChatRole.User, message.Content));
+                    if (request.UserContent?.TryGetValue(index, out var parts) == true)
+                    {
+                        var userContents = new List<AIContent>(parts.Count);
+                        foreach (var part in parts)
+                            userContents.Add(part switch
+                            {
+                                ProjectedUserContent.Text text => new TextContent(text.Value),
+                                ProjectedUserContent.Image image => new DataContent(image.Bytes, image.MimeType),
+                                _ => throw new InvalidDataException("Unsupported projected user content.")
+                            });
+
+                        result.Add(new ChatMessage(ChatRole.User, userContents));
+                    }
+                    else result.Add(new ChatMessage(ChatRole.User, message.Content));
                     break;
 
                 case InternalChatRole.Assistant :
@@ -941,6 +964,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                 default :
                     throw new InvalidOperationException($"Unsupported chat role '{message.Role}'.");
             }
+        }
 
         return result;
     }

@@ -138,7 +138,7 @@ public class MicrosoftAiChatClientResponsesTests
     ///     <para>纯文本终答一轮：无 reasoning、无工具调用。</para>
     ///     <para>A plain-text terminal round: no reasoning, no calls.</para>
     /// </summary>
-    private static string TextSse(string text, int? cached = null, bool detailedUsage = false)
+    internal static string TextSse(string text, int? cached = null, bool detailedUsage = false)
     {
         var s = new StringBuilder();
         var response =

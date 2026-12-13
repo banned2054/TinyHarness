@@ -70,6 +70,8 @@ public class MicrosoftAiChatClientTests
 
     private static string Sse(params string[] chunks) => string.Concat(chunks) + "data: [DONE]\n\n";
 
+    internal static string CompleteTextSse(string text) => Sse(RoleDelta(), ContentDelta(text), StopDelta());
+
     private static string Json(string value) => JsonSerializer.Serialize(value);
 
     private static string RoleDelta() => Chunk("""{"role":"assistant","content":""}""");

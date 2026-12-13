@@ -4,6 +4,7 @@ using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Agent;
+using TinyHarness.Core.Services.ChatCompletions;
 
 namespace TinyHarness.Core.Services.Context;
 
@@ -20,7 +21,7 @@ namespace TinyHarness.Core.Services.Context;
 ///         assistant tool_calls 与相邻 tool 结果是不可拆分的原子组；最新进行中组与最新完整组不折叠。
 ///         视图及摘要输入可裁剪工具结果，但不改写本地原始消息；当前项目规则独立保留，旧版本按来源过滤。
 ///         未启用预算时仍应用规则投影，未管理规则时直通完整历史。
-///         摘要输入按独立预算从最旧完整组开始分批；提交须有界、使视图严格缩小且计划仍有效。
+///         摘要输入按独立预算从最旧完整组开始分批；提交须有界、降低请求成本且计划仍有效。
 ///     </para>
 ///     <para>
 ///         Assistant tool_calls and adjacent tool results form indivisible atomic groups;
@@ -29,7 +30,7 @@ namespace TinyHarness.Core.Services.Context;
 ///         current project rules remain present and source bindings filter superseded versions.
 ///         Without budgeting the rules projection still applies; unmanaged history passes through unchanged.
 ///         Summary input is batched oldest-first within its own budget; commits require bounded summaries,
-///         a strictly smaller view and a valid fold plan.
+///         a reduction in request cost and a valid fold plan.
 ///     </para>
 /// </remarks>
 public sealed class ConversationContext
@@ -449,21 +450,28 @@ public sealed class ConversationContext
     /// <summary>
     ///     <para>
     ///         判断下一次模型请求前是否需要压缩：总估算（视图 + 工具定义 + 保留输出）超过阈值，
-    ///         且存在尚未折叠、可压缩的旧完整回合。只记录失败尝试的重试锁在此生效。
+    ///         或编码图片超过字节上限，且存在可压缩的旧完整回合。只记录失败尝试的重试锁在此生效。
     ///     </para>
     ///     <para>
     ///         Reports whether the next model request requires compaction: the total estimate
-    ///         (view + tool definitions + reserved output) exceeds the threshold and
-    ///         there are foldable old complete turns not yet compacted. The retry latch recorded for
-    ///         failed attempts is honored here.
+    ///         (view + tool definitions + reserved output) exceeds the threshold or encoded images exceed
+    ///         the byte limit, and there are foldable old complete turns. Failed attempts latch retries.
     ///     </para>
     /// </summary>
-    public bool RequiresCompaction(IReadOnlyList<ToolDefinition> tools)
-    {
-        if (!Enabled || _messagesAtLastAttempt == _messages.Count || PlanFold(tools) is null) return false;
+    public bool RequiresCompaction(IReadOnlyList<ToolDefinition> tools) => RequiresCompaction(tools, null);
 
-        var total = EstimateViewTokens() + TokenEstimator.EstimateToolDefinitions(tools);
-        return total + _options!.ReservedOutputTokens > ThresholdTokens;
+    internal bool RequiresCompaction(IReadOnlyList<ToolDefinition> tools, ChatMessage? permissionNotice)
+    {
+        if (!Enabled || _messagesAtLastAttempt == _messages.Count) return false;
+
+        var view = BuildRequestView(permissionNotice);
+        var total = EstimateProjectedTokens(view) + TokenEstimator.EstimateToolDefinitions(tools) +
+                    _options!.ReservedOutputTokens;
+        if (total <= ThresholdTokens &&
+            EstimateEncodedImageBytes(view) <= UserImageRequestProjection.MaxEncodedImageBytes)
+            return false;
+
+        return PlanFold(tools, permissionNotice) is not null;
     }
 
     /// <summary>
@@ -474,8 +482,82 @@ public sealed class ConversationContext
     ///         Returns a calibrated view-token estimate including state and tool-result caps, not a measurement.
     ///     </para>
     /// </summary>
-    public int EstimateViewTokens() =>
-        (int)Math.Ceiling(TokenEstimator.EstimateMessages(BuildModelView()) * _usageCalibration);
+    public int EstimateViewTokens() => EstimateProjectedTokens(BuildRequestView(null));
+
+    internal UserImageRequestProjection? ImageProjection { get; set; }
+
+    internal IReadOnlySet<Guid> UndispatchedImageInputIds { private get; set; } = new HashSet<Guid>();
+
+    internal int EstimateProjectedTokens(IReadOnlyList<ChatMessage> view)
+        => EstimateProjectedTokens(view, ImageProjection);
+
+    private int EstimateProjectedTokens(IReadOnlyList<ChatMessage> view, UserImageRequestProjection? projection)
+    {
+        var imageTokens = projection is { } images ? view.Sum(images.EstimateTokens) : 0;
+        return (int)Math.Ceiling((TokenEstimator.EstimateMessages(view) + imageTokens) * _usageCalibration);
+    }
+
+    private long EstimateEncodedImageBytes(IReadOnlyList<ChatMessage> view) =>
+        ImageProjection is { } images ? view.Sum(images.EstimateEncodedBytes) : 0;
+
+    /// <summary>
+    ///     <para>写入前核对即使折叠所有允许的旧组也必须保留的部分，仅在确定超限时拒绝含图输入。</para>
+    ///     <para>Before writing an image input, rejects only limits already exceeded by the part every possible fold must retain.</para>
+    /// </summary>
+    internal void ValidateImageAdmission(
+        ChatMessage input, UserImageRequestProjection projection, string systemPrompt,
+        IReadOnlyList<ToolDefinition> tools, ChatMessage? permissionNotice) =>
+        ValidateRequiredImageBudget(RequiredForImageAdmission(systemPrompt).Append(input),
+                                     projection, tools, permissionNotice);
+
+    /// <summary>
+    ///     <para>只估算已进入规范历史的首条含图输入及其必须保留的历史，排除后续补充。</para>
+    ///     <para>Estimates the canonical initial image input and required history without later amendments.</para>
+    /// </summary>
+    internal void ValidateCanonicalInitialImageAdmission(
+        ChatMessage initial, UserImageRequestProjection projection,
+        IReadOnlyList<ToolDefinition> tools, ChatMessage? permissionNotice)
+    {
+        var id = initial.ImageInput!.Input.Id;
+        var required = RequiredForImageAdmission(_messages[0].Content)
+                      .TakeWhile(message => message.ImageInput?.Input.Id != id).Append(initial);
+        ValidateRequiredImageBudget(required, projection, tools, permissionNotice);
+    }
+
+    private void ValidateRequiredImageBudget(
+        IEnumerable<ChatMessage> inputs, UserImageRequestProjection projection,
+        IReadOnlyList<ToolDefinition> tools, ChatMessage? permissionNotice)
+    {
+        if (inputs.Sum(projection.EstimateEncodedBytes) > UserImageRequestProjection.MaxEncodedImageBytes)
+            throw new InvalidDataException("The image input would exceed the request's encoded image limit even after folding older groups.");
+
+        if (_options is not { } options) return;
+        var view = ProjectRequestMessages(inputs.ToArray(), permissionNotice, projection);
+        var total = EstimateProjectedTokens(view, projection) + TokenEstimator.EstimateToolDefinitions(tools) +
+                    options.ReservedOutputTokens;
+        if (total > options.ContextWindowTokens)
+            throw new InvalidDataException("The image input would exceed the model window even after folding older groups.");
+    }
+
+    internal long MinimumEncodedImageBytes(
+        UserImageRequestProjection projection, string systemPrompt, ChatMessage? pending = null) =>
+        RequiredForImageAdmission(systemPrompt).Sum(projection.EstimateEncodedBytes) +
+        (pending is null ? 0 : projection.EstimateEncodedBytes(pending));
+
+    private IReadOnlyList<ChatMessage> RequiredForImageAdmission(string systemPrompt)
+    {
+        if (_messages.Count == 0) return [ChatMessage.System(systemPrompt)];
+        List<MessageSpan> spans = Enabled ? AssistantSpans() : [];
+        var protectedStart = spans.Count >= 3 ? spans[^2].Start : 0;
+        if (protectedStart <= _foldEndMessageIndex) return BuildModelView();
+
+        var minimum = new List<ChatMessage> { _messages[0] };
+        if (ProjectInstructions is { } rules)
+            minimum.Add(ChatMessage.User(ProjectInstructionRenderer.Render(rules)));
+        for (var index = protectedStart; index < _messages.Count; index++)
+            if (IsVisibleInRequests(index)) minimum.Add(ViewMessage(index));
+        return minimum;
+    }
 
     /// <summary>
     ///     <para>
@@ -511,6 +593,24 @@ public sealed class ConversationContext
     public IReadOnlyList<ChatMessage> BuildModelView() =>
         BuildProjectedView(_hasState ? State : null, _hasState ? _foldStartMessageIndex : -1, _foldEndMessageIndex);
 
+    internal IReadOnlyList<ChatMessage> BuildRequestView(ChatMessage? permissionNotice) =>
+        ProjectRequestMessages(BuildModelView(), permissionNotice, ImageProjection);
+
+    private IReadOnlyList<ChatMessage> ProjectRequestMessages(
+        IReadOnlyList<ChatMessage> view, ChatMessage? permissionNotice, UserImageRequestProjection? projection)
+    {
+        if (permissionNotice is null && !view.Any(message => message.ImageInput is not null)) return view;
+
+        var result = new List<ChatMessage>(view.Count + (permissionNotice is null ? 0 : 1));
+        for (var index = 0; index < view.Count; index++)
+        {
+            result.Add(UserImageRequestProjection.ForModel(view[index], projection));
+            if (index == 0 && permissionNotice is not null) result.Add(permissionNotice);
+        }
+        if (view.Count == 0 && permissionNotice is not null) result.Add(permissionNotice);
+        return result;
+    }
+
     /// <summary>
     ///     <para>按已保存的来源重建视图，不从摘要正文猜测宿主规则。</para>
     ///     <para>Reconstructs the view from saved sources without inferring host rules from summary text.</para>
@@ -526,7 +626,7 @@ public sealed class ConversationContext
                 view.Add(ChatMessage.User(SummaryPrefix + state.Summary));
             }
 
-            if ((i >= foldStart && i < foldEnd) || _instructionMessageIndices.Contains(i)) continue;
+            if ((i >= foldStart && i < foldEnd) || !IsVisibleInRequests(i)) continue;
             view.Add(ViewMessage(i));
             if (i == 0 && ProjectInstructions is { } snapshot)
                 view.Add(ChatMessage.User(ProjectInstructionRenderer.Render(snapshot)));
@@ -542,17 +642,23 @@ public sealed class ConversationContext
     ///         foldable.
     ///     </para>
     /// </summary>
-    public IReadOnlyList<ChatMessage> BuildCompactionMessages(IReadOnlyList<ToolDefinition> tools)
+    public IReadOnlyList<ChatMessage> BuildCompactionMessages(IReadOnlyList<ToolDefinition> tools) =>
+        BuildCompactionMessages(tools, null);
+
+    internal IReadOnlyList<ChatMessage> BuildCompactionMessages(IReadOnlyList<ToolDefinition> tools, ChatMessage? permissionNotice)
     {
-        var selection = PlanFold(tools);
+        var selection = PlanFold(tools, permissionNotice);
         if (selection is null) return [];
         _pendingFold          = selection;
         LastCompactionFailure = CompactionFailureReason.None;
         var result = SummaryHead();
         foreach (var span in selection.Spans)
             for (var i = span.Start; i < span.Start + span.Count; i++)
-                if (!_instructionMessageIndices.Contains(i))
-                    result.Add(ViewMessage(i));
+                if (IsVisibleInRequests(i))
+                {
+                    var message = UserImageRequestProjection.ForModel(ViewMessage(i), ImageProjection);
+                    result.Add(message.ImageInput is null ? message : message with { ImageInput = null });
+                }
         result.Add(SummaryTask());
         return result;
     }
@@ -561,7 +667,9 @@ public sealed class ConversationContext
     ///     <para>提交非空、有界且有压缩收益的交接文本；拒绝不改变已提交状态和历史。</para>
     ///     <para>Commits nonempty bounded handoff text with a budget benefit; rejection preserves committed state and history.</para>
     /// </summary>
-    public bool TryApplyCompaction(string summary)
+    public bool TryApplyCompaction(string summary) => TryApplyCompaction(summary, null);
+
+    internal bool TryApplyCompaction(string summary, ChatMessage? permissionNotice)
     {
         var pending = _pendingFold;
         _pendingFold = null;
@@ -580,7 +688,13 @@ public sealed class ConversationContext
             Summary              = summary,
             RetainedUserMessages = SelectUserMessages(start, end)
         };
-        if (EstimateCandidateViewTokens(candidate, start, end) >= EstimateViewTokens())
+        var currentView = BuildRequestView(permissionNotice);
+        var candidateView = ProjectRequestMessages(BuildProjectedView(candidate, start, end), permissionNotice, ImageProjection);
+        var currentBytes = EstimateEncodedImageBytes(currentView);
+        var reducesOversizedImagePayload = currentBytes > UserImageRequestProjection.MaxEncodedImageBytes &&
+                                           EstimateEncodedImageBytes(candidateView) < currentBytes;
+        if (!reducesOversizedImagePayload &&
+            EstimateProjectedTokens(candidateView) >= EstimateProjectedTokens(currentView))
             return RejectCompaction(CompactionFailureReason.NoBudgetBenefit);
         _foldStartMessageIndex           = start;
         _foldEndMessageIndex             = end;
@@ -651,7 +765,7 @@ public sealed class ConversationContext
     ///         independent summary budget.
     ///     </para>
     /// </summary>
-    private FoldSelection? PlanFold(IReadOnlyList<ToolDefinition> tools)
+    private FoldSelection? PlanFold(IReadOnlyList<ToolDefinition> tools, ChatMessage? permissionNotice)
     {
         if (!Enabled) return null;
         var spans = AssistantSpans();
@@ -659,19 +773,23 @@ public sealed class ConversationContext
         var complete = spans.Take(spans.Count - 1).Where(span => span.Start >= _foldEndMessageIndex).ToArray();
         if (complete.Length < 2) return null;
         var headTokens = TokenEstimator.EstimateMessage(_messages[0]);
+        if (permissionNotice is not null) headTokens += TokenEstimator.EstimateMessage(permissionNotice);
         if (ProjectInstructions is { } rules)
             headTokens += TokenEstimator.EstimateMessage(ChatMessage.User(ProjectInstructionRenderer.Render(rules)));
-        var remaining = ThresholdTokens - headTokens
-                      - Math.Min(NewStateTokenAssumption, SummaryBudget) - RetainedUserBudget
-                      - SpanTokens(spans[^1]) - TokenEstimator.EstimateToolDefinitions(tools)
-                      - _options!.ReservedOutputTokens;
+        var tail = SpanCost(spans[^1], includeImages: true);
+        var requestTokenBudget = (ThresholdTokens - TokenEstimator.EstimateToolDefinitions(tools) -
+                                  _options!.ReservedOutputTokens) / _usageCalibration;
+        var remainingTokens = requestTokenBudget - headTokens - Math.Min(NewStateTokenAssumption, SummaryBudget) -
+                              RetainedUserBudget - tail.Tokens;
+        var remainingBytes = UserImageRequestProjection.MaxEncodedImageBytes - tail.ImageBytes;
         var kept = 0;
         for (var i = complete.Length - 1; i >= 0; i--)
         {
-            var cost = SpanTokens(complete[i]);
-            if (kept > 0 && cost > remaining) break;
+            var cost = SpanCost(complete[i], includeImages: true);
+            if (kept > 0 && (cost.Tokens > remainingTokens || cost.ImageBytes > remainingBytes)) break;
             kept++;
-            remaining -= cost;
+            remainingTokens -= cost.Tokens;
+            remainingBytes -= cost.ImageBytes;
         }
 
         var summaryRemaining = _options.ContextWindowTokens - _options.ReservedOutputTokens
@@ -680,7 +798,7 @@ public sealed class ConversationContext
         var selected = new List<MessageSpan>();
         for (var i = 0; i < complete.Length - kept; i++)
         {
-            var cost = SpanTokens(complete[i]);
+            var cost = SpanCost(complete[i], includeImages: false).Tokens;
             if (cost > summaryRemaining) break;
             selected.Add(complete[i]);
             summaryRemaining -= cost;
@@ -729,7 +847,7 @@ public sealed class ConversationContext
         {
             var message = _messages[i];
             if (message.Role != ChatRole.User          ||
-                _instructionMessageIndices.Contains(i) ||
+                !IsVisibleInRequests(i)                ||
                 string.IsNullOrEmpty(message.Content))
                 continue;
             var entry = new RetainedUserMessage(i, message.Content);
@@ -741,16 +859,14 @@ public sealed class ConversationContext
                 while (low < high)
                 {
                     var length                                 = low + (high - low + 1) / 2;
-                    var suffix                                 = message.Content[^length..];
-                    if (char.IsLowSurrogate(suffix[0])) suffix = suffix[1..];
+                    var suffix                                 = RetainedSuffix(message, length);
                     var candidate                              = new RetainedUserMessage(i, suffix);
                     if (TokenEstimator.EstimateMessage(RetainedMessage(candidate)) <= remaining) low = length;
                     else high                                                                        = length - 1;
                 }
 
                 if (low == 0) break;
-                var text                               = message.Content[^low..];
-                if (char.IsLowSurrogate(text[0])) text = text[1..];
+                var text = RetainedSuffix(message, low);
                 if (text.Length == 0) break;
                 entry = new RetainedUserMessage(i, text);
                 cost  = TokenEstimator.EstimateMessage(RetainedMessage(entry));
@@ -762,6 +878,29 @@ public sealed class ConversationContext
 
         retained.Reverse();
         return retained.ToArray();
+    }
+
+    private static string RetainedSuffix(ChatMessage message, int length)
+    {
+        var start = message.Content.Length - length;
+        if (message.ImageInput is { } fact)
+        {
+            var images = fact.Input.Attachments.ToDictionary(image => image.Id);
+            var position = 0;
+            foreach (var part in fact.Input.Parts)
+            {
+                var end = position + (part.AttachmentId is { } id ? images[id].Label.Length : part.Text!.Length);
+                if (start < end)
+                {
+                    if (part.AttachmentId is not null && start > position) start = end;
+                    break;
+                }
+                position = end;
+            }
+        }
+
+        if (start < message.Content.Length && char.IsLowSurrogate(message.Content[start])) start++;
+        return message.Content[start..];
     }
 
     /// <summary>
@@ -811,21 +950,6 @@ public sealed class ConversationContext
             throw new InvalidDataException("The saved compaction exceeds the current summary or retained-user budget.");
     }
 
-    /// <summary>
-    ///     <para>
-    ///         按与当前视图相同的校准口径估算候选视图，供严格缩小校验使用。
-    ///     </para>
-    ///     <para>
-    ///         Estimates a candidate view on the same calibrated scale as the current view
-    ///         for the strictly-smaller check.
-    ///     </para>
-    /// </summary>
-    private int EstimateCandidateViewTokens(CompactionState state, int foldStart, int foldEnd)
-    {
-        var tokens = TokenEstimator.EstimateMessages(BuildProjectedView(state, foldStart, foldEnd));
-        return (int)Math.Ceiling(tokens * _usageCalibration);
-    }
-
     private void LatchAttempt()
     {
         _messagesAtLastAttempt = _messages.Count;
@@ -857,15 +981,29 @@ public sealed class ConversationContext
         return spans;
     }
 
-    private int SpanTokens(MessageSpan span)
+    private (int Tokens, long ImageBytes) SpanCost(MessageSpan span, bool includeImages)
     {
         var tokens = 0;
+        long bytes = 0;
         for (var i = span.Start; i < span.Start + span.Count; i++)
-            if (!_instructionMessageIndices.Contains(i))
-                tokens += TokenEstimator.EstimateMessage(ViewMessage(i));
+        {
+            if (!IsVisibleInRequests(i)) continue;
 
-        return tokens;
+            var message = UserImageRequestProjection.ForModel(ViewMessage(i), ImageProjection);
+            tokens += TokenEstimator.EstimateMessage(message);
+            if (includeImages && ImageProjection is { } images)
+            {
+                tokens += images.EstimateTokens(message);
+                bytes += images.EstimateEncodedBytes(message);
+            }
+        }
+
+        return (tokens, bytes);
     }
+
+    private bool IsVisibleInRequests(int index) =>
+        !_instructionMessageIndices.Contains(index) &&
+        (_messages[index].ImageInput is not { } fact || !UndispatchedImageInputIds.Contains(fact.Input.Id));
 
     /// <summary>
     ///     <para>

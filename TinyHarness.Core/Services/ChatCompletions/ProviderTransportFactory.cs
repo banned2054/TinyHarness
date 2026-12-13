@@ -23,7 +23,7 @@ public static class ProviderTransportFactory
                                                ICredentialStore? credentials = null)
     {
         var route  = NetworkRouteResolver.Resolve(settings, providerOverride);
-        var client = CreateHttpClient(route, credentials);
+        var client = CreateHttpClient(route, credentials, limitImageBodies: true);
         try
         {
             return new ProviderHttpTransport(route, client, new HttpClientPipelineTransport(client));
@@ -43,7 +43,8 @@ public static class ProviderTransportFactory
                                               ICredentialStore? credentials = null) =>
         CreateHttpClient(NetworkRouteResolver.Resolve(settings, providerOverride), credentials);
 
-    private static HttpClient CreateHttpClient(ResolvedNetworkRoute route, ICredentialStore? credentials)
+    private static HttpClient CreateHttpClient(ResolvedNetworkRoute route, ICredentialStore? credentials,
+                                               bool limitImageBodies = false)
     {
         var handler = new SocketsHttpHandler();
         try
@@ -63,7 +64,10 @@ public static class ProviderTransportFactory
                     throw new ArgumentOutOfRangeException(nameof(route), route.Mode, "Unknown network mode.");
             }
 
-            return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            return new HttpClient(limitImageBodies ? new ModelImageBodyLimitHandler(handler) : handler)
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
         }
         catch
         {
