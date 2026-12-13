@@ -482,7 +482,16 @@ public sealed partial class ChatSessionHost : IDisposable
     ///     <para>已有活动运行时，在创建任何回合记录前拒绝提交。</para>
     ///     <para>An active run rejects submission before any turn record is created.</para>
     /// </exception>
-    public async Task<SessionRun> SubmitTurnAsync(string userInput, CancellationToken cancellationToken)
+    public Task<SessionRun> SubmitTurnAsync(string userInput, CancellationToken cancellationToken) =>
+        SubmitTurnCoreAsync(userInput, null, cancellationToken);
+
+    internal Task<SessionRun> SubmitTurnAsync(PreparedUserImageInput input, CancellationToken cancellationToken) =>
+        SubmitTurnCoreAsync(input.Input.ValidateAndGetText(), input, cancellationToken);
+
+    internal bool SupportsImageInput => Volatile.Read(ref _binding)?.SupportsImageInput == true;
+
+    private async Task<SessionRun> SubmitTurnCoreAsync(
+        string userInput, PreparedUserImageInput? images, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(userInput);
         EnsureModelOperationsAllowed();
@@ -503,35 +512,82 @@ public sealed partial class ChatSessionHost : IDisposable
 
         DisplayWarning = null;
 
-        var turn = new SessionTurn(NewId(), userInput);
-        var run  = new SessionRun(NewId(), Session.Id, turn.Id, modelSelection : Session.ModelSelection);
+        RestoreUndispatchedImageExclusions();
+        var turnId = NewId();
+        var run = new SessionRun(NewId(), Session.Id, turnId, modelSelection: Session.ModelSelection);
+        var initialProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter currentImageWriter
+            ? CreateImageProjection(currentImageWriter, run.ModelSelection!.ContinuationEpoch)
+            : null;
+        SessionImageInputFact? imageInput = null;
+        IReadOnlyList<Guid> newOriginals = [];
+        if (images is not null)
+        {
+            try
+            {
+                if (!SupportsImageInput)
+                    throw new InvalidOperationException("当前模型未启用原生图片输入。请选择支持图片的模型。");
+                if (_sessionWriter is not SessionStoreWriter imageWriter)
+                    throw new InvalidOperationException("图片输入需要持久化会话。");
+                EnsureImageInputIsNew(images.Input.Id);
+                UserImageRequestProjection.ValidateImageBytes([images.Input]);
+                imageInput = new SessionImageInputFact(SessionImageInputFact.SchemaName, turnId, null,
+                                                    Session.ModelSelection!.ContinuationEpoch, images.Input);
+                _context.ValidateImageAdmission(ChatMessage.User(userInput) with { ImageInput = imageInput },
+                                                initialProjection!, _systemPrompt,
+                                                ComposeRunTools(run, null).Values.Select(tool => tool.Definition).ToArray(),
+                                                AgentLoop.BuildPermissionNotice(_permissions, RecordedApprovalMode()));
+                newOriginals = await imageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _activeRuns, 0);
+                throw;
+            }
+        }
+
+        var turn = new SessionTurn(turnId, userInput) { ImageInput = imageInput };
         Session.AddTurn(turn);
         turn.AddRun(run);
         using var control = CreateRunControl(run, cancellationToken);
+        var initialMessage = ChatMessage.User(userInput) with { ImageInput = imageInput };
+        if (initialProjection is not null)
+            control.SetImageAdmissionFloor(_context.MinimumEncodedImageBytes(initialProjection, _systemPrompt, initialMessage));
         _activeControl = control;
+        var events = _events is null ? null : new RunEventCorrelator(Session.Id, run.TurnId, run.Id, _events);
         RunBudget? budget = null;
+        var initialCommitConfirmed = false;
         try
         {
             budget = new RunBudget(_options.Budget, control.Token);
             if (_sessionWriter is not null)
                 await _sessionWriter.CommitAsync(Session, _context, cancellationToken).ConfigureAwait(false);
+            initialCommitConfirmed = true;
             control.Ready();
             UserTurnCommitted?.Invoke();
             // 外部 MCP 工具只在普通 Run 的首个模型请求前发现一次，并随本 Run 的循环一起释放。
-            var events = _events is null ? null : new RunEventCorrelator(Session.Id, run.TurnId, run.Id, _events);
             budget.Check();
             AgentResult result;
             await using (var externalTools = await DiscoverExternalToolsAsync(run, control, events, budget.Token)
                .ConfigureAwait(false))
             {
                 budget.Check();
-                var loop = ComposeRunLoop(run, externalTools, control, events, budget);
-                result = await loop.RunTurnAsync(_systemPrompt, userInput, budget.Token).ConfigureAwait(false);
+                var loop = ComposeRunLoop(run, externalTools, control, events, budget, imageInput);
+                result = await loop.RunTurnAsync(_systemPrompt, initialMessage, budget.Token).ConfigureAwait(false);
             }
             if (!string.IsNullOrWhiteSpace(result.PersistenceWarning))
                 PersistenceWarning = result.PersistenceWarning;
             run.Finish(result);
             return run;
+        }
+        catch (Exception ex) when (imageInput is not null && !initialCommitConfirmed)
+        {
+            Session.RemoveUncommittedTurn(turn);
+            if (_sessionWriter is SessionStoreWriter imageWriter)
+            {
+                if (!imageWriter.IsHealthy) PersistenceWarning = ex.Message;
+                await imageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
+            }
+            throw;
         }
         catch (Exception ex) when (budget?.DeadlineReached == true)
         {
@@ -578,30 +634,38 @@ public sealed partial class ChatSessionHost : IDisposable
             await control.SealAsync().ConfigureAwait(false);
             try
             {
-                try
+                if (imageInput is null || initialCommitConfirmed)
                 {
-                    // 首次模型前结束时，仍按输入顺序保留已接收的补充及其所属的首条消息。
-                    var initialInput = control.InitialUserHistoryCommitted ? null : userInput;
-                    await OpenAmendmentHistoryAsync(control, initialInput, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    PersistenceWarning = ex.Message;
-                }
+                    string? historySaveFailure = null;
+                    try
+                    {
+                        // 首次模型前结束时，仍按输入顺序保留已接收的补充及其所属的首条消息。
+                        var initialInput = initialCommitConfirmed && !control.InitialUserHistoryCommitted ? userInput : null;
+                        if (_sessionWriter is not { IsHealthy: false })
+                            await OpenAmendmentHistoryAsync(control, initialInput, CancellationToken.None, imageInput?.Input)
+                               .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        historySaveFailure = ex.Message;
+                    }
 
-                // 先回退不完整尾部再提交，避免 canonical 历史携带无法续传的工具组。
-                SettleInterruption(run);
-                await CommitSnapshotAsync().ConfigureAwait(false);
+                    await PublishRemainingUserHistoryAsync(control, events).ConfigureAwait(false);
+                    // 先回退不完整尾部再提交，避免 canonical 历史携带无法续传的工具组。
+                    SettleInterruption(run);
+                    if (await CommitSnapshotAsync().ConfigureAwait(false)) PersistenceWarning = historySaveFailure;
+                }
             }
             finally
             {
-                DisplayWarning = _activeRecorder?.DisplayWarning;
+                DisplayWarning ??= _activeRecorder?.DisplayWarning;
                 // 运行终态：Turn 授权到期，Session 授权与拒绝记忆跨回合保留；到期事件在 recorder
                 // 释放前落盘，审计失败不吞掉也不阻断运行收尾（警告如实展示）。
                 _permissions?.ExpireTurnGrants();
                 try
                 {
-                    await DrainRunGrantEventsAsync(CancellationToken.None).ConfigureAwait(false);
+                    if (_sessionWriter is { IsHealthy: false }) _permissions?.Grants.DrainEvents();
+                    else await DrainRunGrantEventsAsync(CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -616,6 +680,78 @@ public sealed partial class ChatSessionHost : IDisposable
 
             // 在首轮/本轮回复完整收尾后再通知完成，避免自动标题与主模型请求开局并发。
             if (run.Result?.Status == AgentStatus.Completed) TurnCompleted?.Invoke();
+        }
+    }
+
+    private void EnsureImageInputIsNew(Guid inputId)
+    {
+        if (Session.Turns.Any(turn => turn.ImageInput?.Input.Id == inputId) ||
+            Session.Amendments.Any(amendment => amendment.ImageInputId == inputId))
+            throw new InvalidOperationException("这份图片输入已经保存。请查看当前会话历史。");
+    }
+
+    internal Func<UserImageAttachment, CancellationToken, Task>? BeforeImageReadForTests { get; set; }
+
+    private void RestoreUndispatchedImageExclusions()
+    {
+        var excluded = new HashSet<Guid>();
+        var byRun = new Dictionary<string, Guid[]>(StringComparer.Ordinal);
+        var oldRejections = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var turn in Session.Turns)
+        {
+            foreach (var run in turn.Runs)
+            {
+                if (run.Result is { Status: not AgentStatus.Completed, Budget.UndispatchedImageInputIds: { } inputs })
+                    byRun[run.Id] = inputs;
+                else if (run.Result is { Status: AgentStatus.Failed, Budget.ModelRequests: 0, Error: { } error } &&
+                         error.StartsWith(AgentLoop.ContextWindowRejection, StringComparison.Ordinal))
+                    // 较早的日志没有输入标记；仅当计数证明整轮无模型请求时采纳预算拒绝证据。
+                    oldRejections.Add(run.Id);
+            }
+
+            if (turn.ImageInput is { } fact && turn.Runs.All(run => run.Result?.Status != AgentStatus.Completed) &&
+                turn.Runs.Any(run => WasRejected(run.Id, fact.Input.Id)))
+                excluded.Add(fact.Input.Id);
+        }
+
+        foreach (var amendment in Session.Amendments)
+            if (amendment.ImageInputId is { } id && WasRejected(amendment.RunId, id))
+                excluded.Add(id);
+
+        _context.UndispatchedImageInputIds = excluded;
+
+        bool WasRejected(string runId, Guid inputId) =>
+            oldRejections.Contains(runId) || (byRun.TryGetValue(runId, out var inputs) && inputs.Contains(inputId));
+    }
+
+    /// <summary>
+    ///     <para>历史仅重放已完成运行的原图；失败或未结算运行保留本地事实和模型文字占位。</para>
+    ///     <para>Replays originals only from completed historical runs; failed or interrupted runs retain local facts and text placeholders.</para>
+    /// </summary>
+    private UserImageRequestProjection CreateImageProjection(SessionStoreWriter writer, long epoch, SessionRun? activeRun = null)
+    {
+        var excluded = new HashSet<Guid>();
+        var incompleteRuns = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var turn in Session.Turns)
+        {
+            foreach (var run in turn.Runs)
+                if (run.Id != activeRun?.Id && run.Result?.Status != AgentStatus.Completed) incompleteRuns.Add(run.Id);
+
+            if (turn.Id != activeRun?.TurnId && turn.ImageInput is { } fact &&
+                turn.Runs.All(run => run.Result?.Status != AgentStatus.Completed))
+                excluded.Add(fact.Input.Id);
+        }
+
+        foreach (var amendment in Session.Amendments)
+            if (amendment.ImageInputId is { } inputId && incompleteRuns.Contains(amendment.RunId)) excluded.Add(inputId);
+
+        return new UserImageRequestProjection(epoch, ReadOriginalAsync, excluded);
+
+        async Task<byte[]> ReadOriginalAsync(UserImageAttachment image, CancellationToken cancellationToken)
+        {
+            if (BeforeImageReadForTests is { } beforeRead)
+                await beforeRead(image, cancellationToken).ConfigureAwait(false);
+            return await writer.ReadImageAsync(image, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -815,34 +951,20 @@ public sealed partial class ChatSessionHost : IDisposable
     ///     </para>
     /// </summary>
     private AgentLoop ComposeRunLoop(SessionRun run, ISessionMcpToolSet? externalToolSet,
-                                    SessionRunControl control, RunEventCorrelator? events, RunBudget budget)
+                                    SessionRunControl control, RunEventCorrelator? events, RunBudget budget,
+                                    SessionImageInputFact? imageInput)
     {
         var recorder = _recorderFactory?.Invoke(run.Id) ??
                        _sessionWriter?.CreateRunRecorder(Session.Id, run.TurnId, run.Id,
                                                          token => _sessionWriter.CommitAsync(Session, _context, token),
                                                          PublishHistoryItemAsync);
         _activeRecorder = recorder;
+        if (recorder is SessionLogRunRecorder logRecorder) logRecorder.InitialImageInput = imageInput?.Input;
         var permissions = _permissions;
-        if (Session.PermissionMigrationPending)
+        if (RecordedApprovalMode() is { } mode)
         {
-            // 迁移待确认（D9，严格口径）：确认前所有模型工具能力一律拒绝（含只读，无例外），
-            // 保守人工审批运行；门禁经工具门在工具边界生效，工具保持注册，
-            // ConfirmPermissionMigrationAsync 解除。
             permissions ??= new PermissionEngine(Session.WorkspaceRoot);
-            permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
-        }
-        else if (Session.PermissionSelectionV2 is { } selectionV2)
-        {
-            // /2 审批模式选择由持久化侧恢复后直接驱动引擎；/1 仅在迁移确认后经映射使用。
-            permissions ??= new PermissionEngine(Session.WorkspaceRoot);
-            permissions.SetApprovalMode(selectionV2.ApprovalMode);
-        }
-        else if (Session.PermissionSelection is { } permission)
-        {
-            // 未迁移的 /1 七模式选择保守映射为人工审批；迁移确认后由 /2 链接管。
-            permissions ??= new PermissionEngine(Session.WorkspaceRoot);
-            permissions.SetApprovalMode(LegacyPermissionSelectionMapper.FromLegacyName(permission.Mode)
-                                     ?? SessionApprovalMode.HumanApproval);
+            permissions.SetApprovalMode(mode);
         }
 
         if (InspectionPending)
@@ -856,25 +978,8 @@ public sealed partial class ChatSessionHost : IDisposable
             ? null
             : new ProjectInstructionBoundary(this, run, _instructionLoader);
 
-        // 内置工具与本 Run 发现的外部工具合并成同一个不可变注册表：内置名优先，外部工具撞名即丢弃。
-        var externalTools = externalToolSet?.Tools;
-        var tools = _tools;
-        if (externalTools is not null || _options.EnableWorkItems)
-        {
-            var values = new List<ITool>(ComposeTools(externalTools));
-            if (_options.EnableWorkItems)
-                values.Add(new SessionWorkItemTool(() => Session.WorkItems,
-                                                   WorkEvidenceCandidates,
-                                                   (id, title, status, evidence, token) =>
-                                                       UpdateWorkItemAsync(run, id, title,
-                                                                           status, evidence, token)));
-            tools = new ToolRegistry(values);
-        }
-
-        if (Session.PermissionMigrationPending)
-            // 门禁在工具边界生效：注册保持（模型视图可见并可经其定义调用），但每次调用都在准备期
-            // 以固定理由拒绝，绝不执行；解除后按原样组合，无需重建注册。
-            tools = new ToolRegistry(tools.Values.Select(tool => new MigrationPendingToolGate(tool)));
+        var tools = ComposeRunTools(run, externalToolSet?.Tools);
+        control.ModelTools = tools.Values.Select(tool => tool.Definition).ToArray();
 
         // 历史回放即使没有工具目录，也需要当前 Run 和宿主已登记的凭据检查。
         Func<JsonElement, bool>? containsMcpReplayCredential = externalToolSet switch
@@ -893,6 +998,9 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             SharedRunBudget            = budget,
             McpReplaySession           = Session,
+            ImageProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter imageWriter
+                ? CreateImageProjection(imageWriter, run.ModelSelection!.ContinuationEpoch, run)
+                : null,
 #if DEBUG
             DiagnosticRunId            = run.Id,
 #endif
@@ -901,12 +1009,21 @@ public sealed partial class ChatSessionHost : IDisposable
 
         async ValueTask PublishHistoryItemAsync(SessionHistoryItem item, CancellationToken token)
         {
-            if (item.Kind == SessionHistoryKind.User)
+            if (item.Kind != SessionHistoryKind.User)
             {
-                control.InitialUserHistoryCommitted = true;
+                if (events is not null) await events.PublishHistoryItemAsync(item, token).ConfigureAwait(false);
+                return;
+            }
+
+            control.InitialUserHistoryCommitted = true;
+            try
+            {
+                if (events is not null) await events.PublishHistoryItemAsync(item, token).ConfigureAwait(false);
+            }
+            finally
+            {
                 await OpenAmendmentHistoryAsync(control, null, CancellationToken.None).ConfigureAwait(false);
             }
-            if (events is not null) await events.PublishHistoryItemAsync(item, token).ConfigureAwait(false);
         }
     }
 
@@ -950,6 +1067,34 @@ public sealed partial class ChatSessionHost : IDisposable
             StdioStartInvalidationToken = control.AmendmentToken,
             StdioStartControl = (() => control.PauseRevision, control.CommitStdioStart)
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private SessionApprovalMode? RecordedApprovalMode()
+    {
+        if (Session.PermissionMigrationPending) return SessionApprovalMode.HumanApproval;
+        if (Session.PermissionSelectionV2 is { } selection) return selection.ApprovalMode;
+        return Session.PermissionSelection is { } legacy
+            ? LegacyPermissionSelectionMapper.FromLegacyName(legacy.Mode) ?? SessionApprovalMode.HumanApproval
+            : null;
+    }
+
+    private ToolRegistry ComposeRunTools(SessionRun run, IReadOnlyList<ITool>? externalTools)
+    {
+        var tools = _tools;
+        if (externalTools is not null || _options.EnableWorkItems)
+        {
+            var values = new List<ITool>(ComposeTools(externalTools));
+            if (_options.EnableWorkItems)
+                values.Add(new SessionWorkItemTool(() => Session.WorkItems, WorkEvidenceCandidates,
+                                                   (id, title, status, evidence, token) =>
+                                                       UpdateWorkItemAsync(run, id, title, status, evidence, token)));
+            tools = new ToolRegistry(values);
+        }
+
+        // 迁移待确认时保留工具声明，直到用户确认前均在准备期阻止执行。
+        return Session.PermissionMigrationPending
+            ? new ToolRegistry(tools.Values.Select(tool => new MigrationPendingToolGate(tool)))
+            : tools;
     }
 
     /// <summary>

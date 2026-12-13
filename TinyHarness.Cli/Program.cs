@@ -525,7 +525,10 @@ internal static class Program
                                                                            (selectedClient as MicrosoftAiChatClient)
                                                                          ?.NetworkRouteIdentity,
                                                                            (selectedClient as MicrosoftAiChatClient)
-                                                                         ?.EffectiveTimeouts),
+                                                                         ?.EffectiveTimeouts)
+                {
+                    SupportsImageInput = draft?.Model.SupportsImageInput ?? initialModel?.SupportsImageInput ?? false
+                },
                                                    token).ConfigureAwait(false);
                 await createdHost.ChangeApprovalModeAsync(composition.DefaultApprovalMode, token)
                                  .ConfigureAwait(false);
@@ -624,11 +627,12 @@ internal static class Program
                                              .ConfigureAwait(false);
                 if (target.Client is MicrosoftAiChatClient { NetworkRouteIdentity: { } networkRouteIdentity })
                     await host.EnsureNetworkRouteIdentityAsync(networkRouteIdentity, token).ConfigureAwait(false);
-                if (target.RefreshedContext is { } refreshed)
+                if (target.RefreshedContext is not null || host.SupportsImageInput != target.SupportsImageInput)
                 {
                     // 目标模型当前窗口与保存选择不同：使用前按选择事务追加新快照，不显示旧修订却发送新配置。
                     var current = host.Session.ModelSelection!;
-                    await host.ChangeModelAsync(new SessionModelBinding(current.Model, target.Client, refreshed,
+                    await host.ChangeModelAsync(new SessionModelBinding(current.Model, target.Client,
+                                                                        target.RefreshedContext ?? current.Context,
                                                                         current.ReasoningEffort,
                                                                         target.CredentialRoute, target.ProfileHint,
                                                                         target.CurrentCapabilities,
@@ -636,9 +640,13 @@ internal static class Program
                                                                         (target.Client as MicrosoftAiChatClient)
                                                                       ?.NetworkRouteIdentity,
                                                                         (target.Client as MicrosoftAiChatClient)
-                                                                      ?.EffectiveTimeouts),
+                                                                      ?.EffectiveTimeouts)
+                    {
+                        SupportsImageInput = target.SupportsImageInput
+                    },
                                                 token, current.Revision).ConfigureAwait(false);
-                    await Console.Out.WriteLineAsync(
+                    if (target.RefreshedContext is { } refreshed)
+                        await Console.Out.WriteLineAsync(
                                                      $"  window    : the model's current context window ({refreshed.ContextWindowTokens:N0} tokens) " +
                                                      "was saved as a new selection revision");
                 }

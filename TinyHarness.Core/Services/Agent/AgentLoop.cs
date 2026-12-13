@@ -82,6 +82,7 @@ internal interface IAgentInstructionBoundary
 /// </remarks>
 public sealed partial class AgentLoop
 {
+    internal const string ContextWindowRejection = "The context still exceeds the model window after compaction";
     private readonly IApprovalProvider? _approver;
 
     /// <summary>
@@ -153,6 +154,8 @@ public sealed partial class AgentLoop
     private long? _reportedInputTokens;
 
     private long? _reportedOutputTokens;
+    private readonly HashSet<Guid> _dispatchedImageInputs = [];
+    private readonly HashSet<Guid> _undispatchedImageInputs = [];
 
     /// <summary>
     ///     <para>
@@ -241,7 +244,7 @@ public sealed partial class AgentLoop
         _context.Reset();
         _context.Append(ChatMessage.System(systemPrompt));
 
-        return await RunTurnCoreAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
+        return await RunTurnCoreAsync(systemPrompt, ChatMessage.User(userInput), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -264,8 +267,14 @@ public sealed partial class AgentLoop
     ///         This check still rejects incomplete tool groups without fabricating results or sending invalid history.
     ///     </para>
     /// </remarks>
-    public async Task<AgentResult> RunTurnAsync(
-        string systemPrompt, string userInput, CancellationToken cancellationToken)
+    public Task<AgentResult> RunTurnAsync(
+        string systemPrompt, string userInput, CancellationToken cancellationToken) =>
+        RunTurnAsync(systemPrompt, ChatMessage.User(userInput), cancellationToken);
+
+    internal UserImageRequestProjection? ImageProjection { private get; init; }
+
+    internal async Task<AgentResult> RunTurnAsync(
+        string systemPrompt, ChatMessage userInput, CancellationToken cancellationToken)
     {
         if (_context.Messages.Count == 0)
         {
@@ -283,7 +292,18 @@ public sealed partial class AgentLoop
             EnsureCompleteToolGroups();
         }
 
-        return await RunTurnCoreAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
+        if (ImageProjection is null)
+            return await RunTurnCoreAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
+
+        _context.ImageProjection = ImageProjection;
+        try
+        {
+            return await RunTurnCoreAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _context.ImageProjection = null;
+        }
     }
 
     /// <summary>
@@ -296,7 +316,7 @@ public sealed partial class AgentLoop
     ///     </para>
     /// </summary>
     private async Task<AgentResult> RunTurnCoreAsync(
-        string systemPrompt, string userInput, CancellationToken cancellationToken)
+        string systemPrompt, ChatMessage userInput, CancellationToken cancellationToken)
     {
         // 复用主循环时，事件序号、故障和执行记录仍须隔离到本次运行。
         _eventSequence                  = 0;
@@ -305,6 +325,8 @@ public sealed partial class AgentLoop
         _reportedInputTokens            = null;
         _reportedOutputTokens           = null;
         _toolCallRecords.Clear();
+        _dispatchedImageInputs.Clear();
+        _undispatchedImageInputs.Clear();
         _nextInvocationSequence = 0;
         using var ownedBudget = SharedRunBudget is null ? new RunBudget(_options.Budget, cancellationToken) : null;
         var budget = SharedRunBudget ?? ownedBudget!;
@@ -322,9 +344,10 @@ public sealed partial class AgentLoop
                 await _instructionBoundary.PrepareUserContextAsync(cancellationToken).ConfigureAwait(false);
 
             ProjectInstructionsChanged? initialInstructionEvent = null;
-            _context.Append(ChatMessage.User(userInput));
+            _context.Append(userInput);
+            RefreshImageAdmissionFloor();
             if (_recorder is not null)
-                await _recorder.StartAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
+                await _recorder.StartAsync(systemPrompt, userInput.Content, cancellationToken).ConfigureAwait(false);
 
             if (_instructionBoundary is not null)
             {
@@ -344,56 +367,76 @@ public sealed partial class AgentLoop
 
                 // 摘要输入也受预算限制，可能需多批压缩；只在模型请求之间进行。
                 var definitions = CurrentToolDefinitions() ?? [];
+                ChatMessage? permissionNotice;
                 while (true)
                 {
                     await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
                     await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false);
-                    if (_instructionBoundary is not null)
-                    {
-                        var beforeCompactionEvent = await _instructionBoundary
-                                                         .RefreshBeforeModelRequestAsync(cancellationToken)
-                                                         .ConfigureAwait(false);
-                        await PublishInstructionChangedAsync(beforeCompactionEvent, cancellationToken)
-                           .ConfigureAwait(false);
-                    }
+                    await RefreshRequestInstructionsAsync(cancellationToken).ConfigureAwait(false);
 
-                    if (!await CompactIfNeededAsync(definitions, cancellationToken).ConfigureAwait(false)) break;
+                    permissionNotice = BuildPermissionNotice();
+                    if (!await CompactIfNeededAsync(definitions, permissionNotice, cancellationToken).ConfigureAwait(false)) break;
                     compactions++;
                 }
 
-                if (_instructionBoundary is not null)
+                await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
+                if (await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false) ||
+                    await RefreshRequestInstructionsAsync(cancellationToken).ConfigureAwait(false) ||
+                    BuildPermissionNotice() != permissionNotice)
                 {
-                    var beforeRequestEvent =
-                        await _instructionBoundary.RefreshBeforeModelRequestAsync(cancellationToken)
-                                                  .ConfigureAwait(false);
-                    await PublishInstructionChangedAsync(beforeRequestEvent, cancellationToken).ConfigureAwait(false);
+                    steps--;
+                    continue;
                 }
 
-                // 摘要失败或不可再折叠时仍须拒绝超窗口请求，不能依赖模型服务兜底。
+                var requestVersion = _control?.CaptureModelRequestVersion();
+                var request = BuildRequest(definitions, permissionNotice);
+
+                // 按最终消息视图复核窗口，图片投影在读取原件前复核编码字节。
                 if (_options.Context is { } context)
                 {
-                    var total = _context.EstimateViewTokens()
+                    var total = _context.EstimateProjectedTokens(request.Messages)
                               + TokenEstimator.EstimateToolDefinitions(definitions)
                               + context.ReservedOutputTokens;
                     if (total > context.ContextWindowTokens)
+                    {
+                        MarkUndispatchedImageBudgetRejection(request.Messages);
                         return await FinishAsync(new AgentResult
                         {
                             Status         = AgentStatus.Failed,
                             Steps          = steps,
                             ToolExecutions = toolExecutions,
                             Compactions    = compactions,
-                            Error = $"The context still exceeds the model window after compaction " +
+                            Error = $"{ContextWindowRejection} " +
                                     $"({total} > {context.ContextWindowTokens} tokens); the request was not sent."
                         }).ConfigureAwait(false);
+                    }
                 }
 
-                await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
-                if (await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false)) continue;
-                var request = BuildRequest(definitions);
+                if (ImageProjection is { } images)
+                {
+                    RefreshImageAdmissionFloor();
+                    if (request.Messages.Sum(images.EstimateEncodedBytes) > UserImageRequestProjection.MaxEncodedImageBytes)
+                        MarkUndispatchedImageBudgetRejection(request.Messages);
+                    request = request with { UserContent = await images.BuildAsync(request.Messages, cancellationToken)
+                                                                       .ConfigureAwait(false) };
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                _control?.CheckPersistence();
+                if ((request.UserContent is not null &&
+                     await RefreshRequestInstructionsAsync(cancellationToken).ConfigureAwait(false)) ||
+                    BuildPermissionNotice() != permissionNotice ||
+                    (_control is not null && requestVersion is { } version &&
+                     !await _control.TryCommitModelRequestAsync(version, cancellationToken).ConfigureAwait(false)))
+                {
+                    steps--;
+                    continue;
+                }
 
                 // 校准基准必须是发送前的原始输入估算（视图 + 工具定义）；
                 // 若先乘已有校准系数，观测比值会振荡而非收敛。
                 var estimatedPromptTokens = TokenEstimator.EstimateMessages(request.Messages)
+                                          + (ImageProjection is null ? 0 : request.Messages.Sum(ImageProjection.EstimateTokens))
                                           + TokenEstimator.EstimateToolDefinitions(definitions);
                 var assistant = await RequestAssistantMessageAsync(request, cancellationToken, estimatedPromptTokens,
                                                                    true);
@@ -401,6 +444,7 @@ public sealed partial class AgentLoop
                 ValidateCallIds(assistant.ToolCalls);
                 ValidateMcpArgumentCredentials(assistant.ToolCalls);
                 _context.Append(assistant);
+                RefreshImageAdmissionFloor();
                 if (_recorder is not null)
                     await _recorder.RecordAssistantAsync(assistant, cancellationToken).ConfigureAwait(false);
 
@@ -764,7 +808,7 @@ public sealed partial class AgentLoop
 
                     // 检查点、ToolStarted 回调和诊断之后复核。持久规则派发及提案提交在取得规则锁后再复核，
                     // 失配时将本轮剩余调用标记为未启动。
-                    if (_instructionBoundary is not null)
+                    if (_instructionBoundary is not null && _control?.PersistenceFailure is null)
                         await _instructionBoundary.RecordDecisionAsync("tool-start", "reset-deferrals",
                                                                        instructionDeferralsSinceExecution, steps,
                                                                        toolExecutions).ConfigureAwait(false);
@@ -838,6 +882,21 @@ public sealed partial class AgentLoop
 
                         foreach (var call in dispatchCalls)
                             MarkRecordState(roundRecords, call.Call.Id, ToolCallExecutionState.KnownNotStarted);
+
+                        if (block.InnerException is RunJournalUnavailableException journal)
+                        {
+                            foreach (var call in dispatchCalls) roundRecords[call.Call.Id].NotStartedReason = reason;
+                            AppendDeferredToolResults(dispatchCalls, reason);
+                            return await FinishAsync(new AgentResult
+                            {
+                                Status = AgentStatus.Failed,
+                                Error = reason,
+                                PersistenceWarning = journal.Failure,
+                                Steps = steps,
+                                ToolExecutions = toolExecutions,
+                                Compactions = compactions
+                            }).ConfigureAwait(false);
+                        }
 
                         if (block.Cancelled)
                         {
@@ -1052,6 +1111,8 @@ public sealed partial class AgentLoop
         }
 
         var budget = _budget?.Snapshot;
+        if (budget is not null && _undispatchedImageInputs.Count > 0)
+            budget = budget with { UndispatchedImageInputIds = _undispatchedImageInputs.Order().ToArray() };
         // 缺失 usage 仍表示未报告，不能补成零。
         result = result with
         {
@@ -1070,7 +1131,8 @@ public sealed partial class AgentLoop
                     : $"{result.PersistenceWarning}; {_modelRequestPersistenceWarning}"
         };
 
-        if (_recorder is null) return await PublishRunFinishedAsync(result).ConfigureAwait(false);
+        if (_recorder is null || _control?.PersistenceFailure is not null)
+            return await PublishRunFinishedAsync(result).ConfigureAwait(false);
         try
         {
             await _recorder.CompleteAsync(result, _context.Messages, CancellationToken.None).ConfigureAwait(false);
@@ -1086,6 +1148,16 @@ public sealed partial class AgentLoop
         }
 
         return await PublishRunFinishedAsync(result).ConfigureAwait(false);
+    }
+
+    private void MarkUndispatchedImageBudgetRejection(IReadOnlyList<ChatMessage> messages)
+    {
+        if (_control is not { } control) return;
+
+        foreach (var message in messages)
+            if (message.ImageInput is { } fact && fact.TurnId == control.Run.TurnId &&
+                !_dispatchedImageInputs.Contains(fact.Input.Id))
+                _undispatchedImageInputs.Add(fact.Input.Id);
     }
 
     /// <summary>
@@ -1108,7 +1180,7 @@ public sealed partial class AgentLoop
     /// </remarks>
     private async Task<AgentResult> PublishRunFinishedAsync(AgentResult result)
     {
-        if (_instructionBoundary is not null)
+        if (_instructionBoundary is not null && _control?.PersistenceFailure is null)
             await _instructionBoundary.RecordDecisionAsync("run-finished", result.Status.ToString(), null,
                                                            result.Steps, result.ToolExecutions).ConfigureAwait(false);
         if (_events is null) return result;
@@ -1277,13 +1349,23 @@ public sealed partial class AgentLoop
     ///         Builds the next model request from the current model view and registered tools.
     ///     </para>
     /// </summary>
-    private ChatCompletionRequest BuildRequest(IReadOnlyList<ToolDefinition> definitions) => new()
+    private ChatCompletionRequest BuildRequest(IReadOnlyList<ToolDefinition> definitions, ChatMessage? permissionNotice) => new()
     {
         Model           = _options.Model,
         ReasoningEffort = _options.ReasoningEffort,
-        Messages        = PermissionModelView(),
+        Messages        = _context.BuildRequestView(permissionNotice),
         Tools           = definitions.Count == 0 ? null : definitions
     };
+
+    private async Task<bool> RefreshRequestInstructionsAsync(CancellationToken cancellationToken)
+    {
+        if (_instructionBoundary is null) return false;
+
+        var revision = _context.ProjectInstructions?.Revision;
+        var change = await _instructionBoundary.RefreshBeforeModelRequestAsync(cancellationToken).ConfigureAwait(false);
+        await PublishInstructionChangedAsync(change, cancellationToken).ConfigureAwait(false);
+        return _context.ProjectInstructions?.Revision != revision;
+    }
 
     /// <summary>
     ///     <para>
@@ -1331,13 +1413,13 @@ public sealed partial class AgentLoop
     ///     </para>
     /// </returns>
     private async Task<bool> CompactIfNeededAsync(
-        IReadOnlyList<ToolDefinition> definitions, CancellationToken cancellationToken)
+        IReadOnlyList<ToolDefinition> definitions, ChatMessage? permissionNotice, CancellationToken cancellationToken)
     {
         if (!_context.Enabled) return false;
 
-        if (!_context.RequiresCompaction(definitions)) return false;
+        if (!_context.RequiresCompaction(definitions, permissionNotice)) return false;
 
-        var foldMessages = _context.BuildCompactionMessages(definitions);
+        var foldMessages = _context.BuildCompactionMessages(definitions, permissionNotice);
         if (foldMessages.Count == 0) return false;
 
         ChatMessage summary;
@@ -1380,14 +1462,15 @@ public sealed partial class AgentLoop
         }
 
         // 摘要 usage 可能更新校准；前后估算使用同一口径。
-        var before = _context.EstimateViewTokens();
-        if (!_context.TryApplyCompaction(summary.Content))
+        var before = _context.EstimateProjectedTokens(_context.BuildRequestView(permissionNotice));
+        if (!_context.TryApplyCompaction(summary.Content, permissionNotice))
         {
             await PublishCompactionFailureAsync(cancellationToken).ConfigureAwait(false);
             return false;
         }
 
-        var after  = _context.EstimateViewTokens();
+        var after  = _context.EstimateProjectedTokens(_context.BuildRequestView(permissionNotice));
+        RefreshImageAdmissionFloor();
         var change = new ContextChange(before, after);
         await PublishEventAsync(HostEventKind.CompactionApplied, change, cancellationToken).ConfigureAwait(false);
         if (_recorder is not null)
@@ -1477,6 +1560,7 @@ public sealed partial class AgentLoop
         IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        _control?.CheckPersistence();
         if (_control?.HasAmendments == true)
             throw FinalDispatchBlockedException.ForAmendment();
 
@@ -1486,6 +1570,7 @@ public sealed partial class AgentLoop
                                         .ConfigureAwait(false);
         var compositionBlock = _compositionGuardCheck?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
+        _control?.CheckPersistence();
         if (_control?.HasAmendments == true)
             throw FinalDispatchBlockedException.ForAmendment();
 
@@ -1805,6 +1890,28 @@ public sealed partial class AgentLoop
                 throw new InvalidDataException(evaluation.Reason);
         }
 
+        async Task<ToolResult> StartToolAsync()
+        {
+            if (_control is null || preparation.Capability == ToolCapabilities.McpCall)
+                return await tool.ExecuteAsync(preparation, cancellationToken).ConfigureAwait(false);
+
+            Task<ToolResult>? execution = null;
+            try
+            {
+                // 只持有受理锁到执行入口；耗时的工具任务在锁外等待。
+                await CommitBeforeAmendmentAsync(() => execution = ExecuteAsync(), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new FinalDispatchBlockedException("The run was cancelled before this call started.",
+                                                        cancelled: true, innerException: ex);
+            }
+
+            return await execution!.ConfigureAwait(false);
+
+            async Task<ToolResult> ExecuteAsync() => await tool.ExecuteAsync(preparation, cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
             // 规则变更只能提交审批卡展示并经人工确认的冻结提案；未携带提案时不得在执行阶段重新解析目标，
@@ -1825,7 +1932,7 @@ public sealed partial class AgentLoop
                     .ConfigureAwait(false)
                 : await DispatchEvidenceScope.InvokeAsync(_permissions, preparation, authorization,
                                                           RecheckAndCommitExternalDispatchAsync,
-                                                          () => tool.ExecuteAsync(preparation, cancellationToken))
+                                                          StartToolAsync)
                     .ConfigureAwait(false);
             if (result.Succeeded                                        &&
                 preparation.Capability == "permission.rules.write"      &&

@@ -19,14 +19,15 @@ public sealed partial class AgentLoop
     ///     <para>把实际权限作为本次请求的宿主事实注入，不改写持久化对话。</para>
     ///     <para>Injects effective permissions as host facts for this request without rewriting persisted conversation.</para>
     /// </summary>
-    private IReadOnlyList<ChatMessage> PermissionModelView()
+    private ChatMessage? BuildPermissionNotice() => BuildPermissionNotice(_permissions);
+
+    internal static ChatMessage? BuildPermissionNotice(PermissionEngine? permissions, SessionApprovalMode? recordedMode = null)
     {
-        var messages = _context.BuildModelView();
-        if (_permissions?.SelectedApprovalMode is null) return messages;
+        if ((recordedMode ?? permissions?.SelectedApprovalMode) is not { } mode) return null;
         var activeRulesText = string.Empty;
-        if (_permissions.CommandRules is { } ruleService)
+        if (permissions is { CommandRules: { } ruleService })
         {
-            var activeRules = ruleService.GetActiveForWorkspace(_permissions.WorkspaceRoot);
+            var activeRules = ruleService.GetActiveForWorkspace(permissions.WorkspaceRoot);
             if (activeRules.Count > 0)
             {
                 var summary = string.Join("; ", activeRules.Select(entry =>
@@ -36,8 +37,8 @@ public sealed partial class AgentLoop
             }
         }
 
-        var notice = ChatMessage.System(
-                                        $"当前审批模式：{_permissions.ApprovalMode.Label()}。{_permissions.ApprovalMode.Description()} " +
+        return ChatMessage.System(
+                                        $"当前审批模式：{mode.Label()}。{mode.Description()} " +
                                         "沙箱基线操作（工作区读写、读根、沙箱 Shell）自动执行；其余操作需审批。" +
                                         "权限机制只决定工具审批，不扩大用户的任务授权。项目外路径请明确提交；" +
                                         "shell 的 executionScope=host 会以 TinyHarness 进程身份、无 OS 沙箱隔离地在宿主执行，默认需要单次审批；" +
@@ -47,7 +48,6 @@ public sealed partial class AgentLoop
                                         "workspace 命令对受保护路径（如 .git）报 Permission denied 等沙箱边界错误时，不要原样重试：" +
                                         "先确认此前步骤没有留下不确定的副作用；仅当用户已明确授权对应操作时，才改用 executionScope=host 重新提交该命令并等待审批；" +
                                         "用户已拒绝、撤销或收窄授权的操作不得再次申请，被拒绝的同一操作不会再次询问。");
-        return messages.Count == 0 ? [notice] : [messages[0], notice, .. messages.Skip(1)];
     }
 
     /// <summary>

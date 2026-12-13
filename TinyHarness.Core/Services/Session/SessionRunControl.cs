@@ -1,5 +1,7 @@
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.ChatCompletions;
 
 namespace TinyHarness.Core.Services.Session;
 
@@ -19,26 +21,36 @@ internal sealed class SessionRunControl : IDisposable
     private readonly TaskCompletionSource          _ready          = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<CancellationTokenSource> _retiredSignals = [];
     private readonly SemaphoreSlim                 _submissionGate = new(1, 1);
+    private readonly Func<string?>?                _persistenceFailure;
 
     private int                     _accepted;
     private CancellationTokenSource _amendmentSignal = new();
     private int                     _characters;
     private bool                    _ended;
+    private long                    _minimumEncodedImageBytes;
     private long                    _pauseRevision;
     private TaskCompletionSource?   _resume;
 
     internal SessionRunControl(
         SessionRun run, Func<RunAmendment, CancellationToken, Task> apply, CancellationToken cancellationToken,
-        bool deferAmendmentHistory = false)
+        bool deferAmendmentHistory = false, Func<string?>? persistenceFailure = null)
     {
         Run        = run;
         ApplyAsync = apply;
         _cancel    = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         AmendmentHistoryReady = !deferAmendmentHistory;
+        _persistenceFailure = persistenceFailure;
     }
 
     internal SessionRun                                  Run        { get; }
     internal Func<RunAmendment, CancellationToken, Task> ApplyAsync { get; }
+    internal string? PersistenceFailure => _persistenceFailure?.Invoke();
+    internal IReadOnlyList<ToolDefinition> ModelTools { get; set; } = [];
+
+    internal void CheckPersistence()
+    {
+        if (PersistenceFailure is { } failure) throw new RunJournalUnavailableException(failure);
+    }
 
     internal CancellationToken Token => _cancel.Token;
 
@@ -107,6 +119,7 @@ internal sealed class SessionRunControl : IDisposable
         await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            CheckPersistence();
             if (AmendmentHistoryReady) return;
             RunAmendment[] accepted;
             lock (_gate)
@@ -114,7 +127,7 @@ internal sealed class SessionRunControl : IDisposable
                 accepted = _pending.ToArray();
             }
 
-            if (accepted.Length > 0) await persist(accepted).ConfigureAwait(false);
+            await persist(accepted).ConfigureAwait(false);
             AmendmentHistoryReady = true;
         }
         finally
@@ -179,7 +192,14 @@ internal sealed class SessionRunControl : IDisposable
     internal async Task WaitAsync(Func<string, ValueTask> publish, CancellationToken cancellationToken)
     {
         await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        _submissionGate.Release();
+        try
+        {
+            CheckPersistence();
+        }
+        finally
+        {
+            _submissionGate.Release();
+        }
         var announced = false;
         while (true)
         {
@@ -208,6 +228,7 @@ internal sealed class SessionRunControl : IDisposable
         await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            CheckPersistence();
             lock (_gate)
             {
                 if (_pending.Count > 0 || _resume is not null) return false;
@@ -227,12 +248,16 @@ internal sealed class SessionRunControl : IDisposable
         await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            CheckPersistence();
             lock (_gate)
             {
                 if (_ended)
                     throw new InvalidOperationException("The run no longer accepts amendments; submit a new turn.");
                 if (_pending.Count >= 32 || _accepted >= 256 || _characters + amendment.Text.Length > 65_536)
                     throw new InvalidOperationException("The run amendment queue is full; wait for a safe boundary.");
+                if (amendment.ImageInput is { } fact)
+                    UserImageRequestProjection.ValidateImageBytes(_pending.Where(item => item.ImageInput is not null)
+                        .Select(item => item.ImageInput!.Input).Append(fact.Input), _minimumEncodedImageBytes);
             }
 
             await persist().ConfigureAwait(false);
@@ -242,6 +267,42 @@ internal sealed class SessionRunControl : IDisposable
                 _characters += amendment.Text.Length;
                 _accepted++;
                 _amendmentSignal.Cancel();
+            }
+        }
+        finally
+        {
+            _submissionGate.Release();
+        }
+    }
+
+    internal void SetImageAdmissionFloor(long encodedBytes)
+    {
+        lock (_gate) _minimumEncodedImageBytes = encodedBytes;
+    }
+
+    internal (long Pause, int Accepted) CaptureModelRequestVersion()
+    {
+        lock (_gate) return (_pauseRevision, _accepted);
+    }
+
+    /// <summary>
+    ///     <para>图片读取后在补充受理边界复核暂停、输入版本和持久化健康，确认本次模型派发。</para>
+    ///     <para>After image reads, commits model dispatch at the amendment boundary if pause, input version and journal health allow it.</para>
+    /// </summary>
+    internal async Task<bool> TryCommitModelRequestAsync((long Pause, int Accepted) version, CancellationToken cancellationToken)
+    {
+        await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            CheckPersistence();
+            lock (_gate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_ended || _resume is not null || _pending.Count != 0 || version != (_pauseRevision, _accepted))
+                    return false;
+
+                _minimumEncodedImageBytes = 0;
+                return true;
             }
         }
         finally
@@ -260,6 +321,7 @@ internal sealed class SessionRunControl : IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            CheckPersistence();
             if (HasAmendments) return false;
 
             commit();
@@ -283,6 +345,7 @@ internal sealed class SessionRunControl : IDisposable
 
         try
         {
+            CheckPersistence();
             lock (_gate)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -298,18 +361,28 @@ internal sealed class SessionRunControl : IDisposable
         }
     }
 
-    internal IReadOnlyList<RunAmendment> Drain()
+    internal async Task<IReadOnlyList<RunAmendment>> DrainAsync(CancellationToken cancellationToken)
     {
-        lock (_gate)
+        await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var batch = _pending.ToArray();
-            _pending.Clear();
-            _characters = 0;
-            if (batch.Length == 0) return batch;
+            CheckPersistence();
+            lock (_gate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_resume is not null || _pending.Count == 0) return [];
+                var batch = _pending.ToArray();
+                _pending.Clear();
+                _characters = 0;
 
-            _retiredSignals.Add(_amendmentSignal);
-            _amendmentSignal = new CancellationTokenSource();
-            return batch;
+                _retiredSignals.Add(_amendmentSignal);
+                _amendmentSignal = new CancellationTokenSource();
+                return batch;
+            }
+        }
+        finally
+        {
+            _submissionGate.Release();
         }
     }
 
@@ -333,3 +406,9 @@ internal sealed class SessionRunControl : IDisposable
 }
 
 internal sealed class StdioStartPausedException() : Exception("The run paused before the MCP process was resumed.");
+
+internal sealed class RunJournalUnavailableException(string failure)
+    : InvalidOperationException("The session journal is unhealthy; reopen it before continuing.")
+{
+    internal string Failure { get; } = failure;
+}

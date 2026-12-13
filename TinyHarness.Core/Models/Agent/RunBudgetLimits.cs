@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace TinyHarness.Core.Models.Agent;
 
 /// <summary>
@@ -53,6 +55,14 @@ public sealed record RunBudgetSnapshot
     public string? LimitReason         { get; init; }
 
     /// <summary>
+    ///     <para>预算拒绝且本轮尚未发给模型的有图输入，保留其本地记录并在后续请求中省略整条消息。</para>
+    ///     <para>Image inputs rejected by the request budget before dispatch; local records are retained and later requests omit the entire message.</para>
+    /// </summary>
+    [JsonInclude]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal Guid[]? UndispatchedImageInputIds { get; init; }
+
+    /// <summary>
     ///     <para>拒绝负数、未知原因和计数矛盾，旧日志缺失时由调用方保留 null。</para>
     ///     <para>Rejects negative counts, unknown reasons and inconsistent counters; callers retain null for old logs.</para>
     /// </summary>
@@ -63,7 +73,9 @@ public sealed record RunBudgetSnapshot
             AccountedTokens     < 0               ||
             ElapsedMilliseconds < 0               ||
             ToolExecutions      != toolExecutions ||
-            LimitReason is not (null or "wall-clock" or "tokens" or "model-requests" or "tool-executions"))
+            LimitReason is not (null or "wall-clock" or "tokens" or "model-requests" or "tool-executions") ||
+            (UndispatchedImageInputIds is { } ids &&
+             (ids.Length is < 1 or > 257 || ids.Contains(Guid.Empty) || ids.Distinct().Count() != ids.Length)))
             throw new InvalidDataException("The run budget snapshot contains invalid or inconsistent facts.");
     }
 }

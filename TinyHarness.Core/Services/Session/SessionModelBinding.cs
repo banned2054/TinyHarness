@@ -92,6 +92,7 @@ public sealed class SessionModelBinding : IDisposable
     public string?                              ProfileHint           { get; }
     public IReadOnlyList<ModelReasoningEffort>? ReasoningCapabilities { get; }
     public string?                              NetworkRouteIdentity  { get; }
+    internal bool                               SupportsImageInput    { get; init; }
 
     /// <summary>
     ///     <para>

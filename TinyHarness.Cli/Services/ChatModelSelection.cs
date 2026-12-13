@@ -127,6 +127,7 @@ internal sealed class ChatModelSelection
             model is null                               ||
             provider.Endpoint != current.Model.Endpoint ||
             provider.ChatApi  != current.Model.ChatApi  ||
+            host.SupportsImageInput != model.SupportsImageInput ||
             CredentialRoute.Describe(provider.Name, provider.ApiKeyEnvironmentVariable,
                                      provider.ApiKeyCredentialTarget) != current.CredentialRoute ||
             current.Context?.ContextWindowTokens != model.ContextWindowTokens                    ||
@@ -155,7 +156,10 @@ internal sealed class ChatModelSelection
                                                 current.ReasoningCapabilities,
                                                 networkRouteIdentity : expectedNetworkIdentity,
                                                 effectiveTimeouts :
-                                                (client as MicrosoftAiChatClient)?.EffectiveTimeouts);
+                                                (client as MicrosoftAiChatClient)?.EffectiveTimeouts)
+        {
+            SupportsImageInput = model.SupportsImageInput
+        };
         try
         {
             await host.ChangeModelAsync(candidate, token, current.Revision).ConfigureAwait(false);
@@ -561,7 +565,10 @@ internal sealed class ChatModelSelection
                                                 networkRouteIdentity :
                                                 (client as MicrosoftAiChatClient)?.NetworkRouteIdentity,
                                                 effectiveTimeouts :
-                                                (client as MicrosoftAiChatClient)?.EffectiveTimeouts);
+                                                (client as MicrosoftAiChatClient)?.EffectiveTimeouts)
+        {
+            SupportsImageInput = model.SupportsImageInput
+        };
         SessionModelSelection selection;
         try
         {

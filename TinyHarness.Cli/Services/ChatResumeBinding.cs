@@ -38,7 +38,8 @@ internal static class ChatResumeBinding
     internal sealed record ResolvedTarget(
         SessionModelIdentity Identity, AgentOptions Options, IChatCompletionClient Client,
         string CredentialRoute, string? ProfileHint, SessionModelSelection? SavedSelection,
-        ContextOptions? RefreshedContext = null, IReadOnlyList<ModelReasoningEffort>? CurrentCapabilities = null);
+        ContextOptions? RefreshedContext = null, IReadOnlyList<ModelReasoningEffort>? CurrentCapabilities = null,
+        bool SupportsImageInput = false);
 
     /// <summary>
     ///     <para>
@@ -134,7 +135,7 @@ internal static class ChatResumeBinding
                                         nameof(configuredCredentialRoute));
         cancellationToken.ThrowIfCancellationRequested();
 
-        // 旧日志没有任何选择记录：以初始身份为隐式修订 0 的目标；与启动配置一致时直接复用启动组合。
+        // 旧日志以初始身份为隐式修订 0；复用启动客户端时仍按实际路由查询图片能力。
         var saved = snapshot.ModelSelection;
         if (saved is null)
         {
@@ -142,10 +143,14 @@ internal static class ChatResumeBinding
                 return ResolutionOutcome.Reselect(
                     $"Stored session '{snapshot.Id}' carries no usable model identity; start a new session instead.");
             if (configuredClient is not null && snapshot.Model.Equals(configuredIdentity))
+            {
+                var current = await TryMatchCurrentModelAsync(configuredIdentity, configuredCredentialRoute!,
+                                                              catalogLoader, cancellationToken).ConfigureAwait(false);
                 return ResolutionOutcome.Bound(new ResolvedTarget(configuredIdentity, configuredOptions,
                                                                   configuredClient, configuredCredentialRoute!,
-                                                                  ProfileHint   : null,
-                                                                  SavedSelection: null));
+                                                                  ProfileHint: null, SavedSelection: null,
+                                                                  SupportsImageInput: current?.SupportsImageInput ?? false));
+            }
             return await ResolveFromCatalogAsync(snapshot, snapshot.Model, null, configuredOptions, catalogLoader,
                                                  clientFactory, cancellationToken).ConfigureAwait(false);
         }
@@ -199,7 +204,8 @@ internal static class ChatResumeBinding
                                                               ? RefreshedContextFor(saved.Context, match)
                                                               : null),
                                                           fromCatalog?.CurrentCapabilities ??
-                                                          startupMatch?.ReasoningEfforts));
+                                                          startupMatch?.ReasoningEfforts,
+                                                          fromCatalog?.SupportsImageInput ?? startupMatch?.SupportsImageInput ?? false));
     }
 
     /// <summary>
@@ -293,7 +299,8 @@ internal static class ChatResumeBinding
                                                               ? RefreshedContextFor(savedSelection.Context,
                                                                                     resolved.Model)
                                                               : null,
-                                                          CurrentCapabilities: resolved.Model.ReasoningEfforts));
+                                                          CurrentCapabilities: resolved.Model.ReasoningEfforts,
+                                                          SupportsImageInput: resolved.Model.SupportsImageInput));
     }
 
     private static string EffortUnsupportedReason(PersistedSession snapshot, UserProfileModel model) =>

@@ -1,6 +1,7 @@
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Agent;
@@ -24,8 +25,15 @@ public sealed partial class AgentLoop
             return;
         }
 
-        if (!await _control.TryCommitBeforeAmendmentAsync(commit, cancellationToken).ConfigureAwait(false))
-            throw FinalDispatchBlockedException.ForAmendment();
+        try
+        {
+            if (!await _control.TryCommitBeforeAmendmentAsync(commit, cancellationToken).ConfigureAwait(false))
+                throw FinalDispatchBlockedException.ForAmendment();
+        }
+        catch (RunJournalUnavailableException ex)
+        {
+            throw new FinalDispatchBlockedException(ex.Message, innerException: ex);
+        }
     }
 
     private async Task WaitForControlAsync(CancellationToken cancellationToken)
@@ -46,7 +54,10 @@ public sealed partial class AgentLoop
     private async Task<bool> ApplyAmendmentsAsync(CancellationToken cancellationToken)
     {
         if (_control is null) return false;
-        var pending = _control.Drain();
+        var pending = await _control.DrainAsync(cancellationToken).ConfigureAwait(false);
+        if (pending.Any(amendment => amendment.ImageInput is not null) && ImageProjection is { } images)
+            ValidateInitialImageBeforeAmendments(_control, images);
+
         foreach (var amendment in pending)
         {
             await _control.ApplyAsync(amendment, cancellationToken).ConfigureAwait(false);
@@ -55,6 +66,29 @@ public sealed partial class AgentLoop
         }
 
         return pending.Count > 0;
+    }
+
+    private void ValidateInitialImageBeforeAmendments(SessionRunControl control, UserImageRequestProjection images)
+    {
+        var initial = _context.Messages.FirstOrDefault(message =>
+            message.ImageInput is { AmendmentId: null } fact && fact.TurnId == control.Run.TurnId);
+        if (initial?.ImageInput is not { } input || _dispatchedImageInputs.Contains(input.Input.Id)) return;
+
+        try
+        {
+            _context.ValidateCanonicalInitialImageAdmission(initial, images, control.ModelTools, BuildPermissionNotice());
+        }
+        catch (InvalidDataException)
+        {
+            MarkUndispatchedImageBudgetRejection([initial]);
+            throw;
+        }
+    }
+
+    private void RefreshImageAdmissionFloor()
+    {
+        if (_control is not null && ImageProjection is { } images)
+            _control.SetImageAdmissionFloor(_context.MinimumEncodedImageBytes(images, _context.Messages[0].Content));
     }
 
     private async Task DeferForAmendmentAsync(

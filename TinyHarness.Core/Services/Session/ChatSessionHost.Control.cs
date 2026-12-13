@@ -3,6 +3,7 @@ using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Agent;
+using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 
@@ -40,30 +41,68 @@ public sealed partial class ChatSessionHost
     ///     <para>可靠记录运行中的补充原话，再送入有界队列；尚未生效的输入不会在重启时自动发送。</para>
     ///     <para>Durably records an amendment before bounded enqueue; unapplied input is never automatically sent on restart.</para>
     /// </summary>
-    public async Task<RunAmendment> QueueAmendmentAsync(string text, CancellationToken cancellationToken)
+    public Task<RunAmendment> QueueAmendmentAsync(string text, CancellationToken cancellationToken) =>
+        QueueAmendmentCoreAsync(text, null, cancellationToken);
+
+    internal Task<RunAmendment> QueueAmendmentAsync(PreparedUserImageInput images, CancellationToken cancellationToken) =>
+        QueueAmendmentCoreAsync(images.Input.ValidateAndGetText(), images, cancellationToken);
+
+    private async Task<RunAmendment> QueueAmendmentCoreAsync(
+        string text, PreparedUserImageInput? images, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
         var control = Volatile.Read(ref _activeControl)
                    ?? throw new InvalidOperationException("No active run; submit a new turn.");
+        var amendmentId = Guid.NewGuid().ToString("N");
+        var imageWriter = _sessionWriter as SessionStoreWriter;
+        SessionImageInputFact? imageInput = null;
+        if (images is not null)
+        {
+            if (!SupportsImageInput || imageWriter is null)
+                throw new InvalidOperationException("当前运行所用模型未启用原生图片输入，或会话无法保存图片。");
+            UserImageRequestProjection.ValidateImageBytes([images.Input]);
+            imageInput = new SessionImageInputFact(SessionImageInputFact.SchemaName, control.Run.TurnId, amendmentId,
+                                                  control.Run.ModelSelection!.ContinuationEpoch, images.Input);
+        }
+
         var amendment = new RunAmendment
         {
-            Id           = Guid.NewGuid().ToString("N"),
+            Id           = amendmentId,
             TurnId       = control.Run.TurnId,
             RunId        = control.Run.Id,
             Text         = text,
-            DisplayText  = text
+            DisplayText  = text,
+            ImageInputId = imageInput?.Input.Id,
+            ImageInput   = imageInput
         };
         amendment.Validate();
         await control.EnqueueAsync(amendment, async () =>
         {
             if (_sessionWriter is not null)
             {
-                var amend = AmendmentRecord(amendment);
-                if (control.AmendmentHistoryReady)
-                    await AppendUserHistoryAsync(control, [amend, UserHistoryRecord(control.Run, amendment.DisplayText)],
-                                                 cancellationToken).ConfigureAwait(false);
-                else
-                    await _sessionWriter.AppendRecordsAsync([amend], cancellationToken).ConfigureAwait(false);
+                var records = new List<SessionLogRecord>();
+                IReadOnlyList<Guid> newOriginals = [];
+                IReadOnlyList<SessionLogRecord> appended;
+                try
+                {
+                    if (images is not null && imageInput is not null)
+                    {
+                        EnsureImageInputIsNew(images.Input.Id);
+                        newOriginals = await imageWriter!.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false);
+                        records.Add(imageInput.ToRecord());
+                    }
+                    records.Add(AmendmentRecord(amendment));
+                    if (control.AmendmentHistoryReady)
+                        records.Add(UserHistoryRecord(control.Run, amendment.DisplayText, imageInput?.Input));
+                    appended = await _sessionWriter.AppendRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (imageWriter is not null && newOriginals.Count > 0)
+                {
+                    await imageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
+                    throw;
+                }
+
+                RecordUserHistory(control, appended);
             }
 
             Session.RecordAmendment(amendment);
@@ -73,34 +112,61 @@ public sealed partial class ChatSessionHost
 
     private SessionRunControl CreateRunControl(SessionRun run, CancellationToken cancellationToken) =>
         new(run, ApplyAmendmentAsync, cancellationToken,
-            deferAmendmentHistory : _sessionWriter is SessionStoreWriter && _recorderFactory is null);
+            deferAmendmentHistory : _sessionWriter is SessionStoreWriter && _recorderFactory is null,
+            persistenceFailure : GetRunPersistenceFailure);
+
+    private string? GetRunPersistenceFailure()
+    {
+        if (_sessionWriter is not { IsHealthy: false } writer) return null;
+        return PersistenceWarning = writer.WriteFailure ?? "The session journal is unhealthy.";
+    }
 
     private Task OpenAmendmentHistoryAsync(
-        SessionRunControl control, string? initialInput, CancellationToken cancellationToken) =>
+        SessionRunControl control, string? initialInput, CancellationToken cancellationToken,
+        UserImageInput? initialImages = null) =>
         control.OpenAmendmentHistoryAsync(async amendments =>
         {
             var records = new List<SessionLogRecord>();
-            if (initialInput is not null) records.Add(UserHistoryRecord(control.Run, initialInput));
-            records.AddRange(amendments.Select(amendment => UserHistoryRecord(control.Run, amendment.DisplayText)));
-            await AppendUserHistoryAsync(control, records, cancellationToken).ConfigureAwait(false);
+            if (initialInput is not null) records.Add(UserHistoryRecord(control.Run, initialInput, initialImages));
+            records.AddRange(amendments.Select(amendment =>
+                UserHistoryRecord(control.Run, amendment.DisplayText, amendment.ImageInput?.Input)));
+            if (records.Count == 0) return;
+            var appended = await _sessionWriter!.AppendRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+            RecordUserHistory(control, appended);
         }, cancellationToken);
 
-    private async Task AppendUserHistoryAsync(
-        SessionRunControl control, IReadOnlyList<SessionLogRecord> records, CancellationToken cancellationToken)
+    private static void RecordUserHistory(SessionRunControl control, IReadOnlyList<SessionLogRecord> appended)
     {
-        var appended = await _sessionWriter!.AppendRecordsAsync(records, cancellationToken).ConfigureAwait(false);
         foreach (var record in appended)
         {
-            if (record.Kind == "history")
-                control.RecordHistory(record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!);
+            if (record.Kind != "history") continue;
+            var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!;
+            control.RecordHistory(item.WithImageInputDisplayId());
         }
     }
 
-    private SessionLogRecord UserHistoryRecord(SessionRun run, string text) =>
+    private async Task PublishRemainingUserHistoryAsync(SessionRunControl control, RunEventCorrelator? events)
+    {
+        if (events is null) return;
+        foreach (var item in control.DrainHistory())
+        {
+            try
+            {
+                await events.PublishHistoryItemAsync(item, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var message = _eventRedactor?.Redact(ex.Message) ?? ex.Message;
+                DisplayWarning = $"Live history display failed: {message}";
+            }
+        }
+    }
+
+    private SessionLogRecord UserHistoryRecord(SessionRun run, string text, UserImageInput? images = null) =>
         new(string.Empty, "history", JsonSerializer.SerializeToElement(new SessionHistoryItem
         {
             Id = string.Empty, SessionId = Session.Id, TurnId = run.TurnId, RunId = run.Id,
-            Kind = SessionHistoryKind.User, Text = text
+            Kind = SessionHistoryKind.User, Text = text, ImageInput = images
         }, SessionHistoryJsonContext.Default.SessionHistoryItem));
 
     private static SessionLogRecord AmendmentRecord(RunAmendment amendment) =>
@@ -110,9 +176,19 @@ public sealed partial class ChatSessionHost
     private async Task ApplyAmendmentAsync(RunAmendment amendment, CancellationToken cancellationToken)
     {
         ChatHistoryInvariants.EnsureCompleteToolGroups(_context.Messages);
+        var control = _activeControl!;
+        control.CheckPersistence();
+        var message = ChatMessage.User(amendment.Text) with { ImageInput = amendment.ImageInput };
+        if (amendment.ImageInput is not null)
+        {
+            var projection = _context.ImageProjection ?? throw new InvalidOperationException("The running model cannot send images.");
+            _context.ValidateImageAdmission(message, projection, _systemPrompt, control.ModelTools,
+                                            AgentLoop.BuildPermissionNotice(_permissions, RecordedApprovalMode()));
+        }
+
         var index   = _context.Messages.Count;
         var applied = amendment with { CanonicalMessageIndex = index };
-        _context.Append(ChatMessage.User(amendment.Text));
+        _context.Append(message);
         try
         {
             if (_sessionWriter is not null)
@@ -130,6 +206,8 @@ public sealed partial class ChatSessionHost
         }
 
         Session.RecordAmendment(applied);
+        if (_context.ImageProjection is { } images)
+            control.SetImageAdmissionFloor(_context.MinimumEncodedImageBytes(images, _systemPrompt));
         // 用户补充生效：撤销全部活动授权；显式拒绝与中断检查保留。
         _permissions?.RevokeGrants();
     }

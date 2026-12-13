@@ -49,6 +49,7 @@ public sealed partial class AgentLoop
         int                   estimatedPromptTokens, bool              publishTextDeltas)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        _control?.CheckPersistence();
         ValidateMcpReplayCredentials(request.Messages);
 
         var       accumulator   = new StreamAccumulator();
@@ -71,6 +72,11 @@ public sealed partial class AgentLoop
                                             $"estimatedInputTokens={started.EstimatedInputTokens} messages={started.InputMessageCount}");
             await PublishEventAsync(HostEventKind.ModelRequestStarted, started, cancellationToken)
                .ConfigureAwait(false);
+            _control?.CheckPersistence();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (publishTextDeltas && request.UserContent is not null)
+                foreach (var message in request.Messages)
+                    if (message.ImageInput is { } fact) _dispatchedImageInputs.Add(fact.Input.Id);
             await foreach (var value in ReadModelStreamAsync(request, observation, cancellationToken)
                               .ConfigureAwait(false))
             {

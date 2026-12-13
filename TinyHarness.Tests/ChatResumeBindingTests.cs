@@ -43,7 +43,7 @@ public class ChatResumeBindingTests
     };
 
     private static UserConfig Catalog(bool   withSharedTripleProfile = false, bool dropFlashFromWork = false,
-                                      string sharedTripleModelId     = "flash")
+                                      string sharedTripleModelId     = "flash", bool bigSupportsImageInput = false)
     {
         var work = new UserProfile
         {
@@ -58,6 +58,7 @@ public class ChatResumeBindingTests
                     {
                         Id                  = "big",
                         ContextWindowTokens = 200_000,
+                        SupportsImageInput  = bigSupportsImageInput,
                         ReasoningEfforts    = [ModelReasoningEffort.High]
                     }
                 ]
@@ -67,6 +68,7 @@ public class ChatResumeBindingTests
                     {
                         Id                  = "big",
                         ContextWindowTokens = 200_000,
+                        SupportsImageInput  = bigSupportsImageInput,
                         ReasoningEfforts    = [ModelReasoningEffort.High]
                     },
                     new UserProfileModel
@@ -106,6 +108,26 @@ public class ChatResumeBindingTests
     };
 
     private static Task<UserConfig> LoadCatalog(UserConfig catalog) => Task.FromResult(catalog);
+
+    [TestCase("work|env:WORK_KEY", true)]
+    [TestCase("alt|credential:alt-account", false)]
+    public async Task Resolve_LegacyLogUsesImageCapabilityFromReusedStartupRoute(string route, bool supportsImages)
+    {
+        var client = new FakeChatClient();
+        var catalog = Catalog(withSharedTripleProfile: true, sharedTripleModelId: "big", bigSupportsImageInput: true);
+
+        var outcome = await ChatResumeBinding.ResolveAsync(Snapshot(), Identity, StartupOptions(), client, route,
+                                                            _ => LoadCatalog(catalog),
+                                                            (_, _, _) => throw new AssertionException("Expected startup client reuse."),
+                                                            CancellationToken.None);
+
+        Assert.That(outcome.NeedsReselection, Is.False);
+        var target = outcome.Target!;
+        Assert.That(target.Client, Is.SameAs(client));
+        Assert.That(target.CredentialRoute, Is.EqualTo(route));
+        Assert.That(target.SavedSelection, Is.Null);
+        Assert.That(target.SupportsImageInput, Is.EqualTo(supportsImages));
+    }
 
     [Test]
     public async Task Resolve_EffortOnlySelectionReusesStartupClientAfterCatalogVerification()

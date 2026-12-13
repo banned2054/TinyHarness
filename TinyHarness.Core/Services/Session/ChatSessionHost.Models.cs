@@ -120,6 +120,7 @@ public sealed partial class ChatSessionHost
             var boundBinding     = Volatile.Read(ref _binding);
             if (boundBinding is not null && selectionDurable && !newEpoch &&
                 PolicyEquals(current, selection) &&
+                boundBinding.SupportsImageInput == candidate.SupportsImageInput &&
                 boundBinding.EffectiveTimeouts == candidate.EffectiveTimeouts)
             {
                 ReleaseCandidateAfterNoOp(candidate);
@@ -195,7 +196,10 @@ public sealed partial class ChatSessionHost
                                                         reasoningEffort, current.CredentialRoute, current.ProfileHint,
                                                         declaredCapabilities ?? current.ReasoningCapabilities,
                                                         false,
-                                                        current.NetworkRouteIdentity, binding.EffectiveTimeouts),
+                                                        current.NetworkRouteIdentity, binding.EffectiveTimeouts)
+        {
+            SupportsImageInput = binding.SupportsImageInput
+        },
                                 cancellationToken,
                                 expectedRevision ?? current.Revision);
     }
@@ -239,7 +243,10 @@ public sealed partial class ChatSessionHost
                                                         current.ReasoningEffort, credentialRoute, current.ProfileHint,
                                                         current.ReasoningCapabilities,
                                                         false,
-                                                        current.NetworkRouteIdentity, binding.EffectiveTimeouts),
+                                                        current.NetworkRouteIdentity, binding.EffectiveTimeouts)
+        {
+            SupportsImageInput = binding.SupportsImageInput
+        },
                                 cancellationToken,
                                 current.Revision);
     }
@@ -261,7 +268,10 @@ public sealed partial class ChatSessionHost
                                                         current.ReasoningEffort, current.CredentialRoute,
                                                         current.ProfileHint, current.ReasoningCapabilities,
                                                         false,
-                                                        networkRouteIdentity, binding.EffectiveTimeouts),
+                                                        networkRouteIdentity, binding.EffectiveTimeouts)
+        {
+            SupportsImageInput = binding.SupportsImageInput
+        },
                                 cancellationToken,
                                 current.Revision);
     }

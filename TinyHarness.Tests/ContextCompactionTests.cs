@@ -2,9 +2,13 @@ using NUnit.Framework.Internal;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Context;
+using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.Context;
+using TinyHarness.Core.Services.Permissions;
+using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Tests;
@@ -49,6 +53,66 @@ public class ContextCompactionTests
         $"Goal: {goal}. Modified: {modified}. Decision: {decision}. Continue pending work.";
 
     private static string ToolCallId(string prefix, int round) => $"{prefix}_{round}";
+
+    [Test]
+    public async Task PermissionNoticeAndWorkspaceRules_TriggerCompactionBeforeSendingTextInSmallWindow()
+    {
+        using var workspace = new TestTempDir();
+        var token = TestContext.CurrentContext.CancellationToken;
+        workspace.WriteFile("AGENTS.md", "Keep workspace instructions in the next request.");
+        var rules = await new ProjectInstructionLoader(workspace.Workspace).LoadAsync(null, [], token);
+        var ruleText = ProjectInstructionRenderer.Render(rules);
+        var options = TightBudgetOptions() with
+        {
+            Context = new ContextOptions
+            {
+                ContextWindowTokens = 1000,
+                CompactionThresholdTokens = 1000,
+                ReservedOutputTokens = 30,
+                RetainedUserMessageTokens = 0,
+                SummaryTokens = 100
+            }
+        };
+        var context = new ConversationContext(options.Context);
+        context.Append(ChatMessage.System("sys"));
+        context.StageProjectInstructions(rules, "initial", "turn", "run");
+        context.ConfirmProjectInstructions();
+        var oldText = new string('x', 2100);
+        context.Append(ChatMessage.User(oldText));
+        context.Append(ChatMessage.Assistant("old answer"));
+        context.Append(ChatMessage.User("middle question"));
+        context.Append(ChatMessage.Assistant("middle answer"));
+        context.Append(ChatMessage.User("recent question"));
+        context.Append(ChatMessage.Assistant("recent answer"));
+        const string input = "continue in text";
+        var budget = options.Context!;
+        var withoutPermissionNotice = context.EstimateViewTokens() + TokenEstimator.EstimateMessage(ChatMessage.User(input)) +
+                                      budget.ReservedOutputTokens;
+        Assert.That(withoutPermissionNotice, Is.LessThan(budget.ContextWindowTokens));
+
+        var permissions = new PermissionEngine(workspace.Root, resourcePolicy: new TestResourcePolicy(workspace.Root));
+        permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("Older work summarized."));
+        model.Enqueue(FakeChatClient.Text("done"));
+        var loop = new AgentLoop(model, new ToolRegistry([]), options, permissions, null, context: context);
+
+        var result = await loop.RunTurnAsync("sys", input, token);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
+        Assert.That(result.Compactions, Is.EqualTo(1));
+        Assert.That(model.RequestLog, Has.Count.EqualTo(2));
+        var summary = model.RequestLog[0];
+        Assert.That(summary.Messages.Select(message => message.Content), Does.Contain(ruleText).And.Contain(oldText));
+        var request = model.RequestLog[1];
+        var permissionNotice = request.Messages[1];
+        Assert.That(permissionNotice.Content, Does.Contain("当前审批模式"));
+        Assert.That(withoutPermissionNotice + TokenEstimator.EstimateMessage(permissionNotice),
+                    Is.GreaterThan(budget.ContextWindowTokens));
+        Assert.That(request.Messages.Select(message => message.Content), Does.Contain(ruleText).And.Not.Contain(oldText));
+        Assert.That(TokenEstimator.EstimateMessages(request.Messages) + budget.ReservedOutputTokens,
+                    Is.LessThanOrEqualTo(budget.ContextWindowTokens));
+    }
 
     private static void AppendTurn(
         ConversationContext context, string toolName, string id, string arguments, string result)
