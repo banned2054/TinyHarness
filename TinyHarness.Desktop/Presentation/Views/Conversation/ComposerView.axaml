@@ -7,12 +7,13 @@
     <StackPanel Spacing="6">
         <Border x:Name="ComposerSurface" Classes="composer-panel">
             <StackPanel Spacing="8">
-                <TextBox x:Name="MessageInput" Classes="composer-input" Text="{Binding Draft, Mode=TwoWay}"
+                <WrapPanel x:Name="ImageStrip" IsVisible="False" />
+                <TextBox x:Name="MessageInput" Classes="composer-input" IsUndoEnabled="False"
                          PlaceholderText="输入消息…" AcceptsReturn="True" TextWrapping="Wrap"
                          ScrollViewer.VerticalScrollBarVisibility="Auto" />
                 <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="10">
-                    <Button Classes="composer-icon" IsEnabled="False" VerticalAlignment="Center"
-                            ToolTip.Tip="附件功能尚未接入" AutomationProperties.Name="添加附件">
+                    <Button Classes="composer-icon" Click="OnChooseImages" VerticalAlignment="Center"
+                            ToolTip.Tip="添加图片" AutomationProperties.Name="添加图片">
                         <Viewbox Width="15" Height="15">
                             <Path Data="{StaticResource Icon.PlusLarge}"
                                   Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="2" />
@@ -41,6 +42,7 @@
                 </Grid>
             </StackPanel>
         </Border>
+        <TextBlock Text="{Binding ImageSendHint}" Classes="composer-stat" />
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
             <TextBlock Text="{Binding Status}" Classes="composer-stat" VerticalAlignment="Center"
                        TextTrimming="CharacterEllipsis" />

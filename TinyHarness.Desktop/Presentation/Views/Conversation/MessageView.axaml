@@ -15,8 +15,12 @@
     <Grid>
         <StackPanel Classes="user-message" IsVisible="{Binding IsUserMessage}">
             <Border Classes="message-bubble user-bubble">
-                <SelectableTextBlock Text="{Binding UserDisplayText}" TextWrapping="Wrap" LineHeight="22"
-                                     Foreground="{DynamicResource OnAccentBrush}" />
+                <Panel>
+                    <SelectableTextBlock x:Name="UserText" Text="{Binding UserDisplayText}" TextWrapping="Wrap"
+                                         LineHeight="22" Foreground="{DynamicResource OnAccentBrush}" />
+                    <TextBlock x:Name="UserImageText" TextWrapping="Wrap" Foreground="{DynamicResource OnAccentBrush}"
+                               IsVisible="False" />
+                </Panel>
             </Border>
             <StackPanel Classes="user-message-meta" Orientation="Horizontal" Spacing="4">
                 <TextBlock Text="{Binding CreatedAtText}" Classes="caption" VerticalAlignment="Center" />

@@ -14,6 +14,7 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
     <PackageReference Include="NUnit" Version="5.0.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
+    <PackageReference Include="Avalonia.Headless" Version="12.2.0" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../TinyHarness.Tests/IndexProbeProcess.cs" Link="TestSupport/IndexProbeProcess.cs" />

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia.Controls;
+using Avalonia.Controls.Documents;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using TinyHarness.Desktop.ViewModels;
@@ -11,6 +12,64 @@ public partial class MessageView : UserControl
     public MessageView()
     {
         InitializeComponent();
+        DataContextChanged += (_, _) => RenderImageInput();
+    }
+
+    private void RenderImageInput()
+    {
+        UserImageText.Inlines!.Clear();
+        if (DataContext is not MessageItemViewModel { ImageInput: { } input } message)
+        {
+            UserImageText.IsVisible = false;
+            UserText.IsVisible = true;
+            return;
+        }
+
+        UserText.IsVisible = false;
+        UserImageText.IsVisible = true;
+        var images = input.Attachments.ToDictionary(image => image.Id);
+        foreach (var part in input.Parts)
+        {
+            if (part.AttachmentId is not { } id)
+            {
+                UserImageText.Inlines.Add(new Run(part.Text!));
+                continue;
+            }
+
+            var image = images[id];
+            var reference = new Button { Content = image.Label, IsEnabled = message.ReadImage is not null };
+            ToolTip.SetTip(reference, $"{image.Label} · {image.Width} × {image.Height}");
+            reference.Click += async (_, _) =>
+            {
+                try
+                {
+                    if (message.ReadImage is not { } read) return;
+                    var bytes = await read(image, CancellationToken.None);
+                    if (!ReferenceEquals(DataContext, message)) return;
+                    await ComposerView.ShowPreviewAsync(this, image.Label, bytes);
+                }
+                catch (Exception ex) { message.ReportImageError?.Invoke(ex); }
+            };
+            if (message.ReadImage is { } load && message.ImageDraft is { } draft)
+            {
+                var again = new MenuItem { Header = "再次引用到草稿末尾" };
+                again.Click += async (_, _) =>
+                {
+                    try
+                    {
+                        var item = draft.ReinsertOriginal(image, async token =>
+                        {
+                            using var stream = new MemoryStream(await load(image, token), writable: false);
+                            return await ComposerImageCodec.PrepareAsync(stream, token);
+                        });
+                        await draft.PrepareAsync(item);
+                    }
+                    catch (Exception ex) { message.ReportImageError?.Invoke(ex); }
+                };
+                reference.ContextMenu = new ContextMenu { Items = { again } };
+            }
+            UserImageText.Inlines.Add(new InlineUIContainer { Child = reference });
+        }
     }
 
     /// <summary>
