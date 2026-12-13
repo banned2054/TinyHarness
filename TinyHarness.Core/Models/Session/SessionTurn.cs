@@ -1,3 +1,5 @@
+using TinyHarness.Core.Models.Persistence;
+
 namespace TinyHarness.Core.Models.Session;
 
 /// <summary>
@@ -24,6 +26,8 @@ public sealed class SessionTurn
 
     /// <summary>触发本回合的用户输入原文。The verbatim user input that started this turn.</summary>
     public string UserInput { get; }
+
+    internal SessionImageInputFact? ImageInput { get; init; }
 
     public DateTimeOffset CreatedUtc { get; }
 

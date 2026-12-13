@@ -223,24 +223,26 @@ public static class SessionStoreTombstoneStore
 
     /// <summary>
     ///     <para>
-    ///         供生产读取路径排除已删除会话：未迁移时返回 null（旧文件权威，墓碑不适用）；业务库暂时不可读时
-    ///         返回 null 并记录诊断，读取按原有降级行为继续，不因墓碑查询失败把整个列表拒绝。
+    ///         供生产读取路径排除待删除旧日志与数据库墓碑。业务库暂时不可读时仍过滤待删除旧日志，并记录诊断。
     ///     </para>
     ///     <para>
-    ///         Excludes deleted sessions on production read paths: null when the store is unmigrated (legacy files are
-    ///         authoritative and tombstones do not apply), and also null with a diagnostic when the business database is
-    ///         temporarily unreadable, so reads keep their existing degraded behavior instead of failing the whole list
-    ///         because the tombstone query failed.
+    ///         Excludes staged legacy logs and database tombstones on production read paths. If the business database
+    ///         is temporarily unreadable, legacy deletions remain hidden and the failure is logged.
     ///     </para>
     /// </summary>
     internal static async Task<IReadOnlySet<string>?> TryLoadForReadsAsync(
         string storeDirectory, CancellationToken cancellationToken)
     {
+        var legacy = SessionStoreDeletion.ListPendingLegacySessions(storeDirectory);
+        IReadOnlySet<string>? legacyOnly = legacy.Count == 0 ? null : legacy;
         if (!await SessionStoreAuthority.IsMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false))
-            return null;
+            return legacyOnly;
         try
         {
-            return await LoadTombstonedSessionIdsAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
+            var tombstones = await LoadTombstonedSessionIdsAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
+            if (legacyOnly is null) return tombstones;
+            legacy.UnionWith(tombstones);
+            return legacy;
         }
         catch (OperationCanceledException)
         {
@@ -253,7 +255,7 @@ public static class SessionStoreTombstoneStore
             // 墓碑只用于过滤：业务库此刻不可读时按原有降级路径继续，由上层暴露库不可用本身。
             Trace.TraceWarning("Session tombstones for '{0}' could not be read: {1}", storeDirectory,
                                exception.Message);
-            return null;
+            return legacyOnly;
         }
     }
 

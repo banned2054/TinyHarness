@@ -94,6 +94,7 @@ public sealed class SessionLogRunRecorder : IRunRecorder
     public string  TurnId         { get; }
     public string  RunId          { get; }
     public string? DisplayWarning { get; private set; }
+    internal UserImageInput? InitialImageInput { get; set; }
 
     public async Task StartAsync(string systemPrompt, string userInput, CancellationToken cancellationToken)
     {
@@ -105,7 +106,7 @@ public sealed class SessionLogRunRecorder : IRunRecorder
             SystemPrompt = _redactor.Redact(systemPrompt),
             UserInput    = _redactor.Redact(userInput)
         };
-        var userItem = NewHistoryItem(SessionHistoryKind.User, userInput);
+        var userItem = NewHistoryItem(SessionHistoryKind.User, userInput) with { ImageInput = InitialImageInput };
         var appended = await AppendBatchAsync([AuditRecord(audit), HistoryRecord(userItem)], cancellationToken)
            .ConfigureAwait(false);
         await PublishHistoryItemsAsync(appended, cancellationToken).ConfigureAwait(false);
@@ -484,7 +485,7 @@ public sealed class SessionLogRunRecorder : IRunRecorder
                     ?? throw new InvalidDataException("The session writer returned an empty history item.");
             try
             {
-                await _historyItemCommitted(item, cancellationToken).ConfigureAwait(false);
+                await _historyItemCommitted(item.WithImageInputDisplayId(), cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

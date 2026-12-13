@@ -1,3 +1,6 @@
+using System.Text.Json.Serialization;
+using TinyHarness.Core.Models.Persistence;
+
 namespace TinyHarness.Core.Models.Session;
 
 /// <summary>
@@ -17,6 +20,12 @@ public sealed record RunAmendment
     public required string         DisplayText           { get; init; }
     public          DateTimeOffset CreatedUtc            { get; init; } = DateTimeOffset.UtcNow;
     public          int?           CanonicalMessageIndex { get; init; }
+
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal Guid? ImageInputId { get; init; }
+
+    [JsonIgnore]
+    internal SessionImageInputFact? ImageInput { get; init; }
 
     internal void Validate()
     {

@@ -174,17 +174,84 @@ public sealed class DesktopArchivedSessionDeletionTests
         await model.InitializeAsync();
         model.ToggleArchiveViewCommand.Execute(null);
         var row = model.Sessions.Single(session => session.Id == id);
+        model.SelectSessionCommand.Execute(row);
+        await row.EnsureHistoryLoadedAsync();
         using var writer = await SessionStoreWriter.OpenExistingAsync(fixture.Store, id, null,
                                                                       CancellationToken.None);
 
         model.OpenSessionDeletionCommand.Execute(row);
         model.ConfirmSessionDeletionCommand.Execute(null);
-        await WaitUntilAsync(() => model.SessionDeletionErrorText is not null);
+        await WaitUntilAsync(() => !model.IsSessionDeletionRunning && model.SessionDeletionErrorText is not null);
 
         Assert.That(model.Sessions, Does.Contain(row));
+        Assert.That(model.SelectedSession, Is.SameAs(row));
         Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.True);
+        Assert.That(SessionStoreDeletion.HasPendingLegacyLog(fixture.Store, id), Is.False);
         Assert.That(await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None), Is.Not.Null);
         Assert.That(row.HasOpenRuntime, Is.False);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task InterruptedDeletionWithdrawsTheRowAndInitializationFinishesCleanup(bool migrated)
+    {
+        using var fixture = Fixture.Create();
+        var token = TestContext.CurrentContext.CancellationToken;
+        var id = await fixture.CreateArchivedSessionAsync();
+        var adjacentId = await fixture.CreateUnpinnedSessionAsync();
+        var log = Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix);
+        if (migrated)
+            await SessionStoreMigration.MigrateAsync(new SessionStoreMigrationOptions(fixture.Store), token);
+        var mode = await SessionStoreAuthority.ResolveAsync(fixture.Store, token);
+        Assert.That(mode.Mode, Is.EqualTo(migrated ? SessionStoreMode.Migrated : SessionStoreMode.Legacy));
+
+        var images = Path.Combine(fixture.Store, id + ".images");
+        Directory.CreateDirectory(images);
+        var unexpectedEntry = Path.Combine(images, "unexpected.txt");
+        await File.WriteAllTextAsync(unexpectedEntry, "simulated cleanup failure", token);
+        await using (var model = fixture.Window())
+        {
+            await model.InitializeAsync();
+            model.ToggleArchiveViewCommand.Execute(null);
+            var row = model.Sessions.Single(session => session.Id == id);
+            model.SelectSessionCommand.Execute(row);
+            await row.EnsureHistoryLoadedAsync();
+
+            model.OpenSessionDeletionCommand.Execute(row);
+            model.ConfirmSessionDeletionCommand.Execute(null);
+            await WaitUntilAsync(() => !model.IsSessionDeletionRunning &&
+                                       (model.Notice.Contains("Unexpected entry", StringComparison.Ordinal) ||
+                                        model.SessionDeletionErrorText is not null));
+
+            Assert.That(model.Notice, Does.Contain("Unexpected entry"));
+            Assert.That(model.Sessions, Does.Not.Contain(row));
+            Assert.That(model.Sessions.Any(session => session.Id == adjacentId), Is.True);
+            Assert.That(model.IsNewConversationSelected, Is.True);
+            Assert.That(model.IsSessionDeletionOpen, Is.False);
+            Assert.That(File.Exists(log), Is.False);
+            Assert.That(File.Exists(unexpectedEntry), Is.True);
+            Assert.That(SessionStoreDeletion.HasPendingLegacyLog(fixture.Store, id), Is.EqualTo(!migrated));
+            if (migrated)
+                Assert.That((await SessionStoreTombstoneStore.ListPendingAsync(fixture.Store, token))
+                            .Select(item => item.SessionId), Does.Contain(id));
+        }
+
+        File.Delete(unexpectedEntry);
+        await using var reopened = fixture.Window();
+        await reopened.InitializeAsync();
+
+        Assert.That(Directory.Exists(images), Is.False);
+        Assert.That(File.Exists(log), Is.False);
+        Assert.That(SessionStoreDeletion.HasPendingLegacyLog(fixture.Store, id), Is.False);
+        if (migrated)
+        {
+            Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(fixture.Store, token), Is.Empty);
+            Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(fixture.Store, id, token), Is.True);
+        }
+        Assert.That((await SessionStoreArchiveStore.LoadAsync(fixture.Store, token)).ArchivedSessionIds, Does.Not.Contain(id));
+        Assert.That((await SessionStorePinStore.LoadAsync(fixture.Store, token)).PinnedSessionIds, Does.Not.Contain(id));
+        Assert.That(await new SessionIndexStore(fixture.Store).GetRowAsync(id, token), Is.Null);
+        Assert.That(reopened.Sessions.Select(session => session.Id), Is.EqualTo(new[] { adjacentId }));
     }
 
     [Test]

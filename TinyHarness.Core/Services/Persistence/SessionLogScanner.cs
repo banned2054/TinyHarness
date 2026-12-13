@@ -353,7 +353,34 @@ internal static class SessionLogScanner
                     RequireStringProperty(record.Payload, "id");
                     RequireStringProperty(record.Payload, "userInput");
                     Required(record.Payload, "createdUtc").GetDateTimeOffset();
+                    if (record.Payload.TryGetProperty("imageInputId", out var imageInputId) &&
+                        imageInputId.ValueKind != JsonValueKind.Null &&
+                        (index == 0 || batch.Records[index - 1].Kind != "user-input"))
+                        throw new InvalidDataException("An image turn must immediately follow its user-input fact.");
                     break;
+                case "user-input" :
+                    var fact = record.Payload.Deserialize(SessionImageJsonContext.Default.SessionImageInputFact)
+                            ?? throw new InvalidDataException("Missing user-input fact.");
+                    var text = fact.ValidateAndGetText();
+                    if (index + 1 >= batch.Records.Count || batch.Records[index + 1] is not { } source)
+                        throw new InvalidDataException("An image input must be committed with its source.");
+                    if (fact.AmendmentId is null && source.Kind == "turn")
+                    {
+                        var imageTurn = source.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogTurn);
+                        if (imageTurn?.Id == fact.TurnId && imageTurn.ImageInputId == fact.Input.Id &&
+                            imageTurn.UserInput == text) break;
+                    }
+                    else if (fact.AmendmentId is not null && source.Kind == "run-amendment")
+                    {
+                        var imageAmendment = source.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment);
+                        if (imageAmendment?.Id == fact.AmendmentId &&
+                            imageAmendment.TurnId == fact.TurnId &&
+                            imageAmendment.ImageInputId == fact.Input.Id &&
+                            imageAmendment.CanonicalMessageIndex is null &&
+                            imageAmendment.Text == text &&
+                            imageAmendment.DisplayText == text) break;
+                    }
+                    throw new InvalidDataException("The image fact does not match its source turn or amendment.");
                 case "run" :
                     RequireObject(record.Payload, "run payload");
                     RequireStringProperty(record.Payload, "turnId");
@@ -484,6 +511,14 @@ internal static class SessionLogScanner
         RequireOptionalInteger(payload, "exitCode");
         ValidateStringArray(payload, "targetPaths");
         ValidatePatchChanges(payload);
+        if (payload.TryGetProperty("imageInput", out var imageInput) && imageInput.ValueKind != JsonValueKind.Null)
+        {
+            var history = payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem);
+            if (history?.ImageInput is not { } input ||
+                history.Kind != SessionHistoryKind.User ||
+                history.Text != input.ValidateAndGetText())
+                throw new InvalidDataException("An image history projection must match the user message text.");
+        }
     }
 
     private static void ValidatePatchChanges(JsonElement payload)

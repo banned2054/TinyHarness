@@ -220,6 +220,12 @@ public sealed record PersistedMessage
 
     public string Content { get; init; } = string.Empty;
 
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal Guid? ImageInputId { get; init; }
+
+    [JsonIgnore]
+    internal SessionImageInputFact? ImageInput { get; init; }
+
     /// <summary>
     ///     <para>按协议顺序保存的 assistant 文本条目；旧日志缺失时为 null，拼接文本必须等于 Content。</para>
     ///     <para>Assistant text items in protocol order; null in legacy logs, with concatenated text equal to Content.</para>
@@ -311,6 +317,9 @@ public sealed record PersistedTurn
     public string Id { get; init; } = string.Empty;
 
     public string UserInput { get; init; } = string.Empty;
+
+    [JsonIgnore]
+    internal SessionImageInputFact? ImageInput { get; init; }
 
     public DateTimeOffset CreatedUtc { get; init; }
 

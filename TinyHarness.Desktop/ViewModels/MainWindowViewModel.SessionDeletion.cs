@@ -124,19 +124,26 @@ public sealed partial class MainWindowViewModel
             }
             else
             {
-                coreCleanupIssues = await _storeOperations.DeleteSessionPermanentlyAsync(protectedStoreDirectory,
-                         workspaceRoot, sessionId,
-                         _lifetime.Token);
+                try
+                {
+                    coreCleanupIssues = await _storeOperations.DeleteSessionPermanentlyAsync(protectedStoreDirectory,
+                        workspaceRoot, sessionId, _lifetime.Token);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    if (!await IsSessionDeletionRecordedAsync(protectedStoreDirectory, sessionId)) throw;
+                    RemoveDeletedSessionRow(session);
+                    if (_sessionDeletionDialogVersion == dialogVersion) CloseSessionDeletion();
+                    Notice = $"会话已从列表移除，删除收尾未完成：{_factory.Redact(exception.Message)}";
+                    return;
+                }
             }
 
             // 旧侧栏偏好清理留在桌面资产内；失败并入清理提示，顺序保持在 Core 投影之后。
             var cleanupIssues = new List<SessionStoreCleanupIssue>(coreCleanupIssues);
             var legacyIssue   = await RemoveDeletedSessionLegacyPreferencesAsync(protectedStoreDirectory, sessionId);
             if (legacyIssue is not null) cleanupIssues.Add(legacyIssue);
-            Sessions.Remove(session);
-            RebuildProjects();
-            if (ReferenceEquals(SelectedSession, session))
-                SelectedSession = ConversationDraft();
+            RemoveDeletedSessionRow(session);
 
             if (cleanupIssues.Count > 0)
                 Notice = $"会话记录已删除；部分侧栏投影清理失败：{DescribeSessionCleanupIssues(cleanupIssues)}";
@@ -160,6 +167,34 @@ public sealed partial class MainWindowViewModel
             IsSessionDeletionRunning = false;
             NotifySessionDeletionProperties();
         }
+    }
+
+    /// <summary>
+    ///     <para>用生产读取路径的持久删除标记判定会话是否已撤下。</para>
+    ///     <para>Checks whether the session was withdrawn using the durable markers that production reads honor.</para>
+    /// </summary>
+    private async Task<bool> IsSessionDeletionRecordedAsync(string storeDirectory, string sessionId)
+    {
+        try
+        {
+            var withdrawn =
+                await SessionStoreTombstoneStore.TryLoadForReadsAsync(storeDirectory, _lifetime.Token);
+            return withdrawn?.Contains(sessionId.ToLowerInvariant()) == true;
+        }
+        catch (Exception exception) when (exception is SessionStoreMigrationException or SessionStoreException
+                                           or IOException or UnauthorizedAccessException)
+        {
+            Trace.TraceWarning("Session deletion state could not be read: {0}", _factory.Redact(exception.Message));
+            return false;
+        }
+    }
+
+    private void RemoveDeletedSessionRow(SessionViewModel session)
+    {
+        Sessions.Remove(session);
+        RebuildProjects();
+        if (ReferenceEquals(SelectedSession, session))
+            SelectedSession = ConversationDraft();
     }
 
     /// <summary>

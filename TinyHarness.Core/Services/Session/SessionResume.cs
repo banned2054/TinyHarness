@@ -163,6 +163,7 @@ public static class SessionResume
             {
                 Role       = role,
                 Content    = persisted.Content ?? string.Empty,
+                ImageInput = persisted.ImageInput,
                 TextItems  = persisted.TextItems?.ToArray(),
                 ToolCallId = persisted.ToolCallId,
                 Name       = persisted.Name,
@@ -359,7 +360,7 @@ public static class SessionResume
         foreach (var selection in snapshot.ModelSelections) session.RecordModelSelection(selection);
         foreach (var turn in snapshot.Turns)
         {
-            var restoredTurn = new SessionTurn(turn.Id, turn.UserInput, turn.CreatedUtc);
+            var restoredTurn = new SessionTurn(turn.Id, turn.UserInput, turn.CreatedUtc) { ImageInput = turn.ImageInput };
             foreach (var run in turn.Runs)
             {
                 run.Budget?.Validate(run.ToolExecutions);

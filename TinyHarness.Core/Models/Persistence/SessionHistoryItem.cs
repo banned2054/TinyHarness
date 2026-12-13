@@ -1,4 +1,6 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
+using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Tools;
 
 namespace TinyHarness.Core.Models.Persistence;
@@ -16,6 +18,26 @@ public sealed record SessionHistoryItem
     public          string? RunId     { get; init; }
     public required string  Kind      { get; init; }
     public          string? Text      { get; init; }
+
+    [JsonIgnore]
+    internal UserImageInput? ImageInput { get; init; }
+
+    [JsonInclude, JsonPropertyName("imageInput"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal JsonElement? ImageInputPayload
+    {
+        get => ImageInput is { } input
+            ? JsonSerializer.SerializeToElement(input, SessionImageJsonContext.Default.UserImageInput)
+            : null;
+        init => ImageInput = value?.Deserialize(SessionImageJsonContext.Default.UserImageInput);
+    }
+
+    /// <summary>
+    ///     <para>让恢复展示和实时含图条目按输入身份去重。</para>
+    ///     <para>Lets recovered and live image history items deduplicate by input identity.</para>
+    /// </summary>
+    internal SessionHistoryItem WithImageInputDisplayId() => ImageInput is { } input
+        ? this with { Id = $"{SessionId}:image-input:{input.Id:N}" }
+        : this;
 
     /// <summary>
     ///     <para>助手的可读推理原文；与正文分开展示，不含 opaque 载荷，旧日志缺失时为空。</para>

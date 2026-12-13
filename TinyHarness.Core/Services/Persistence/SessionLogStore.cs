@@ -101,6 +101,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
     private int                           _persistedProjectInstructionRecordCount;
     private int                           _persistedTurnCount;
     private bool                          _poisoned;
+    private SessionStoreException?        _uncertainWriteFailure;
     private SessionProjectAssignmentState _projectAssignmentState;
     private string?                       _projectId;
     private string?                       _trackedTurnId;
@@ -150,19 +151,16 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
             throw new SessionStoreException($"Session '{SessionId}' is already open by another writer.", ex);
         }
 
-        if (requireNew && File.Exists(SnapshotPath))
-        {
-            _lockStream.Dispose();
-            throw new SessionStoreException($"Session '{SessionId}' already has stored data; new sessions " +
-                                            "require an unused id.");
-        }
-
-        _lockStream.SetLength(0);
-        _lockStream.Write(Encoding.UTF8.GetBytes($"pid={Environment.ProcessId} openedUtc={DateTimeOffset.UtcNow:O}"));
-        _lockStream.Flush(true);
         FileStream? openedLog = null;
         try
         {
+            if (requireNew && (File.Exists(SnapshotPath) || SessionStoreDeletion.HasPendingLegacyLog(_directory, SessionId)))
+                throw new SessionStoreException($"Session '{SessionId}' already has stored data; new sessions " +
+                                                "require an unused id.");
+
+            _lockStream.SetLength(0);
+            _lockStream.Write(Encoding.UTF8.GetBytes($"pid={Environment.ProcessId} openedUtc={DateTimeOffset.UtcNow:O}"));
+            _lockStream.Flush(true);
             openedLog = new FileStream(SnapshotPath, requireNew ? FileMode.CreateNew : FileMode.Open,
                                        FileAccess.ReadWrite, FileShare.ReadWrite, 64 * 1024,
                                        FileOptions.Asynchronous | FileOptions.WriteThrough);
@@ -203,6 +201,66 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
     public long    CommitSequence { get; private set; }
     public bool    IsHealthy      => !_poisoned;
     public string? WriteFailure   { get; private set; }
+
+    internal async Task<IReadOnlyList<Guid>> SaveImagesAsync(PreparedUserImageInput input, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var created = new List<Guid>();
+        try
+        {
+            if (!IsHealthy) throw new SessionStoreException(WriteFailure ?? "The session journal cannot be written.");
+            foreach (var attachment in input.Input.Attachments)
+            {
+                if (!input.Originals.TryGetValue(attachment.Id, out var bytes) || bytes.IsDefaultOrEmpty)
+                    throw new InvalidDataException($"The original for {attachment.Label} was not prepared.");
+                if (await SessionImageFiles.SaveAsync(_directory, SessionId, attachment, bytes.AsMemory(), cancellationToken)
+                                           .ConfigureAwait(false))
+                    created.Add(attachment.Id);
+            }
+            return created;
+        }
+        catch (Exception originalError)
+        {
+            RollbackNewImages(created, originalError);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    internal async Task RollbackNewImagesAsync(IReadOnlyList<Guid> originals, Exception originalError)
+    {
+        if (originals.Count == 0) return;
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            RollbackNewImages(originals, originalError);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private void RollbackNewImages(IReadOnlyList<Guid> originals, Exception originalError)
+    {
+        // 只以本次批次的异常判断。其他批次使 writer 停写时，本次原件仍可回滚。
+        if (originals.Count == 0 || ReferenceEquals(originalError, _uncertainWriteFailure)) return;
+        try
+        {
+            SessionImageFiles.RollbackNewOriginals(_directory, SessionId, originals);
+        }
+        catch (Exception cleanupError)
+        {
+            throw new AggregateException("The image input failed and newly written originals could not be removed.",
+                                         originalError, cleanupError);
+        }
+    }
+
+    internal Task<byte[]> ReadImageAsync(UserImageAttachment image, CancellationToken cancellationToken) =>
+        SessionImageFiles.ReadAsync(_directory, SessionId, image, cancellationToken);
 
     public IRunRecorder CreateRunRecorder(string                        sessionId, string turnId, string runId,
                                           Func<CancellationToken, Task> commitInitialContext,
@@ -300,7 +358,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                                                         $"typed payload: {ex.Message}", ex);
                     }
                 }
-                else if (record.Kind is "run-amendment" or "work-item" or "permission-grant-event" or "session-title")
+                else if (record.Kind is "run-amendment" or "work-item" or "permission-grant-event" or "session-title" or "user-input")
                 {
                     ValidateControlRecord(record);
                     normalized[i] = record with { Id = recordId };
@@ -577,7 +635,12 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
             for (var i = persistedTurnCount; i < turns.Count; i++)
             {
                 var turn = turns[i];
-                Add("turn", new SessionLogTurn(turn.Id, turn.UserInput, turn.CreatedUtc));
+                if (turn.ImageInput is { } imageInput)
+                    records.Add(imageInput.ToRecord(RecordId(SessionId, nextSequence, records.Count)));
+                Add("turn", new SessionLogTurn(turn.Id, turn.UserInput, turn.CreatedUtc)
+                {
+                    ImageInputId = turn.ImageInput?.Input.Id
+                });
                 foreach (var run in turn.Runs)
                 {
                     var persistedRun = PersistRun(run);
@@ -1049,6 +1112,10 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                 (record.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment)
               ?? throw new InvalidDataException("Missing amendment payload.")).Validate();
                 break;
+            case "user-input" :
+                (record.Payload.Deserialize(SessionImageJsonContext.Default.SessionImageInputFact)
+              ?? throw new InvalidDataException("Missing user-input fact.")).ValidateAndGetText();
+                break;
             case "work-item" :
                 (record.Payload.Deserialize(SessionLogJsonContext.Default.SessionWorkItem)
               ?? throw new InvalidDataException("Missing work-item payload.")).Validate();
@@ -1073,9 +1140,12 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
 
     private async Task WriteBatchAsync(SessionLogBatch batch, byte[] bytes, CancellationToken cancellationToken)
     {
+        var writeStarted = false;
         try
         {
             InjectWriteFault?.Invoke(batch, "before-write");
+            cancellationToken.ThrowIfCancellationRequested();
+            writeStarted = true;
             await _logStream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
             await _logStream.WriteAsync("\n"u8.ToArray(), cancellationToken).ConfigureAwait(false);
             InjectWriteFault?.Invoke(batch, "after-line");
@@ -1087,8 +1157,10 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         {
             _poisoned    = true;
             WriteFailure = ex.Message;
-            throw new SessionStoreException($"Session '{SessionId}' journal write failed; " +
-                                            $"the writer is poisoned and will not retry.", ex);
+            var failure = new SessionStoreException($"Session '{SessionId}' journal write failed; " +
+                                                    $"the writer is poisoned and will not retry.", ex);
+            if (writeStarted) _uncertainWriteFailure = failure;
+            throw failure;
         }
     }
 
@@ -1098,6 +1170,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         {
             Role       = message.Role.ToString(),
             Content    = message.Content,
+            ImageInputId = message.ImageInput?.Input.Id,
             TextItems  = message.TextItems?.ToArray(),
             ToolCallId = message.ToolCallId,
             Name       = message.Name,
@@ -1241,6 +1314,9 @@ public static class SessionStoreReader
         private readonly List<SessionModelSelection> _modelSelections = [];
         private readonly List<ProjectInstructionRecord> _projectInstructionRecords = [];
         private readonly List<PersistedTurn> _turns = [];
+        private readonly Dictionary<Guid, SessionImageInputFact> _imageInputs = [];
+        private readonly HashSet<Guid> _canonicalImageInputs = [];
+        private readonly HashSet<Guid> _displayedImageInputs = [];
         private readonly HashSet<string> _unknownSideEffectCalls = new(StringComparer.Ordinal);
         private readonly Dictionary<string, SessionWorkItem> _workItems = new(StringComparer.Ordinal);
         private          long _acknowledgedThroughSequence;
@@ -1321,12 +1397,21 @@ public static class SessionStoreReader
                             throw new SessionStoreException($"Session log identity '{_identity.Id}' " +
                                                             $"does not match file session '{sessionId}'.");
                         break;
+                    case "user-input" :
+                        var inputFact = Read(record.Payload, SessionImageJsonContext.Default.SessionImageInputFact);
+                        if (inputFact.ModelEpoch != (_modelSelections.LastOrDefault()?.ContinuationEpoch ?? 0) ||
+                            !_imageInputs.TryAdd(inputFact.Input.Id, inputFact))
+                            throw new SessionStoreException($"Session '{sessionId}' repeats an image input ID or has an invalid image target.");
+                        break;
                     case "turn" :
                         var turn = Read<SessionLogTurn>(record.Payload, SessionLogJsonContext.Default.SessionLogTurn);
                         if (_turns.Any(t => t.Id == turn.Id))
                             throw new SessionStoreException($"Session '{sessionId}' repeats turn id '{turn.Id}'.");
                         _turns.Add(new PersistedTurn
-                                       { Id = turn.Id, UserInput = turn.UserInput, CreatedUtc = turn.CreatedUtc });
+                        {
+                            Id = turn.Id, UserInput = turn.UserInput, CreatedUtc = turn.CreatedUtc,
+                            ImageInput = turn.ImageInputId is { } inputId ? _imageInputs[inputId] : null
+                        });
                         break;
                     case "permission-selection" :
                         // /1 与 /2 共用 kind 且共享一条连续修订链；迁移记录不占用链上修订。
@@ -1449,11 +1534,34 @@ public static class SessionStoreReader
                                                             $"text items: {ex.Message}", ex);
                         }
 
+                        if (message.ImageInputId is { } messageInputId)
+                        {
+                            if (message.Role != nameof(ChatRole.User) ||
+                                !_imageInputs.TryGetValue(messageInputId, out var messageInput) ||
+                                message.Content != messageInput.ValidateAndGetText() ||
+                                messageInput.TurnId != _turns.LastOrDefault()?.Id ||
+                                (messageInput.AmendmentId is { } sourceAmendment &&
+                                 (!_amendments.TryGetValue(sourceAmendment, out var accepted) ||
+                                  accepted.ImageInputId != messageInputId)) ||
+                                !_canonicalImageInputs.Add(messageInputId))
+                                throw new SessionStoreException($"Session '{sessionId}' has an invalid canonical image input.");
+                            message = message with { ImageInput = messageInput };
+                        }
                         _messages.Add(message);
                         break;
                     case "run-amendment" :
                         var amendment = Read<RunAmendment>(record.Payload, SessionLogJsonContext.Default.RunAmendment);
                         amendment.Validate();
+                        if (amendment.ImageInputId is { } amendmentInputId)
+                        {
+                            if (!_imageInputs.TryGetValue(amendmentInputId, out var itemInput) ||
+                                itemInput.AmendmentId != amendment.Id ||
+                                itemInput.TurnId != amendment.TurnId ||
+                                itemInput.ValidateAndGetText() != amendment.Text ||
+                                amendment.DisplayText != amendment.Text)
+                                throw new SessionStoreException("An amendment has no matching user-input fact.");
+                            amendment = amendment with { ImageInput = itemInput };
+                        }
                         if (_turns.Where(turn => turn.Id == amendment.TurnId).SelectMany(turn => turn.Runs)
                                   .All(run => run.Id     != amendment.RunId))
                             throw new SessionStoreException("An amendment references an unknown run.");
@@ -1475,6 +1583,7 @@ public static class SessionStoreReader
                             (amendmentIndex                    >= _messages.Count       ||
                              _messages[amendmentIndex].Role    != nameof(ChatRole.User) ||
                              _messages[amendmentIndex].Content != amendment.Text        ||
+                             _messages[amendmentIndex].ImageInputId != amendment.ImageInputId ||
                              ChatHistoryInvariants.LastCompleteBoundary(_messages.Select(ToChatMessage).ToArray()) !=
                              _messages.Count))
                             throw new SessionStoreException("An amendment is not bound to its canonical user message.");
@@ -1651,6 +1760,14 @@ public static class SessionStoreReader
                                   SessionHistoryKind.Final or SessionHistoryKind.Tool or
                                   SessionHistoryKind.ProjectInstructions))
                 throw new SessionStoreException($"Session '{sessionId}' contains unknown history kind '{item.Kind}'.");
+            if (item.ImageInput is { } imageInput &&
+                (item.Kind != SessionHistoryKind.User ||
+                 !_imageInputs.TryGetValue(imageInput.Id, out var input) ||
+                 input.TurnId != item.TurnId ||
+                 !input.Input.Matches(imageInput) ||
+                 input.ValidateAndGetText() != item.Text ||
+                 !_displayedImageInputs.Add(imageInput.Id)))
+                throw new SessionStoreException($"Session '{sessionId}' contains an unbound image history item.");
             if (item.Kind == SessionHistoryKind.ProjectInstructions)
             {
                 var expected = _expectedInstructionHistory;
@@ -2022,6 +2139,7 @@ public static class SessionStoreReader
         {
             Role       = Enum.Parse<ChatRole>(message.Role),
             Content    = message.Content,
+            ImageInput = message.ImageInput,
             TextItems  = message.TextItems?.ToArray(),
             ToolCallId = message.ToolCallId,
             Name       = message.Name,

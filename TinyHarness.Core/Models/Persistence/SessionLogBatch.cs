@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Session;
 
@@ -248,7 +249,11 @@ public sealed record SessionLogProjectUnassignment(string Schema, string Project
     }
 }
 
-public sealed record SessionLogTurn(string Id, string UserInput, DateTimeOffset CreatedUtc);
+public sealed record SessionLogTurn(string Id, string UserInput, DateTimeOffset CreatedUtc)
+{
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal Guid? ImageInputId { get; init; }
+}
 
 public sealed record SessionLogRun(string TurnId, PersistedRun Run);
 

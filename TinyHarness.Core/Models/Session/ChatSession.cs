@@ -275,4 +275,11 @@ public sealed partial class ChatSession
         ArgumentNullException.ThrowIfNull(turn);
         _turns.Add(turn);
     }
+
+    internal void RemoveUncommittedTurn(SessionTurn turn)
+    {
+        if (_turns.Count == 0 || !ReferenceEquals(_turns[^1], turn))
+            throw new InvalidOperationException("Only the latest uncommitted turn can be removed.");
+        _turns.RemoveAt(_turns.Count - 1);
+    }
 }

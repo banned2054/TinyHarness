@@ -3,11 +3,13 @@ using TinyHarness.Core.Exceptions;
 namespace TinyHarness.Core.Services.Persistence;
 
 /// <summary>
-///     <para>在会话 writer 锁保护下删除一份会话日志。</para>
-///     <para>Deletes a session log while holding its writer lock.</para>
+///     <para>在会话 writer 锁保护下删除一份会话日志及其原件。</para>
+///     <para>Deletes a session log and its originals while holding its writer lock.</para>
 /// </summary>
 public static class SessionStoreDeletion
 {
+    private const string PendingDirectoryName = ".pending-session-deletions";
+
     /// <summary>
     ///     <para>校验受保护 store、会话 ID 与日志叶子，并持有同一 writer 锁直到日志删除完成。</para>
     ///     <para>Validates the protected store, session ID, and log leaf, holding the writer lock until deletion completes.</para>
@@ -34,7 +36,28 @@ public static class SessionStoreDeletion
         ArgumentException.ThrowIfNullOrWhiteSpace(storeDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         var directory = SessionStorePaths.ResolveProtected(storeDirectory, workspaceRoot);
-        await DeleteCoreAsync(directory, sessionId, true, cancellationToken).ConfigureAwait(false);
+        await DeleteLegacyResolvedAsync(directory, sessionId, false, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static Task<bool> DeleteLegacyResolvedAsync(
+        string directory, string sessionId, bool resumeOnly, Func<Task<bool>>? cleanupProjections,
+        CancellationToken cancellationToken) =>
+        DeleteCoreAsync(directory, sessionId, true, resumeOnly, cleanupProjections, cancellationToken);
+
+    internal static bool HasPendingLegacyLog(string directory, string sessionId) =>
+        File.Exists(PendingLogPath(directory, sessionId));
+
+    internal static HashSet<string> ListPendingLegacySessions(string directory)
+    {
+        var pendingDirectory = PendingDirectory(directory);
+        var sessions = new HashSet<string>(StringComparer.Ordinal);
+        if (!Directory.Exists(pendingDirectory)) return sessions;
+        foreach (var path in Directory.EnumerateFiles(pendingDirectory, "*" + SessionStoreWriter.LogFileSuffix))
+        {
+            var id = Path.GetFileName(path)[..^SessionStoreWriter.LogFileSuffix.Length];
+            if (SessionStorePaths.IsValidSessionId(id) && id == id.ToLowerInvariant()) sessions.Add(id);
+        }
+        return sessions;
     }
 
     /// <summary>
@@ -63,20 +86,15 @@ public static class SessionStoreDeletion
     /// </returns>
     internal static Task<bool> TryDeleteResolvedAsync(
         string storeDirectory, string sessionId, CancellationToken cancellationToken) =>
-        DeleteCoreAsync(Path.GetFullPath(storeDirectory), sessionId, false, cancellationToken);
+        DeleteCoreAsync(Path.GetFullPath(storeDirectory), sessionId, false, false, null, cancellationToken);
 
     /// <summary>
-    ///     <para>
-    ///         校验会话 ID 与 store 目录，取得 writer 锁后删除日志；<paramref name="requireLog" /> 为 true 时日志
-    ///         缺失按失败报告，否则按幂等成功返回 false。
-    ///     </para>
-    ///     <para>
-    ///         Validates the session id and store directory, then deletes the log under its writer lock; a missing log
-    ///         fails when <paramref name="requireLog" /> is true and returns false idempotently otherwise.
-    ///     </para>
+    ///     <para>在 writer 锁内撤下日志后清理原件；旧库用移走的日志保留归属与续作状态。</para>
+    ///     <para>Removes the log from view under the writer lock before cleaning originals, retaining the moved log as the legacy deletion state.</para>
     /// </summary>
     private static async Task<bool> DeleteCoreAsync(
-        string directory, string sessionId, bool requireLog, CancellationToken cancellationToken)
+        string directory, string sessionId, bool legacy, bool resumeOnly, Func<Task<bool>>? cleanupProjections,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
@@ -110,24 +128,74 @@ public static class SessionStoreDeletion
             cancellationToken.ThrowIfCancellationRequested();
             SessionStorePaths.EnsureStoreLeaf(directory, lockPath);
             SessionStorePaths.EnsureStoreLeaf(directory, logPath);
-            if (!File.Exists(logPath))
+            var pendingLog = PendingLogPath(directory, sessionId);
+            var hasPending = File.Exists(pendingLog);
+            var hasLog = File.Exists(logPath);
+            if (hasPending && hasLog)
+                throw new SessionStoreException($"Session '{sessionId}' has both an active log and a pending deletion log.");
+            if (resumeOnly && !hasPending) return false;
+            if (legacy && !hasPending && !hasLog)
+                throw new SessionStoreException($"Session log '{logPath}' no longer exists.");
+
+            if (hasLog)
             {
-                if (requireLog)
-                    throw new SessionStoreException($"Session log '{logPath}' no longer exists.");
-                return false;
+                if (legacy)
+                {
+                    // 同一 store 内移动日志。若读者占用日志，移动失败且没有原件受到影响。
+                    Directory.CreateDirectory(PendingDirectory(directory));
+                    pendingLog = PendingLogPath(directory, sessionId);
+                    RemoveLogFromView(logPath, pendingLog);
+                    hasPending = true;
+                }
+                else
+                    RemoveLogFromView(logPath, null);
             }
 
-            try
-            {
-                File.Delete(logPath);
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                throw new SessionStoreException($"Could not delete session log '{logPath}': {exception.Message}",
-                                                exception);
-            }
+            DeleteImages(directory, sessionId);
+            if (hasPending && (cleanupProjections is null || await cleanupProjections().ConfigureAwait(false)))
+                RemoveLogFromView(PendingLogPath(directory, sessionId), null);
+            return hasLog || hasPending;
+        }
+    }
 
-            return true;
+    private static string PendingDirectory(string store)
+    {
+        var path = Path.Combine(store, PendingDirectoryName);
+        SessionStorePaths.EnsureStoreLeaf(store, path);
+        return path;
+    }
+
+    private static string PendingLogPath(string store, string sessionId)
+    {
+        var directory = PendingDirectory(store);
+        var path = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        SessionStorePaths.EnsureStoreLeaf(directory, path);
+        return path;
+    }
+
+    private static void RemoveLogFromView(string path, string? pendingLog)
+    {
+        try
+        {
+            if (pendingLog is null) File.Delete(path);
+            else File.Move(path, pendingLog);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SessionStoreException($"Could not remove session log '{path}': {exception.Message}", exception);
+        }
+    }
+
+    private static void DeleteImages(string directory, string sessionId)
+    {
+        try
+        {
+            SessionImageFiles.Delete(directory, sessionId);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SessionStoreException($"Could not delete originals for session '{sessionId}': {exception.Message}",
+                                            exception);
         }
     }
 }

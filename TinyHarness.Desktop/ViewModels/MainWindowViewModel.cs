@@ -1785,26 +1785,23 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         {
             var resolution = await SessionStoreAuthority.ResolveAsync(storeDirectory, cancellationToken);
             _storeModes[storeKey] = resolution;
-            switch (resolution.Mode)
+            if (resolution.Mode == SessionStoreMode.Blocked)
             {
-                case SessionStoreMode.Blocked :
-                    Notice = $"会话存储需要完成迁移或恢复后才能读写：{resolution.Status}" +
-                             (resolution.Detail is { Length: > 0 } detail ? $"（{detail}）" : "");
-                    return;
-                case SessionStoreMode.Legacy :
-                    _storeOrganizationSnapshots.Remove(storeKey);
-                    return;
+                Notice = $"会话存储需要完成迁移或恢复后才能读写：{resolution.Status}" +
+                         (resolution.Detail is { Length: > 0 } detail ? $"（{detail}）" : "");
+                return;
             }
 
-            var snapshot = await SessionStoreOrganizationStore.LoadAsync(storeDirectory, cancellationToken);
-            _storeOrganizationSnapshots[storeKey] = snapshot;
-            _storeOrganizationPendingNoticed.Remove(storeKey);
-
-            // 上一次删除若停在墓碑之后、日志与投影收尾之前，这里补完；失败只提示，不阻断侧栏可用性。
+            // 旧库暂存日志与迁移库墓碑均可续作，收尾前重新校验配置指向同一受保护目录。
             try
             {
-                var issues = await _storeOperations.RecoverPendingSessionDeletionsAsync(storeDirectory,
-                    cancellationToken);
+                var workspaceRoot = SelectedSession?.WorkspaceRoot ?? Environment.CurrentDirectory;
+                var protectedStore =
+                    await SessionStoreOperations.ResolveProtectedStoreDirectoryAsync(workspaceRoot, UserConfigPath,
+                                                                                    cancellationToken);
+                if (!SameSidebarStore(protectedStore, storeDirectory))
+                    throw new SessionStoreException("会话存储位置已变更，请刷新后重试删除收尾。");
+                var issues = await _storeOperations.RecoverPendingSessionDeletionsAsync(protectedStore, cancellationToken);
                 if (issues.Count > 0)
                     Notice = $"部分已删除会话的收尾未完成：{DescribeSessionCleanupIssues(issues)}";
             }
@@ -1812,11 +1809,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             {
                 throw;
             }
-            catch (Exception exception) when (exception is SessionStoreMigrationException or IOException
-                                               or UnauthorizedAccessException)
+            catch (Exception exception) when (exception is SessionStoreMigrationException or SessionStoreException
+                                               or IOException or UnauthorizedAccessException)
             {
                 Notice = $"已删除会话的收尾未能继续：{exception.Message}";
             }
+
+            if (resolution.Mode == SessionStoreMode.Legacy)
+            {
+                _storeOrganizationSnapshots.Remove(storeKey);
+                return;
+            }
+
+            var snapshot = await SessionStoreOrganizationStore.LoadAsync(storeDirectory, cancellationToken);
+            _storeOrganizationSnapshots[storeKey] = snapshot;
+            _storeOrganizationPendingNoticed.Remove(storeKey);
 
             // 导入后的旧文件副本不再权威：下一次保存把该 store 的组织字段投影为空，避免两份组织状态漂移。
             var stored = _sidebarPreferences.Stores.FirstOrDefault(item =>

@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using TinyHarness.Core.Models.Persistence;
 
 namespace TinyHarness.Core.Models.ChatCompletions;
 
@@ -14,6 +15,8 @@ public sealed record ChatMessage
     public ChatRole Role { get; init; }
 
     public string Content { get; init; } = string.Empty;
+
+    internal SessionImageInputFact? ImageInput { get; init; }
 
     /// <summary>
     ///     <para>按到达顺序保存的助手文本消息；旧协议为空，拼接正文必须与 Content 一致。</para>

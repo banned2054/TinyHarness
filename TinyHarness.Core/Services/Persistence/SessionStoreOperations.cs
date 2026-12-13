@@ -819,13 +819,12 @@ public sealed class SessionStoreOperations
 
     /// <summary>
     ///     <para>
-    ///         永久删除一个会话：迁移完成后先提交删除墓碑，再在 writer 锁下删除日志并清理投影，最后把墓碑置为
-    ///         已删除；未迁移 store 保持"删日志 + 清理投影"的旧路径。
+    ///         永久删除一个会话。迁移后先提交数据库墓碑。未迁移时在 writer 锁内暂存日志，原件与投影清理
+    ///         完成后再移除暂存日志。
     ///     </para>
     ///     <para>
-    ///         Permanently deletes a session: after migration it commits the deletion tombstone first, removes the log
-    ///         under the writer lock, clears the projections, and only then marks the tombstone deleted; an unmigrated
-    ///         store keeps the legacy "delete log and clear projections" path.
+    ///         Permanently deletes a session. Migrated stores commit a database tombstone first. Legacy stores stage
+    ///         the log under the writer lock and remove it after cleaning originals and projections.
     ///     </para>
     /// </summary>
     /// <remarks>
@@ -867,23 +866,19 @@ public sealed class SessionStoreOperations
     /// </returns>
     /// <exception cref="SessionStoreException">
     ///     <para>
-    ///         writer 被占用或删除失败；未迁移 store 的日志缺失同样失败，迁移后缺失日志按幂等完成继续清理投影。
+    ///         writer 被占用或删除失败。未迁移 store 必须存在原日志或暂存日志。
     ///     </para>
     ///     <para>
-    ///         The writer is held or deletion failed; a missing log fails for an unmigrated store, while after
-    ///         migration it counts as already deleted and projection cleanup continues.
+    ///         The writer is held or deletion failed. An unmigrated store requires an active or staged log.
     ///     </para>
     /// </exception>
     public async Task<IReadOnlyList<SessionStoreCleanupIssue>> DeleteSessionPermanentlyAsync(
         string storeDirectory, string workspaceRoot, string sessionId, CancellationToken cancellationToken)
     {
-        if (!await SessionStoreAuthority.IsMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false))
-        {
-            await SessionStoreDeletion.DeleteAsync(storeDirectory, workspaceRoot, sessionId, cancellationToken);
-            return await CleanupDeletedSessionProjectionsAsync(storeDirectory, sessionId);
-        }
-
         var directory = SessionStorePaths.ResolveProtected(storeDirectory, workspaceRoot);
+        if (!await SessionStoreAuthority.IsMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false))
+            return await DeleteLegacySessionAsync(directory, sessionId, false, cancellationToken).ConfigureAwait(false);
+
         // 墓碑先提交：此后任何读取路径都不再看见该会话，中断只会留下待收尾状态。
         if (!await SessionStoreTombstoneStore.MarkPendingAsync(directory, sessionId, cancellationToken)
                                              .ConfigureAwait(false))
@@ -901,6 +896,19 @@ public sealed class SessionStoreOperations
         return issues;
     }
 
+    private async Task<IReadOnlyList<SessionStoreCleanupIssue>> DeleteLegacySessionAsync(
+        string directory, string sessionId, bool resumeOnly, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<SessionStoreCleanupIssue> issues = [];
+        await SessionStoreDeletion.DeleteLegacyResolvedAsync(directory, sessionId, resumeOnly, async () =>
+        {
+            issues = await CleanupDeletedSessionProjectionsAsync(directory, sessionId.ToLowerInvariant())
+               .ConfigureAwait(false);
+            return issues.Count == 0;
+        }, cancellationToken).ConfigureAwait(false);
+        return issues;
+    }
+
     /// <summary>
     ///     <para>
     ///         续作仍处于待收尾状态的会话删除：尽力删除残留日志、清理投影并把墓碑置为已删除；日志被占用时保留
@@ -913,25 +921,48 @@ public sealed class SessionStoreOperations
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         本方法只处理迁移完成且可用的 store；未迁移返回空列表。调用方必须传入已解析的受保护存储目录。
+    ///         本方法恢复旧库暂存日志及迁移后的待收尾墓碑。调用方必须传入已解析的受保护存储目录。
     ///         单项失败记入结果并继续其余会话，不抛出；取消原样传播。
     ///     </para>
     ///     <para>
-    ///         It handles migrated and available stores only and returns an empty list for an unmigrated one. The
-    ///         caller must pass a resolved protected store directory. A failed item is recorded while the remaining
+    ///         It resumes staged legacy logs and pending database tombstones. The caller must pass a resolved
+    ///         protected store directory. A failed item is recorded while the remaining
     ///         sessions continue without throwing; cancellation propagates unchanged.
     ///     </para>
     /// </remarks>
     public async Task<IReadOnlyList<SessionStoreCleanupIssue>> RecoverPendingSessionDeletionsAsync(
         string storeDirectory, CancellationToken cancellationToken)
     {
-        List<SessionDeletionTombstone> pending;
+        cancellationToken.ThrowIfCancellationRequested();
+        List<SessionStoreCleanupIssue> issues = [];
+        try
+        {
+            foreach (var sessionId in SessionStoreDeletion.ListPendingLegacySessions(storeDirectory))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    issues.AddRange(await DeleteLegacySessionAsync(storeDirectory, sessionId, true, cancellationToken)
+                                       .ConfigureAwait(false));
+                }
+                catch (Exception exception) when (exception is SessionStoreException or IOException or UnauthorizedAccessException)
+                {
+                    issues.Add(new SessionStoreCleanupIssue(SessionStoreCleanupArea.SessionDeletion, exception.Message));
+                }
+            }
+        }
+        catch (Exception exception) when (exception is SessionStoreException or IOException or UnauthorizedAccessException)
+        {
+            issues.Add(new SessionStoreCleanupIssue(SessionStoreCleanupArea.SessionDeletion, exception.Message));
+        }
+
+        IReadOnlyList<SessionDeletionTombstone> pending;
         try
         {
             if (!await SessionStoreAuthority.IsMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false))
-                return [];
-            pending = (await SessionStoreTombstoneStore.ListPendingAsync(storeDirectory, cancellationToken)
-                                                       .ConfigureAwait(false)).ToList();
+                return issues;
+            pending = await SessionStoreTombstoneStore.ListPendingAsync(storeDirectory, cancellationToken)
+                                                       .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -940,11 +971,10 @@ public sealed class SessionStoreOperations
         catch (Exception exception) when (exception is SessionStoreMigrationException or SessionStoreException
                                            or IOException or UnauthorizedAccessException)
         {
-            return [new SessionStoreCleanupIssue(SessionStoreCleanupArea.SessionDeletion, exception.Message)];
+            issues.Add(new SessionStoreCleanupIssue(SessionStoreCleanupArea.SessionDeletion, exception.Message));
+            return issues;
         }
 
-        if (pending.Count == 0) return [];
-        List<SessionStoreCleanupIssue> issues = [];
         foreach (var tombstone in pending)
         {
             cancellationToken.ThrowIfCancellationRequested();
