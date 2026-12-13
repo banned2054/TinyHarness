@@ -18,6 +18,14 @@ public sealed partial class DesktopSessionFactory
         try
         {
             if (!await host.PrepareTitleGenerationAsync(cancellationToken).ConfigureAwait(false)) return;
+            if (host.Session.Turns[0].ImageInput is { } input &&
+                input.Input.Parts.All(part => string.IsNullOrWhiteSpace(part.Text)))
+            {
+                var localName = $"图片 × {input.Input.Attachments.Length}";
+                if (await host.TrySetGeneratedTitleAsync(localName, cancellationToken).ConfigureAwait(false))
+                    await publish(new DesktopEvent("title", null, localName)).ConfigureAwait(false);
+                return;
+            }
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(30));
             var user     = await LoadUserConfigAsync(deadline.Token).ConfigureAwait(false);

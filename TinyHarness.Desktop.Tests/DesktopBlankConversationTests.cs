@@ -1,5 +1,7 @@
 using NUnit.Framework;
+using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
@@ -14,6 +16,7 @@ using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
+using TinyHarness.Tests;
 
 namespace TinyHarness.Desktop.Tests;
 
@@ -148,10 +151,12 @@ public sealed class DesktopBlankConversationTests
         Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix).Length, Is.EqualTo(1));
     }
 
-    [Test]
-    public async Task OpenFailureWithoutIdKeepsTheBlankPageAndRetrySucceeds()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task OpenFailureWithoutIdKeepsTheBlankPageAndRetrySucceeds(bool imageOnly)
     {
-        var fixture  = await Fixture.CreateAsync();
+        using var root = new TestTempDir();
+        var fixture  = await Fixture.CreateAsync(root.Root, supportsImageInput: imageOnly);
         var attempts = 0;
         fixture.ClientFactory = (_, _) =>
         {
@@ -161,12 +166,15 @@ public sealed class DesktopBlankConversationTests
         await using var model = fixture.Window();
         await model.OpenProjectAsync(fixture.First);
         var blank = model.SelectedSession!;
-        blank.Draft = "retry me";
+        const string expectedImageLabel = "[图1]";
+        if (imageOnly) await PrepareImageDraftAsync(blank);
+        else blank.Draft = "retry me";
         await Assert.ThrowsAsync<InvalidOperationException>(() => blank.SendAsync());
 
         Assert.That(blank.Id, Is.Null);
         Assert.That(blank.IsRunning, Is.False);
-        Assert.That(blank.Draft, Is.EqualTo("retry me"), "打开失败不清空草稿文字。");
+        Assert.That(blank.Draft, Is.EqualTo(imageOnly ? expectedImageLabel : "retry me"), "打开失败不清空草稿。");
+        Assert.That(blank.ImageDraft.HasImages, Is.EqualTo(imageOnly));
         Assert.That(blank.SelectedModel?.ModelId ?? "offline", Is.EqualTo("offline"));
         Assert.That(model.Sessions, Is.Empty);
         Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty,
@@ -179,6 +187,147 @@ public sealed class DesktopBlankConversationTests
         Assert.That(blank.Id, Is.Not.Null);
         Assert.That(model.Sessions.Single(), Is.SameAs(blank));
         Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix).Length, Is.EqualTo(1));
+        if (imageOnly)
+        {
+            Assert.That(blank.ImageDraft.HasImages, Is.False);
+            var stored = await SessionStoreReader.ReadAsync(fixture.Store, blank.Id!, CancellationToken.None);
+            Assert.That(stored!.Turns.Single().ImageInput!.Input.Attachments, Has.Length.EqualTo(1));
+        }
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task FailedPasteConsumesConfirmedDraftRegardlessOfConfirmationOrder(bool imageOnly, bool confirmationFirst)
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root, supportsImageInput: imageOnly);
+        await using var model = fixture.Window();
+        await model.OpenProjectAsync(fixture.First);
+        var page = model.SelectedSession!;
+        if (imageOnly) await PrepareImageDraftAsync(page);
+        else page.Draft = "send once";
+        var sentText = page.Draft;
+        var draft = page.ImageDraft;
+        ComposerImageDraft.Selection? pendingPaste = null;
+        page.Established += _ =>
+        {
+            var selection = draft.TrackPaste(0, draft.Text.Length);
+            pendingPaste = selection;
+            if (confirmationFirst) return;
+            // 读取失败，只释放锚点。宿主此时还没有开始提交。
+            draft.ReleaseSelection(selection);
+            Assert.That(page.Draft, Is.EqualTo(sentText));
+        };
+
+        await page.SendAsync();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(pendingPaste, Is.Not.Null);
+        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var turn = stored!.Turns.Single();
+        Assert.That(turn.UserInput, Is.EqualTo(sentText));
+        Assert.That(turn.ImageInput is not null, Is.EqualTo(imageOnly));
+        if (confirmationFirst)
+        {
+            Assert.That(draft.HasPendingPaste, Is.True);
+            Assert.That(page.Draft, Is.EqualTo(sentText));
+            Assert.That(page.SendCommand.CanExecute(null), Is.False);
+            draft.ReleaseSelection(pendingPaste!);
+        }
+
+        Assert.That(page.Draft, Is.Empty);
+        Assert.That(draft.HasPendingPaste, Is.False);
+        Assert.That(draft.HasImages, Is.False);
+        Assert.That(page.SendCommand.CanExecute(null), Is.False);
+    }
+
+    [Test]
+    public async Task PasteAfterImageConfirmationKeepsEditAndCanReferenceTheSameLocalOriginalFromHistory()
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root, supportsImageInput: true);
+        await using var model = fixture.Window();
+        await model.OpenProjectAsync(fixture.First);
+        var page = model.SelectedSession!;
+        var local = await PrepareImageDraftAsync(page);
+        var draft = page.ImageDraft;
+        ComposerImageDraft.Selection? pendingPaste = null;
+        page.Established += _ => pendingPaste = draft.TrackPaste(draft.Text.Length, draft.Text.Length);
+
+        await page.SendAsync();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(pendingPaste?.Valid, Is.True);
+        draft.PasteText(pendingPaste!, " continued");
+        draft.ReleaseSelection(pendingPaste!);
+
+        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var sent = stored!.Turns.Single().ImageInput!.Input;
+        var original = sent.Attachments.Single();
+        Assert.That(local.Original, Is.Null);
+        var reused = draft.ReinsertOriginal(original, _ => throw new AssertionException("已准备的本地图应直接复用。"));
+        await draft.PrepareAsync(reused);
+        Assert.That(reused, Is.SameAs(local));
+        var conflict = original with { Width = original.Width + 1 };
+        Assert.Throws<InvalidDataException>(() => draft.ReinsertOriginal(conflict, _ => Task.FromResult(local.Prepared!)));
+
+        var next = draft.Freeze()!.Input;
+        Assert.That(page.Draft, Is.EqualTo("[图1] continued[图1]"));
+        Assert.That(next.Id, Is.Not.EqualTo(sent.Id));
+        Assert.That(next.Attachments.Single(), Is.EqualTo(original));
+        Assert.That(next.Parts.Where(part => part.AttachmentId.HasValue).Select(part => part.AttachmentId),
+                    Is.EqualTo(new[] { original.Id, original.Id }));
+    }
+
+    [TestCase(true, true)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public async Task StoredImageTargetIsResolvedBeforeOpeningHost(bool supportsImages, bool namedSelection)
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root, supportsImageInput: supportsImages);
+        var id = await CommitLegacySessionAsync(fixture.Store, fixture.First, namedSelection);
+        await using var model = fixture.Window();
+        await model.InitializeAsync();
+        var page = model.Sessions.Single(session => session.Id == id);
+        await page.EnsureHistoryLoadedAsync();
+        var image = await PrepareImageDraftAsync(page);
+
+        Assert.That(page.ImageSendHint, Does.Contain(supportsImages ? "直接读取原图" : "未启用图片输入"));
+        Assert.That(page.HasOpenRuntime, Is.False);
+        if (!supportsImages)
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(page.SendAsync);
+            Assert.That(error!.Message, Does.Contain("未启用图片输入"));
+            Assert.That(page.ImageDraft.Images.Single(), Is.SameAs(image));
+            Assert.That(page.IsRunning, Is.False);
+        }
+        Assert.That(page.HasOpenRuntime, Is.False);
+        Assert.That(fixture.ClientOpens, Is.Zero);
+        Assert.That(fixture.Credentials.Reads, Is.Zero);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task UnsupportedDraftTargetDoesNotEstablishSessionOrConsumeImages(bool explicitSelection)
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root);
+        await using var model = fixture.Window();
+        await model.OpenProjectAsync(fixture.First);
+        var page = model.SelectedSession!;
+        if (explicitSelection)
+            await page.SelectModelAsync(new ModelChoice("offline", "offline"), null);
+        var image = await PrepareImageDraftAsync(page);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(page.SendAsync);
+        Assert.That(error!.Message, Does.Contain("未启用图片输入"));
+        Assert.That(page.Id, Is.Null);
+        Assert.That(page.HasOpenRuntime, Is.False);
+        Assert.That(page.ImageDraft.Images.Single(), Is.SameAs(image));
+        Assert.That(fixture.ClientOpens, Is.Zero);
+        Assert.That(fixture.Credentials.Reads, Is.Zero);
+        Assert.That(model.Sessions, Is.Empty);
     }
 
     [Test]
@@ -944,10 +1093,32 @@ public sealed class DesktopBlankConversationTests
     private static TaskCompletionSource Signal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private static async Task<string> CommitLegacySessionAsync(string store, string root)
+    private static async Task<DraftImage> PrepareImageDraftAsync(SessionViewModel page)
     {
-        var       session = new ChatSession(Guid.NewGuid().ToString("N"), root, Fixture.Identity);
-        using var writer  = new SessionStoreWriter(store, session.Id);
+        var bytes = ImmutableArray.CreateRange(Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC"));
+        var data = new DraftImageData(bytes, "image/png", Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan())),
+                                      1, 1, []);
+        var image = page.ImageDraft.InsertImages(0, 0, [_ => Task.FromResult(data)]).Single();
+        await page.ImageDraft.PrepareAsync(image);
+        return image;
+    }
+
+    private static async Task<string> CommitLegacySessionAsync(string store, string root, bool namedSelection = false)
+    {
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), root, Fixture.Identity);
+        if (namedSelection)
+            session.RecordModelSelection(new SessionModelSelection
+            {
+                Revision                = 1,
+                PreviousRevision        = 0,
+                SelectedUtc             = DateTimeOffset.UtcNow,
+                Model                   = Fixture.Identity,
+                ProfileHint             = "offline",
+                ReasoningMappingVersion = ReasoningEffortMappings.CurrentVersion,
+                ProjectionVersion       = SessionModelSelection.CurrentProjectionVersion
+            });
+        using var writer = new SessionStoreWriter(store, session.Id);
         await writer.CommitAsync(session, new ConversationContext(new ContextOptions()),
                                  CancellationToken.None);
         return session.Id;
@@ -982,9 +1153,9 @@ public sealed class DesktopBlankConversationTests
             return ValueTask.CompletedTask;
         });
 
-        public static async Task<Fixture> CreateAsync()
+        public static async Task<Fixture> CreateAsync(string? parentDirectory = null, bool supportsImageInput = false)
         {
-            var root = Path.Combine(Path.GetTempPath(),
+            var root = Path.Combine(parentDirectory ?? Path.GetTempPath(),
                                     "tinyharness-blank-conversation-" + Guid.NewGuid().ToString("N"));
             var fixture = new Fixture
             {
@@ -1001,7 +1172,11 @@ public sealed class DesktopBlankConversationTests
                     {
                         Name         = "offline", Endpoint = Identity.Endpoint, ApiKeyCredentialTarget = "fixture",
                         DefaultModel = "offline",
-                        Models       = [new UserProfileModel { Id = "offline", ContextWindowTokens = 128_000 }]
+                        Models       = [new UserProfileModel
+                                       {
+                                           Id = "offline", ContextWindowTokens = 128_000,
+                                           SupportsImageInput = supportsImageInput
+                                       }]
                     }
                 ],
                 Settings = new UserConfigSettings { SessionStoreDirectory = fixture.Store }

@@ -551,7 +551,10 @@ public sealed partial class DesktopSessionFactory
                                                                     credentialRoute, profile?.Name,
                                                                     selected?.ReasoningEfforts, false,
                                                                     NetworkRouteResolver.BindingIdentity(networkRoute),
-                                                                    user.Settings?.ModelTimeouts),
+                                                                    user.Settings?.ModelTimeouts)
+                {
+                    SupportsImageInput = selected?.SupportsImageInput == true
+                },
                                             cancellationToken).ConfigureAwait(false);
                 _networkRoutes.Add(host, networkRoute);
             }
@@ -717,6 +720,7 @@ public sealed partial class DesktopSessionFactory
             current.CredentialRoute     == Route(profile) &&
             current.ProfileHint         == profile.Name &&
             current.Context             == context &&
+            host.SupportsImageInput     == model.SupportsImageInput &&
             host.EffectiveModelTimeouts == effectiveTimeouts &&
             (current.ReasoningCapabilities ?? []).SequenceEqual(model.ReasoningEfforts ?? []) &&
             _networkRoutes.TryGetValue(host, out var previousRoute) && previousRoute == networkRoute)
@@ -728,7 +732,10 @@ public sealed partial class DesktopSessionFactory
         var candidate = new SessionModelBinding(new SessionModelIdentity(model.Id, profile.Endpoint, profile.ChatApi),
                                                 client,
                                                 context, effort, Route(profile), profile.Name, model.ReasoningEfforts,
-                                                preparedClient is null, networkRouteIdentity, effectiveTimeouts);
+                                                preparedClient is null, networkRouteIdentity, effectiveTimeouts)
+        {
+            SupportsImageInput = model.SupportsImageInput
+        };
         try
         {
             var selection = await host.ChangeModelAsync(candidate, token, revision).ConfigureAwait(false);
@@ -782,7 +789,7 @@ public sealed partial class DesktopSessionFactory
     ///         unique identity match.
     ///     </para>
     /// </summary>
-    private static (UserProfile Profile, UserProfileModel Model)? FindTarget(
+    internal static (UserProfile Profile, UserProfileModel Model)? FindTarget(
         UserConfig user, SessionModelSelection? saved, SessionModelIdentity identity) =>
         saved?.GetProfileName() is { } name
             ? ModelCatalogLookup.FindByName(user.Profiles, name, identity.ModelId)

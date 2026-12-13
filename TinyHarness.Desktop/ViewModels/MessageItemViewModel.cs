@@ -1,6 +1,7 @@
 using Avalonia.Media;
 using LiveMarkdown.Avalonia;
 using System.Text;
+using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Utils;
 
@@ -8,6 +9,11 @@ namespace TinyHarness.Desktop.ViewModels;
 
 public sealed class MessageItemViewModel : ConversationItemViewModel
 {
+    internal UserImageInput? ImageInput { get; init; }
+    internal Func<UserImageAttachment, CancellationToken, Task<byte[]>>? ReadImage { get; init; }
+    internal ComposerImageDraft? ImageDraft { get; init; }
+    internal Action<Exception>? ReportImageError { get; init; }
+
     private readonly ReasoningSummaryBuilder _reasoningSummary = new();
 
     private string?        _content;

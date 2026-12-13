@@ -178,6 +178,14 @@ public sealed class DesktopSession(
     public Task<SessionRun> SubmitAsync(string text, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
+        return SubmitAsync(token => Host.SubmitTurnAsync(text, token), cancellationToken);
+    }
+
+    internal Task<SessionRun> SubmitAsync(PreparedUserImageInput images, CancellationToken cancellationToken = default) =>
+        SubmitAsync(token => Host.SubmitTurnAsync(images, token), cancellationToken);
+
+    private Task<SessionRun> SubmitAsync(Func<CancellationToken, Task<SessionRun>> submit, CancellationToken cancellationToken)
+    {
         lock (_sync)
         {
             ObjectDisposedException.ThrowIf(_closing, this);
@@ -194,7 +202,7 @@ public sealed class DesktopSession(
                 using (lease)
                 {
                     if (validateCurrent is not null) await validateCurrent(linked.Token).ConfigureAwait(false);
-                    return await Host.SubmitTurnAsync(text, linked.Token).ConfigureAwait(false);
+                    return await submit(linked.Token).ConfigureAwait(false);
                 }
             });
             return _run;

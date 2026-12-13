@@ -1658,7 +1658,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         foreach (var profile in user.Profiles)
         foreach (var model in profile.Models)
             Models.Add(new ModelChoice(profile.Name, model.Id, model.DisplayName, model.ReasoningEfforts,
-                                       model.DefaultReasoningEffort));
+                                       model.DefaultReasoningEffort) { SupportsImageInput = model.SupportsImageInput });
         var directory = user.Settings?.SessionStoreDirectory ?? SessionStorePaths.DefaultDirectory();
         directory = Path.GetFullPath(directory);
         var changed = _storeDirectory is not null && !ProjectRoots.AreEqual(_storeDirectory, directory);
@@ -2121,7 +2121,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         // 下一份仍无任何用户预选（无文字、无显式项目／模型／权限；自动绑定可重解析）且未被用户正在查看：
         // 无损换回失败页；正被选中的空白页不得被回收顶替。
         if (!ReferenceEquals(SelectedSession, _newConversation) &&
-            _newConversation is { Id: null, Draft.Length: 0, HasUserPreselection: false })
+            _newConversation is { Id: null, HasDraft: false, HasUserPreselection: false })
         {
             _newConversation = session;
             return;
@@ -2141,7 +2141,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private void RegisterFailedDraft(SessionViewModel session)
     {
         // 无文字也无显式预选的失败页没有可丢失的用户输入，不进入恢复列表。
-        if (session.Id is not null || (session.Draft.Length == 0 && !session.HasUserPreselection)) return;
+        if (session.Id is not null || (!session.HasDraft && !session.HasUserPreselection)) return;
         if (_failedDrafts.Any(item => ReferenceEquals(item, session))) return;
         _failedDrafts.Add(session);
         OnPropertyChanged(nameof(HasFailedDraft));

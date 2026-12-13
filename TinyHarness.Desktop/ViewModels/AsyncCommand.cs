@@ -11,14 +11,17 @@ public sealed class AsyncCommand(Func<Task> execute, Action<Exception> error) : 
 {
     private  bool              _running;
     internal Exception?        LastError { get; private set; }
+    internal Func<bool>?       Enabled { private get; init; }
     public event EventHandler? CanExecuteChanged;
-    public bool                CanExecute(object? parameter) => !_running;
+    public bool                CanExecute(object? parameter) => !_running && Enabled?.Invoke() != false;
+
+    internal void RefreshCanExecute() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
 
     public async void Execute(object? parameter) => await ExecuteAsync();
 
     internal async Task ExecuteAsync()
     {
-        if (_running) return;
+        if (!CanExecute(null)) return;
         _running  = true;
         LastError = null;
         List<Exception> errors = [];

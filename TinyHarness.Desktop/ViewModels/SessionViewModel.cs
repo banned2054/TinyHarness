@@ -46,7 +46,8 @@ public sealed partial class SessionViewModel : ObservableObject
     private          string?                                       _cancellationError;
     private          bool                                          _changing;
     private          Task?                                         _completion;
-    private          string                                        _draft = string.Empty;
+    private          bool                                          _consumeDraftWhenPasteSettles;
+    internal ComposerImageDraft ImageDraft { get; } = new();
     private          long                                          _draftRevision;
     private          ModelReasoningEffort?                         _effort;
     private          bool                                          _established;
@@ -75,6 +76,7 @@ public sealed partial class SessionViewModel : ObservableObject
     private          string?                                       _storedPermissionLabel;
     private          MessageItemViewModel?                         _stream;
     private          long?                                         _submittedDraftRevision;
+    private          (Guid Id, long Revision)?                     _submittedImageDraft;
     private          string                                        _title;
     private          string                                        _workspaceRoot;
 
@@ -118,7 +120,8 @@ public sealed partial class SessionViewModel : ObservableObject
         ProjectAssignmentState = projectAssignmentState;
         LastActivityUtc        = lastActivityUtc ?? DateTimeOffset.UtcNow;
         _title                 = title           ?? "新对话";
-        SendCommand            = new AsyncCommand(SendAsync, ShowError);
+        SendCommand            = new AsyncCommand(SendAsync, ShowError) { Enabled = () => ImageDraft.CanSend };
+        ImageDraft.Changed += OnImageDraftChanged;
         LoadHistoryCommand     = new AsyncCommand(LoadHistoryAsync, ShowError);
         CancelCommand          = new RelayCommand(CancelRun);
         PauseCommand = new RelayCommand(() =>
@@ -356,11 +359,58 @@ public sealed partial class SessionViewModel : ObservableObject
 
     public string Draft
     {
-        get => _draft;
+        get => ImageDraft.CopyText(0, ImageDraft.Text.Length);
         set
         {
-            if (SetProperty(ref _draft, value)) _draftRevision++;
+            if (ImageDraft.HasImages || ImageDraft.Text != value) ImageDraft.Reset(value);
         }
+    }
+
+    internal bool HasDraft => ImageDraft.Text.Length != 0 || ImageDraft.HasImages || ImageDraft.HasPendingPaste;
+
+    public string ImageSendHint
+    {
+        get
+        {
+            if (ImageDraft.HasPendingPaste) return "正在读取剪贴板";
+            if (!ImageDraft.HasImages) return string.Empty;
+            var supportsImages = _runtime?.Host.SupportsImageInput ??
+                                 (Id is not null ? _savedTargetSupportsImages : (SelectedModel ?? _defaultModel)?.SupportsImageInput);
+            return supportsImages switch
+            {
+                true  => "当前模型直接读取原图，原图可能包含元数据",
+                false => "当前模型未启用图片输入",
+                null  => "当前模型图片能力待确认"
+            };
+        }
+    }
+
+    private void OnImageDraftChanged(bool contentChanged)
+    {
+        if (contentChanged)
+        {
+            _draftRevision++;
+            _consumeDraftWhenPasteSettles = false;
+            OnPropertyChanged(nameof(Draft));
+        }
+        else if (_consumeDraftWhenPasteSettles && !ImageDraft.HasPendingPaste)
+        {
+            ConfirmDraftConsumption(_draftRevision);
+            return;
+        }
+        SendCommand.RefreshCanExecute();
+        OnPropertyChanged(nameof(ImageSendHint));
+    }
+
+    /// <summary>
+    ///     <para>消费已确认的草稿版本，等待进行中的粘贴完成以保留原选区。</para>
+    ///     <para>Consumes the confirmed draft revision after in-flight pastes settle, keeping their selection valid.</para>
+    /// </summary>
+    private void ConfirmDraftConsumption(long revision)
+    {
+        if (_draftRevision != revision) return;
+        _consumeDraftWhenPasteSettles = ImageDraft.HasPendingPaste;
+        if (!_consumeDraftWhenPasteSettles) Draft = string.Empty;
     }
 
     public bool CanConfigure       => _runtime is null && !_opening && !_changing && !_deleteMutationPending;
@@ -665,6 +715,7 @@ public sealed partial class SessionViewModel : ObservableObject
             if (stored is not null)
             {
                 _savedSelection = stored.ModelSelection;
+                _historicalIdentity = stored.Model;
                 _permissionMigrationPending = stored.PermissionMigration is null &&
                                               PermissionSelectionMigration
                                                  .Evaluate(stored.PermissionSelection is not null,
@@ -672,15 +723,20 @@ public sealed partial class SessionViewModel : ObservableObject
                                                            stored.Turns.Any(turn => turn.Runs.Count > 0)) ==
                                               PermissionSelectionMigrationStatus.MigrationPending;
                 OnPropertyChanged(nameof(PermissionMigrationPending));
-                if (_permissionMigrationPending && PermissionMigrationSummary.Length == 0)
+                var needsMigrationSummary = _permissionMigrationPending && PermissionMigrationSummary.Length == 0;
+                if (needsMigrationSummary || (_savedSelection?.Model ?? _historicalIdentity) is not null)
                     try
                     {
                         var config = await _factory.LoadUserConfigAsync(CancellationToken.None);
-                        PermissionMigrationSummary = PermissionSettingsViewModel.BuildMigrationSummary(config);
+                        _savedTargetSupportsImages = ResolveSavedImageSupport(config);
+                        if (needsMigrationSummary)
+                            PermissionMigrationSummary = PermissionSettingsViewModel.BuildMigrationSummary(config);
                     }
                     catch (Exception exception)
                     {
-                        PermissionMigrationError = _factory.Redact(exception.Message);
+                        _savedTargetSupportsImages = null;
+                        if (needsMigrationSummary)
+                            PermissionMigrationError = _factory.Redact(exception.Message);
                     }
 
                 if (stored.PermissionSelectionV2 is { } selectionV2)
@@ -694,7 +750,6 @@ public sealed partial class SessionViewModel : ObservableObject
                     OnPropertyChanged(nameof(PermissionPickerLabel));
                 }
 
-                _historicalIdentity = stored.Model;
                 _runError = _factory.Redact(stored.Turns.LastOrDefault()?.Runs.LastOrDefault()?.Error ?? string.Empty);
                 foreach (var run in stored.Turns.SelectMany(turn => turn.Runs))
                 {
@@ -790,6 +845,7 @@ public sealed partial class SessionViewModel : ObservableObject
         if (_deleteMutationPending) throw new InvalidOperationException("正在删除会话，请稍后重试。");
         if (_changing) throw new InvalidOperationException("正在切换模型，请稍后发送。");
         if (_archiveMutationPending) throw new InvalidOperationException("正在保存会话归档状态，请稍后发送。");
+        var images = ImageDraft.Freeze();
         var text = Draft;
         if (string.IsNullOrWhiteSpace(text)) return;
         var revision = _draftRevision;
@@ -797,9 +853,10 @@ public sealed partial class SessionViewModel : ObservableObject
         if (IsRunning)
         {
             if (_runtime is null) throw new InvalidOperationException("会话正在打开，请稍后发送补充。");
-            await _runtime.Host.QueueAmendmentAsync(text, CancellationToken.None);
+            if (images is null) await _runtime.Host.QueueAmendmentAsync(text, CancellationToken.None);
+            else await _runtime.Host.QueueAmendmentAsync(images, CancellationToken.None);
             RecordActivity();
-            if (_draftRevision == revision) Draft = string.Empty;
+            ConfirmDraftConsumption(revision);
             Status = "补充已保存，等待安全边界生效";
             return;
         }
@@ -825,17 +882,20 @@ public sealed partial class SessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(CanChooseWorkspace));
                 // 必须先完成历史读取，避免实时条目插在未加载的旧记录之前。
                 await EnsureHistoryLoadedAsync();
+                if (images is not null)
+                    await EnsureUnopenedTargetSupportsImagesAsync(_openingCancellation.Token);
                 while (HasMoreHistory) await LoadHistoryAsync();
                 await OpenRuntimeAsync(false);
             }
 
             // 恢复目标失效时宿主未绑定：拒绝发送，保留草稿等待显式选择。
-            _submittedDraftRevision = revision;
+            _submittedDraftRevision = images is null ? revision : null;
+            _submittedImageDraft = images is null ? null : (images.Input.Id, revision);
             _runError               = null;
             // 外部 MCP 诊断只保留最近一次发送的运行：新运行开始时清空，旧运行被跳过的原因不再提示。
             _mcpDiagnostics.Clear();
             UpdateNotices();
-            _completion = CompleteRunAsync(_runtime!.SubmitAsync(text));
+            _completion = CompleteRunAsync(images is null ? _runtime!.SubmitAsync(text) : _runtime!.SubmitAsync(images));
         }
         catch
         {
@@ -900,6 +960,9 @@ public sealed partial class SessionViewModel : ObservableObject
                 await _streamingEvents.FlushAsync();
             }
 
+            if (_submittedImageDraft is { } submitted &&
+                _runtime?.Host.Session.Turns.LastOrDefault()?.ImageInput?.Input.Id == submitted.Id)
+                ConfirmDraftConsumption(submitted.Revision);
             _runError = run.Result?.Error is { } error ? _factory.Redact(error) : null;
             DesktopLifecycleDiagnostics.Record("turn-completed-" + run.Result?.Status);
             RecordActivity();
@@ -921,6 +984,7 @@ public sealed partial class SessionViewModel : ObservableObject
             StopStream();
             if (_activeRunId is { } runId && _processGroups.TryGetValue(runId, out var group)) group.Complete();
             _activeRunId = null;
+            _submittedImageDraft = null;
             IsRunning    = false;
             NotifyModelSelection();
         }
@@ -979,8 +1043,9 @@ public sealed partial class SessionViewModel : ObservableObject
                 break;
             case "state" when update.RunId is { } runId :
                 _activeRunId = runId;
-                if (_submittedDraftRevision is { } submitted && _draftRevision == submitted) Draft = string.Empty;
+                var submittedRevision = _submittedDraftRevision;
                 _submittedDraftRevision = null;
+                if (submittedRevision is { } submitted) ConfirmDraftConsumption(submitted);
                 if (!_runLabels.ContainsKey(runId) && _runtime?.Host.Session.ModelSelection is { } selection)
                 {
                     _runLabels[runId] = SelectionLabel(selection);
@@ -1024,6 +1089,12 @@ public sealed partial class SessionViewModel : ObservableObject
     internal void ApplyHistory(SessionHistoryItem item)
     {
         if (!_historyIds.Add(item.Id)) return;
+        if (item.ImageInput is { } input &&
+            _submittedImageDraft is { } submitted && submitted.Id == input.Id)
+        {
+            _submittedImageDraft = null;
+            ConfirmDraftConsumption(submitted.Revision);
+        }
         if (item.Kind is SessionHistoryKind.User or SessionHistoryKind.Process or SessionHistoryKind.Final)
         {
             var replacedStream = item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Final ? _stream : null;
@@ -1037,7 +1108,15 @@ public sealed partial class SessionViewModel : ObservableObject
             var message = new MessageItemViewModel(new ConversationMessage(item.Sequence, item.Id, role,
                                                                            item.Text ?? string.Empty,
                                                                            DateTimeOffset.Now,
-                                                                           Reasoning : item.Reasoning));
+                                                                           Reasoning : item.Reasoning))
+            {
+                ImageInput = item.ImageInput,
+                ReadImage = item.ImageInput is not null && StoreDirectory is { } directory
+                    ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
+                    : null,
+                ImageDraft = item.ImageInput is null ? null : ImageDraft,
+                ReportImageError = ShowError
+            };
             if (replacedStream is not null) message.PreserveReasoningExpansion(replacedStream);
 
             if (role == MessageRole.User)
@@ -1318,4 +1397,5 @@ public sealed record ModelChoice(
     ModelReasoningEffort?                DefaultEffort = null)
 {
     public string Label => DisplayName ?? ModelId;
+    internal bool SupportsImageInput { get; init; }
 }

@@ -14,6 +14,7 @@ public sealed partial class SessionViewModel
 {
     private readonly Dictionary<ComposerMenuOption, string> _projectMenuProjectIds = [];
     private          ModelChoice?                           _defaultModel;
+    private          bool?                                  _savedTargetSupportsImages;
     private          long                                   _defaultModelRevision;
     private          bool                                   _isModelMenuOpen;
     private          bool                                   _isPermissionMenuOpen;
@@ -405,7 +406,10 @@ public sealed partial class SessionViewModel
                 ? null
                 : new ModelChoice(profile?.Name ?? config.Endpoint, config.Model, model?.DisplayName,
                                   model?.ReasoningEfforts,
-                                  resolution.ProfileName is null ? null : model?.DefaultReasoningEffort);
+                                  resolution.ProfileName is null ? null : model?.DefaultReasoningEffort)
+                {
+                    SupportsImageInput = model?.SupportsImageInput == true
+                };
             NotifyModelSelection();
             RebuildModelMenu();
             RebuildEfforts();
@@ -457,6 +461,39 @@ public sealed partial class SessionViewModel
         ? ModelOptions.FirstOrDefault(item => item.ProfileName == selection.ProfileHint &&
                                               item.ModelId     == selection.Model.ModelId)
         : null;
+
+    private bool? ResolveSavedImageSupport(UserConfig user) =>
+        (_savedSelection?.Model ?? _historicalIdentity) is { } identity
+            ? DesktopSessionFactory.FindTarget(user, _savedSelection, identity)?.Model.SupportsImageInput
+            : null;
+
+    /// <summary>
+    ///     <para>只读预检已配置的目标，阻止明确不支持图片的发送在打开宿主前消耗草稿。</para>
+    ///     <para>Checks the configured target read-only and rejects unsupported image drafts before opening a host.</para>
+    /// </summary>
+    private async Task EnsureUnopenedTargetSupportsImagesAsync(CancellationToken cancellationToken)
+    {
+        var user = await _factory.LoadUserConfigAsync(cancellationToken);
+        bool? supportsImages;
+        if (Id is not null)
+        {
+            supportsImages = _savedTargetSupportsImages = ResolveSavedImageSupport(user);
+            OnPropertyChanged(nameof(ImageSendHint));
+        }
+        else if (SelectedModel is { } model)
+        {
+            supportsImages = ModelCatalogLookup.FindByName(user.Profiles, model.ProfileName, model.ModelId)
+                                               ?.Model.SupportsImageInput;
+        }
+        else
+        {
+            var resolution = await _factory.ResolveDefaultConfigAsync(cancellationToken);
+            supportsImages = ModelCatalogLookup.FindByName(user.Profiles, resolution.ProfileName, resolution.ModelName)
+                                               ?.Model.SupportsImageInput;
+        }
+
+        if (supportsImages == false) throw new InvalidOperationException("当前模型未启用图片输入。");
+    }
 
     private async Task ApplyMenuSelectionAsync(ModelChoice? choice, ModelReasoningEffort? effort, bool closeMenu = true)
     {
@@ -795,6 +832,7 @@ public sealed partial class SessionViewModel
         OnPropertyChanged(nameof(CurrentEffortText));
         OnPropertyChanged(nameof(EffortSliderDisplayText));
         OnPropertyChanged(nameof(ChangeModelHint));
+        OnPropertyChanged(nameof(ImageSendHint));
     }
 
     private void CloseComposerMenus()
