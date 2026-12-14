@@ -272,6 +272,8 @@ public sealed partial class AgentLoop
         RunTurnAsync(systemPrompt, ChatMessage.User(userInput), cancellationToken);
 
     internal UserImageRequestProjection? ImageProjection { private get; init; }
+    internal RunImageObservation? ImageObservation { private get; init; }
+    internal bool PublishImageInspection { private get; init; }
 
     internal async Task<AgentResult> RunTurnAsync(
         string systemPrompt, ChatMessage userInput, CancellationToken cancellationToken)
@@ -292,10 +294,13 @@ public sealed partial class AgentLoop
             EnsureCompleteToolGroups();
         }
 
-        if (ImageProjection is null)
+        if (ImageProjection is null && ImageObservation is null && ContainsImageReplayCredential is null)
             return await RunTurnCoreAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
 
         _context.ImageProjection = ImageProjection;
+        _context.PublishImageInspectionReferences = PublishImageInspection;
+        var existingCredentialGuard = _context.DerivedContentCredentialGuard;
+        _context.DerivedContentCredentialGuard = text => IsImageCredential(text) || existingCredentialGuard?.Invoke(text) == true;
         try
         {
             return await RunTurnCoreAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
@@ -303,6 +308,8 @@ public sealed partial class AgentLoop
         finally
         {
             _context.ImageProjection = null;
+            _context.PublishImageInspectionReferences = false;
+            _context.DerivedContentCredentialGuard = existingCredentialGuard;
         }
     }
 
@@ -357,6 +364,8 @@ public sealed partial class AgentLoop
             }
 
             await PublishEventAsync(HostEventKind.RunStarted, null, cancellationToken).ConfigureAwait(false);
+            if (userInput.ImageInput is { } initial && ImageObservation is { } vision)
+                await vision.RegisterInputAsync(initial, cancellationToken).ConfigureAwait(false);
 
             while (_options.MaxAgentSteps == 0 || steps < _options.MaxAgentSteps)
             {
@@ -390,6 +399,8 @@ public sealed partial class AgentLoop
 
                 var requestVersion = _control?.CaptureModelRequestVersion();
                 var request = BuildRequest(definitions, permissionNotice);
+                if (PublishImageInspection)
+                    ImageObservation!.SetPublishedInputs(_context.InspectionInputs());
 
                 // 按最终消息视图复核窗口，图片投影在读取原件前复核编码字节。
                 if (_options.Context is { } context)
@@ -443,6 +454,7 @@ public sealed partial class AgentLoop
 
                 ValidateCallIds(assistant.ToolCalls);
                 ValidateMcpArgumentCredentials(assistant.ToolCalls);
+                ValidateBoundToolArguments(assistant, request.Tools);
                 _context.Append(assistant);
                 RefreshImageAdmissionFloor();
                 if (_recorder is not null)
@@ -950,6 +962,21 @@ public sealed partial class AgentLoop
                             Compactions    = compactions
                         }).ConfigureAwait(false);
                     }
+                    catch (ImageObservationNotStartedException)
+                    {
+                        await RecordDeferredCallsAsync(dispatchCalls, roundRecords,
+                                                       "Not started because the run was cancelled.", CancellationToken.None)
+                           .ConfigureAwait(false);
+                        throw;
+                    }
+                    catch (RunBudgetExceededException ex)
+                    {
+                        if (!ex.ToolKnownNotStarted) CountDispatch();
+                        await RecordDeferredCallsAsync(ex.ToolKnownNotStarted ? dispatchCalls : dispatchCalls[1..], roundRecords,
+                                                       "Not started because the run budget was reached.", CancellationToken.None)
+                           .ConfigureAwait(false);
+                        throw;
+                    }
                     catch (OperationCanceledException ex) when (
                         PersistentCommandRuleService.GetActivationInterruptionNote(ex) is { } note)
                     {
@@ -998,6 +1025,10 @@ public sealed partial class AgentLoop
 
                     // 未被最终守卫废弃的派发才计入执行预算并重置指令延期次数。
                     CountDispatch();
+
+                    if (record.Capability == InspectMediaTool.Capability &&
+                        ImageObservationText.IsUnsafeToolResult(result.Content, IsImageCredential))
+                        result = result with { Succeeded = false, Content = "The auxiliary observation result was withheld because it contained protected content." };
 
                     // 副作用已发生，先保留结果再写审计，避免审计失败抹去结果或诱发重放。
                     _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
@@ -1960,6 +1991,7 @@ public sealed partial class AgentLoop
             return result;
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ToolExecutionUncertainException
+                                      and not RunBudgetExceededException
                                       and not FinalDispatchBlockedException)
         {
             return new ToolResult

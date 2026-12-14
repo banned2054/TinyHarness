@@ -63,12 +63,17 @@ internal sealed class RunBudget : IDisposable
 
     internal RequestCharge BeginRequest(int estimatedInputTokens)
     {
-        Check();
-        if (_requests >= _limits.MaxModelRequests) Exceeded("model-requests");
-        if (_limits.MaxTotalTokens > 0 && estimatedInputTokens >= _limits.MaxTotalTokens - _tokens) Exceeded("tokens");
+        CheckRequest(estimatedInputTokens);
         _requests++;
         _tokens += estimatedInputTokens;
         return new RequestCharge(this, estimatedInputTokens);
+    }
+
+    internal void CheckRequest(int estimatedInputTokens)
+    {
+        Check();
+        if (_requests >= _limits.MaxModelRequests) Exceeded("model-requests");
+        if (_limits.MaxTotalTokens > 0 && estimatedInputTokens >= _limits.MaxTotalTokens - _tokens) Exceeded("tokens");
     }
 
     internal void CheckTool()
@@ -125,4 +130,7 @@ internal sealed class RunBudget : IDisposable
     }
 }
 
-internal sealed class RunBudgetExceededException(string reason) : Exception($"Run budget reached: {reason}.");
+internal sealed class RunBudgetExceededException(string reason) : Exception($"Run budget reached: {reason}.")
+{
+    internal bool ToolKnownNotStarted { get; set; }
+}

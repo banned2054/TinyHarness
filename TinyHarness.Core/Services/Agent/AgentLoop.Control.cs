@@ -63,6 +63,8 @@ public sealed partial class AgentLoop
             await _control.ApplyAsync(amendment, cancellationToken).ConfigureAwait(false);
             await PublishEventAsync(HostEventKind.RunControlChanged, "amendment-applied", cancellationToken)
                .ConfigureAwait(false);
+            if (amendment.ImageInput is { } imageInput && ImageObservation is { } vision)
+                await vision.RegisterInputAsync(imageInput, cancellationToken).ConfigureAwait(false);
         }
 
         return pending.Count > 0;
@@ -112,6 +114,7 @@ public sealed partial class AgentLoop
             var reason = denied ? record.Approval! : deferredReason;
             _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
             if (denied) continue;
+            record.State = ToolCallExecutionState.KnownNotStarted;
             record.NotStartedReason = reason;
             if (_recorder is not null)
                 await _recorder.RecordNotStartedAsync(record.Snapshot(), cancellationToken).ConfigureAwait(false);

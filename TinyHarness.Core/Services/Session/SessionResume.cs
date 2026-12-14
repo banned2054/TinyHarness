@@ -210,6 +210,7 @@ public static class SessionResume
             context.Restore(messages, state, conversation.HasState, conversation.FoldStartMessageIndex,
                             conversation.FoldEndMessageIndex, conversation.CheckpointModelSelectionRevision);
             context.RestoreProjectInstructions(conversation.ProjectInstructionRecords);
+            foreach (var observation in snapshot.ImageObservations) context.SetImageObservation(observation);
             if (snapshot.ModelSelection is { } selection) context.BindModel(selection);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
@@ -303,6 +304,11 @@ public static class SessionResume
     private static string? PendingInspectionReason(PersistedSession snapshot, bool rewoundTail)
     {
         if (!string.IsNullOrWhiteSpace(snapshot.PendingInspectionReason)) return snapshot.PendingInspectionReason;
+        var unresolvedPreReads = snapshot.ImageObservations.Where(observation => observation.ToolCallId is null &&
+            observation.Status == ImageObservationStatus.Unknown).Select(observation => observation.RunId).ToHashSet(StringComparer.Ordinal);
+        if (unresolvedPreReads.Count > 0 && (snapshot.InspectionAcknowledgedUtc is not { } acknowledged ||
+            snapshot.Turns.SelectMany(turn => turn.Runs).Any(run => run.StartedUtc > acknowledged && unresolvedPreReads.Contains(run.Id))))
+            return RunImageObservation.UnknownPreReadReason;
         if (snapshot.InspectionAcknowledgedUtc is not null) return null;
 
         var unknown               = new List<string>();

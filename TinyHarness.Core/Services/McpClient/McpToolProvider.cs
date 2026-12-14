@@ -825,7 +825,7 @@ internal sealed class McpRunToolSet : ISessionMcpToolSet
     internal bool ContainsArgumentCredential(JsonElement arguments) =>
         McpCredentialFilter.ContainsDecodedText(arguments, ContainsCredential);
 
-    private bool ContainsCredential(string text) =>
+    internal bool ContainsCredential(string text) =>
         _containsHostCredential?.Invoke(text) == true ||
         _bearers.Any(bearer => text.Contains(bearer, StringComparison.Ordinal)) ||
         _stdioProtection.Any(protection => protection.Contains(text));

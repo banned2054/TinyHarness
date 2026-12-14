@@ -213,5 +213,11 @@ public enum HostEventKind
     ///         persisted.
     ///     </para>
     /// </summary>
-    AssistantReasoningDelta = 20
+    AssistantReasoningDelta = 20,
+
+    /// <summary>
+    ///     <para>图片读取状态更新。负载描述关联输入和图片。</para>
+    ///     <para>Image observation status update identifying the input and related images.</para>
+    /// </summary>
+    ImageObservationChanged = 21
 }

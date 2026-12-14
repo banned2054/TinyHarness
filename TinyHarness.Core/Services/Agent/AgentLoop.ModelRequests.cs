@@ -6,6 +6,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.McpClient;
+using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Agent;
 
@@ -29,6 +30,11 @@ public sealed partial class AgentLoop
     /// </summary>
     internal Func<JsonElement, bool>? ContainsMcpReplayCredential { private get; init; }
 
+    internal Func<string, bool>? ContainsImageReplayCredential { private get; init; }
+
+    private bool IsImageCredential(string text) =>
+        ImageObservation?.ContainsCredential(text) == true || ContainsImageReplayCredential?.Invoke(text) == true;
+
     /// <summary>
     ///     <para>消费模型流并记录请求状态和 usage；仅返回有明确终止信息的可用回答或工具轮。</para>
     ///     <para>Consumes a model stream and records progress and usage; returns only usable responses with a terminal reason.</para>
@@ -50,7 +56,7 @@ public sealed partial class AgentLoop
     {
         cancellationToken.ThrowIfCancellationRequested();
         _control?.CheckPersistence();
-        ValidateMcpReplayCredentials(request.Messages);
+        ValidateModelProjection(request.Messages);
 
         var       accumulator   = new StreamAccumulator();
         var       ended         = false;
@@ -74,6 +80,7 @@ public sealed partial class AgentLoop
                .ConfigureAwait(false);
             _control?.CheckPersistence();
             cancellationToken.ThrowIfCancellationRequested();
+            if (_events is not null) ValidateModelProjection(request.Messages);
             if (publishTextDeltas && request.UserContent is not null)
                 foreach (var message in request.Messages)
                     if (message.ImageInput is { } fact) _dispatchedImageInputs.Add(fact.Input.Id);
@@ -213,18 +220,32 @@ public sealed partial class AgentLoop
                 tool.Definition.ValidateExternalMcpCredentials?.Invoke(call);
     }
 
-    /// <summary>
-    ///     <para>在模型出站前按已保存的调用身份检查当前已知凭据。</para>
-    ///     <para>Checks currently known credentials against saved tool call identities before model egress.</para>
-    /// </summary>
-    private void ValidateMcpReplayCredentials(IReadOnlyList<ChatMessage> messages)
+    private static void ValidateBoundToolArguments(ChatMessage assistant, IReadOnlyList<ToolDefinition>? definitions)
     {
-        if (ContainsMcpReplayCredential is not { } containsCredential)
+        if (assistant.ToolCalls is null || definitions is null) return;
+        foreach (var call in assistant.ToolCalls)
         {
-            foreach (var message in messages) ValidateMcpArgumentCredentials(message.ToolCalls);
-            return;
+            var definition = definitions.FirstOrDefault(tool => tool.Name == call.FunctionName);
+            definition?.ValidateRawModelArguments?.Invoke(call);
+            if (definition?.IsImageObservation == true && ImageObservationText.ContainsImagePayload(assistant.Content))
+                throw new InvalidDataException("The image tool batch was refused because the assistant text contains image data or an image URL.");
         }
+    }
+
+    /// <summary>
+    ///     <para>在模型出站前复核派生文本与按已保存调用身份识别的工具历史。</para>
+    ///     <para>Rechecks derived text and tool history identified by saved invocations before model egress.</para>
+    /// </summary>
+    private void ValidateModelProjection(IReadOnlyList<ChatMessage> messages)
+    {
+        if (messages.Any(message => message.ProjectedCompactionSummary is { } summary &&
+                                    _context.ContainsDerivedContentCredential(summary)))
+            throw new InvalidDataException("The projected handoff summary was withheld because it now contains protected content.");
+        if (messages.Any(message => message.ProjectedImageObservation is { } text &&
+                                    ImageObservationText.RefusalReason(text, IsImageCredential) is not null))
+            throw new InvalidDataException("The projected image observation was withheld because it now contains protected content.");
         if (!messages.Any(message => message.ToolCalls is { Count: > 0 })) return;
+        var containsCredential = ContainsMcpReplayCredential;
 
         var previous = McpReplaySession?.Turns.SelectMany(turn => turn.Runs)
                                        .SelectMany(run => run.Result?.ToolCalls ?? run.ExecutionRecords ?? []) ?? [];
@@ -233,15 +254,37 @@ public sealed partial class AgentLoop
                                                   !string.IsNullOrWhiteSpace(record.Capability))
                                  .ToLookup(record => (record.CallId, record.ToolName));
 
+        var imageCalls = new HashSet<string>(StringComparer.Ordinal);
         foreach (var message in messages)
-        foreach (var call in message.ToolCalls ?? [])
         {
-            if (string.IsNullOrWhiteSpace(call.ArgumentsJson) ||
-                !IsMcpReplayCandidate(call.FunctionName, identities[(call.Id, call.FunctionName)])) continue;
+            foreach (var call in message.ToolCalls ?? [])
+            {
+                var facts = identities[(call.Id, call.FunctionName)];
+                var imageCall = facts.Any(record => record.Capability == InspectMediaTool.Capability);
+                if (imageCall)
+                {
+                    imageCalls.Add(call.Id);
+                    using var arguments = JsonDocument.Parse(call.ArgumentsJson);
+                    ImageObservationText.ValidateArguments(arguments.RootElement, IsImageCredential, "Image tool replay refused");
+                    continue;
+                }
 
-            using var arguments = JsonDocument.Parse(call.ArgumentsJson);
-            if (containsCredential(arguments.RootElement))
-                throw new InvalidDataException("MCP call refused at the model boundary because the arguments contain a credential protected by TinyHarness.");
+                if (containsCredential is null)
+                {
+                    if (_tools.TryGetValue(call.FunctionName, out var tool))
+                        tool.Definition.ValidateExternalMcpCredentials?.Invoke(call);
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(call.ArgumentsJson) || !IsMcpReplayCandidate(call.FunctionName, facts)) continue;
+                using var mcpArguments = JsonDocument.Parse(call.ArgumentsJson);
+                if (containsCredential(mcpArguments.RootElement))
+                    throw new InvalidDataException("MCP call refused at the model boundary because the arguments contain a credential protected by TinyHarness.");
+            }
+
+            if (message.Role == ChatRole.Tool && message.ToolCallId is { } id && imageCalls.Remove(id) &&
+                ImageObservationText.IsUnsafeToolResult(message.Content, IsImageCredential))
+                throw new InvalidDataException("Image tool replay refused because the saved result contains protected content.");
         }
     }
 

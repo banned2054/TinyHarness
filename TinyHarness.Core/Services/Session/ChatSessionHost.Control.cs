@@ -58,9 +58,10 @@ public sealed partial class ChatSessionHost
         SessionImageInputFact? imageInput = null;
         if (images is not null)
         {
-            if (!SupportsImageInput || imageWriter is null)
-                throw new InvalidOperationException("当前运行所用模型未启用原生图片输入，或会话无法保存图片。");
-            UserImageRequestProjection.ValidateImageBytes([images.Input]);
+            if (control.ImageAvailability is not { IsAvailable: true } || imageWriter is null)
+                throw new InvalidOperationException(control.ImageAvailability?.Message ?? "The active run cannot accept images.");
+            if (control.ImageAvailability.Route == ImageInputRoute.Native)
+                UserImageRequestProjection.ValidateImageBytes([images.Input]);
             imageInput = new SessionImageInputFact(SessionImageInputFact.SchemaName, control.Run.TurnId, amendmentId,
                                                   control.Run.ModelSelection!.ContinuationEpoch, images.Input);
         }
@@ -179,9 +180,8 @@ public sealed partial class ChatSessionHost
         var control = _activeControl!;
         control.CheckPersistence();
         var message = ChatMessage.User(amendment.Text) with { ImageInput = amendment.ImageInput };
-        if (amendment.ImageInput is not null)
+        if (amendment.ImageInput is not null && _context.ImageProjection is { } projection)
         {
-            var projection = _context.ImageProjection ?? throw new InvalidOperationException("The running model cannot send images.");
             _context.ValidateImageAdmission(message, projection, _systemPrompt, control.ModelTools,
                                             AgentLoop.BuildPermissionNotice(_permissions, RecordedApprovalMode()));
         }
@@ -217,7 +217,10 @@ public sealed partial class ChatSessionHost
         var boundary = ChatHistoryInvariants.LastCompleteBoundary(_context.Messages);
         if (boundary < 0) throw new InvalidDataException("No complete conversation boundary is available.");
         var position = _context.Position;
-        var snapshot = new ConversationContext(_context.CheckpointOptions);
+        var snapshot = new ConversationContext(_context.CheckpointOptions)
+        {
+            DerivedContentCredentialGuard = _context.ContainsDerivedContentCredential
+        };
         snapshot.Restore(_context.Messages.Take(boundary).ToArray(), _context.State, position.HasState,
                          position.FoldStartMessageIndex, position.FoldEndMessageIndex,
                          _context.CheckpointModelSelectionRevision);

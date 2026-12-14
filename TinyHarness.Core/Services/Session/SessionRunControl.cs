@@ -14,6 +14,7 @@ namespace TinyHarness.Core.Services.Session;
 /// </summary>
 internal sealed class SessionRunControl : IDisposable
 {
+    internal ImageInputAvailability? ImageAvailability { get; set; }
     private readonly CancellationTokenSource       _cancel;
     private readonly object                        _gate           = new();
     private readonly Queue<SessionHistoryItem>     _history        = new();
@@ -330,6 +331,37 @@ internal sealed class SessionRunControl : IDisposable
         finally
         {
             _submissionGate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     <para>等待恢复，并在暂停、取消及补充受理的同步边界启动读图请求。</para>
+    ///     <para>Waits for resume and starts image observation at the synchronized pause, cancel and amendment boundary.</para>
+    /// </summary>
+    internal async Task<bool> TryCommitImageObservationAsync(
+        bool onDemand, Action commit, Func<string, ValueTask> publish, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var pauseRevision = PauseRevision;
+            await WaitAsync(publish, cancellationToken).ConfigureAwait(false);
+            await _submissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                CheckPersistence();
+                lock (_gate)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (_ended || (onDemand && _pending.Count != 0)) return false;
+                    if (_resume is not null || pauseRevision != _pauseRevision) continue;
+                    commit();
+                    return true;
+                }
+            }
+            finally
+            {
+                _submissionGate.Release();
+            }
         }
     }
 

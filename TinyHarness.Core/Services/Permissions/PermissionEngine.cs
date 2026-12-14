@@ -823,6 +823,11 @@ public sealed class PermissionEngine
                     "operation to send it.",
                     McpCallMissing);
 
+        // 图片外发由绑定的视觉运行展示完整原件和文本并取得确认。前置的非只读硬限制仍适用。
+        if (preparation.Capability == Session.InspectMediaTool.Capability &&
+            preparation.ExecutionPlan is Session.ImageObservationSelection)
+            return (null, PermissionLevel.Level1, null, Array.Empty<string>());
+
         // 未知能力 fail closed：一律审批，不按文件路径分类放行。
         if (!KnownCapabilities.Contains(preparation.Capability))
             return (null, PermissionLevel.None,

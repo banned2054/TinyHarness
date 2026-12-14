@@ -295,6 +295,8 @@ public sealed partial class ChatSessionHost : IDisposable
         _instructionLoader   = instructionLoader;
         _initialInstructions = initialInstructions;
         _eventRedactor       = knownSecrets is null ? null : new SecretRedactor(knownSecrets);
+        if (_eventRedactor is { } derivedContentRedactor)
+            _context.DerivedContentCredentialGuard = derivedContentRedactor.ContainsKnownSecret;
         // 新中断会清空旧确认；保留的确认时间表示该中断已由用户检查。
         var pending = session.PendingInspectionReason ?? needsInspection;
         if (pending is not null && session.InspectionAcknowledgedUtc is null)
@@ -518,37 +520,53 @@ public sealed partial class ChatSessionHost : IDisposable
         var initialProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter currentImageWriter
             ? CreateImageProjection(currentImageWriter, run.ModelSelection!.ContinuationEpoch)
             : null;
+        var assistance = Volatile.Read(ref _imageAssistance);
+        FrozenVisionTarget? visionTarget = null;
+        var imageAvailability = initialProjection is not null
+            ? new ImageInputAvailability(ImageInputRoute.Native, "Images are read by the current model.")
+            : new ImageInputAvailability(ImageInputRoute.Unavailable, "Image input requires a persistent session.");
         SessionImageInputFact? imageInput = null;
         IReadOnlyList<Guid> newOriginals = [];
-        if (images is not null)
+        try
         {
-            try
+            if (initialProjection is null && _sessionWriter is SessionStoreWriter)
+                imageAvailability = ResolveImageAssistance(assistance, out visionTarget);
+            if (images is not null)
             {
-                if (!SupportsImageInput)
-                    throw new InvalidOperationException("当前模型未启用原生图片输入。请选择支持图片的模型。");
+                if (!imageAvailability.IsAvailable)
+                    throw new InvalidOperationException(imageAvailability.Message);
                 if (_sessionWriter is not SessionStoreWriter imageWriter)
                     throw new InvalidOperationException("图片输入需要持久化会话。");
                 EnsureImageInputIsNew(images.Input.Id);
-                UserImageRequestProjection.ValidateImageBytes([images.Input]);
                 imageInput = new SessionImageInputFact(SessionImageInputFact.SchemaName, turnId, null,
                                                     Session.ModelSelection!.ContinuationEpoch, images.Input);
-                _context.ValidateImageAdmission(ChatMessage.User(userInput) with { ImageInput = imageInput },
-                                                initialProjection!, _systemPrompt,
-                                                ComposeRunTools(run, null).Values.Select(tool => tool.Definition).ToArray(),
-                                                AgentLoop.BuildPermissionNotice(_permissions, RecordedApprovalMode()));
+                if (initialProjection is not null)
+                {
+                    UserImageRequestProjection.ValidateImageBytes([images.Input]);
+                    _context.ValidateImageAdmission(ChatMessage.User(userInput) with { ImageInput = imageInput },
+                                                    initialProjection, _systemPrompt,
+                                                    ComposeRunTools(run, null).Values.Select(tool => tool.Definition).ToArray(),
+                                                    AgentLoop.BuildPermissionNotice(_permissions, RecordedApprovalMode()));
+                }
                 newOriginals = await imageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false);
             }
-            catch
-            {
-                Interlocked.Exchange(ref _activeRuns, 0);
-                throw;
-            }
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _activeRuns, 0);
+            throw;
         }
 
         var turn = new SessionTurn(turnId, userInput) { ImageInput = imageInput };
         Session.AddTurn(turn);
         turn.AddRun(run);
         using var control = CreateRunControl(run, cancellationToken);
+        var exposeInspect = imageAvailability.Route == ImageInputRoute.OnDemand &&
+                            (imageInput is not null || _context.InspectionInputs().Any());
+        control.ImageAvailability = imageAvailability.Route == ImageInputRoute.OnDemand && !exposeInspect
+            ? new ImageInputAvailability(ImageInputRoute.Unavailable,
+                                         "This run did not publish inspect_media. Send the image in the next turn.")
+            : imageAvailability;
         var initialMessage = ChatMessage.User(userInput) with { ImageInput = imageInput };
         if (initialProjection is not null)
             control.SetImageAdmissionFloor(_context.MinimumEncodedImageBytes(initialProjection, _systemPrompt, initialMessage));
@@ -567,11 +585,14 @@ public sealed partial class ChatSessionHost : IDisposable
             // 外部 MCP 工具只在普通 Run 的首个模型请求前发现一次，并随本 Run 的循环一起释放。
             budget.Check();
             AgentResult result;
-            await using (var externalTools = await DiscoverExternalToolsAsync(run, control, events, budget.Token)
+            await using (var externalTools = await DiscoverExternalToolsAsync(run, control, events, budget.Token, exposeInspect)
                .ConfigureAwait(false))
             {
                 budget.Check();
-                var loop = ComposeRunLoop(run, externalTools, control, events, budget, imageInput);
+                using var observation = CreateImageObservation(visionTarget, imageAvailability, run, control, budget, events,
+                    externalTools is McpRunToolSet mcpTools ? mcpTools.ContainsCredential : null);
+                if (exposeInspect) observation?.ProtectCredential();
+                var loop = ComposeRunLoop(run, externalTools, control, events, budget, imageInput, observation, exposeInspect);
                 result = await loop.RunTurnAsync(_systemPrompt, initialMessage, budget.Token).ConfigureAwait(false);
             }
             if (!string.IsNullOrWhiteSpace(result.PersistenceWarning))
@@ -885,6 +906,9 @@ public sealed partial class ChatSessionHost : IDisposable
                                      (unknown.Any(record => record.Capability == ToolCapabilities.McpCall)
                                          ? " MCP calls run on the external server named in each summary; check that service as well."
                                          : string.Empty));
+            else if (_context.ImageObservations.Any(observation => observation.RunId == run.Id &&
+                         observation.ToolCallId is null && observation.Status == ImageObservationStatus.Unknown))
+                LatchNeedsInspection(RunImageObservation.UnknownPreReadReason);
             else if (incompleteTail && run.Result?.ToolCalls is not { Count: > 0 })
                 // 缺少执行记录，无法证明副作用未发生。
                 LatchNeedsInspection($"run '{run.Id}' ({status}) ended mid tool execution without execution records; " +
@@ -952,7 +976,7 @@ public sealed partial class ChatSessionHost : IDisposable
     /// </summary>
     private AgentLoop ComposeRunLoop(SessionRun run, ISessionMcpToolSet? externalToolSet,
                                     SessionRunControl control, RunEventCorrelator? events, RunBudget budget,
-                                    SessionImageInputFact? imageInput)
+                                    SessionImageInputFact? imageInput, RunImageObservation? observation, bool exposeInspect)
     {
         var recorder = _recorderFactory?.Invoke(run.Id) ??
                        _sessionWriter?.CreateRunRecorder(Session.Id, run.TurnId, run.Id,
@@ -978,7 +1002,7 @@ public sealed partial class ChatSessionHost : IDisposable
             ? null
             : new ProjectInstructionBoundary(this, run, _instructionLoader);
 
-        var tools = ComposeRunTools(run, externalToolSet?.Tools);
+        var tools = ComposeRunTools(run, externalToolSet?.Tools, exposeInspect ? new InspectMediaTool(observation!) : null);
         control.ModelTools = tools.Values.Select(tool => tool.Definition).ToArray();
 
         // 历史回放即使没有工具目录，也需要当前 Run 和宿主已登记的凭据检查。
@@ -998,6 +1022,10 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             SharedRunBudget            = budget,
             McpReplaySession           = Session,
+            ImageObservation           = observation,
+            PublishImageInspection     = exposeInspect,
+            ContainsImageReplayCredential = externalToolSet is McpRunToolSet credentialTools
+                ? credentialTools.ContainsCredential : _eventRedactor is { } knownSecrets ? knownSecrets.ContainsKnownSecret : null,
             ImageProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter imageWriter
                 ? CreateImageProjection(imageWriter, run.ModelSelection!.ContinuationEpoch, run)
                 : null,
@@ -1044,13 +1072,15 @@ public sealed partial class ChatSessionHost : IDisposable
     ///     <para>This run's external tool set, or <see langword="null" /> when skipped.</para>
     /// </returns>
     private async Task<ISessionMcpToolSet?> DiscoverExternalToolsAsync(
-        SessionRun run, SessionRunControl control, RunEventCorrelator? events, CancellationToken cancellationToken)
+        SessionRun run, SessionRunControl control, RunEventCorrelator? events, CancellationToken cancellationToken,
+        bool exposeInspect)
     {
         // 外部调用一律非只读且必须经权限引擎派发：引擎缺失或硬拒绝非只读能力时不注册任何外部工具。
         if (_mcpTools is null || _permissions is null || _permissions.DeniesNonReadOnlyCapabilities) return null;
         if (InspectionPending || Session.PermissionMigrationPending) return null;
 
         var reserved = new List<string>(_tools.Keys);
+        if (exposeInspect) reserved.Add(InspectMediaTool.Name);
         if (_options.EnableWorkItems) reserved.Add(SessionWorkItemTool.ToolName);
         return await _mcpTools.CreateAsync(new SessionMcpToolRequest
         {
@@ -1078,12 +1108,13 @@ public sealed partial class ChatSessionHost : IDisposable
             : null;
     }
 
-    private ToolRegistry ComposeRunTools(SessionRun run, IReadOnlyList<ITool>? externalTools)
+    private ToolRegistry ComposeRunTools(SessionRun run, IReadOnlyList<ITool>? externalTools, InspectMediaTool? inspect = null)
     {
         var tools = _tools;
-        if (externalTools is not null || _options.EnableWorkItems)
+        if (externalTools is not null || _options.EnableWorkItems || inspect is not null)
         {
-            var values = new List<ITool>(ComposeTools(externalTools));
+            var values = new List<ITool>(ComposeTools(externalTools, inspect is not null));
+            if (inspect is not null) values.Add(inspect);
             if (_options.EnableWorkItems)
                 values.Add(new SessionWorkItemTool(() => Session.WorkItems, WorkEvidenceCandidates,
                                                    (id, title, status, evidence, token) =>
@@ -1108,13 +1139,14 @@ public sealed partial class ChatSessionHost : IDisposable
     ///         result can never displace or replace a built-in tool.
     ///     </para>
     /// </summary>
-    private IEnumerable<ITool> ComposeTools(IReadOnlyList<ITool>? externalTools)
+    private IEnumerable<ITool> ComposeTools(IReadOnlyList<ITool>? externalTools, bool hasImageObservationTool)
     {
         foreach (var tool in _tools.Values) yield return tool;
 
         if (externalTools is null) yield break;
 
         var names = new HashSet<string>(_tools.Keys, StringComparer.OrdinalIgnoreCase);
+        if (hasImageObservationTool) names.Add(InspectMediaTool.Name);
         if (_options.EnableWorkItems) names.Add(SessionWorkItemTool.ToolName);
         foreach (var tool in externalTools)
         {
