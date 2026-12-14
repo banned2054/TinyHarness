@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace TinyHarness.RuntimeTempSlotTestHost;
 
@@ -63,6 +64,10 @@ internal static class McpStdioTestCommand
             return 0;
         }
 
+        if (mode is "protocol-image" or "protocol-image-disconnect")
+            return await RunImageReceiverAsync(input, output, directory, mode == "protocol-image-disconnect", token)
+               .ConfigureAwait(false);
+
         await using var stderr = Console.OpenStandardError();
         var stderrChunk = Encoding.UTF8.GetBytes(StderrMarker + new string('x', 4096));
         for (var index = 0; index < 32; index++)
@@ -104,6 +109,44 @@ internal static class McpStdioTestCommand
                 "tools/list" when initialized => """ "result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}""",
                 "tools/call" when requiresInput => """ "result":{"resultType":"input_required","requestState":"offline-stdio-round"}""",
                 "tools/call" => """ "result":{"content":[{"type":"text","text":"offline response"}]}""",
+                _ => """ "error":{"code":-32601,"message":"not supported"}"""
+            };
+            await output.WriteLineAsync(("{\"jsonrpc\":\"2.0\",\"id\":" + id.GetRawText() + "," + reply + "}").AsMemory(), token)
+                        .ConfigureAwait(false);
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> RunImageReceiverAsync(StreamReader input, StreamWriter output, string directory,
+                                                        bool disconnect, CancellationToken token)
+    {
+        var source = await File.ReadAllTextAsync(Path.Combine(directory, "image-schema.json"), token).ConfigureAwait(false);
+        var schema = JsonNode.Parse(source)!.ToJsonString();
+        var trace = Path.Combine(directory, "image-methods.txt");
+        await File.AppendAllLinesAsync(trace, ["start"], token).ConfigureAwait(false);
+        while (await input.ReadLineAsync(token).ConfigureAwait(false) is { } line)
+        {
+            using var request = JsonDocument.Parse(line);
+            var message = request.RootElement;
+            var method = message.GetProperty("method").GetString()!;
+            await File.AppendAllLinesAsync(trace, [method], token).ConfigureAwait(false);
+            if (!message.TryGetProperty("id", out var id)) continue;
+            if (method == "tools/call")
+            {
+                var receipt = McpImageReceipt.Decode(message);
+                receipt["wireBytes"] = Encoding.UTF8.GetByteCount(line) + 1;
+                await File.AppendAllLinesAsync(Path.Combine(directory, "image-receipts.jsonl"), [receipt.ToJsonString()], token)
+                          .ConfigureAwait(false);
+                if (disconnect) return 0;
+            }
+
+            var reply = method switch
+            {
+                "server/discover" => """ "error":{"code":-32601,"message":"not supported"}""",
+                "initialize" => """ "result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"offline-image","version":"1"}}""",
+                "tools/list" => """ "result":{"tools":[{"name":"observe","inputSchema":""" + schema + "}]}",
+                "tools/call" => """ "result":{"content":[{"type":"text","text":"offline image observation"}]}""",
                 _ => """ "error":{"code":-32601,"message":"not supported"}"""
             };
             await output.WriteLineAsync(("{\"jsonrpc\":\"2.0\",\"id\":" + id.GetRawText() + "," + reply + "}").AsMemory(), token)

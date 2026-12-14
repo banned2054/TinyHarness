@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Threading.Channels;
 using ModelContextProtocol;
 using ModelContextProtocol.Client;
@@ -16,9 +17,11 @@ namespace TinyHarness.Core.Services.McpClient;
 ///         the request, and the outcome must never be classed as "not executed".
 ///     </para>
 /// </summary>
-internal sealed class McpDispatchAttempt
+internal sealed class McpDispatchAttempt(int? maxRequestBytes = null)
 {
     private int _attempted;
+
+    internal int? MaxRequestBytes { get; } = maxRequestBytes;
 
     /// <summary>
     ///     <para>是否已尝试发送 tools/call。</para>
@@ -95,9 +98,9 @@ internal sealed class SingleDispatchClientTransport(IClientTransport inner) : IC
     /// </summary>
     internal ValueTask DisposeAsync() => (inner as IAsyncDisposable)?.DisposeAsync() ?? ValueTask.CompletedTask;
 
-    private bool TryAdmit(JsonRpcMessage message)
+    private void Admit(JsonRpcMessage message, CancellationToken cancellationToken)
     {
-        if (message is not JsonRpcRequest { Method: RequestMethods.ToolsCall }) return true;
+        if (message is not JsonRpcRequest { Method: RequestMethods.ToolsCall }) return;
 
         McpDispatchAttempt? attempt;
         lock (_gate)
@@ -109,11 +112,43 @@ internal sealed class SingleDispatchClientTransport(IClientTransport inner) : IC
         if (attempt is null)
         {
             Interlocked.Increment(ref _blocked);
-            return false;
+            throw new McpException("TinyHarness refused to send a tools/call without a single-dispatch permit.");
+        }
+
+        if (attempt.MaxRequestBytes is { } maximum)
+        {
+            // 只有 stdio 需要额外计入行结束符。
+            var framing = inner is McpStdioProcessTransport ? 1 : 0;
+            if (maximum <= framing) throw new McpImageRequestTooLargeException();
+            using var counter = new RequestSizeCounter(maximum - framing);
+            JsonSerializer.Serialize(counter, message, McpJsonUtilities.ProtocolOptions.GetTypeInfo<JsonRpcMessage>());
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
         attempt.MarkAttempted();
-        return true;
+    }
+
+    private sealed class RequestSizeCounter(int maximumBytes) : Stream
+    {
+        private int _bytes;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _bytes;
+        public override long Position { get => _bytes; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (buffer.Length > maximumBytes - _bytes)
+                throw new McpImageRequestTooLargeException();
+            _bytes += buffer.Length;
+        }
     }
 
     private sealed class GuardedSessionTransport(ITransport inner, SingleDispatchClientTransport owner) : ITransport
@@ -124,8 +159,7 @@ internal sealed class SingleDispatchClientTransport(IClientTransport inner) : IC
 
         public async Task SendMessageAsync(JsonRpcMessage message, CancellationToken cancellationToken = default)
         {
-            if (!owner.TryAdmit(message))
-                throw new McpException("TinyHarness refused to send a tools/call without a single-dispatch permit.");
+            owner.Admit(message, cancellationToken);
 
 #if DEBUG
             if (owner.DiscoveryTrace?.StartRpc(message) is { } step)
@@ -140,3 +174,6 @@ internal sealed class SingleDispatchClientTransport(IClientTransport inner) : IC
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 }
+
+internal sealed class McpImageRequestTooLargeException()
+    : IOException("The encoded MCP image request exceeds the transport limit.");

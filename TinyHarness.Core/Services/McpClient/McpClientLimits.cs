@@ -84,6 +84,12 @@ public sealed record McpClientLimits
     public int MaxArgumentBytes { get; init; } = 8 * 1024;
 
     /// <summary>
+    ///     <para>图片调用独立的出站协议字节上限。</para>
+    ///     <para>Independent outgoing protocol byte ceiling for image calls.</para>
+    /// </summary>
+    internal int MaxImageRequestBytes { get; init; } = McpImageMapping.MaximumEncodedRequestBytes;
+
+    /// <summary>
     ///     <para>解析前单个 HTTP 响应正文的体积上限；超限即中止读取，结果按未知处理。</para>
     ///     <para>
     ///         The maximum size of one HTTP response body before parsing; reading stops past it and the result counts

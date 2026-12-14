@@ -8,6 +8,8 @@ namespace TinyHarness.Core.Services.McpClient;
 /// </summary>
 internal sealed class McpCredentialFilter
 {
+    private const string Redaction = "[redacted]";
+
     internal static McpCredentialFilter None { get; } = new(null);
 
     private readonly string[] _protectedValues;
@@ -53,8 +55,25 @@ internal sealed class McpCredentialFilter
     internal string Redact(string text)
     {
         foreach (var value in _protectedValues)
-            text = text.Replace(value, "[redacted]", StringComparison.Ordinal);
+            text = text.Replace(value, Redaction, StringComparison.Ordinal);
         return Contains(text) ? string.Empty : text;
+    }
+
+    /// <summary>
+    ///     <para>仅统计预算内的可读正文，跨越截断点的脱敏标记也不算观察内容。</para>
+    ///     <para>Counts only visible evidence within budget, excluding even partially displayed redaction markers.</para>
+    /// </summary>
+    internal static bool HasVisibleEvidence(string original, string filtered, int shown)
+    {
+        if (original == filtered) return !filtered.AsSpan(0, shown).IsWhiteSpace();
+
+        var remaining = filtered.AsSpan().TrimStart();
+        while (filtered.Length - remaining.Length < shown)
+        {
+            if (!remaining.StartsWith(Redaction, StringComparison.Ordinal)) return true;
+            remaining = remaining[Redaction.Length..].TrimStart();
+        }
+        return false;
     }
 
     /// <summary>

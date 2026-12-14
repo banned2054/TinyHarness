@@ -9,6 +9,23 @@ public class McpResultFormatterTests
 {
     private static readonly ExternalCallTarget Target = new("reference", "search", new Uri("https://mcp.example.invalid/mcp"));
 
+    [Test]
+    public void OrdinaryCredentialEchoKeepsServerStatusAndOmitsProtectedJson()
+    {
+        const string secret = "synthetic-token";
+        using var json = JsonDocument.Parse("""{"nested":["synthetic\u002Dtoken"]}""");
+        var response = new CallToolResult
+        {
+            Content = [new TextContentBlock { Text = secret }],
+            StructuredContent = json.RootElement
+        };
+        var result = McpResultFormatter.Format(Target, response, new McpCredentialFilter(secret), 4096);
+        Assert.That(result.Succeeded, Is.True);
+        Assert.That(result.OutputTruncated, Is.True);
+        Assert.That(result.Content, Does.Contain("[redacted]").And.Contain("structuredContent omitted"));
+        Assert.That(result.Content, Does.Not.Contain("synthetic").And.Not.Contain("nested"));
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void NullContentBlock_RejectsTheWholeResult(bool isError)

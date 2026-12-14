@@ -53,10 +53,30 @@ public sealed class WorkspaceAccessState(WorkspaceDirectoryIdentity identity)
 
         public Task<ToolResult> ExecuteAsync(ToolPreparation preparation, CancellationToken cancellationToken)
         {
+            if (preparation.McpImageApproval is not null && cancellationToken.IsCancellationRequested)
+                return Task.FromResult(ImageDispatchRefused("The run was cancelled before the image request was sent."));
+
             cancellationToken.ThrowIfCancellationRequested();
-            var plan = ValidateExecutionPlan(preparation);
+            GuardedPlan plan;
+            try
+            {
+                plan = ValidateExecutionPlan(preparation);
+            }
+            catch (Exception ex) when (preparation.McpImageApproval is not null &&
+                                       ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                return Task.FromResult(ImageDispatchRefused("Workspace access changed before the image request was sent."));
+            }
+
             return plan.Tool.ExecuteAsync(WithOuterCoverage(preparation, plan.Preparation), cancellationToken);
         }
+
+        private static ToolResult ImageDispatchRefused(string reason) => new()
+        {
+            Succeeded = false,
+            ConfirmedNotDispatched = true,
+            Content = reason
+        };
 
         internal Task<ToolResult> ExecuteConfirmedProposalAsync(
             ToolPreparation preparation, PersistentCommandRuleProposal proposal,
@@ -117,6 +137,7 @@ public sealed class WorkspaceAccessState(WorkspaceDirectoryIdentity identity)
                 RequiresNetworkAccess  = plan.RequiresNetworkAccess,
                 ResourceClassification = plan.ResourceClassification,
                 ExternalCallTarget     = plan.ExternalCallTarget,
+                McpImageApproval       = plan.McpImageApproval,
                 ExecutionPlan          = new GuardedPlan(this, tool, plan, state.Revision)
             };
         }

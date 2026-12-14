@@ -1,6 +1,8 @@
+using System.Collections.Immutable;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Runtime;
+using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Tools;
 
@@ -12,6 +14,8 @@ namespace TinyHarness.Core.Models.Tools;
 /// </summary>
 public sealed record ToolResult
 {
+    internal bool ConfirmedNotDispatched { get; init; }
+
     /// <summary>
     ///     <para>执行是否在没有抛出异常的情况下完成。</para>
     ///     <para>Whether execution completed without throwing.</para>
@@ -289,6 +293,8 @@ public sealed class ToolPreparation
     /// </summary>
     internal ExternalCallTarget? ExternalCallTarget { get; init; }
 
+    internal McpImageApproval? McpImageApproval { get; init; }
+
     /// <summary>
     ///     <para>本次调用将访问的规范化绝对路径；权限规则以此匹配范围，Agent Loop 与 CLI 用于展示。</para>
     ///     <para>
@@ -360,6 +366,7 @@ public sealed class ToolPreparation
             ExecutionPlan          = ExecutionPlan,
             ResourceClassification = ResourceClassification,
             ExternalCallTarget     = ExternalCallTarget,
+            McpImageApproval       = McpImageApproval,
             Coverage               = coverage
         };
     }
@@ -377,3 +384,9 @@ public sealed class ToolPreparation
 ///     </para>
 /// </summary>
 internal sealed record ExternalCallTarget(string ServerId, string OriginalToolName, Uri Endpoint);
+
+/// <summary>
+///     <para>供人审使用的确切外发文字与有序图片清单。</para>
+///     <para>Exact outbound text and ordered manifest for human approval.</para>
+/// </summary>
+internal sealed record McpImageApproval(string Mapping, string Question, ImmutableArray<McpImageSelection> Images);
