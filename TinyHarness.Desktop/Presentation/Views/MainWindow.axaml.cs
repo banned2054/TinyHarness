@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -5,6 +6,8 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using TinyHarness.Desktop.Presentation.Views.Conversation;
+using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
 
 namespace TinyHarness.Desktop.Presentation.Views;
@@ -42,6 +45,52 @@ public sealed partial class MainWindow : Window
 
     // Avalonia 不为 ColumnDefinition 的 x:Name 生成字段，按位置取列。
     private ColumnDefinition SidebarColumn => ContentGrid.ColumnDefinitions[0];
+
+    private async void PreviewApprovalImage(object? sender, RoutedEventArgs args)
+    {
+        if (sender is not Control { DataContext: DesktopImageApprovalPreview image } anchor ||
+            _model.SelectedSession is not { } session ||
+            session.ApprovalId is not { } approvalId ||
+            !IsCurrent())
+            return;
+
+        using var lifetime = new CancellationTokenSource();
+        _model.PropertyChanged += OnApprovalContextChanged;
+        session.PropertyChanged += OnApprovalContextChanged;
+        anchor.DetachedFromVisualTree += OnAnchorDetached;
+        try
+        {
+            await ComposerView.ShowPreviewAsync(anchor, image.Label, image.Bytes.ToArray(), lifetime.Token, IsCurrent);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            if (!lifetime.IsCancellationRequested && IsCurrent()) session.ShowError(exception);
+        }
+        finally
+        {
+            _model.PropertyChanged -= OnApprovalContextChanged;
+            session.PropertyChanged -= OnApprovalContextChanged;
+            anchor.DetachedFromVisualTree -= OnAnchorDetached;
+        }
+
+        bool IsCurrent() =>
+            ReferenceEquals(_model.SelectedSession, session) &&
+            session.ApprovalId == approvalId &&
+            ReferenceEquals(anchor.DataContext, image) &&
+            session.ApprovalImages.Contains(image) && image.IsPending;
+
+        void OnApprovalContextChanged(object? sender, PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName is nameof(MainWindowViewModel.SelectedSession) or nameof(SessionViewModel.ApprovalId) &&
+                !IsCurrent())
+                lifetime.Cancel();
+        }
+
+        void OnAnchorDetached(object? sender, VisualTreeAttachmentEventArgs args) => lifetime.Cancel();
+    }
 
     private async void BrowseFolder(object? sender, RoutedEventArgs args)
     {

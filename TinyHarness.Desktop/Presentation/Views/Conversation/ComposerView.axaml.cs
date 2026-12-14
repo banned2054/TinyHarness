@@ -8,6 +8,7 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using System.Globalization;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -343,11 +344,17 @@ public partial class ComposerView : UserControl
         ImageStrip.Children.Add(row);
     }
 
-    internal static async Task ShowPreviewAsync(Control anchor, string title, byte[] bytes)
+    /// <summary>
+    ///     <para>解码并显示预览。原入口失效时丢弃解码结果，取消时关闭已打开的预览。</para>
+    ///     <para>Decodes and displays a preview. Discards an invalidated result and closes an open preview on cancellation.</para>
+    /// </summary>
+    internal static async Task ShowPreviewAsync(Control anchor, string title, byte[] bytes,
+                                               CancellationToken cancellationToken = default, Func<bool>? isCurrent = null)
     {
-        if (TopLevel.GetTopLevel(anchor) is not Window parent) return;
-        var preview = await ComposerImageCodec.PreviewAsync(bytes, CancellationToken.None);
-        if (TopLevel.GetTopLevel(anchor) != parent) return;
+        if (TopLevel.GetTopLevel(anchor) is not Window parent || isCurrent?.Invoke() == false) return;
+        var preview = await ComposerImageCodec.PreviewAsync(bytes, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (TopLevel.GetTopLevel(anchor) != parent || isCurrent?.Invoke() == false) return;
         using var stream = new MemoryStream(preview, writable: false);
         using var bitmap = new Bitmap(stream);
         var window = new Window
@@ -355,6 +362,12 @@ public partial class ComposerView : UserControl
             Title = title, Width = 760, Height = 620, WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Content = new Image { Source = bitmap, Stretch = Stretch.Uniform }
         };
+        using var cancellation = cancellationToken.Register(() => Dispatcher.UIThread.Post(() =>
+        {
+            if (window.IsVisible) window.Close();
+        }));
+        cancellationToken.ThrowIfCancellationRequested();
+        if (isCurrent?.Invoke() == false) return;
         await window.ShowDialog(parent);
     }
 

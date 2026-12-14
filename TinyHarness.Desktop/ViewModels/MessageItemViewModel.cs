@@ -14,6 +14,19 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     internal ComposerImageDraft? ImageDraft { get; init; }
     internal Action<Exception>? ReportImageError { get; init; }
 
+    private string _imageObservationHint = string.Empty;
+
+    public string ImageObservationHint
+    {
+        get => _imageObservationHint;
+        internal set
+        {
+            if (SetProperty(ref _imageObservationHint, value)) OnPropertyChanged(nameof(HasImageObservationHint));
+        }
+    }
+
+    public bool HasImageObservationHint => ImageObservationHint.Length > 0;
+
     private readonly ReasoningSummaryBuilder _reasoningSummary = new();
 
     private string?        _content;

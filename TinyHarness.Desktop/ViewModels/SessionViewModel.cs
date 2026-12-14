@@ -6,6 +6,7 @@ using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Session;
@@ -374,14 +375,22 @@ public sealed partial class SessionViewModel : ObservableObject
         {
             if (ImageDraft.HasPendingPaste) return "正在读取剪贴板";
             if (!ImageDraft.HasImages) return string.Empty;
-            var supportsImages = _runtime?.Host.SupportsImageInput ??
-                                 (Id is not null ? _savedTargetSupportsImages : (SelectedModel ?? _defaultModel)?.SupportsImageInput);
-            return supportsImages switch
+            if (IsRunning && _runtime is { } active)
             {
-                true  => "当前模型直接读取原图，原图可能包含元数据",
-                false => "当前模型未启用图片输入",
-                null  => "当前模型图片能力待确认"
-            };
+                var availability = active.Host.GetImageInputAvailability(isAmendment: true);
+                return availability.IsAvailable
+                    ? DescribeImageInput(false, availability)
+                    : _factory.Redact(availability.Message);
+            }
+
+            var supportsImages = Id is not null
+                ? (_imageConfig is { } config ? ResolveSavedImageSupport(config) : null) ?? _runtime?.Host.SupportsImageInput
+                : (SelectedModel ?? _defaultModel) is { } model
+                    ? (_imageConfig is { } user
+                        ? ModelCatalogLookup.FindByName(user.Profiles, model.ProfileName, model.ModelId)?.Model.SupportsImageInput
+                        : null) ?? model.SupportsImageInput
+                    : null;
+            return DescribeImageInput(supportsImages, ChatSessionHost.DescribeImageAssistance(_imageConfig));
         }
     }
 
@@ -432,6 +441,7 @@ public sealed partial class SessionViewModel : ObservableObject
             OnPropertyChanged(nameof(CanChangeModel));
             OnPropertyChanged(nameof(CanConfirmPermissionMigration));
             OnPropertyChanged(nameof(ComposerSendHint));
+            OnPropertyChanged(nameof(ImageSendHint));
             NotifyWorkspaceRepairState();
             OnPropertyChanged(nameof(CanArchive));
             OnPropertyChanged(nameof(CanDeleteArchived));
@@ -490,6 +500,7 @@ public sealed partial class SessionViewModel : ObservableObject
     public string ApprovalHeader => _approval switch
     {
         { IsRuleChange: true } => "确认持久命令规则变更",
+        { IsImageObservation: true } => "确认向视觉模型发送图片",
         { IsExternalCall: true } => "确认外部 MCP 调用",
         { ToolName: McpStdioLaunchApprovalRequest.Capability } => "确认启动本地 MCP 服务",
         _ => "工具请求审批"
@@ -502,15 +513,20 @@ public sealed partial class SessionViewModel : ObservableObject
                                    approval.AllowedScopes.Contains(GrantScope.Session);
 
     public string? ApprovalId => _approval?.Id;
+    public bool IsImageObservationApproval => _approval is { IsImageObservation: true };
+    public IReadOnlyList<DesktopImageApprovalPreview> ApprovalImages => _approval?.ImagePreviews ?? [];
 
     // 审批卡文本：Level 是展示/审计分类（D2），如实呈现执行等级；不构成授权来源。
     // 展示事实行（隔离声明、文件与网络权限、有效期、活动授权摘要）与 CLI 审批器同源一致。
-    public string ApprovalText => _approval is { } approval
-        ? $"{approval.ReviewerNote}\n[{approval.Level}] {ApprovalBackendIdentity(approval)}\n{approval.ToolName}\n{approval.Summary}\n{approval.Arguments}\n{string.Join('\n', approval.TargetPaths)}\n{approval.ExecutionPolicy}" +
-          (approval.DisplayNotes is { } notes && notes.Count > 0
-              ? "\n" + string.Join('\n', notes)
-              : string.Empty)
-        : string.Empty;
+    public string ApprovalText => _approval switch
+    {
+        { IsImageObservation: true } image =>
+            $"{image.ToolName}发送至\n{image.Summary}\n\n外发文字\n{image.Arguments}",
+        { } approval =>
+            $"{approval.ReviewerNote}\n[{approval.Level}] {ApprovalBackendIdentity(approval)}\n{approval.ToolName}\n{approval.Summary}\n{approval.Arguments}\n{string.Join('\n', approval.TargetPaths)}\n{approval.ExecutionPolicy}" +
+            (approval.DisplayNotes is { } notes && notes.Count > 0 ? "\n" + string.Join('\n', notes) : string.Empty),
+        _ => string.Empty
+    };
 
     /// <summary>
     ///     <para>
@@ -727,14 +743,14 @@ public sealed partial class SessionViewModel : ObservableObject
                 if (needsMigrationSummary || (_savedSelection?.Model ?? _historicalIdentity) is not null)
                     try
                     {
+                        var imageConfig = _imageConfig;
                         var config = await _factory.LoadUserConfigAsync(CancellationToken.None);
-                        _savedTargetSupportsImages = ResolveSavedImageSupport(config);
+                        if (ReferenceEquals(imageConfig, _imageConfig)) ApplyImageConfig(config);
                         if (needsMigrationSummary)
                             PermissionMigrationSummary = PermissionSettingsViewModel.BuildMigrationSummary(config);
                     }
                     catch (Exception exception)
                     {
-                        _savedTargetSupportsImages = null;
                         if (needsMigrationSummary)
                             PermissionMigrationError = _factory.Redact(exception.Message);
                     }
@@ -751,6 +767,10 @@ public sealed partial class SessionViewModel : ObservableObject
                 }
 
                 _runError = _factory.Redact(stored.Turns.LastOrDefault()?.Runs.LastOrDefault()?.Error ?? string.Empty);
+                foreach (var observation in stored.ImageObservations)
+                foreach (var group in observation.Images.GroupBy(image => image.InputId))
+                    ApplyImageObservation(new ImageObservationUpdate(group.Key, observation.Status, string.Empty,
+                                                                      group.Select(image => image.ImageId).ToArray()));
                 foreach (var run in stored.Turns.SelectMany(turn => turn.Runs))
                 {
                     var selection =
@@ -853,8 +873,15 @@ public sealed partial class SessionViewModel : ObservableObject
         if (IsRunning)
         {
             if (_runtime is null) throw new InvalidOperationException("会话正在打开，请稍后发送补充。");
-            if (images is null) await _runtime.Host.QueueAmendmentAsync(text, CancellationToken.None);
-            else await _runtime.Host.QueueAmendmentAsync(images, CancellationToken.None);
+            if (images is null)
+                await _runtime.Host.QueueAmendmentAsync(text, CancellationToken.None);
+            else
+            {
+                var availability = _runtime.Host.GetImageInputAvailability(isAmendment: true);
+                if (!availability.IsAvailable)
+                    throw new InvalidOperationException(_factory.Redact(availability.Message));
+                await _runtime.Host.QueueAmendmentAsync(images, CancellationToken.None);
+            }
             RecordActivity();
             ConfirmDraftConsumption(revision);
             Status = "补充已保存，等待安全边界生效";
@@ -883,7 +910,7 @@ public sealed partial class SessionViewModel : ObservableObject
                 // 必须先完成历史读取，避免实时条目插在未加载的旧记录之前。
                 await EnsureHistoryLoadedAsync();
                 if (images is not null)
-                    await EnsureUnopenedTargetSupportsImagesAsync(_openingCancellation.Token);
+                    await EnsureUnopenedImageRouteAsync(_openingCancellation.Token);
                 while (HasMoreHistory) await LoadHistoryAsync();
                 await OpenRuntimeAsync(false);
             }
@@ -894,6 +921,7 @@ public sealed partial class SessionViewModel : ObservableObject
             _runError               = null;
             // 外部 MCP 诊断只保留最近一次发送的运行：新运行开始时清空，旧运行被跳过的原因不再提示。
             _mcpDiagnostics.Clear();
+            _imageObservationNotice = null;
             UpdateNotices();
             _completion = CompleteRunAsync(images is null ? _runtime!.SubmitAsync(text) : _runtime!.SubmitAsync(images));
         }
@@ -1023,6 +1051,8 @@ public sealed partial class SessionViewModel : ObservableObject
             OnPropertyChanged(nameof(CanAllowTurn));
             OnPropertyChanged(nameof(CanAllowSession));
             OnPropertyChanged(nameof(ApprovalId));
+            OnPropertyChanged(nameof(IsImageObservationApproval));
+            OnPropertyChanged(nameof(ApprovalImages));
             OnPropertyChanged(nameof(ApprovalText));
             if (approval is not null) Status = "等待审批";
         }).ConfigureAwait(false);
@@ -1053,6 +1083,7 @@ public sealed partial class SessionViewModel : ObservableObject
                 }
 
                 Status = update.Text ?? "运行中";
+                OnPropertyChanged(nameof(ImageSendHint));
                 break;
             case "state" : Status = update.Text ?? "运行中"; break;
             case "error" :
@@ -1066,6 +1097,14 @@ public sealed partial class SessionViewModel : ObservableObject
                 break;
             case "workspace-repair" when update.WorkspaceRepair is { } repair : ApplyWorkspaceRepair(repair); break;
             case "history" when update.History is { } history :                 ApplyHistory(history); break;
+            case "image-observation" when update.ImageObservation is { } observation :
+                ApplyImageObservation(observation);
+                if (!string.IsNullOrWhiteSpace(observation.Message))
+                {
+                    _imageObservationNotice = observation.Message;
+                    UpdateNotices();
+                }
+                break;
         }
     }
 
@@ -1121,6 +1160,7 @@ public sealed partial class SessionViewModel : ObservableObject
 
             if (role == MessageRole.User)
             {
+                if (item.ImageInput is { } imageInput) UpdateImageObservationHint(message, imageInput);
                 Items.Add(message);
             }
             else
@@ -1358,6 +1398,7 @@ public sealed partial class SessionViewModel : ObservableObject
         {
             host.PersistenceWarning is { } warning ? $"本次未可靠保存：{warning}" : null,
             _runError,
+            _imageObservationNotice,
             host.DisplayWarning, host.InspectionPendingNote, _cancellationError,
             host.Session.PermissionMigrationPending
                 ? "旧会话权限迁移待确认；确认前模型工具全部阻断，请先检查下方迁移提示。"

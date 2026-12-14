@@ -106,6 +106,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private bool?                         _pendingProjectDeletionPromptPreference;
     private string                        _permissionMigrationSummary = string.Empty;
     private PermissionSettings            _permissionSettings         = new();
+    private UserConfig?                   _imageConfig;
     private int                           _projectDeletionDialogVersion;
     private string?                       _projectDeletionErrorText;
     private bool                          _projectDeletionOpen;
@@ -154,6 +155,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         Settings.General.ProjectDeletionPromptChanged += OnProjectDeletionPromptChanged;
         Settings.General.ArchivedSessionDeletionPromptChanged += OnArchivedSessionDeletionPromptChanged;
         Settings.General.ModelPickerStyleChanged += OnModelPickerStyleChanged;
+        Settings.ImageAssistance.ConfigSaved += ApplyImageConfig;
         Settings.CloseRequested += (_, _) => SettingsOpen = false;
         NewSessionCommand = new RelayCommand(NewConversation);
         SelectSessionCommand = new RelayCommand<SessionViewModel>(session => SelectedSession = session);
@@ -1038,6 +1040,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         };
         // 标签来自最后选择；历史页面不解析凭据，目标缺失也保留页面。
         row.ApplyPermissionSettings(_permissionSettings);
+        if (_imageConfig is { } imageConfig) row.ApplyImageConfig(imageConfig);
         row.ApplyStoredPermissionMigration(summary.PermissionModeName, summary.TurnCount,
                                            _permissionMigrationSummary);
         row.ApplyStoredPermissionMode(summary.PermissionModeName);
@@ -1646,6 +1649,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         var user     = await UserConfigStore.LoadAsync(UserConfigPath, _lifetime.Token);
         _permissionSettings         = user.Settings?.Permissions ?? new PermissionSettings();
         _permissionMigrationSummary = PermissionSettingsViewModel.BuildMigrationSummary(user);
+        ApplyImageConfig(user);
         foreach (var page in Sessions.Concat(_failedDrafts).Append(_newConversation).Where(page => page is not null)
                                      .Distinct())
         {
@@ -1699,6 +1703,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         await PrepareStoreOrganizationAsync(directory, _lifetime.Token);
 
         return (directory, changed);
+    }
+
+    private void ApplyImageConfig(UserConfig config)
+    {
+        _imageConfig = config;
+        foreach (var page in Sessions.Concat(_failedDrafts).Append(_newConversation).Append(SelectedSession).Distinct())
+            page?.ApplyImageConfig(config);
     }
 
     /// <summary>
@@ -2080,6 +2091,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                                                          (group is null || group.CanEdit));
         session.Established += OnConversationEstablished;
         session.ApplyPermissionSettings(_permissionSettings);
+        if (_imageConfig is { } imageConfig) session.ApplyImageConfig(imageConfig);
         session.FirstSendFailed += OnConversationFirstSendFailed;
         _newConversation        =  session;
         _                       =  session.RefreshDefaultModelAsync();

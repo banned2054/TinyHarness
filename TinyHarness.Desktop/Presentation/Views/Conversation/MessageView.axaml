@@ -22,6 +22,8 @@
                                IsVisible="False" />
                 </Panel>
             </Border>
+            <TextBlock Text="{Binding ImageObservationHint}" Classes="caption" TextWrapping="Wrap"
+                       IsVisible="{Binding HasImageObservationHint}" />
             <StackPanel Classes="user-message-meta" Orientation="Horizontal" Spacing="4">
                 <TextBlock Text="{Binding CreatedAtText}" Classes="caption" VerticalAlignment="Center" />
                 <Button Classes="message-action-copy" Click="OnCopyMessageClick"

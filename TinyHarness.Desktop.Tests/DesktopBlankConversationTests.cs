@@ -330,6 +330,144 @@ public sealed class DesktopBlankConversationTests
         Assert.That(model.Sessions, Is.Empty);
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task PreReadShowsApprovalOnlyAfterCommitAndDenialOrCancellationKeepsBothModelsIdle(bool cancel)
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root);
+        await fixture.EnableVisionAsync(ImageAssistanceTiming.PreRead);
+        var mainRequested = Signal();
+        fixture.ClientFactory = (_, _) => new Model(mainRequested, null);
+        await using var model = fixture.Window();
+        await model.OpenProjectAsync(fixture.First);
+        var page = model.SelectedSession!;
+        await page.DefaultModelRefreshCompletion;
+        var image = await PrepareImageDraftAsync(page);
+        var originalBytes = image.Prepared!.Bytes.ToArray();
+        Assert.That(page.ImageSendHint, Does.Contain("预读").And.Contain("vision / vision"));
+        var approvalShown = Signal();
+        page.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName == nameof(SessionViewModel.ApprovalId) && page.ApprovalId is not null)
+                approvalShown.TrySetResult();
+        };
+
+        await page.SendAsync();
+        await Task.WhenAny(approvalShown.Task, page.Completion).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(page.HasApproval, Is.True, page.Notice);
+        Assert.That(page.ApprovalHeader, Is.EqualTo("确认向视觉模型发送图片"));
+        Assert.That(page.ApprovalImages.Single().Bytes.ToArray(), Is.EqualTo(originalBytes));
+        Assert.That(page.ApprovalText, Does.Contain("https://vision.invalid/v1"));
+        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        Assert.That(stored!.Turns.Single().ImageInput!.Input.Attachments, Has.Length.EqualTo(1));
+        Assert.That(mainRequested.Task.IsCompleted, Is.False);
+        if (cancel)
+            page.CancelCommand.Execute(null);
+        else
+            page.DenyCommand.Execute(page.ApprovalId);
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(page.HasApproval, Is.False);
+        Assert.That(page.ApprovalImages, Is.Empty);
+        Assert.That(mainRequested.Task.IsCompleted, Is.False);
+        Assert.That(page.ImageDraft.HasImages, Is.False);
+        var expectedState = cancel ? "[图1] 未外发" : "[图1] 外发被拒绝";
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Single(item => item.ImageInput is not null).ImageObservationHint,
+                    Is.EqualTo(expectedState));
+        await using var reopened = fixture.Window();
+        await reopened.InitializeAsync();
+        var history = reopened.Sessions.Single(session => session.Id == page.Id);
+        await history.EnsureHistoryLoadedAsync();
+        Assert.That(history.Items.OfType<MessageItemViewModel>().Single(item => item.ImageInput is not null).ImageObservationHint,
+                    Is.EqualTo(expectedState));
+        Assert.That(history.HasOpenRuntime, Is.False);
+        Assert.That(mainRequested.Task.IsCompleted, Is.False);
+    }
+
+    [Test]
+    public async Task ImageSupplementWithoutPublishedInspectionToolKeepsTheDraft()
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root);
+        await fixture.EnableVisionAsync(ImageAssistanceTiming.OnDemand);
+        var mainRequested = Signal();
+        var resume = Signal();
+        fixture.ClientFactory = (_, _) => new Model(mainRequested, resume);
+        await using var model = fixture.Window();
+        using var releaseOnExit = new GateRelease(resume);
+        await model.OpenProjectAsync(fixture.First);
+        var page = model.SelectedSession!;
+        page.Draft = "first text";
+        await page.SendAsync();
+        await mainRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await page.FlushStreamingAsync();
+
+        var image = await PrepareImageDraftAsync(page);
+        Assert.That(await Assert.ThrowsAsync<InvalidOperationException>(page.SendAsync), Is.Not.Null);
+        Assert.That(page.ImageDraft.Images.Single(), Is.SameAs(image));
+        Assert.That(page.HasApproval, Is.False);
+        resume.TrySetResult();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        Assert.That(stored!.Amendments, Is.Empty);
+        Assert.That(page.ImageSendHint, Does.Contain("按需").And.Contain("vision / vision"));
+    }
+
+    [Test]
+    public async Task NativeTargetTakesPrecedenceOverConfiguredPreRead()
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root, supportsImageInput: true);
+        await fixture.EnableVisionAsync(ImageAssistanceTiming.PreRead);
+        var mainRequested = Signal();
+        fixture.ClientFactory = (_, _) => new Model(mainRequested, null);
+        await using var model = fixture.Window();
+        await model.OpenProjectAsync(fixture.First);
+        var page = model.SelectedSession!;
+        await page.DefaultModelRefreshCompletion;
+        await PrepareImageDraftAsync(page);
+        Assert.That(page.ImageSendHint, Does.Contain("直接读取原图"));
+
+        await page.SendAsync();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(mainRequested.Task.IsCompleted, Is.True);
+        Assert.That(page.HasApproval, Is.False);
+        Assert.That(page.ImageDraft.HasImages, Is.False);
+    }
+
+    [Test]
+    public async Task ObservationStateTracksInputAndAttachmentEvenWhenItArrivesBeforeHistory()
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root);
+        await using var model = fixture.Window();
+        await model.OpenProjectAsync(fixture.First);
+        var page = model.SelectedSession!;
+        await PrepareImageDraftAsync(page);
+        var firstInput = page.ImageDraft.Freeze()!.Input;
+        var otherInput = firstInput with { Id = Guid.NewGuid() };
+        var imageId = firstInput.Attachments.Single().Id;
+        page.ApplyImageObservation(new ImageObservationUpdate(firstInput.Id, ImageObservationStatus.Unread,
+                                                               string.Empty, [imageId]));
+
+        page.ApplyHistory(History(firstInput));
+        page.ApplyHistory(History(otherInput));
+        var first = page.Items.OfType<MessageItemViewModel>().Single(message => message.ImageInput?.Id == firstInput.Id);
+        var other = page.Items.OfType<MessageItemViewModel>().Single(message => message.ImageInput?.Id == otherInput.Id);
+        Assert.That(first.ImageObservationHint, Is.EqualTo("[图1] 未读取"));
+        Assert.That(other.HasImageObservationHint, Is.False);
+        page.ApplyImageObservation(new ImageObservationUpdate(firstInput.Id, ImageObservationStatus.Partial,
+                                                               string.Empty, [imageId]));
+        Assert.That(first.ImageObservationHint, Is.EqualTo("[图1] 辅助读取不完整"));
+        Assert.That(other.HasImageObservationHint, Is.False);
+
+        static SessionHistoryItem History(UserImageInput input) => new()
+        {
+            Id = input.Id.ToString("N"), SessionId = "session", TurnId = "turn",
+            Kind = SessionHistoryKind.User, Text = "[图1]", ImageInput = input
+        };
+    }
+
     [Test]
     public async Task LateFirstSendRegistrationDoesNotStealSelectionOrNewDraftTargets()
     {
@@ -1190,6 +1328,35 @@ public sealed class DesktopBlankConversationTests
             await UserConfigStore.SaveAsync(Config, user with
             {
                 Settings = (user.Settings ?? new UserConfigSettings()) with { SessionStoreDirectory = store }
+            }, CancellationToken.None);
+        }
+
+        public async Task EnableVisionAsync(ImageAssistanceTiming timing)
+        {
+            var user = await UserConfigStore.LoadAsync(Config, CancellationToken.None);
+            await UserConfigStore.SaveAsync(Config, user with
+            {
+                Profiles =
+                [
+                    ..user.Profiles,
+                    new UserProfile
+                    {
+                        Name = "vision", Endpoint = "https://vision.invalid/v1", ApiKeyCredentialTarget = "fixture",
+                        DefaultModel = "vision",
+                        Models = [new UserProfileModel { Id = "vision", SupportsImageInput = true, ContextWindowTokens = 64000 }]
+                    }
+                ],
+                Settings = user.Settings! with
+                {
+                    Media = new MediaSettings
+                    {
+                        Image = new ImageAssistanceSettings
+                        {
+                            Backend = ImageAssistanceBackend.Model, Timing = timing,
+                            Model = new ImageAssistanceModel("vision", "vision")
+                        }
+                    }
+                }
             }, CancellationToken.None);
         }
 

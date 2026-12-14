@@ -1,4 +1,7 @@
+using System.Globalization;
+using System.Text;
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
@@ -35,7 +38,27 @@ public sealed record DesktopApproval(
     IReadOnlyList<string>?    DisplayNotes          = null,
     bool                      CanSavePersistentRule = false,
     bool                      IsRuleChange          = false,
-    bool                      IsExternalCall        = false);
+    bool                      IsExternalCall        = false)
+{
+    public bool IsImageObservation => ImagePreviews.Count > 0;
+    public IReadOnlyList<DesktopImageApprovalPreview> ImagePreviews { get; internal init; } = [];
+}
+
+public sealed class DesktopImageApprovalPreview
+{
+    private readonly Func<bool> _isPending;
+
+    internal DesktopImageApprovalPreview(string label, ReadOnlyMemory<byte> bytes, Func<bool> isPending)
+    {
+        Label = label;
+        Bytes = bytes;
+        _isPending = isPending;
+    }
+
+    public string Label { get; }
+    internal ReadOnlyMemory<byte> Bytes { get; }
+    internal bool IsPending => _isPending();
+}
 
 /// <summary>
 ///     <para>将 Core 审批等待交给桌面；取消或过期的裁决不能批准下一次调用。</para>
@@ -81,6 +104,98 @@ public sealed class DesktopApprovalProvider(
                                           request.CanSavePersistentRule,
                                           request.IsRuleChange,
                                           request.IsExternalCall);
+        return PromptAsync(changed, pending, cancellationToken);
+    }
+
+    /// <summary>
+    ///     <para>显示冻结的视觉请求，仅接受单次批准。无法完整显示或取得答复时报告审批不可用。</para>
+    ///     <para>Shows the frozen vision request and accepts only one-time approval. Reports when presentation or a reply is unavailable.</para>
+    /// </summary>
+    internal async Task<bool> PromptImageObservationAsync(ImageObservationApproval request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var target = $"{request.Target.Profile} / {request.Target.Id}\n{request.Endpoint} · {request.Api}";
+        var text = request.Text;
+        if (changed is null ||
+            request.Images.IsDefaultOrEmpty ||
+            !CanShowLine(request.Target.Profile) ||
+            !CanShowLine(request.Target.Id) ||
+            !CanShowLine(request.Endpoint) ||
+            !CanShow(target) ||
+            request.Images.Any(image => image.Bytes.IsEmpty || image.Bytes.Length != image.Attachment.ByteLength ||
+                                        !CanShowLine(image.Attachment.MimeType)) ||
+            !CanShow(text))
+            throw new ImageObservationApprovalUnavailableException("The desktop cannot present the full image request safely.");
+
+        var id = Guid.NewGuid().ToString("N");
+        bool IsPending()
+        {
+            lock (_sync)
+                return !cancellationToken.IsCancellationRequested &&
+                       _pending is { } approval && approval.Request.Id == id && !approval.Completion.Task.IsCompleted;
+        }
+
+        var images = request.Images.Select(image =>
+        {
+            var item = image.Attachment;
+            return new DesktopImageApprovalPreview(
+                $"{item.Label} · {image.InputId:N} · {item.Width} × {item.Height} · {item.MimeType} · {item.ByteLength} 字节",
+                image.Bytes, IsPending);
+        }).ToArray();
+        var pending = new DesktopApproval(id, request.IsPreRead ? "预读" : "按需读取", target,
+                                          text, [], null, PermissionLevel.Level3, [GrantScope.SingleOperation])
+        {
+            ImagePreviews = Array.AsReadOnly(images)
+        };
+        ApprovalResolution resolution;
+        try
+        {
+            resolution = await PromptAsync(changed, pending, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new ImageObservationApprovalUnavailableException("The desktop image approval could not be displayed.");
+        }
+
+        if (resolution.Kind == ApprovalResolutionKind.Denied) return false;
+        if (resolution is
+        {
+            Kind: ApprovalResolutionKind.Granted,
+            Scope: GrantScope.SingleOperation,
+            SavePersistentRuleMatch: null
+        }) return true;
+        throw new ImageObservationApprovalUnavailableException("The desktop image approval channel could not obtain a valid reply.");
+    }
+
+    private bool CanShow(string value)
+    {
+        if (redact(value) != value) return false;
+        for (var index = 0; index < value.Length;)
+        {
+            if (!Rune.TryGetRuneAt(value, index, out var rune)) return false;
+            if (rune.Value == '\r' && index + 1 < value.Length && value[index + 1] == '\n')
+            {
+                index += 2;
+                continue;
+            }
+
+            if (rune.Value is not ('\n' or '\t') &&
+                Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format or
+                                                 UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)
+                return false;
+            index += rune.Utf16SequenceLength;
+        }
+
+        return true;
+    }
+
+    private bool CanShowLine(string value) =>
+        !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl) && CanShow(value);
+
+    private Task<ApprovalResolution> PromptAsync(
+        Func<DesktopApproval?, ValueTask> notify, DesktopApproval pending, CancellationToken cancellationToken)
+    {
         var completion =
             new TaskCompletionSource<ApprovalResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
@@ -90,7 +205,7 @@ public sealed class DesktopApprovalProvider(
             _pending = (pending, completion);
         }
 
-        return AwaitAsync(changed, pending, completion, cancellationToken);
+        return AwaitAsync(notify, pending, completion, cancellationToken);
     }
 
     /// <summary>

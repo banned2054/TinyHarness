@@ -38,7 +38,10 @@ public sealed record DesktopEvent(
     string?                      RunId,
     string?                      Text            = null,
     SessionHistoryItem?          History         = null,
-    DesktopWorkspaceRepairState? WorkspaceRepair = null);
+    DesktopWorkspaceRepairState? WorkspaceRepair = null)
+{
+    internal ImageObservationUpdate? ImageObservation { get; init; }
+}
 
 /// <summary>
 ///     <para>一次打开请求；新会话采用用户选择，恢复已有会话模式但不继承临时批准。</para>
@@ -574,10 +577,11 @@ public sealed partial class DesktopSessionFactory
                 await host.ChangeApprovalModeAsync(requested, cancellationToken).ConfigureAwait(false);
             }
 
+            ConfigureImageAssistance(host, user, approvals);
             var desktop = new DesktopSession(host, approvals,
                                              (profile, modelId, effort, revision, token) =>
                                                  ChangeAsync(host, profile, modelId, effort, revision, token),
-                                             token => RefreshCurrentAsync(host, token), repair,
+                                             token => RefreshCurrentAsync(host, approvals, token), repair,
                                              generateTitle : _modelFactory is null || _titleModelFactory is not null
                                                  ? token => GenerateTitleAsync(host, events, token)
                                                  : null);
@@ -757,11 +761,12 @@ public sealed partial class DesktopSessionFactory
     ///         and failed refreshes prevent sending.
     ///     </para>
     /// </summary>
-    private async Task RefreshCurrentAsync(ChatSessionHost host, CancellationToken token)
+    private async Task RefreshCurrentAsync(ChatSessionHost host, DesktopApprovalProvider approvals, CancellationToken token)
     {
         var user = await UserConfigStore.LoadAsync(_userConfigPath ?? UserConfigStore.DefaultFilePath(), token)
                                         .ConfigureAwait(false);
         EnsurePermissionConfigConfirmed(user);
+        ConfigureImageAssistance(host, user, approvals);
         var current = host.Session.ModelSelection!;
         // 无目录归属的项目配置仍沿用原路径，不擅自绑定目录中的同名模型。
         if (current.CredentialRoute is null) return;
@@ -772,6 +777,10 @@ public sealed partial class DesktopSessionFactory
                           current.Revision, token, networkSettings : user.Settings?.Network,
                           modelTimeouts : user.Settings?.ModelTimeouts).ConfigureAwait(false);
     }
+
+    private void ConfigureImageAssistance(ChatSessionHost host, UserConfig user, DesktopApprovalProvider approvals) =>
+        host.ConfigureImageAssistance(user, approvals.PromptImageObservationAsync, _credentials,
+                                      registerScopedSecret: secret => new ScopedKnownCredential(_secrets, secret));
 
     private static void EnsurePermissionConfigConfirmed(UserConfig user)
     {
@@ -880,6 +889,11 @@ internal sealed class DesktopEventSink(
     {
         var display = @event.Kind switch
         {
+            HostEventKind.ImageObservationChanged when @event.Payload is ImageObservationUpdate observation =>
+                new DesktopEvent("image-observation", @event.RunId)
+                {
+                    ImageObservation = observation with { Message = _diagnostics.Redact(observation.Message) }
+                },
             HostEventKind.AssistantTextDelta when @event.Payload is string text =>
                 new DesktopEvent("text", @event.RunId, text),
             HostEventKind.AssistantReasoningDelta when @event.Payload is string text =>

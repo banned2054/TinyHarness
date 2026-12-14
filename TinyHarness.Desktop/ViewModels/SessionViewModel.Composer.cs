@@ -7,6 +7,7 @@ using TinyHarness.Desktop.Runtime;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Desktop.ViewModels;
 
@@ -14,7 +15,7 @@ public sealed partial class SessionViewModel
 {
     private readonly Dictionary<ComposerMenuOption, string> _projectMenuProjectIds = [];
     private          ModelChoice?                           _defaultModel;
-    private          bool?                                  _savedTargetSupportsImages;
+    private          UserConfig?                            _imageConfig;
     private          long                                   _defaultModelRevision;
     private          bool                                   _isModelMenuOpen;
     private          bool                                   _isPermissionMenuOpen;
@@ -374,6 +375,7 @@ public sealed partial class SessionViewModel
         var revision = ++_defaultModelRevision;
         if (!CanChooseWorkspace || SelectedModel is not null) return;
         var targetRevision = TargetIntentRevision;
+        var imageConfig = _imageConfig;
         _defaultModel = null;
         NotifyModelSelection();
         try
@@ -410,6 +412,7 @@ public sealed partial class SessionViewModel
                 {
                     SupportsImageInput = model?.SupportsImageInput == true
                 };
+            if (ReferenceEquals(imageConfig, _imageConfig)) ApplyImageConfig(user);
             NotifyModelSelection();
             RebuildModelMenu();
             RebuildEfforts();
@@ -462,23 +465,44 @@ public sealed partial class SessionViewModel
                                               item.ModelId     == selection.Model.ModelId)
         : null;
 
-    private bool? ResolveSavedImageSupport(UserConfig user) =>
-        (_savedSelection?.Model ?? _historicalIdentity) is { } identity
-            ? DesktopSessionFactory.FindTarget(user, _savedSelection, identity)?.Model.SupportsImageInput
+    internal void ApplyImageConfig(UserConfig config)
+    {
+        _imageConfig = config;
+        OnPropertyChanged(nameof(ImageSendHint));
+    }
+
+    private bool? ResolveSavedImageSupport(UserConfig user)
+    {
+        var selection = _runtime?.Host.Session.ModelSelection ?? _savedSelection;
+        return (selection?.Model ?? _historicalIdentity) is { } identity
+            ? DesktopSessionFactory.FindTarget(user, selection, identity)?.Model.SupportsImageInput
             : null;
+    }
+
+    private string DescribeImageInput(bool? native, ImageInputAvailability assistance)
+    {
+        if (native == true || assistance.Route == ImageInputRoute.Native)
+            return "当前模型直接读取原图，原图可能包含元数据";
+        return assistance.Route switch
+        {
+            ImageInputRoute.PreRead => $"由视觉模型 {assistance.Target?.Profile} / {assistance.Target?.Id} 预读图片，再请求主模型",
+            ImageInputRoute.OnDemand => $"将尝试按需交给视觉模型 {assistance.Target?.Profile} / {assistance.Target?.Id}，可在设置中改为预读",
+            _ when native is null => "当前模型图片能力待确认",
+            _ => $"当前模型未启用图片输入。{_factory.Redact(assistance.Message)}"
+        };
+    }
 
     /// <summary>
     ///     <para>只读预检已配置的目标，阻止明确不支持图片的发送在打开宿主前消耗草稿。</para>
     ///     <para>Checks the configured target read-only and rejects unsupported image drafts before opening a host.</para>
     /// </summary>
-    private async Task EnsureUnopenedTargetSupportsImagesAsync(CancellationToken cancellationToken)
+    private async Task EnsureUnopenedImageRouteAsync(CancellationToken cancellationToken)
     {
         var user = await _factory.LoadUserConfigAsync(cancellationToken);
         bool? supportsImages;
         if (Id is not null)
         {
-            supportsImages = _savedTargetSupportsImages = ResolveSavedImageSupport(user);
-            OnPropertyChanged(nameof(ImageSendHint));
+            supportsImages = ResolveSavedImageSupport(user);
         }
         else if (SelectedModel is { } model)
         {
@@ -489,10 +513,13 @@ public sealed partial class SessionViewModel
         {
             var resolution = await _factory.ResolveDefaultConfigAsync(cancellationToken);
             supportsImages = ModelCatalogLookup.FindByName(user.Profiles, resolution.ProfileName, resolution.ModelName)
-                                               ?.Model.SupportsImageInput;
+                                               ?.Model.SupportsImageInput ?? false;
         }
 
-        if (supportsImages == false) throw new InvalidOperationException("当前模型未启用图片输入。");
+        ApplyImageConfig(user);
+        var assistance = ChatSessionHost.DescribeImageAssistance(user);
+        if (supportsImages == false && !assistance.IsAvailable)
+            throw new InvalidOperationException(DescribeImageInput(false, assistance));
     }
 
     private async Task ApplyMenuSelectionAsync(ModelChoice? choice, ModelReasoningEffort? effort, bool closeMenu = true)

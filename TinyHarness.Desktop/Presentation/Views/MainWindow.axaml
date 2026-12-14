@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+        xmlns:runtime="using:TinyHarness.Desktop.Runtime"
         xmlns:conversation="using:TinyHarness.Desktop.Presentation.Views.Conversation"
         xmlns:views="using:TinyHarness.Desktop.Presentation.Views"
         xmlns:sidebar="using:TinyHarness.Desktop.Presentation.Views.Sidebar"
@@ -58,8 +59,25 @@
                                         CornerRadius="{DynamicResource AppPanelCornerRadius}">
                                     <StackPanel Spacing="10">
                                         <TextBlock Text="{Binding ApprovalHeader}" FontWeight="SemiBold" />
-                                        <ScrollViewer MaxHeight="200">
+                                        <ScrollViewer MaxHeight="200" IsVisible="{Binding !IsImageObservationApproval}">
                                             <TextBlock Text="{Binding ApprovalText}" Classes="tool-mono" />
+                                        </ScrollViewer>
+                                        <ScrollViewer MaxHeight="250" HorizontalScrollBarVisibility="Disabled"
+                                                      IsVisible="{Binding IsImageObservationApproval}">
+                                            <StackPanel Spacing="6">
+                                                <TextBlock Text="选中的原图（可能含元数据）" />
+                                                <ItemsControl ItemsSource="{Binding ApprovalImages}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate x:DataType="runtime:DesktopImageApprovalPreview">
+                                                            <Button Click="PreviewApprovalImage" Margin="0,0,0,4"
+                                                                    AutomationProperties.Name="{Binding Label}">
+                                                                <TextBlock Text="{Binding Label}" TextWrapping="Wrap" />
+                                                            </Button>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                                <TextBlock Text="{Binding ApprovalText}" Classes="tool-mono" TextWrapping="Wrap" />
+                                            </StackPanel>
                                         </ScrollViewer>
                                         <WrapPanel Orientation="Horizontal">
                                             <Button Content="仅批准本次" Command="{Binding AllowOnceCommand}"
