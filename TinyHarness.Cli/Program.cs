@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 using TinyHarness.Cli.Commands;
 using TinyHarness.Cli.Exceptions;
@@ -751,6 +752,20 @@ internal static class Program
                                        "without harness encryption, so pasted secrets may be stored. Keep the session store private.");
 
         console.WorkspaceTrustHandler = composition.Access.ChangeAsync;
+        console.RefreshImageAssistanceAsync = async (host, token) =>
+        {
+            var user = await UserConfigStore.LoadAsync(UserConfigStore.DefaultFilePath(), token).ConfigureAwait(false);
+            host.ConfigureImageAssistance(user, (request, approvalToken) =>
+                ConfirmImageObservationAsync(request, reader, Console.Out, Console.IsInputRedirected,
+                                             Console.IsOutputRedirected, approvalToken),
+                registerScopedSecret: key => new ScopedKnownCredential(selectionSecrets, key));
+            if (user.Settings?.Media?.Image is { } image &&
+                (image.Backend == ImageAssistanceBackend.Model || image.ConfigurationError is not null) &&
+                (host.Session.Turns.Any(turn => turn.ImageInput is not null) ||
+                 host.Session.Amendments.Any(amendment => amendment.ImageInputId is not null)) &&
+                host.GetImageInputAvailability() is { IsAvailable: false } unavailable)
+                await Console.Error.WriteLineAsync(TerminalDisplay.Format(unavailable.Message)).ConfigureAwait(false);
+        };
         console.PermissionMigrationSummaryWriter = async token =>
         {
             var currentConfig = await UserConfigStore.LoadAsync(UserConfigStore.DefaultFilePath(), token)
@@ -1636,9 +1651,75 @@ internal static class Program
             diagnostics : diagnostics);
 
     /// <summary>
-    ///     <para>启动 stdio 前检查现有沙箱部署，再重读 CLI 工作区信任。</para>
-    ///     <para>Checks the live sandbox deployment and then rereads CLI workspace trust before stdio launch.</para>
+    ///     <para>在交互终端完整显示待外发内容，仅接受明确的单次批准。</para>
+    ///     <para>Shows the full outbound request in an interactive terminal and accepts only explicit one-time approval.</para>
     /// </summary>
+    internal static async Task<bool> ConfirmImageObservationAsync(
+        ImageObservationApproval request, ChatInputRouter reader, TextWriter output, bool inputRedirected,
+        bool outputRedirected, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (inputRedirected || outputRedirected)
+            throw new ImageObservationApprovalUnavailableException("Image approval requires interactive input and output.");
+        if (request.Images.IsDefaultOrEmpty ||
+            request.Images.Any(image => image.Bytes.IsEmpty || image.Bytes.Length != image.Attachment.ByteLength))
+            throw new ImageObservationApprovalUnavailableException("The selected images could not be identified for approval.");
+
+        var card = new StringBuilder().AppendLine("Send the following original images and text?")
+                                      .AppendLine($"  Profile: {Quote(request.Target.Profile)}")
+                                      .AppendLine($"  Model: {Quote(request.Target.Id)}")
+                                      .AppendLine($"  Endpoint: {Quote(request.Endpoint)}")
+                                      .AppendLine($"  API: {request.Api}");
+        foreach (var image in request.Images)
+        {
+            var metadata = image.Attachment;
+            card.AppendLine($"  {Quote(metadata.Label)} {image.InputId:N}/{metadata.Id:N} " +
+                            $"{Quote(metadata.MimeType)} {metadata.ByteLength} bytes SHA-256 {Quote(metadata.Sha256)}");
+        }
+
+        var display = card.AppendLine("  Outbound text (JSON string with escaped control characters):")
+                          .AppendLine(Quote(request.Text))
+                          .Append("Approve this image request? [y/N]").ToString();
+        string? answer;
+        try
+        {
+            var encoding = output.Encoding;
+            if (!string.Equals(display, encoding.GetString(encoding.GetBytes(display)), StringComparison.Ordinal))
+                throw new ImageObservationApprovalUnavailableException("The terminal cannot display the full image request.");
+            answer = await reader.ReadImageApprovalLineAsync(() => output.WriteLineAsync(display.AsMemory(), token), token)
+                                 .ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException or EncoderFallbackException)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new ImageObservationApprovalUnavailableException("The image approval terminal could not be read or written.");
+        }
+
+        if (answer is null)
+            throw new ImageObservationApprovalUnavailableException("No reply could be collected for the displayed image approval.");
+        return answer.Trim().ToLowerInvariant() is "y" or "yes";
+
+        static string Quote(string value)
+        {
+            var result = new StringBuilder(value.Length + 2).Append('"');
+            foreach (var character in value)
+            {
+                if (character is '"' or '\\') result.Append('\\').Append(character);
+                else if (character != ' ' &&
+                         (char.GetUnicodeCategory(character) is UnicodeCategory.Control or UnicodeCategory.Format or
+                          UnicodeCategory.Surrogate or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or
+                          UnicodeCategory.SpaceSeparator or UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or
+                          UnicodeCategory.EnclosingMark or
+                          UnicodeCategory.OtherNotAssigned or UnicodeCategory.PrivateUse ||
+                          character is '\u115F' or '\u1160' or '\u2800' or '\u3164' or '\uFFA0'))
+                    result.Append("\\u").Append(((int)character).ToString("X4", CultureInfo.InvariantCulture));
+                else result.Append(character);
+            }
+
+            return result.Append('"').ToString();
+        }
+    }
+
     private static async ValueTask<bool> CheckMcpStdioSandboxReadyAsync(
         AgentComposition composition, CancellationToken cancellationToken,
         Func<CancellationToken, ValueTask<bool>>? sandboxReadyOverride = null)

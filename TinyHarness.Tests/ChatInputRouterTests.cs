@@ -20,6 +20,166 @@ namespace TinyHarness.Tests;
 
 public class ChatInputRouterTests
 {
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void ImageApprovalRequiresInteractiveInputAndOutput(bool inputRedirected, bool outputRedirected)
+    {
+        using var source = new StringReader("yes");
+        using var router = new ChatInputRouter(source);
+        using var output = new StringWriter();
+
+        Assert.That(async () => await TinyHarness.Cli.Program.ConfirmImageObservationAsync(
+                        ImageRequest("text"), router, output, inputRedirected, outputRedirected, default),
+                    Throws.TypeOf<ImageObservationApprovalUnavailableException>());
+        Assert.That(output.ToString(), Is.Empty);
+        Assert.That(source.ReadLine(), Is.EqualTo("yes"));
+    }
+
+    [TestCase("", false)]
+    [TestCase("ordinary text", false)]
+    [TestCase("/modelsXYZ", false)]
+    [TestCase("/trust", false)]
+    [TestCase("n", false)]
+    [TestCase(" yes ", true)]
+    public async Task ImageApprovalConsumesOneReplyAndEscapesTheFullCard(string reply, bool approved)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var source = new QueuedReader();
+        using var router = new ChatInputRouter(source);
+        using var output = new StringWriter();
+        var token = deadline.Token;
+        var controls = Channel.CreateUnbounded<string?>();
+        router.SetActiveHandler(line => controls.Writer.WriteAsync(line, token).AsTask());
+        var approval = TinyHarness.Cli.Program.ConfirmImageObservationAsync(
+            ImageRequest("先读\r覆盖\t\x1b\u061C\u202E\u034F\u3164\U000E0061\\u202E\r\n末尾"),
+            router, output, false, false, token);
+
+        var card = output.ToString();
+        Assert.That(card, Does.Contain("先读\\u000D覆盖\\u0009\\u001B\\u061C\\u202E\\u034F\\u3164" +
+                                       "\\uDB40\\uDC61\\\\u202E\\u000D\\u000A末尾"));
+        Assert.That(card, Does.Contain("vision\\u001B").And.Contain("SHA-256 " + '"' + new string('0', 64) + '"'));
+        await source.Lines.Writer.WriteAsync("/pause", token);
+        Assert.That(await controls.Reader.ReadAsync(token), Is.EqualTo("/pause"));
+        await source.Lines.Writer.WriteAsync(reply, token);
+        Assert.That(await approval.WaitAsync(token), Is.EqualTo(approved));
+        Assert.That(controls.Reader.TryRead(out _), Is.False);
+        await source.Lines.Writer.WriteAsync("later amendment", token);
+        Assert.That(await controls.Reader.ReadAsync(token), Is.EqualTo("later amendment"));
+    }
+
+    [Test]
+    public async Task ImageApprovalRoutesAllSupportedRunCommandsWithoutConsumingTheReply()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var source = new QueuedReader();
+        using var router = new ChatInputRouter(source);
+        var token = deadline.Token;
+        var commands = Channel.CreateUnbounded<string?>();
+        router.SetActiveHandler(line => commands.Writer.WriteAsync(line, token).AsTask());
+        var prompt = router.ReadImageApprovalLineAsync(() => Task.CompletedTask, token).AsTask();
+
+        foreach (var command in new[] { "  /switch\tsession-id ", "/sessions", "/new", "/models current",
+                                        "/APPROVAL manual", "/pause", "/resume", "/cancel", "/work" })
+        {
+            await source.Lines.Writer.WriteAsync(command, token);
+            Assert.That(await commands.Reader.ReadAsync(token), Is.EqualTo(command));
+            Assert.That(prompt.IsCompleted, Is.False);
+        }
+
+        await source.Lines.Writer.WriteAsync("yes", token);
+        Assert.That(await prompt.WaitAsync(token), Is.EqualTo("yes"));
+        Assert.That(commands.Reader.TryRead(out _), Is.False);
+    }
+
+    [Test]
+    public async Task ImageApprovalCommandsReachTheConsoleWithoutSavingAmendments()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var workspace = new TestTempDir();
+        using var source = new QueuedReader();
+        using var router = new ChatInputRouter(source);
+        using var cancellation = new ChatCancellation(false);
+        using var output = new StringWriter();
+        using var writer = TextWriter.Synchronized(output);
+        var model = new WaitingModel();
+        using var host = new ChatSessionHost(workspace.Root,
+                                             new SessionModelIdentity("test", "https://example.invalid", ChatApiKind.ChatCompletions),
+                                             new AgentOptions { Model = "test", MaxAgentSteps = 2, DefaultToolTimeoutSeconds = 15 },
+                                             model, new ToolRegistry([]), "sys",
+                                             new PermissionEngine(workspace.Root, resourcePolicy : new TestResourcePolicy(workspace.Root)),
+                                             new ConsoleApprovalProvider(router, writer, interactive : true));
+        using var console = new ChatSessionConsole(host, router, writer, cancellation);
+        var running = console.RunAsync(token);
+        try
+        {
+            await source.Lines.Writer.WriteAsync("initial request", token);
+            await model.Started.Task.WaitAsync(token);
+            await source.Lines.Writer.WriteAsync("/work", token);
+            await WaitForOutputAsync(writer, output, "Unapplied amendments: 0", token);
+
+            var approval = TinyHarness.Cli.Program.ConfirmImageObservationAsync(ImageRequest("text"), router, writer,
+                                                                               false, false, token);
+            await source.Lines.Writer.WriteAsync("/switch " + host.Session.Id, token);
+            await WaitForOutputAsync(writer, output, "Session navigation is unavailable", token);
+            await source.Lines.Writer.WriteAsync("/models current", token);
+            await WaitForOutputAsync(writer, output, "Model selection is unavailable", token);
+            await source.Lines.Writer.WriteAsync("/approval manual", token);
+            await WaitForOutputAsync(writer, output, "Approval mode can only change while the session is idle", token);
+            Assert.That(approval.IsCompleted, Is.False);
+            Assert.That(host.Session.Amendments, Is.Empty);
+
+            await source.Lines.Writer.WriteAsync("", token);
+            Assert.That(await approval.WaitAsync(token), Is.False);
+            Assert.That(host.Session.Amendments, Is.Empty);
+        }
+        finally
+        {
+            host.CancelRun();
+            source.Lines.Writer.TryComplete();
+            await running.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Test]
+    public async Task ImageApprovalCannotUseAnAnswerEnteredWhileTheCardIsStillBeingWritten()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var source = new QueuedReader();
+        using var router = new ChatInputRouter(source);
+        var token = deadline.Token;
+        var presenting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var controls = Channel.CreateUnbounded<string?>();
+        router.SetActiveHandler(line => controls.Writer.WriteAsync(line, token).AsTask());
+        var prompt = router.ReadImageApprovalLineAsync(() => presenting.Task.WaitAsync(token), token).AsTask();
+
+        await source.Lines.Writer.WriteAsync("yes", token);
+        await source.Lines.Writer.WriteAsync("/work", token);
+        Assert.That(await controls.Reader.ReadAsync(token), Is.EqualTo("/work"));
+        presenting.SetResult();
+        Assert.That(await prompt.WaitAsync(token), Is.Null);
+    }
+
+    [Test]
+    public void ImageApprovalWithoutAReplyIsUnavailable()
+    {
+        using var source = new StringReader(string.Empty);
+        using var router = new ChatInputRouter(source);
+        using var output = new StringWriter();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        Assert.That(async () => await TinyHarness.Cli.Program.ConfirmImageObservationAsync(
+                        ImageRequest("text"), router, output, false, false, deadline.Token),
+                    Throws.TypeOf<ImageObservationApprovalUnavailableException>());
+        Assert.That(output.ToString(), Does.Contain("[y/N]"));
+    }
+
+    private static ImageObservationApproval ImageRequest(string text) =>
+        new(new ImageAssistanceModel("vision\x1b", "model"), "https://vision.invalid", ChatApiKind.ChatCompletions, false,
+            text, [new(Guid.NewGuid(), new UserImageAttachment(Guid.NewGuid(), 1, "image/png", 1, new string('0', 64), 1, 1),
+                       new byte[] { 1 })]);
+
     [Test]
     public async Task ChatRoutesControlInputSeparatelyWhileAwaitingStdioLaunchConfirmation()
     {

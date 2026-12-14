@@ -307,6 +307,8 @@ internal sealed class ChatSessionConsole : IDisposable
     ///         The summary never reprints the final answer already shown by the event stream.
     ///     </para>
     /// </remarks>
+    internal Func<ChatSessionHost, CancellationToken, Task>? RefreshImageAssistanceAsync { get; set; }
+
     private async Task SubmitTurnAsync(string userInput, CancellationToken cancellationToken)
     {
         var        turnNumber = (Host?.Session.Turns.Count ?? 0) + 1;
@@ -324,6 +326,8 @@ internal sealed class ChatSessionConsole : IDisposable
 
                 if (ModelSelection is not null)
                     await ModelSelection.ValidateBeforeSendAsync(Host, turnToken).ConfigureAwait(false);
+                if (RefreshImageAssistanceAsync is { } refreshImages)
+                    await refreshImages(Host, turnToken).ConfigureAwait(false);
                 var pendingRun = Host.SubmitTurnAsync(userInput, turnToken);
                 if (_input is ChatInputRouter router) router.SetActiveHandler(HandleRunInputAsync);
                 try
@@ -393,19 +397,20 @@ internal sealed class ChatSessionConsole : IDisposable
 
         var text = line.Trim();
         if (text.Length == 0) return;
-        if (IsSessionCommand(text))
+        var command = ClassifyRunCommand(text);
+        if (command == RunCommand.Session)
         {
             await HandleSessionCommandAsync(text, _cancellation.SessionToken, true).ConfigureAwait(false);
             return;
         }
 
-        if (ChatModelSelection.IsModelsCommand(text))
+        if (command == RunCommand.Models)
         {
             await HandleModelsCommandAsync(text, true, _cancellation.SessionToken).ConfigureAwait(false);
             return;
         }
 
-        if (IsApprovalCommand(text))
+        if (command == RunCommand.Approval)
         {
             await HandleApprovalCommandAsync(text, true, _cancellation.SessionToken).ConfigureAwait(false);
             return;
@@ -419,16 +424,16 @@ internal sealed class ChatSessionConsole : IDisposable
 
         try
         {
-            var message = text switch
+            var message = command switch
             {
-                "/pause" => Host?.RequestPause() == true
+                RunCommand.Pause => Host?.RequestPause() == true
                     ? "Pause requested; the current operation finishes at a safe boundary."
                     : "No active run.",
-                "/resume" => Host?.ResumeRun() == true ? "Resume requested." : "No active run.",
-                "/cancel" => Host?.CancelRun() == true
+                RunCommand.Resume => Host?.ResumeRun() == true ? "Resume requested." : "No active run.",
+                RunCommand.Cancel => Host?.CancelRun() == true
                     ? "Cancellation requested; waiting for cleanup."
                     : "No active run.",
-                "/work" => Host is null
+                RunCommand.Work => Host is null
                     ? "No session yet."
                     : $"Work-item statuses are claims, not verified outcomes. Unapplied amendments: {Host.Session.Amendments.Count(item => item.CanonicalMessageIndex is null)}.\n" +
                       string.Join('\n',
@@ -451,6 +456,36 @@ internal sealed class ChatSessionConsole : IDisposable
             await _output.WriteLineAsync(TerminalDisplay.Format($"Input was not accepted: {ex.Message}", _redactor))
                          .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    ///     <para>识别运行输入处理器接收的命令，供读图审批区分命令和答复。</para>
+    ///     <para>Identifies commands accepted by the run input handler so image approval can distinguish commands from replies.</para>
+    /// </summary>
+    internal static bool IsRunCommand(string input) => ClassifyRunCommand(input) != RunCommand.None;
+
+    private static RunCommand ClassifyRunCommand(string input) => input switch
+    {
+        "/pause" => RunCommand.Pause,
+        "/resume" => RunCommand.Resume,
+        "/cancel" => RunCommand.Cancel,
+        "/work" => RunCommand.Work,
+        _ when IsSessionCommand(input) => RunCommand.Session,
+        _ when ChatModelSelection.IsModelsCommand(input) => RunCommand.Models,
+        _ when IsApprovalCommand(input) => RunCommand.Approval,
+        _ => RunCommand.None
+    };
+
+    private enum RunCommand
+    {
+        None,
+        Session,
+        Models,
+        Approval,
+        Pause,
+        Resume,
+        Cancel,
+        Work
     }
 
     private static bool IsSessionCommand(string input) =>

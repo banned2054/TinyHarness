@@ -172,6 +172,11 @@ internal sealed partial class ConsoleHostEventSink(
 
         switch (@event.Kind)
         {
+            case HostEventKind.ImageObservationChanged when @event.Payload is ImageObservationUpdate image :
+                await WriteLineAsync(TerminalDisplay.Format(image.Message, _redactor), cancellationToken)
+                   .ConfigureAwait(false);
+                break;
+
             case HostEventKind.ModelRequestFinished when @event.Payload is ModelRequestProgress finishedRequest :
                 if (finishedRequest.PartialText)
                     await WriteLineAsync("回答未完成。", cancellationToken).ConfigureAwait(false);
