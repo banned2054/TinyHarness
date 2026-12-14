@@ -500,6 +500,7 @@ public sealed partial class SessionViewModel : ObservableObject
     public string ApprovalHeader => _approval switch
     {
         { IsRuleChange: true } => "确认持久命令规则变更",
+        { IsImageObservation: true, IsExternalCall: true } => "确认向外部 MCP 工具发送图片",
         { IsImageObservation: true } => "确认向视觉模型发送图片",
         { IsExternalCall: true } => "确认外部 MCP 调用",
         { ToolName: McpStdioLaunchApprovalRequest.Capability } => "确认启动本地 MCP 服务",
@@ -520,6 +521,8 @@ public sealed partial class SessionViewModel : ObservableObject
     // 展示事实行（隔离声明、文件与网络权限、有效期、活动授权摘要）与 CLI 审批器同源一致。
     public string ApprovalText => _approval switch
     {
+        { IsImageObservation: true, IsExternalCall: true } external =>
+            $"{external.Summary}\n仅批准本次调用。工具可能产生外部副作用和费用。\n\n外发文字（question）\n{external.Arguments}",
         { IsImageObservation: true } image =>
             $"{image.ToolName}发送至\n{image.Summary}\n\n外发文字\n{image.Arguments}",
         { } approval =>
@@ -1305,6 +1308,13 @@ public sealed partial class SessionViewModel : ObservableObject
             (resolution.Scope is not { } scope || !approval.AllowedScopes.Contains(scope) ||
              (approval.Level == PermissionLevel.Level3 && scope != GrantScope.SingleOperation))) return;
         _runtime?.Approvals.Respond(id, resolution);
+    }
+
+    internal void ReportPreviewFailure(string id, Exception exception)
+    {
+        if (_approval is { IsExternalCall: true, IsImageObservation: true } approval && approval.Id == id)
+            Respond(id, ApprovalResolution.Unavailable("The MCP image preview could not be displayed."));
+        else ShowError(exception);
     }
 
     private bool IsCurrentApproval(string? id) => id is not null && _approval?.Id == id;

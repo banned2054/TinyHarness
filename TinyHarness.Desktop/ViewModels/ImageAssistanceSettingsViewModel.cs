@@ -14,6 +14,9 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
     private readonly SettingsSaveQueue _saveQueue = new();
     private UserConfig _baseline = new();
     private ImageAssistanceModel? _target;
+    private ImageAssistanceMcp? _mcpTarget;
+    private McpToolChoice? _selectedTool;
+    private string? _selectedMapping;
     private ImageAssistanceModelChoice? _selectedModel;
     private ImageAssistanceChoice<ImageAssistanceBackend> _selectedBackend;
     private ImageAssistanceChoice<ImageAssistanceTiming> _selectedTiming;
@@ -31,14 +34,15 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
             RefreshNotice();
         })
         {
-            Enabled = () => !UsesVisionModel || SelectedModel is not null
+            Enabled = () => CanSave
         };
     }
 
     public IReadOnlyList<ImageAssistanceChoice<ImageAssistanceBackend>> Backends { get; } =
     [
         new(ImageAssistanceBackend.Disabled, "关闭"),
-        new(ImageAssistanceBackend.Model, "指定视觉模型")
+        new(ImageAssistanceBackend.Model, "指定视觉模型"),
+        new(ImageAssistanceBackend.Mcp, "指定 MCP 工具")
     ];
 
     public IReadOnlyList<ImageAssistanceChoice<ImageAssistanceTiming>> Timings { get; } =
@@ -57,11 +61,46 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
         {
             if (value is null || !SetProperty(ref _selectedBackend, value)) return;
             OnPropertyChanged(nameof(UsesVisionModel));
+            OnPropertyChanged(nameof(UsesMcp));
+            OnPropertyChanged(nameof(IsEnabled));
             RefreshNotice();
         }
     }
 
     public bool UsesVisionModel => SelectedBackend.Value == ImageAssistanceBackend.Model;
+    public bool UsesMcp => SelectedBackend.Value == ImageAssistanceBackend.Mcp;
+    public bool IsEnabled => UsesVisionModel || UsesMcp;
+    private bool CanSave => SelectedBackend.Value switch
+    {
+        ImageAssistanceBackend.Disabled => true,
+        ImageAssistanceBackend.Model => SelectedModel is not null,
+        ImageAssistanceBackend.Mcp => SelectedTool is not null && SelectedMapping is not null,
+        _ => false
+    };
+
+    public IReadOnlyList<McpToolChoice> Tools { get; private set; } = [];
+    public IReadOnlyList<string> Mappings { get; } = ["image-v1", "images-v1"];
+
+    public McpToolChoice? SelectedTool
+    {
+        get => _selectedTool;
+        set
+        {
+            if (value is null || !Tools.Contains(value) || !SetProperty(ref _selectedTool, value)) return;
+            _mcpTarget = new ImageAssistanceMcp(value.ServerId, value.Tool, SelectedMapping ?? string.Empty);
+            RefreshNotice();
+        }
+    }
+
+    public string? SelectedMapping
+    {
+        get => _selectedMapping;
+        set
+        {
+            if (value is null || !Mappings.Contains(value) || !SetProperty(ref _selectedMapping, value)) return;
+            RefreshNotice();
+        }
+    }
 
     public ImageAssistanceChoice<ImageAssistanceTiming> SelectedTiming
     {
@@ -83,7 +122,12 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
         }
     }
 
-    public string Notice => _saveError ?? (UsesVisionModel && SelectedModel is null
+    public string Notice => _saveError ?? (UsesMcp && SelectedTool is null
+        ? _mcpTarget is { } mcp
+            ? $"原工具 {mcp.ServerId} / {mcp.Tool} 不可用，请检查服务和允许清单或重新选择。"
+            : _configurationError ?? "请选择已启用服务允许的工具。"
+        : UsesMcp && SelectedMapping is null ? "请选择与工具声明一致的参数映射。"
+        : UsesVisionModel && SelectedModel is null
         ? _target is { } target
             ? ExplainUnavailableTarget(target)
             : _configurationError ?? "请选择支持图片输入的模型。"
@@ -100,6 +144,9 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
         _configurationError = image.ConfigurationError;
         _saveError = null;
         _target = image.Model;
+        _mcpTarget = image.Mcp;
+        _selectedMapping = Mappings.FirstOrDefault(mapping => mapping == image.Mcp?.Mapping);
+        OnPropertyChanged(nameof(SelectedMapping));
         SelectedBackend = Backends.FirstOrDefault(choice => choice.Value == image.Backend) ?? Backends[0];
         SelectedTiming = Timings.FirstOrDefault(choice => choice.Value == image.Timing) ?? Timings[0];
         AcceptBaseline(baseline);
@@ -108,6 +155,12 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
     internal void AcceptBaseline(UserConfig baseline)
     {
         _baseline = baseline;
+        Tools = (from server in baseline.Settings?.McpServers?.EnabledServers ?? []
+                 from tool in server.AllowedTools
+                 select new McpToolChoice(server.Id, tool)).ToArray();
+        _selectedTool = Tools.FirstOrDefault(tool => tool.ServerId == _mcpTarget?.ServerId && tool.Tool == _mcpTarget.Tool);
+        OnPropertyChanged(nameof(Tools));
+        OnPropertyChanged(nameof(SelectedTool));
         Models = (from profile in baseline.Profiles
                   where ChatSessionHost.IsImageAssistanceEndpointUsable(profile.Endpoint)
                   from model in profile.Models
@@ -132,13 +185,16 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
 
     private Task SaveAsync() => _saveQueue.ExecuteAsync(async () =>
     {
-        if (UsesVisionModel && SelectedModel is null) return;
-        var image = UsesVisionModel
-            ? new ImageAssistanceSettings
-            {
-                Backend = ImageAssistanceBackend.Model, Timing = SelectedTiming.Value, Model = SelectedModel?.Target
-            }
-            : new ImageAssistanceSettings();
+        if (!CanSave) return;
+        var image = new ImageAssistanceSettings
+        {
+            Backend = SelectedBackend.Value,
+            Timing = IsEnabled ? SelectedTiming.Value : ImageAssistanceTiming.Auto,
+            Model = UsesVisionModel ? SelectedModel?.Target : null,
+            Mcp = UsesMcp && SelectedTool is { } tool
+                ? new ImageAssistanceMcp(tool.ServerId, tool.Tool, SelectedMapping!)
+                : null
+        };
         var settings = _baseline.Settings ?? new UserConfigSettings();
         var candidate = _baseline with
         {
@@ -163,6 +219,11 @@ public sealed class ImageAssistanceSettingsViewModel : ObservableObject
 public sealed record ImageAssistanceChoice<T>(T Value, string Label) where T : struct, Enum
 {
     public override string ToString() => Label;
+}
+
+public sealed record McpToolChoice(string ServerId, string Tool)
+{
+    public override string ToString() => $"{ServerId} / {Tool}";
 }
 
 public sealed record ImageAssistanceModelChoice(ImageAssistanceModel Target)

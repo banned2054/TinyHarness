@@ -7,7 +7,7 @@
         <TextBlock Classes="settings-group-title" Text="图片辅助读取" />
         <Border Classes="settings-group">
             <StackPanel>
-                <Border Classes="settings-row" Classes.last="{Binding !UsesVisionModel}">
+                <Border Classes="settings-row" Classes.last="{Binding !IsEnabled}">
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                         <TextBlock Classes="settings-card-title" Text="辅助方式" VerticalAlignment="Center" />
                         <ComboBox Grid.Column="1" Classes="dropdown" MinWidth="156"
@@ -15,7 +15,7 @@
                                   AutomationProperties.Name="图片辅助方式" />
                     </Grid>
                 </Border>
-                <Border Classes="settings-row" IsVisible="{Binding UsesVisionModel}">
+                <Border Classes="settings-row" IsVisible="{Binding IsEnabled}">
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                         <TextBlock Classes="settings-card-title" Text="读取时机" VerticalAlignment="Center" />
                         <ComboBox Grid.Column="1" Classes="dropdown" MinWidth="156"
@@ -39,10 +39,30 @@
                         </ComboBox>
                     </Grid>
                 </Border>
+                <Border Classes="settings-row" IsVisible="{Binding UsesMcp}">
+                    <StackPanel Spacing="6">
+                        <TextBlock Classes="settings-card-title" Text="MCP 服务 / 原始工具名" />
+                        <ComboBox Classes="dropdown" HorizontalAlignment="Stretch" ItemsSource="{Binding Tools}"
+                                  SelectedItem="{Binding SelectedTool, Mode=TwoWay}" PlaceholderText="选择允许的工具"
+                                  AutomationProperties.Name="MCP 图片工具" />
+                        <TextBlock Text="{Binding SelectedTool}" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+                <Border Classes="settings-row last" IsVisible="{Binding UsesMcp}">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <TextBlock Classes="settings-card-title" Text="参数映射" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" Classes="dropdown" MinWidth="156" ItemsSource="{Binding Mappings}"
+                                  SelectedItem="{Binding SelectedMapping, Mode=TwoWay}" PlaceholderText="选择映射"
+                                  AutomationProperties.Name="MCP 图片参数映射" />
+                    </Grid>
+                </Border>
             </StackPanel>
         </Border>
         <TextBlock Classes="settings-card-description" Margin="0,10,0,0" TextWrapping="Wrap"
+                   IsVisible="{Binding !UsesMcp}"
                    Text="当前模型支持图片时优先直接读取。辅助读取会把选中的原图和相关文字发给指定视觉模型，可能产生额外用量。确认卡会显示发送目标、图片和文字范围。" />
+        <TextBlock Classes="settings-card-description" Margin="0,10,0,0" TextWrapping="Wrap" IsVisible="{Binding UsesMcp}"
+                   Text="优先由当前模型直接读取。MCP 每次发送选中的原图和相关文字前都需要确认，外部费用未知。image-v1 仅限单图，images-v1 支持按序发送多图。保存不会连接服务，运行时检查工具声明。启动本地服务需另行确认。" />
         <TextBlock Classes="settings-card-description" Margin="0,8,0,0" TextWrapping="Wrap"
                    Text="{Binding Notice}" IsVisible="{Binding HasNotice}" />
         <Button Content="保存图片设置" Command="{Binding SaveCommand}" Classes="settings-secondary"

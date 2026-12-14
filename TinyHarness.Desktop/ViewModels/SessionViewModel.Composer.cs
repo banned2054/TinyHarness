@@ -3,6 +3,7 @@ using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Desktop.Models;
+using TinyHarness.Desktop.Presentation.Views.Conversation;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
@@ -483,6 +484,11 @@ public sealed partial class SessionViewModel
     {
         if (native == true || assistance.Route == ImageInputRoute.Native)
             return "当前模型直接读取原图，原图可能包含元数据";
+        if (assistance.IsAvailable && assistance.McpTarget is { } mcp)
+        {
+            var timing = assistance.Route == ImageInputRoute.PreRead ? "预读" : "按需读取";
+            return _factory.Redact($"MCP {mcp.ServerId} / {mcp.Tool} {timing}（{mcp.Mapping}），工具待检查，每次发送需确认");
+        }
         return assistance.Route switch
         {
             ImageInputRoute.PreRead => $"由视觉模型 {assistance.Target?.Profile} / {assistance.Target?.Id} 预读图片，再请求主模型",
@@ -601,7 +607,8 @@ public sealed partial class SessionViewModel
             ProjectAssignmentState = ProjectAssignmentState
         };
         _runtime = await _manager.OpenAsync(Id,
-                                            token => _factory.OpenAsync(request, OnEventAsync, OnApprovalAsync, token),
+                                            token => _factory.OpenAsync(request, OnEventAsync, OnApprovalAsync,
+                                                                        ComposerImageCodec.CanPreviewAsync, token),
                                             _openingCancellation?.Token ?? CancellationToken.None);
         Id                     = _runtime.Id;
         if (_runtime.Host.Session.Title.Name is { } name) Title = name;

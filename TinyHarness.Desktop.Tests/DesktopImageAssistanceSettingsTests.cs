@@ -53,6 +53,53 @@ public sealed class DesktopImageAssistanceSettingsTests
         Assert.That(saved.DefaultProfile, Is.EqualTo("first"));
     }
 
+    [TestCase("image-v1", ImageAssistanceTiming.OnDemand)]
+    [TestCase("images-v1", ImageAssistanceTiming.PreRead)]
+    public async Task McpRequiresExplicitAllowedTargetAndMapping(string mapping, ImageAssistanceTiming timing)
+    {
+        using var root = new TestTempDir();
+        var path = await CreateConfigAsync(root);
+        var config = await UserConfigStore.LoadAsync(path, default);
+        var active = new McpServerSettings
+        {
+            Id = "vision", Enabled = true, Url = "https://vision.invalid/mcp", AllowedTools = ["compare", "describe"]
+        };
+        var servers = new McpServersSettings
+        {
+            Servers = new Dictionary<string, McpServerSettings>
+            {
+                ["vision"] = active,
+                ["off"] = active with { Id = "off", Enabled = false }
+            }
+        };
+        await UserConfigStore.SaveAsync(path, config with { Settings = config.Settings! with { McpServers = servers } }, default);
+        var editor = new ImageAssistanceSettingsViewModel(path);
+        await editor.LoadAsync();
+        editor.SelectedBackend = editor.Backends.Single(choice => choice.Value == ImageAssistanceBackend.Mcp);
+        Assert.That(editor.Tools.Select(tool => tool.Tool), Is.EquivalentTo(new[] { "compare", "describe" }));
+        Assert.That(editor.SelectedTool, Is.Null);
+        editor.SelectedTool = new McpToolChoice("off", "compare");
+        Assert.That(editor.SelectedTool, Is.Null);
+        editor.SelectedTool = editor.Tools.Single(item => item.Tool == "describe");
+        editor.SelectedMapping = "unknown";
+        Assert.That(editor.SaveCommand.CanExecute(null), Is.False);
+        editor.SelectedMapping = mapping;
+        editor.SelectedTiming = editor.Timings.Single(choice => choice.Value == timing);
+        await editor.SaveCommand.ExecuteAsync();
+        Assert.That(editor.SaveCommand.LastError, Is.Null, editor.Notice);
+        var saved = await UserConfigStore.LoadAsync(path, default);
+        Assert.That(saved.Settings!.Media!.Image!.Mcp, Is.EqualTo(new ImageAssistanceMcp("vision", "describe", mapping)));
+        Assert.That(saved.Settings.McpServers!.Servers.Count, Is.EqualTo(2));
+        await editor.LoadAsync();
+        Assert.That(editor.SelectedTiming.Value, Is.EqualTo(timing));
+        Assert.That(editor.SelectedTool, Is.EqualTo(new McpToolChoice("vision", "describe")));
+        Assert.That(editor.SelectedMapping, Is.EqualTo(mapping));
+        editor.AcceptBaseline(saved with { Settings = saved.Settings with { McpServers = null } });
+        Assert.That(editor.SelectedTool, Is.Null);
+        Assert.That(editor.Notice, Does.Contain("vision / describe"));
+        Assert.That(editor.SaveCommand.CanExecute(null), Is.False);
+    }
+
     [TestCase("unsupported")]
     [TestCase("renamed")]
     [TestCase("missing-endpoint")]

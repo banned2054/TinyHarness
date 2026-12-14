@@ -1,5 +1,8 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
+using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Session;
@@ -68,6 +71,8 @@ public sealed class DesktopApprovalProvider(
     Func<DesktopApproval?, ValueTask>? changed,
     Func<string, string>              redact) : IApprovalProvider
 {
+    internal Func<byte[], UserImageAttachment, CancellationToken, Task<bool>>? CanPreviewImageAsync { get; init; }
+
     private readonly object                                                                          _sync = new();
     private          (DesktopApproval Request, TaskCompletionSource<ApprovalResolution> Completion)? _pending;
 
@@ -83,6 +88,13 @@ public sealed class DesktopApprovalProvider(
             return Task.FromResult(ApprovalResolution.Unavailable("No desktop approval channel is available."));
 
         var preparation = request.Preparation;
+        if (preparation.McpImageApproval is not null)
+        {
+            var plan = preparation.ExecutionPlan is WorkspaceAccessState.GuardedTool.GuardedPlan guarded
+                ? guarded.Preparation.ExecutionPlan : preparation.ExecutionPlan;
+            return PromptMcpImagesAsync(request, (plan as McpDispatchPlan)?.ImagePayload, cancellationToken);
+        }
+
         if (preparation.Capability == McpStdioLaunchApprovalRequest.Capability &&
             (redact(preparation.ToolName) != preparation.ToolName || redact(preparation.Summary) != preparation.Summary ||
              preparation.TargetPaths.Any(path => redact(path) != path) ||
@@ -166,6 +178,81 @@ public sealed class DesktopApprovalProvider(
             SavePersistentRuleMatch: null
         }) return true;
         throw new ImageObservationApprovalUnavailableException("The desktop image approval channel could not obtain a valid reply.");
+    }
+
+    /// <summary>
+    ///     <para>对照冻结的派发内容逐图验证预览，只有完整展示后才能批准一次。</para>
+    ///     <para>Checks each preview against the frozen payload before allowing a single approval.</para>
+    /// </summary>
+    private async Task<ApprovalResolution> PromptMcpImagesAsync(
+        ApprovalRequest request, McpImagePayload? payload, CancellationToken cancellationToken)
+    {
+        var unavailable = ApprovalResolution.Unavailable("The complete MCP image request could not be displayed safely.");
+        var preparation = request.Preparation;
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            if (changed is null || CanPreviewImageAsync is null ||
+                !request.IsExternalCall || !request.RequireHumanApproval || request.CanSavePersistentRule ||
+                request.AllowedScopes is not [GrantScope.SingleOperation] ||
+                preparation.ExternalCallTarget is not { } target ||
+                preparation.McpImageApproval is not { } snapshot || payload is null ||
+                snapshot.Mapping is not ("image-v1" or "images-v1") ||
+                snapshot.Images.IsDefaultOrEmpty || snapshot.Images.Length > UserImageInput.MaxAttachments ||
+                snapshot.Mapping == "image-v1" && snapshot.Images.Length != 1 ||
+                payload.Mapping != snapshot.Mapping || payload.Question != snapshot.Question ||
+                !snapshot.Images.SequenceEqual(payload.Images) ||
+                !CanShowLine(target.ServerId) || !CanShowLine(target.OriginalToolName) ||
+                preparation.TargetPaths is not [var destination] ||
+                destination != target.Endpoint.GetLeftPart(UriPartial.Path) || !CanShowLine(destination) ||
+                string.IsNullOrWhiteSpace(snapshot.Question) || !CanShow(snapshot.Question))
+                return unavailable;
+
+            var id = Guid.NewGuid().ToString("N");
+            bool IsPending()
+            {
+                lock (_sync)
+                    return !cancellationToken.IsCancellationRequested &&
+                           _pending is { } approval && approval.Request.Id == id && !approval.Completion.Task.IsCompleted;
+            }
+
+            var previews = new List<DesktopImageApprovalPreview>();
+            var remaining = UserImageInput.MaxInputImageBytes;
+            foreach (var image in snapshot.Images)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var item = image.Attachment;
+                if (!CanShowLine(image.Label) || !CanShowLine(item.MimeType) ||
+                    item.ByteLength is <= 0 or > UserImageInput.MaxImageBytes || item.ByteLength > remaining)
+                    return unavailable;
+                remaining -= item.ByteLength;
+                var original = await payload.ReadOriginal(image, cancellationToken).ConfigureAwait(false);
+                if (original.Length != item.ByteLength) return unavailable;
+                var bytes = original.ToArray();
+                if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != item.Sha256 ||
+                    !await CanPreviewImageAsync(bytes, item, cancellationToken).ConfigureAwait(false))
+                    return unavailable;
+                var label = $"{previews.Count + 1}. {image.Label} · {image.InputId:N} · {item.Width} × {item.Height} · " +
+                            $"{item.MimeType} · {item.ByteLength} 字节";
+                previews.Add(new DesktopImageApprovalPreview(label, bytes, IsPending));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var summary = $"服务 {target.ServerId}\n目的地 {destination}\n原始工具 {target.OriginalToolName}\n参数映射 {snapshot.Mapping}";
+            var pending = new DesktopApproval(id, preparation.ToolName, summary, snapshot.Question, [destination], null,
+                                              request.Level, [GrantScope.SingleOperation], IsExternalCall: true)
+            {
+                ImagePreviews = previews.AsReadOnly()
+            };
+            var result = await PromptAsync(changed, pending, cancellationToken).ConfigureAwait(false);
+            return result is { Kind: ApprovalResolutionKind.Granted, Scope: GrantScope.SingleOperation, SavePersistentRuleMatch: null }
+                or { Kind: ApprovalResolutionKind.Denied } ? result : unavailable;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return unavailable;
+        }
     }
 
     private bool CanShow(string value)

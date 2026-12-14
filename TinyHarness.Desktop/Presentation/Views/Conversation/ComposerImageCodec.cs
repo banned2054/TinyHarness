@@ -33,6 +33,21 @@ internal static class ComposerImageCodec
         }
     }
 
+    internal static async Task<bool> CanPreviewAsync(
+        byte[] bytes, UserImageAttachment image, CancellationToken cancellationToken)
+    {
+        await DecodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var decoded = await Task.Run(() => Decode(bytes, 1600, cancellationToken), cancellationToken).ConfigureAwait(false);
+            return decoded.Mime == image.MimeType && decoded.Width == image.Width && decoded.Height == image.Height;
+        }
+        finally
+        {
+            DecodeGate.Release();
+        }
+    }
+
     internal static async Task<byte[]> PreviewAsync(byte[] bytes, CancellationToken cancellationToken)
     {
         await DecodeGate.WaitAsync(cancellationToken);

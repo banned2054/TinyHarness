@@ -98,7 +98,8 @@ public sealed class DesktopImageAssistanceApprovalTests
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var headless = HeadlessUnitTestSession.StartNew(typeof(MultimodalComposerDraftTests.ComposerTestApp));
-        await headless.Dispatch(async () =>
+        // 明确等待异步回调完成，避免测试结束时预览仍占用共享解码器。
+        await headless.Dispatch<bool>(async () =>
         {
             var png = Convert.FromBase64String(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC");
@@ -118,7 +119,7 @@ public sealed class DesktopImageAssistanceApprovalTests
                 if (cancel)
                 {
                     previewLifetime.Cancel();
-                    Assert.That(async () => await preview.WaitAsync(timeout.Token), Throws.InstanceOf<OperationCanceledException>());
+                    await Assert.CatchAsync<OperationCanceledException>(async () => await preview.WaitAsync(timeout.Token));
                 }
                 else
                 {
@@ -132,6 +133,7 @@ public sealed class DesktopImageAssistanceApprovalTests
                 owner.Close();
                 await preparation.WaitAsync(timeout.Token);
             }
+            return true;
         }, timeout.Token);
     }
 

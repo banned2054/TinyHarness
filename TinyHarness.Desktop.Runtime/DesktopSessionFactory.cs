@@ -161,9 +161,20 @@ public sealed partial class DesktopSessionFactory
     ///         appending errors to the conversation.
     ///     </para>
     /// </summary>
-    public async Task<DesktopSession> OpenAsync(
+    public Task<DesktopSession> OpenAsync(
         DesktopSessionRequest             request,         Func<DesktopEvent, ValueTask> events,
-        Func<DesktopApproval?, ValueTask>? approvalChanged, CancellationToken            cancellationToken)
+        Func<DesktopApproval?, ValueTask>? approvalChanged, CancellationToken            cancellationToken) =>
+        OpenAsync(request, events, approvalChanged, null, cancellationToken);
+
+    /// <summary>
+    ///     <para>为本次会话绑定桌面预览解码器，缺少解码器时不能批准 MCP 图片外发。</para>
+    ///     <para>Binds the desktop preview decoder for this session. Without it MCP image approval is unavailable.</para>
+    /// </summary>
+    internal async Task<DesktopSession> OpenAsync(
+        DesktopSessionRequest request, Func<DesktopEvent, ValueTask> events,
+        Func<DesktopApproval?, ValueTask>? approvalChanged,
+        Func<byte[], UserImageAttachment, CancellationToken, Task<bool>>? canPreviewImageAsync,
+        CancellationToken cancellationToken)
     {
         if (!Enum.IsDefined(request.ProjectAssignmentState))
             throw new ArgumentOutOfRangeException(nameof(request), "The project-assignment state is invalid.");
@@ -201,7 +212,10 @@ public sealed partial class DesktopSessionFactory
             throw new InvalidOperationException("会话存储位置已改变，请刷新后重试。");
         var secrets   = _secrets;
         var redactor  = new DisplaySecretRedactor(secrets);
-        var approvals = new DesktopApprovalProvider(approvalChanged, redactor.Redact);
+        var approvals = new DesktopApprovalProvider(approvalChanged, redactor.Redact)
+        {
+            CanPreviewImageAsync = canPreviewImageAsync
+        };
         var sink      = new DesktopEventSink(events, secrets, request.ShowReasoning);
         var access    = new WorkspaceAccessState(WorkspaceDirectoryIdentity.Capture(root));
         // 用户模式由权限引擎审批；硬只读仍专用于未信任工作区和 worker。

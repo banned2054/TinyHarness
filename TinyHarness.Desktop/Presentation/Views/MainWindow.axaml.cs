@@ -67,7 +67,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception exception)
         {
-            if (!lifetime.IsCancellationRequested && IsCurrent()) session.ShowError(exception);
+            if (!lifetime.IsCancellationRequested && IsCurrent()) session.ReportPreviewFailure(approvalId, exception);
         }
         finally
         {
