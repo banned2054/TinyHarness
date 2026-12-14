@@ -6,7 +6,7 @@
 
 ## 当前活动计划
 
-- [多模态输入支持计划](Docs/multimodal-input-plan.md#vision-model)（第二阶段辅助视觉模型已实现，第 4 轮修复后定向回归通过，待提交）。
+- [多模态输入支持计划](Docs/multimodal-input-plan.md#native-image-progress)的三个图片阶段均已在本地提交。[辅助视觉模型](Docs/multimodal-input-plan.md#vision-model)完成 8 轮审查，[MCP 图片理解](Docs/multimodal-input-plan.md#vision-mcp)完成 5 轮审查。各阶段记录保留原生图片遗留项、受限环境回归失败及真实环境未验范围。
 
 ## 后续方案
 
