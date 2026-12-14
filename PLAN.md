@@ -1,12 +1,12 @@
 # TinyHarness.NET 计划入口
 
-更新日期：2026-12-12。
+更新日期：2026-12-14。
 
 项目当前处于预览阶段，已发布版本见[更新日志](Docs/CHANGELOG.md)。本页维护当前活动计划、后续方案和文档入口。
 
 ## 当前活动计划
 
-- [多模态输入支持计划](Docs/multimodal-input-plan.md)（第一阶段实施与验收中）。
+- [多模态输入支持计划](Docs/multimodal-input-plan.md#vision-model)（第二阶段辅助视觉模型已实现，第 4 轮修复后定向回归通过，待提交）。
 
 ## 后续方案
 
