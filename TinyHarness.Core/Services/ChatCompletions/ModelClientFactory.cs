@@ -3,9 +3,7 @@ using OpenAI;
 using OpenAI.Chat;
 using OpenAI.Responses;
 using System.ClientModel;
-#if DEBUG
 using System.ClientModel.Primitives;
-#endif
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Runtime;
@@ -52,7 +50,13 @@ public static class ModelClientFactory
     public static IChatCompletionClient Create(
         string            model, string endpoint, string apiKey, ChatApiKind api = ChatApiKind.ChatCompletions,
         NetworkSettings?  networkSettings = null, NetworkRoute? providerNetwork = null,
-        ICredentialStore? credentials     = null, ModelTimeouts?  timeouts = null)
+        ICredentialStore? credentials     = null, ModelTimeouts?  timeouts = null) =>
+        CreateCore(model, endpoint, apiKey, api, NetworkRouteResolver.Resolve(networkSettings, providerNetwork),
+                   credentials, timeouts, false);
+
+    internal static IChatCompletionClient CreateCore(
+        string model, string endpoint, string apiKey, ChatApiKind api, ResolvedNetworkRoute network,
+        ICredentialStore? credentials, ModelTimeouts? timeouts, bool disableRetries)
     {
         if (string.IsNullOrWhiteSpace(model)) throw new ArgumentException("A model is required.", nameof(model));
 
@@ -70,7 +74,7 @@ public static class ModelClientFactory
         // Ensure the SDK appends "chat/completions" to the base URL instead of
         // gluing it onto the last path segment.
         var baseUri       = new Uri(endpoint.TrimEnd('/') + "/");
-        var transport     = ProviderTransportFactory.Create(networkSettings, providerNetwork, credentials);
+        var transport     = ProviderTransportFactory.Create(network, credentials, allowRedirects: !disableRetries);
         var routeIdentity = NetworkRouteResolver.BindingIdentity(transport.Route);
         try
         {
@@ -80,6 +84,7 @@ public static class ModelClientFactory
                 Transport      = transport.Transport,
                 NetworkTimeout = PerOperationTimeout(effectiveTimeouts)
             };
+            if (disableRetries) options.RetryPolicy = new ClientRetryPolicy(0);
 #if DEBUG
             options.AddPolicy(new ModelRetryDiagnosticPolicy(model, api), PipelinePosition.PerTry);
 #endif
@@ -99,6 +104,7 @@ public static class ModelClientFactory
                         Transport      = transport.Transport,
                         NetworkTimeout = PerOperationTimeout(effectiveTimeouts)
                     };
+                    if (disableRetries) responsesOptions.RetryPolicy = new ClientRetryPolicy(0);
 #if DEBUG
                     responsesOptions.AddPolicy(new ModelRetryDiagnosticPolicy(model, api), PipelinePosition.PerTry);
                     responsesOptions.AddPolicy(ResponsesSseDiagnosticPolicy.Instance, PipelinePosition.PerCall);

@@ -21,6 +21,14 @@ public sealed record ToolDefinition
     internal Action<ChatToolCall>? ValidateExternalMcpArguments { get; init; }
 
     /// <summary>
+    ///     <para>对普通工具取 SDK 转换之前的原始 JSON，并在追加助手历史前验证。</para>
+    ///     <para>Uses pre-conversion raw JSON for an ordinary tool and validates before appending assistant history.</para>
+    /// </summary>
+    internal Action<ChatToolCall>? ValidateRawModelArguments { get; init; }
+
+    internal bool IsImageObservation { get; init; }
+
+    /// <summary>
     ///     <para>外部 MCP 参数追加或回放前的凭据复核，涵盖宿主新登记的凭据。</para>
     ///     <para>Rechecks credentials before appending or replaying MCP arguments, including newly registered host credentials.</para>
     /// </summary>

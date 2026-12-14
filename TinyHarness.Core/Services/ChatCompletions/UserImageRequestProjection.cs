@@ -30,9 +30,12 @@ internal sealed class UserImageRequestProjection(
         var tokens = 0;
         foreach (var image in ReferencedImages(fact.Input))
             // 供应商计费不同，按分块面积提供保守估值。
-            tokens += 256 + 128 * ((image.Width + 255) / 256) * ((image.Height + 255) / 256);
+            tokens += EstimateImageTokens(image);
         return tokens;
     }
+
+    internal static int EstimateImageTokens(UserImageAttachment image) =>
+        256 + 128 * ((image.Width + 255) / 256) * ((image.Height + 255) / 256);
 
     internal long EstimateEncodedBytes(ChatMessage message) =>
         Accepts(message) && message.ImageInput is { } fact

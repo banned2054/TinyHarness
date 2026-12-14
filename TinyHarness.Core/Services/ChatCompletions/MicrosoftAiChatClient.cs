@@ -167,7 +167,10 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         var enumerationToken = streamAbort.Token;
 
         var mcpTools = request.Tools?.Where(tool => tool.ValidateExternalMcpArguments is not null).ToArray() ?? [];
-        var mcpValidators = mcpTools.ToDictionary(tool => tool.Name, tool => tool.ValidateExternalMcpArguments!, StringComparer.Ordinal);
+        var mcpValidators = request.Tools?.Where(tool => tool.ValidateExternalMcpArguments is not null ||
+                                                        tool.ValidateRawModelArguments is not null)
+                                          .ToDictionary(tool => tool.Name, tool => tool.ValidateExternalMcpArguments ??
+                                                        tool.ValidateRawModelArguments!, StringComparer.Ordinal) ?? [];
         var chatArgumentFragments = _api == ChatApiKind.ChatCompletions
             ? new Dictionary<int, ChatArgumentFragments>()
             : null;
@@ -1037,13 +1040,14 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             {
                 RawRepresentationFactory = _ => CreateResponsesOptions(request.ReasoningEffort, mcpTools)
             };
-        else if (request.Tools is { Count: > 0 } || request.ReasoningEffort is not null)
+        else if (request.Tools is { Count: > 0 } || request.ReasoningEffort is not null || request.MaxOutputTokens is not null)
             options = request.ReasoningEffort is not null || mcpTools.Count > 0
                 ? new ChatOptions { RawRepresentationFactory = _ => CreateChatCompletionsOptions(request.ReasoningEffort, mcpTools) }
                 : new ChatOptions();
         else
             return null;
 
+        options.MaxOutputTokens = request.MaxOutputTokens;
         if (request.Tools is not { Count: > 0 }) return options;
 
         options.Tools ??= [];

@@ -17,6 +17,7 @@ public sealed record ChatCompletionRequest
     public required IReadOnlyList<ChatMessage> Messages { get; init; }
 
     public IReadOnlyList<ToolDefinition>? Tools { get; init; }
+    internal int? MaxOutputTokens { get; init; }
 
     /// <summary>
     ///     <para>由请求投影按用户消息下标提供的有序图文，仅在本次派发中使用。</para>

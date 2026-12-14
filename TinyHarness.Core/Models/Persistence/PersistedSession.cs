@@ -44,6 +44,8 @@ public enum SessionProjectAssignmentState
 /// </remarks>
 public sealed record PersistedSession
 {
+    internal IReadOnlyList<SessionImageObservation> ImageObservations { get; init; } = [];
+
     /// <summary>
     ///     <para>日志中的最近权限模式选择；旧日志未记录时为 null，不恢复临时批准。</para>
     ///     <para>The latest journaled permission mode; null for legacy logs and never a restored temporary approval.</para>

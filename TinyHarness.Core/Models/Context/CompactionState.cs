@@ -41,5 +41,6 @@ public enum CompactionFailureReason
     NoBudgetBenefit,
     ModelRequestFailed,
     IncompleteResponse,
-    ToolCallsNotAllowed
+    ToolCallsNotAllowed,
+    ProtectedSummary
 }

@@ -22,7 +22,7 @@ namespace TinyHarness.Core.Services.ChatCompletions.Configuration;
 ///         the current schema.
 ///     </para>
 /// </summary>
-public static class UserConfigStore
+public static partial class UserConfigStore
 {
     /// <summary>
     ///     <para>覆盖用户配置目录的环境变量；用于便携部署与测试，普通用户无需设置。</para>
@@ -946,6 +946,8 @@ public static class UserConfigStore
         if (settings is not null)
         {
             var settingsNode = new JsonObject();
+            if (settings.Media is { } media)
+                settingsNode["media"] = WriteMediaSettings(media);
             if (settings.SessionTitles is { } titles)
             {
                 titles.Validate();
@@ -1405,6 +1407,7 @@ public static class UserConfigStore
 
         settings = new UserConfigSettings
         {
+            Media         = BindMediaSettings(rawRoot.GetProperty("settings")),
             SessionTitles = BindSessionTitles(settingsNode, filePath),
             Permissions   = BindPermissions(settingsNode, filePath),
             RunBudget     = BindRunBudget(settingsNode, filePath),

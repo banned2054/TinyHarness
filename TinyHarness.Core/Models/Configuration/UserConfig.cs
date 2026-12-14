@@ -122,6 +122,8 @@ public sealed record UserProfile
 /// </summary>
 public sealed record UserConfigSettings
 {
+    public MediaSettings? Media { get; init; }
+
     /// <summary>
     ///     <para>自动命名使用的独立模型配置；缺省跟随当前会话模型。</para>
     ///     <para>Independent automatic-title model settings; defaults to the current session model.</para>

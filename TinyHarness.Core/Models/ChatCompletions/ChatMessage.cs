@@ -18,6 +18,9 @@ public sealed record ChatMessage
 
     internal SessionImageInputFact? ImageInput { get; init; }
 
+    internal string? ProjectedImageObservation { get; init; }
+    internal string? ProjectedCompactionSummary { get; init; }
+
     /// <summary>
     ///     <para>按到达顺序保存的助手文本消息；旧协议为空，拼接正文必须与 Content 一致。</para>
     ///     <para>Assistant text messages in arrival order; null for legacy protocols, with concatenated text matching Content.</para>

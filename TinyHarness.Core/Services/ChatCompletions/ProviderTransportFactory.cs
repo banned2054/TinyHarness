@@ -20,10 +20,12 @@ public static class ProviderTransportFactory
     ///     <para>Creates an SDK transport with a dedicated connection pool; the caller owns and disposes the result.</para>
     /// </summary>
     public static ProviderHttpTransport Create(NetworkSettings?  settings, NetworkRoute? providerOverride,
-                                               ICredentialStore? credentials = null)
+                                               ICredentialStore? credentials = null) =>
+        Create(NetworkRouteResolver.Resolve(settings, providerOverride), credentials, allowRedirects: true);
+
+    internal static ProviderHttpTransport Create(ResolvedNetworkRoute route, ICredentialStore? credentials, bool allowRedirects)
     {
-        var route  = NetworkRouteResolver.Resolve(settings, providerOverride);
-        var client = CreateHttpClient(route, credentials, limitImageBodies: true);
+        var client = CreateHttpClient(route, credentials, limitImageBodies: true, allowRedirects: allowRedirects);
         try
         {
             return new ProviderHttpTransport(route, client, new HttpClientPipelineTransport(client));
@@ -44,9 +46,9 @@ public static class ProviderTransportFactory
         CreateHttpClient(NetworkRouteResolver.Resolve(settings, providerOverride), credentials);
 
     private static HttpClient CreateHttpClient(ResolvedNetworkRoute route, ICredentialStore? credentials,
-                                               bool limitImageBodies = false)
+                                               bool limitImageBodies = false, bool allowRedirects = true)
     {
-        var handler = new SocketsHttpHandler();
+        var handler = new SocketsHttpHandler { AllowAutoRedirect = allowRedirects };
         try
         {
             switch (route.Mode)

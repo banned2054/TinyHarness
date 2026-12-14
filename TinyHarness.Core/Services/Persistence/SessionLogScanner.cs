@@ -413,6 +413,7 @@ internal static class SessionLogScanner
                 case "permission-grant-event" :
                 case "run-amendment" :
                 case "work-item" :
+                case SessionImageObservation.Kind :
                     SessionStoreWriter.ValidateControlRecord(record with { Id = string.Empty });
                     break;
                 case "checkpoint" :

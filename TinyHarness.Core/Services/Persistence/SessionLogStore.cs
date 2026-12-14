@@ -358,7 +358,8 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                                                         $"typed payload: {ex.Message}", ex);
                     }
                 }
-                else if (record.Kind is "run-amendment" or "work-item" or "permission-grant-event" or "session-title" or "user-input")
+                else if (record.Kind is "run-amendment" or "work-item" or "permission-grant-event" or "session-title" or "user-input"
+                                        or SessionImageObservation.Kind)
                 {
                     ValidateControlRecord(record);
                     normalized[i] = record with { Id = recordId };
@@ -730,8 +731,19 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                 context.CheckpointModelSelectionRevision;
             if (!string.Equals(nextCheckpointFingerprint, checkpointFingerprint, StringComparison.Ordinal))
             {
+                var checkpointState = position.HasState ? context.State : null;
+                // 只保护本次新写的摘要。已有检查点按原指纹保留，canonical 原话不经过摘要过滤。
+                if (checkpointState is { } candidate &&
+                    (context.ContainsDerivedContentCredential(candidate.Summary) || _redactor.ContainsKnownSecret(candidate.Summary)))
+                {
+                    var withheld = ConversationContext.WithheldCompactionSummary;
+                    checkpointState = candidate with
+                    {
+                        Summary = TokenEstimator.EstimateText(withheld) <= TokenEstimator.EstimateText(candidate.Summary) ? withheld : "…"
+                    };
+                }
                 if (position.HasState || checkpointFingerprint is not null)
-                    Add("compaction-checkpoint", new SessionLogCheckpoint(position.HasState ? context.State : null,
+                    Add("compaction-checkpoint", new SessionLogCheckpoint(checkpointState,
                                                                           position.HasState,
                                                                           position.FoldStartMessageIndex,
                                                                           position.FoldEndMessageIndex,
@@ -1116,6 +1128,9 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                 (record.Payload.Deserialize(SessionImageJsonContext.Default.SessionImageInputFact)
               ?? throw new InvalidDataException("Missing user-input fact.")).ValidateAndGetText();
                 break;
+            case SessionImageObservation.Kind :
+                SessionImageObservation.Read(record.Payload);
+                break;
             case "work-item" :
                 (record.Payload.Deserialize(SessionLogJsonContext.Default.SessionWorkItem)
               ?? throw new InvalidDataException("Missing work-item payload.")).Validate();
@@ -1315,6 +1330,7 @@ public static class SessionStoreReader
         private readonly List<ProjectInstructionRecord> _projectInstructionRecords = [];
         private readonly List<PersistedTurn> _turns = [];
         private readonly Dictionary<Guid, SessionImageInputFact> _imageInputs = [];
+        private readonly Dictionary<Guid, SessionImageObservation> _imageObservations = [];
         private readonly HashSet<Guid> _canonicalImageInputs = [];
         private readonly HashSet<Guid> _displayedImageInputs = [];
         private readonly HashSet<string> _unknownSideEffectCalls = new(StringComparer.Ordinal);
@@ -1402,6 +1418,21 @@ public static class SessionStoreReader
                         if (inputFact.ModelEpoch != (_modelSelections.LastOrDefault()?.ContinuationEpoch ?? 0) ||
                             !_imageInputs.TryAdd(inputFact.Input.Id, inputFact))
                             throw new SessionStoreException($"Session '{sessionId}' repeats an image input ID or has an invalid image target.");
+                        break;
+                    case SessionImageObservation.Kind :
+                        var observation = SessionImageObservation.Read(record.Payload);
+                        if (!_turns.Any(turn => turn.Runs.Any(run => run.Id == observation.RunId)) ||
+                            observation.Images.Any(image => !_canonicalImageInputs.Contains(image.InputId) ||
+                                !_imageInputs[image.InputId].Input.Attachments.Any(attachment =>
+                                    attachment.Id == image.ImageId && attachment.Sha256 == image.Sha256 &&
+                                    attachment.Number == image.Number)) ||
+                            (_imageObservations.TryGetValue(observation.Id, out var previousObservation) &&
+                             (previousObservation.Status != ImageObservationStatus.Unknown ||
+                              previousObservation.Key != observation.Key ||
+                              previousObservation.RunId != observation.RunId ||
+                              previousObservation.ToolCallId != observation.ToolCallId)))
+                            throw new SessionStoreException("Image observation has inconsistent run or source identity.");
+                        _imageObservations[observation.Id] = observation;
                         break;
                     case "turn" :
                         var turn = Read<SessionLogTurn>(record.Payload, SessionLogJsonContext.Default.SessionLogTurn);
@@ -1741,6 +1772,7 @@ public static class SessionStoreReader
                 Turns      = _turns,
                 Amendments = _amendments.Values.ToArray(),
                 WorkItems  = _workItems.Values.ToArray(),
+                ImageObservations = _imageObservations.Values.ToArray(),
                 Conversation = new PersistedConversation
                 {
                     Messages                         = _messages,
