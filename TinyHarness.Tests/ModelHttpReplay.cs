@@ -31,7 +31,8 @@ internal class ModelHttpReplay(params string[] replies) : HttpMessageHandler
     protected virtual HttpContent CreateContent(string reply) => new StringContent(reply, Encoding.UTF8, "text/event-stream");
 
     internal static MicrosoftAiChatClient CreateClient(
-        HttpClient http, ChatApiKind api, string model, string address, string apiKey, PipelinePolicy? responsesPolicy = null)
+        HttpClient http, ChatApiKind api, string model, string address, string apiKey,
+        PipelinePolicy? responsesPolicy = null, bool disableRetries = false)
     {
         var transport = new HttpClientPipelineTransport(http);
         var endpoint = new Uri(address);
@@ -39,13 +40,15 @@ internal class ModelHttpReplay(params string[] replies) : HttpMessageHandler
         if (api == ChatApiKind.ChatCompletions)
             return new MicrosoftAiChatClient(new ChatClient(model, key, new OpenAIClientOptions
             {
-                Endpoint = endpoint, Transport = transport
+                Endpoint = endpoint, Transport = transport,
+                RetryPolicy = disableRetries ? new ClientRetryPolicy(0) : ClientRetryPolicy.Default
             }).AsIChatClient(), api);
 
 #pragma warning disable OPENAI001
         var options = new ResponsesClientOptions
         {
-            Endpoint = endpoint, Transport = transport
+            Endpoint = endpoint, Transport = transport,
+            RetryPolicy = disableRetries ? new ClientRetryPolicy(0) : ClientRetryPolicy.Default
         };
         if (responsesPolicy is not null) options.AddPolicy(responsesPolicy, PipelinePosition.PerCall);
         return new MicrosoftAiChatClient(new ResponsesClient(key, options).AsIChatClient(model), api);
