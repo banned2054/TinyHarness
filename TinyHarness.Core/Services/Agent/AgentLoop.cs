@@ -294,7 +294,7 @@ public sealed partial class AgentLoop
             EnsureCompleteToolGroups();
         }
 
-        if (ImageProjection is null && ImageObservation is null && ContainsImageReplayCredential is null)
+        if (ImageProjection is null && ImageObservation is null && McpImages is null && ContainsImageReplayCredential is null)
             return await RunTurnCoreAsync(systemPrompt, userInput, cancellationToken).ConfigureAwait(false);
 
         _context.ImageProjection = ImageProjection;
@@ -364,8 +364,8 @@ public sealed partial class AgentLoop
             }
 
             await PublishEventAsync(HostEventKind.RunStarted, null, cancellationToken).ConfigureAwait(false);
-            if (userInput.ImageInput is { } initial && ImageObservation is { } vision)
-                await vision.RegisterInputAsync(initial, cancellationToken).ConfigureAwait(false);
+            if (userInput.ImageInput is { } initial)
+                await RegisterImageAsync(initial, cancellationToken).ConfigureAwait(false);
 
             while (_options.MaxAgentSteps == 0 || steps < _options.MaxAgentSteps)
             {
@@ -400,7 +400,10 @@ public sealed partial class AgentLoop
                 var requestVersion = _control?.CaptureModelRequestVersion();
                 var request = BuildRequest(definitions, permissionNotice);
                 if (PublishImageInspection)
-                    ImageObservation!.SetPublishedInputs(_context.InspectionInputs());
+                {
+                    ImageObservation?.SetPublishedInputs(_context.InspectionInputs());
+                    McpImages?.SetPublishedInputs(_context.InspectionInputs());
+                }
 
                 // 按最终消息视图复核窗口，图片投影在读取原件前复核编码字节。
                 if (_options.Context is { } context)
@@ -600,10 +603,14 @@ public sealed partial class AgentLoop
                 InstructionBoundaryCheck? approvalRefresh = null;
                 foreach (var item in round)
                 {
+                    if (item.Preparation!.McpImageApproval is not null) McpImages?.Track(item.Preparation, roundRecords[item.Call.Id]);
                     var authorization = _permissions is null
                         ? AuthorizationOutcome.Granted
                         : await AuthorizeAsync(item.Preparation!, roundRecords, cancellationToken);
                     authorized.Add(new AuthorizedRoundCall(item, authorization));
+                    if (!authorization.Allowed && item.Preparation.McpImageApproval is not null && McpImages is not null)
+                        await McpImages.FinishAsync(item.Preparation, authorization.RefusalStatus, authorization.Reason)
+                                        .ConfigureAwait(false);
                     if (_control?.HasAmendments == true) break;
                     if (_instructionBoundary is null || _permissions is null) continue;
                     var check =
@@ -808,6 +815,8 @@ public sealed partial class AgentLoop
                         if (record.SideEffects && _executionCheckpoint is not null)
                             await _executionCheckpoint(_toolCallRecords.Select(call => call.Snapshot()).ToArray(),
                                                        cancellationToken).ConfigureAwait(false);
+                        if (item.RoundCall.Preparation!.McpImageApproval is not null && McpImages is not null)
+                            await McpImages.RecordIntentAsync(item.RoundCall.Preparation, cancellationToken).ConfigureAwait(false);
                         await PublishEventAsync(HostEventKind.ToolStarted, item.RoundCall.Preparation!,
                                                 cancellationToken).ConfigureAwait(false);
                         cancellationToken.ThrowIfCancellationRequested();
@@ -988,6 +997,9 @@ public sealed partial class AgentLoop
                     {
                         CountDispatch();
                         result       = ex.Result;
+                        if (item.RoundCall.Preparation!.McpImageApproval is not null && McpImages is not null)
+                            await McpImages.FinishAsync(item.RoundCall.Preparation, ImageObservationStatus.Unknown, result.Content)
+                                            .ConfigureAwait(false);
                         record.State = ToolCallExecutionState.UnknownResult;
                         _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
                                                          result.Content));
@@ -1023,9 +1035,18 @@ public sealed partial class AgentLoop
                         throw;
                     }
 
+                    if (result.ConfirmedNotDispatched && item.RoundCall.Preparation!.McpImageApproval is not null)
+                    {
+                        await RecordImageNotStartedAsync(item.RoundCall.Preparation, record, result).ConfigureAwait(false);
+                        _context.Append(ChatMessage.Tool(record.ToolName, record.CallId, result.Content));
+                        cancellationToken.ThrowIfCancellationRequested();
+                        continue;
+                    }
+
                     // 未被最终守卫废弃的派发才计入执行预算并重置指令延期次数。
                     CountDispatch();
 
+                    if (item.RoundCall.Preparation!.McpImageApproval is not null) result = ProtectImageResult(result);
                     if (record.Capability == InspectMediaTool.Capability &&
                         ImageObservationText.IsUnsafeToolResult(result.Content, IsImageCredential))
                         result = result with { Succeeded = false, Content = "The auxiliary observation result was withheld because it contained protected content." };
@@ -1055,6 +1076,9 @@ public sealed partial class AgentLoop
                                 Compactions        = compactions
                             }).ConfigureAwait(false);
                         }
+
+                    if (item.RoundCall.Preparation.McpImageApproval is not null && McpImages is not null)
+                        await FinishMcpImageAsync(item.RoundCall.Preparation, record, result).ConfigureAwait(false);
 
                     if (result.ExecutionIncomplete ||
                         result.PatchChanges?.Any(change => change.State == PatchChange.UnknownState) == true)
@@ -1148,6 +1172,7 @@ public sealed partial class AgentLoop
         result = result with
         {
             Budget = budget,
+            ToolExecutions = McpImages is null ? result.ToolExecutions : budget?.ToolExecutions ?? result.ToolExecutions,
             Status = budget?.LimitReason is not null ? AgentStatus.BudgetLimitReached : result.Status,
             Error = budget?.LimitReason is { } reason
                 ? $"Run budget reached: {reason}. {result.Error}".TrimEnd()
@@ -1167,6 +1192,7 @@ public sealed partial class AgentLoop
         try
         {
             await _recorder.CompleteAsync(result, _context.Messages, CancellationToken.None).ConfigureAwait(false);
+            if (McpImages is not null) await McpImages.SettlePendingAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1760,6 +1786,7 @@ public sealed partial class AgentLoop
                 return new ToolResult
                 {
                     Succeeded = false,
+                    ConfirmedNotDispatched = preparation.McpImageApproval is not null,
                     Content   = normalEvaluation.Reason
                 };
 
@@ -1890,12 +1917,13 @@ public sealed partial class AgentLoop
         ITool tool, ToolPreparation preparation, PermissionEngine.DispatchAuthorization? authorization,
         Func<CancellationToken, Task> checkFinalDispatch, CancellationToken cancellationToken)
     {
-        async Task RecheckAndCommitExternalDispatchAsync(Action commit, CancellationToken token)
+        async Task RecheckAndCommitExternalDispatchAsync(
+            Func<CancellationToken, Task>? validateTarget, Action commit, CancellationToken token)
         {
             try
             {
                 await checkFinalDispatch(token).ConfigureAwait(false);
-                await CommitBeforeAmendmentAsync(commit, token).ConfigureAwait(false);
+                await CommitBeforeAmendmentAsync(commit, token, validateTarget).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (token.IsCancellationRequested)
             {

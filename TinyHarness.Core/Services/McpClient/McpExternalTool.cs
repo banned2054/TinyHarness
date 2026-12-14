@@ -79,6 +79,8 @@ internal sealed class McpDispatchPlan
 
     internal required long WorkspaceRevision { get; init; }
 
+    internal McpImagePayload? ImagePayload { get; init; }
+
     internal McpDispatchPermit Permit { get; } = new();
 }
 
@@ -111,21 +113,28 @@ internal sealed class McpExternalTool : ITool
     private readonly McpRunToolSet       _run;
     private readonly McpToolRegistration _registration;
     private readonly ExternalCallTarget _target;
+    private readonly McpImageToolBinding? _imageBinding;
+    private readonly McpImageMapping? _imageMapping;
 
     public ToolDefinition Definition { get; }
 
-    internal McpExternalTool(McpToolProvider owner, McpRunToolSet run, McpToolRegistration registration)
+    internal McpExternalTool(McpToolProvider owner, McpRunToolSet run, McpToolRegistration registration,
+                             McpImageToolBinding? imageBinding = null, McpImageMapping? imageMapping = null)
     {
         _owner        = owner;
         _run          = run;
         _registration = registration;
+        _imageBinding = imageBinding;
+        _imageMapping = imageMapping;
         _target       = new ExternalCallTarget(registration.ServerId, registration.OriginalToolName, registration.Endpoint);
         Definition = new ToolDefinition
         {
-            Name              = registration.ToolName,
-            Description       = BuildDescription(registration),
-            Parameters        = registration.Schema,
+            Name              = imageBinding?.Definition.Name ?? registration.ToolName,
+            Description       = imageBinding?.Definition.Description ?? BuildDescription(registration),
+            Parameters        = imageBinding?.Definition.Parameters ?? (JsonObject)registration.Schema.DeepClone(),
+            IsImageObservation = imageBinding is not null,
             ValidateExternalMcpArguments = ValidateModelArguments,
+            ValidateRawModelArguments = imageBinding is null ? null : ValidateModelArguments,
             ValidateExternalMcpCredentials = RejectCredentialsAtModelBoundary,
             ExternalCallTarget = _target
         };
@@ -137,8 +146,9 @@ internal sealed class McpExternalTool : ITool
     /// </summary>
     private void ValidateModelArguments(ChatToolCall call)
     {
-        McpArguments.Parse(call, _owner.Limits);
+        var arguments = McpArguments.Parse(call, _owner.Limits);
         RejectCredentialsAtModelBoundary(call);
+        _imageBinding?.ValidateArguments(arguments);
     }
 
     private void RejectCredentialsAtModelBoundary(ChatToolCall call) =>
@@ -170,6 +180,19 @@ internal sealed class McpExternalTool : ITool
         var arguments = McpArguments.Parse(call, _owner.Limits);
         var argumentsJson = arguments.ToJsonString();
         RejectProtectedCredentials(argumentsJson, "MCP call refused at preparation because ");
+        McpImagePayload? images = null;
+        if (_imageBinding is not null)
+        {
+            _imageBinding.ValidateArguments(arguments);
+            var selected = _imageBinding.Prepare(arguments);
+            if (_imageMapping is null || selected.Mapping != _imageMapping.Name)
+                throw new InvalidDataException("The selected MCP image mapping does not match the discovered tool.");
+            images = _imageMapping.Freeze(selected.Question, selected.Images, selected.ReadOriginal);
+            using var question = JsonDocument.Parse(JsonValue.Create(images.Question)!.ToJsonString());
+            if (_run.ContainsArgumentCredential(question.RootElement) ||
+                images.Images.Any(image => _run.ContainsCredential(image.Label)))
+                throw new InvalidDataException("MCP image call refused at preparation because " + CredentialBlockReason);
+        }
 
         // 目的地取规范化 URI 的 scheme、主机与路径；已校验的 URL 不含 userinfo、查询串与片段。
         var endpoint = _registration.Endpoint.GetLeftPart(UriPartial.Path);
@@ -177,6 +200,11 @@ internal sealed class McpExternalTool : ITool
         // 会话约束把这次操作绑定到 server、原始工具名、目的地与参数摘要：拒绝记忆据此精确匹配同一操作。
         var constraint = $"mcp.call;server={_registration.ServerId};tool={_registration.OriginalToolName};url={endpoint};" +
                          $"args={McpFingerprint.Of(argumentsJson)}";
+        if (images is not null)
+            constraint += $";mapping={images.Mapping};question={McpFingerprint.Of(images.Question)};images=" +
+                          McpFingerprint.Of(string.Join('\n', images.Images.Select(image =>
+                              $"{image.InputId:D}\n{image.Label}\n{image.Attachment.Id:D}\n" +
+                              $"{image.Attachment.MimeType}\n{image.Attachment.Sha256}")));
         return new ToolPreparation
         {
             ToolName               = Definition.Name,
@@ -184,6 +212,7 @@ internal sealed class McpExternalTool : ITool
             Arguments              = arguments,
             Capability             = ToolCapabilities.McpCall,
             Summary                = BuildSummary(endpoint, arguments),
+            McpImageApproval       = images is null ? null : new McpImageApproval(images.Mapping, images.Question, images.Images),
             RiskLevel              = ToolRiskLevel.Standard,
             SessionConstraint      = constraint,
             SessionGrantConstraint = constraint,
@@ -200,7 +229,8 @@ internal sealed class McpExternalTool : ITool
                 Owner             = this,
                 Registration      = _registration,
                 Arguments         = (JsonObject)arguments.DeepClone(),
-                WorkspaceRevision = _owner.WorkspaceAccess.Revision
+                WorkspaceRevision = _owner.WorkspaceAccess.Revision,
+                ImagePayload      = images
             }
         };
     }
@@ -246,15 +276,66 @@ internal sealed class McpExternalTool : ITool
 
         if (ValidateWorkspace(plan) is { } workspaceBlock) return NotExecuted(workspaceBlock);
 
-        // 参数取自冻结计划的副本，按原始 JSON 类型逐项转成 JsonElement，保留数字原文与显式 null。
+        McpImageArguments? imageArguments = null;
+        if (plan.ImagePayload is { } images)
+        {
+            if (preparation.McpImageApproval is not { } approved ||
+                approved.Mapping != images.Mapping ||
+                approved.Question != images.Question ||
+                !approved.Images.SequenceEqual(images.Images) ||
+                preparation.ExternalCallTarget != _target)
+                return NotExecuted("the approved image manifest or destination changed.");
+
+            try
+            {
+                imageArguments = await images.EncodeAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+            {
+                return NotExecuted("an approved image could not be verified and encoded.");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return NotExecuted("the run was cancelled before the image request was sent.");
+            }
+        }
+
+        // 普通参数仍来自冻结副本；图片参数仅对 SDK 可见。
         using var document = JsonDocument.Parse(plan.Arguments.ToJsonString());
         var parameters = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var property in document.RootElement.EnumerateObject())
             parameters[property.Name] = property.Value.Clone();
 
-        var voided        = await ValidateConfigurationAsync(plan, cancellationToken).ConfigureAwait(false);
+        var voided = await ValidateConfigurationAsync(plan, cancellationToken).ConfigureAwait(false);
+        if (_imageBinding is not null) await ValidateImageTargetAsync(cancellationToken).ConfigureAwait(false);
+
+        async Task ValidateImageTargetAsync(CancellationToken token)
+        {
+            if (voided is not null || _imageBinding is null) return;
+            try
+            {
+                if (!await _imageBinding.IsCurrentAsync(token).ConfigureAwait(false))
+                    voided = "the selected MCP image mapping or target changed after approval.";
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or InvalidDataException)
+            {
+                voided = "the selected MCP image mapping or target could not be verified.";
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                voided = "the run was cancelled before the image request was sent.";
+            }
+        }
+
+        async Task RecheckImageDispatchAsync(CancellationToken token)
+        {
+            // 末次指令检查和等待补充受理期间，原批准的目标可能已被替换。
+            await ValidateImageTargetAsync(token).ConfigureAwait(false);
+            voided ??= await ValidateConfigurationAsync(plan, token).ConfigureAwait(false);
+        }
+
         var connection    = plan.Registration.Connection;
-        var attempt       = new McpDispatchAttempt();
+        var attempt       = new McpDispatchAttempt(imageArguments is null ? null : _owner.Limits.MaxImageRequestBytes);
         var guard         = connection.Guard;
         var blockedBefore = guard.Blocked;
 
@@ -269,20 +350,30 @@ internal sealed class McpExternalTool : ITool
             }
 
             // 等待审批期间宿主可能登记新密钥，必须在许可装填前再次检查冻结参数。
-            if (_run.ContainsArgumentCredential(document.RootElement))
+            if (_run.ContainsArgumentCredential(document.RootElement) ||
+                imageArguments is not null && _run.ContainsArgumentCredential(imageArguments.Parameters["question"]) ||
+                plan.ImagePayload?.Images.Any(image => _run.ContainsCredential(image.Label)) == true)
             {
                 voided = CredentialBlockReason;
                 return;
             }
 
+            // 异步重读服务配置期间，宿主也可能切换当前图片目标。
+            if (_imageBinding?.MatchesActiveTarget?.Invoke() == false)
+            {
+                voided = "the selected MCP image mapping or target changed after approval.";
+                return;
+            }
             guard.Arm(attempt);
         }
 
         // 这里的阻断须交回主循环结算，不能归入 SDK 发送失败。
-        await evidence.RecheckAndCommitAsync(ArmIfCurrent, cancellationToken).ConfigureAwait(false);
+        await evidence.RecheckAndCommitAsync(_imageBinding is null ? null : RecheckImageDispatchAsync,
+                                             ArmIfCurrent, cancellationToken).ConfigureAwait(false);
         if (voided is not null) return NotExecuted(voided);
 
         ToolResult result;
+        var serverReportedError = false;
         try
         {
             CallToolResult response;
@@ -297,7 +388,7 @@ internal sealed class McpExternalTool : ITool
                 response = await connection.Client.CallToolAsync(new CallToolRequestParams
                 {
                     Name      = _registration.OriginalToolName,
-                    Arguments = parameters
+                    Arguments = imageArguments?.Parameters ?? parameters
                 }, timeout.Token).ConfigureAwait(false);
             }
             finally
@@ -306,7 +397,10 @@ internal sealed class McpExternalTool : ITool
                 guard.Disarm(attempt);
             }
 
-            result = McpResultFormatter.Format(_target, response, connection.Credentials, _owner.Limits.MaxResultCharacters);
+            serverReportedError = response.IsError == true;
+            var limit = _owner.Limits.MaxResultCharacters;
+            if (_imageBinding?.ResultCharacterLimit is { } observationLimit) limit = Math.Min(limit, observationLimit);
+            result = McpResultFormatter.Format(_target, response, connection.Credentials, limit, imageArguments);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -314,7 +408,8 @@ internal sealed class McpExternalTool : ITool
         }
 
         _run.Report(McpDiagnosticKind.Outcome, _registration, preparation.CallId,
-                    result.Succeeded ? "succeeded" : "dispatched once; the server reported an error (isError)");
+                    result.Succeeded ? "succeeded" : serverReportedError ? "dispatched once; the server reported an error (isError)" :
+                    "dispatched once; the image result was rejected");
         return result;
     }
 
@@ -403,6 +498,9 @@ internal sealed class McpExternalTool : ITool
                                   "unknown result (timed out after sending)");
         }
 
+        if (!attempt.Attempted && McpFailures.Contains<McpImageRequestTooLargeException>(failure))
+            return NotExecuted("the encoded image request exceeds the transport limit.");
+
         if (!attempt.Attempted)
             return NotExecuted("the request could not be sent (" + McpFailures.Describe(failure) + ").");
 
@@ -444,6 +542,7 @@ internal sealed class McpExternalTool : ITool
         return new ToolResult
         {
             Succeeded = false,
+            ConfirmedNotDispatched = _imageBinding is not null,
             TimedOut  = timedOut,
             Content   = $"MCP tool {McpResultFormatter.Quote(_registration.OriginalToolName)} on server " +
                         $"{McpResultFormatter.Quote(_registration.ServerId)} was not executed: {reason}"

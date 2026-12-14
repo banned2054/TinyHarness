@@ -16,10 +16,15 @@ public sealed partial class AgentLoop
     ///     <para>在运行补充受理边界内执行同步提交；补充已经入队时延后本次派发。</para>
     ///     <para>Commits synchronously at the amendment acceptance boundary, deferring dispatch if an amendment is queued.</para>
     /// </summary>
-    private async Task CommitBeforeAmendmentAsync(Action commit, CancellationToken cancellationToken)
+    private Task CommitBeforeAmendmentAsync(Action commit, CancellationToken cancellationToken) =>
+        CommitBeforeAmendmentAsync(commit, cancellationToken, null);
+
+    private async Task CommitBeforeAmendmentAsync(
+        Action commit, CancellationToken cancellationToken, Func<CancellationToken, Task>? validateTarget)
     {
         if (_control is null)
         {
+            if (validateTarget is not null) await validateTarget(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             commit();
             return;
@@ -27,7 +32,7 @@ public sealed partial class AgentLoop
 
         try
         {
-            if (!await _control.TryCommitBeforeAmendmentAsync(commit, cancellationToken).ConfigureAwait(false))
+            if (!await _control.TryCommitBeforeAmendmentAsync(commit, cancellationToken, validateTarget).ConfigureAwait(false))
                 throw FinalDispatchBlockedException.ForAmendment();
         }
         catch (RunJournalUnavailableException ex)
@@ -63,8 +68,8 @@ public sealed partial class AgentLoop
             await _control.ApplyAsync(amendment, cancellationToken).ConfigureAwait(false);
             await PublishEventAsync(HostEventKind.RunControlChanged, "amendment-applied", cancellationToken)
                .ConfigureAwait(false);
-            if (amendment.ImageInput is { } imageInput && ImageObservation is { } vision)
-                await vision.RegisterInputAsync(imageInput, cancellationToken).ConfigureAwait(false);
+            if (amendment.ImageInput is { } imageInput)
+                await RegisterImageAsync(imageInput, cancellationToken).ConfigureAwait(false);
         }
 
         return pending.Count > 0;

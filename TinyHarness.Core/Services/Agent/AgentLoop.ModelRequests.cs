@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions;
@@ -223,10 +224,15 @@ public sealed partial class AgentLoop
     private static void ValidateBoundToolArguments(ChatMessage assistant, IReadOnlyList<ToolDefinition>? definitions)
     {
         if (assistant.ToolCalls is null || definitions is null) return;
+        var hasMcpImage = assistant.ToolCalls.Any(call => definitions.Any(tool =>
+            tool.Name == call.FunctionName && tool.IsImageObservation && tool.ValidateExternalMcpArguments is not null));
         foreach (var call in assistant.ToolCalls)
         {
             var definition = definitions.FirstOrDefault(tool => tool.Name == call.FunctionName);
-            definition?.ValidateRawModelArguments?.Invoke(call);
+            if (definition?.IsImageObservation == true && call.Id.Length > SessionImageObservation.MaxToolCallIdLength)
+                throw new InvalidDataException("The image tool call ID exceeds the observation storage limit.");
+            var validate = definition?.ValidateRawModelArguments ?? (hasMcpImage ? definition?.ValidateExternalMcpArguments : null);
+            validate?.Invoke(call);
             if (definition?.IsImageObservation == true && ImageObservationText.ContainsImagePayload(assistant.Content))
                 throw new InvalidDataException("The image tool batch was refused because the assistant text contains image data or an image URL.");
         }
@@ -260,7 +266,8 @@ public sealed partial class AgentLoop
             foreach (var call in message.ToolCalls ?? [])
             {
                 var facts = identities[(call.Id, call.FunctionName)];
-                var imageCall = facts.Any(record => record.Capability == InspectMediaTool.Capability);
+                var imageCall = facts.Any(record => record.Capability == InspectMediaTool.Capability ||
+                                                    record.Capability == ToolCapabilities.McpCall && record.ToolName == InspectMediaTool.Name);
                 if (imageCall)
                 {
                     imageCalls.Add(call.Id);

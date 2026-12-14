@@ -587,10 +587,10 @@ public sealed partial class MultimodalVisionModelTests
 
     private static Task<bool> Yes(ImageObservationApproval _, CancellationToken token) => Task.FromResult(true);
 
-    private static string[] References(PreparedUserImageInput images) => images.Input.Attachments
+    internal static string[] References(PreparedUserImageInput images) => images.Input.Attachments
         .Select(image => ImageObservationSource.ReferenceFor(images.Input.Id, image.Id)).ToArray();
 
-    private static void EnqueueTool(FakeChatClient main, string[] attachments, string question, string id)
+    internal static void EnqueueTool(FakeChatClient main, string[] attachments, string question, string id)
     {
         var parameters = new JsonObject
         {
@@ -626,7 +626,7 @@ public sealed partial class MultimodalVisionModelTests
             $"\"model\":\"mock\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{finish}}}]}}\n\n";
     }
 
-    private static PreparedUserImageInput CreateImages(string leadingText = "Compare ")
+    internal static PreparedUserImageInput CreateImages(string leadingText = "Compare ")
     {
         var content = new[]
         {

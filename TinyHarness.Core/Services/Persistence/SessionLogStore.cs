@@ -1430,7 +1430,9 @@ public static class SessionStoreReader
                              (previousObservation.Status != ImageObservationStatus.Unknown ||
                               previousObservation.Key != observation.Key ||
                               previousObservation.RunId != observation.RunId ||
-                              previousObservation.ToolCallId != observation.ToolCallId)))
+                              previousObservation.ToolCallId != observation.ToolCallId ||
+                              previousObservation.McpInvocationId != observation.McpInvocationId ||
+                              previousObservation.McpMapping != observation.McpMapping)))
                             throw new SessionStoreException("Image observation has inconsistent run or source identity.");
                         _imageObservations[observation.Id] = observation;
                         break;

@@ -17,7 +17,8 @@ public sealed record MediaSettings
 public enum ImageAssistanceBackend
 {
     Disabled,
-    Model
+    Model,
+    Mcp
 }
 
 /// <summary>
@@ -38,6 +39,12 @@ public enum ImageAssistanceTiming
 public sealed record ImageAssistanceModel(string Profile, string Id);
 
 /// <summary>
+///     <para>引用已配置的 MCP 服务、原始工具名和图片映射。</para>
+///     <para>References a configured MCP server, original tool name and image mapping.</para>
+/// </summary>
+public sealed record ImageAssistanceMcp(string ServerId, string Tool, string Mapping);
+
+/// <summary>
 ///     <para>图片辅助读取设置及读取时发现的配置错误。</para>
 ///     <para>Image assistance settings and any error found while reading them.</para>
 /// </summary>
@@ -46,6 +53,7 @@ public sealed record ImageAssistanceSettings
     public ImageAssistanceBackend Backend { get; init; }
     public ImageAssistanceTiming Timing { get; init; }
     public ImageAssistanceModel? Model { get; init; }
+    public ImageAssistanceMcp? Mcp { get; init; }
     public string? ConfigurationError { get; internal init; }
     internal string? RejectedJson { get; init; }
 }

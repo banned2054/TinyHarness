@@ -12,13 +12,14 @@ public static partial class UserConfigStore
         if (media.ValueKind != JsonValueKind.Object)
             return Invalid(media, "settings.media must be an object.", wholeSection: true);
         if (!media.TryGetProperty("image", out var image) || image.ValueKind == JsonValueKind.Null) return null;
-        if (image.ValueKind != JsonValueKind.Object || !HasOnly(image, "backend", "timing", "model"))
-            return Invalid(image, "settings.media.image must contain only backend, timing and model.");
+        if (image.ValueKind != JsonValueKind.Object || !HasOnly(image, "backend", "timing", "model", "mcp"))
+            return Invalid(image, "settings.media.image must contain only backend, timing and one backend target.");
 
         var backend = Read(image, "backend") switch
         {
             "disabled" => ImageAssistanceBackend.Disabled,
             "model" => ImageAssistanceBackend.Model,
+            "mcp" => ImageAssistanceBackend.Mcp,
             _ => (ImageAssistanceBackend?)null
         };
         var timing = (image.TryGetProperty("timing", out _) ? Read(image, "timing") : "auto") switch
@@ -44,9 +45,25 @@ public static partial class UserConfigStore
             target = new ImageAssistanceModel(profile, id);
         }
         else if (hasModel)
-            return Invalid(image, "Disabled image assistance cannot specify a model.");
+            return Invalid(image, "This image backend cannot specify a model.");
 
-        return new MediaSettings { Image = new() { Backend = backend.Value, Timing = timing.Value, Model = target } };
+        ImageAssistanceMcp? mcp = null;
+        var hasMcp = image.TryGetProperty("mcp", out var server) && server.ValueKind != JsonValueKind.Null;
+        if (backend == ImageAssistanceBackend.Mcp)
+        {
+            if (!hasMcp ||
+                server.ValueKind != JsonValueKind.Object ||
+                !HasOnly(server, "serverId", "tool", "mapping") ||
+                Read(server, "serverId") is not { } serverId ||
+                Read(server, "tool") is not { } tool ||
+                Read(server, "mapping") is not ("image-v1" or "images-v1"))
+                return Invalid(image, "Image assistance requires an MCP server ID, tool and supported mapping.");
+            mcp = new ImageAssistanceMcp(serverId, tool, Read(server, "mapping")!);
+        }
+        else if (hasMcp)
+            return Invalid(image, "This image backend cannot specify an MCP target.");
+
+        return new MediaSettings { Image = new() { Backend = backend.Value, Timing = timing.Value, Model = target, Mcp = mcp } };
 
         static string? Read(JsonElement obj, string name) =>
             obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String &&
@@ -76,12 +93,18 @@ public static partial class UserConfigStore
     private static JsonNode? WriteImageAssistance(ImageAssistanceSettings image)
     {
         if (image.RejectedJson is { } rejected) return JsonNode.Parse(rejected);
+        if (image.Backend == ImageAssistanceBackend.Mcp &&
+            (image.Model is not null || image.Mcp is not { Mapping: "image-v1" or "images-v1" } selected ||
+             string.IsNullOrWhiteSpace(selected.ServerId) || string.IsNullOrWhiteSpace(selected.Tool)) ||
+            image.Backend != ImageAssistanceBackend.Mcp && image.Mcp is not null)
+            throw new InvalidDataException("The selected MCP image backend and target are inconsistent.");
         var node = new JsonObject
         {
             ["backend"] = image.Backend switch
             {
                 ImageAssistanceBackend.Disabled => "disabled",
                 ImageAssistanceBackend.Model => "model",
+                ImageAssistanceBackend.Mcp => "mcp",
                 _ => throw new InvalidDataException("Unknown image assistance backend.")
             },
             ["timing"] = image.Timing switch
@@ -93,6 +116,8 @@ public static partial class UserConfigStore
             }
         };
         if (image.Model is { } model) node["model"] = new JsonObject { ["profile"] = model.Profile, ["id"] = model.Id };
+        if (image.Mcp is { } mcp)
+            node["mcp"] = new JsonObject { ["serverId"] = mcp.ServerId, ["tool"] = mcp.Tool, ["mapping"] = mcp.Mapping };
         return node;
     }
 }

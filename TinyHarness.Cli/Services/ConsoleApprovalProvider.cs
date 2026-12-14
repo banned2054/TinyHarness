@@ -72,6 +72,9 @@ internal sealed class ConsoleApprovalProvider(
         }
 
         var preparation = request.Preparation;
+        if (preparation.McpImageApproval is not null)
+            return ApprovalResolution.Unavailable("The CLI cannot preview MCP images. Review this request in Desktop.");
+
         var isExternal  = request.IsExternalCall;
         var isMcpLaunch = preparation.Capability == McpStdioLaunchApprovalRequest.Capability;
         if (isMcpLaunch && LaunchDetailsWouldBeHidden(request))

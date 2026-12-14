@@ -501,7 +501,7 @@ public sealed partial class AgentLoop
         records[preparation.CallId].Approval = reason;
         await RecordPermissionAsync(preparation, evaluation, reason, cancellationToken).ConfigureAwait(false);
         await PublishResolutionAsync(ApprovalResolution.Unavailable(detail), cancellationToken).ConfigureAwait(false);
-        return AuthorizationOutcome.Denied(reason);
+        return AuthorizationOutcome.Denied(reason) with { Unavailable = true };
     }
 
     /// <summary>
@@ -543,6 +543,10 @@ public sealed partial class AgentLoop
         string                                  Reason,
         PermissionEngine.DispatchAuthorization? Dispatch = null)
     {
+        internal bool Unavailable { get; init; }
+        internal ImageObservationStatus RefusalStatus =>
+            Unavailable ? ImageObservationStatus.NotDispatched : ImageObservationStatus.Rejected;
+
         public static AuthorizationOutcome Granted { get; } = new(true, string.Empty);
 
         /// <summary>

@@ -379,7 +379,10 @@ public static partial class UserConfigStore
         if (element.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException($"User config '{filePath}' must contain a JSON object.");
 
-        return new ConfigSnapshot(Bind(JsonObject.Create(element)!, element, filePath), bytes);
+        var config = Bind(JsonObject.Create(element)!, element, filePath);
+        if (config.Settings?.Media?.Image?.Backend == ImageAssistanceBackend.Mcp)
+            config = config with { ImageSettingsSourcePath = Path.GetFullPath(filePath) };
+        return new ConfigSnapshot(config, bytes);
     }
 
     private static async Task<byte[]?> ReadConfigBytesAsync(

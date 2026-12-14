@@ -592,7 +592,16 @@ public sealed partial class ChatSessionHost : IDisposable
                 using var observation = CreateImageObservation(visionTarget, imageAvailability, run, control, budget, events,
                     externalTools is McpRunToolSet mcpTools ? mcpTools.ContainsCredential : null);
                 if (exposeInspect) observation?.ProtectCredential();
-                var loop = ComposeRunLoop(run, externalTools, control, events, budget, imageInput, observation, exposeInspect);
+                var mcpImages = imageAvailability.McpTarget is { } target && imageAvailability.IsAvailable
+                    ? BindMcpImages(run, assistance!.User, target, imageAvailability.Route, externalTools as McpRunToolSet, events)
+                    : null;
+                if (mcpImages?.Error is { } error)
+                {
+                    control.ImageAvailability = new(ImageInputRoute.Unavailable, error);
+                    exposeInspect = false;
+                }
+                var loop = ComposeRunLoop(run, externalTools, control, events, budget, imageInput, observation, exposeInspect,
+                                          mcpImages);
                 result = await loop.RunTurnAsync(_systemPrompt, initialMessage, budget.Token).ConfigureAwait(false);
             }
             if (!string.IsNullOrWhiteSpace(result.PersistenceWarning))
@@ -976,7 +985,8 @@ public sealed partial class ChatSessionHost : IDisposable
     /// </summary>
     private AgentLoop ComposeRunLoop(SessionRun run, ISessionMcpToolSet? externalToolSet,
                                     SessionRunControl control, RunEventCorrelator? events, RunBudget budget,
-                                    SessionImageInputFact? imageInput, RunImageObservation? observation, bool exposeInspect)
+                                    SessionImageInputFact? imageInput, RunImageObservation? observation, bool exposeInspect,
+                                    RunMcpImageObservation? mcpImages)
     {
         var recorder = _recorderFactory?.Invoke(run.Id) ??
                        _sessionWriter?.CreateRunRecorder(Session.Id, run.TurnId, run.Id,
@@ -1002,7 +1012,8 @@ public sealed partial class ChatSessionHost : IDisposable
             ? null
             : new ProjectInstructionBoundary(this, run, _instructionLoader);
 
-        var tools = ComposeRunTools(run, externalToolSet?.Tools, exposeInspect ? new InspectMediaTool(observation!) : null);
+        var inspect = exposeInspect ? mcpImages?.Tool ?? new InspectMediaTool(observation!) : null;
+        var tools = ComposeRunTools(run, externalToolSet?.Tools, inspect);
         control.ModelTools = tools.Values.Select(tool => tool.Definition).ToArray();
 
         // 历史回放即使没有工具目录，也需要当前 Run 和宿主已登记的凭据检查。
@@ -1023,6 +1034,7 @@ public sealed partial class ChatSessionHost : IDisposable
             SharedRunBudget            = budget,
             McpReplaySession           = Session,
             ImageObservation           = observation,
+            McpImages                  = mcpImages,
             PublishImageInspection     = exposeInspect,
             ContainsImageReplayCredential = externalToolSet is McpRunToolSet credentialTools
                 ? credentialTools.ContainsCredential : _eventRedactor is { } knownSecrets ? knownSecrets.ContainsKnownSecret : null,
@@ -1108,7 +1120,7 @@ public sealed partial class ChatSessionHost : IDisposable
             : null;
     }
 
-    private ToolRegistry ComposeRunTools(SessionRun run, IReadOnlyList<ITool>? externalTools, InspectMediaTool? inspect = null)
+    private ToolRegistry ComposeRunTools(SessionRun run, IReadOnlyList<ITool>? externalTools, ITool? inspect = null)
     {
         var tools = _tools;
         if (externalTools is not null || _options.EnableWorkItems || inspect is not null)

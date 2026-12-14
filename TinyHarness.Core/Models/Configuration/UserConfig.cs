@@ -250,6 +250,8 @@ public sealed record UserWorkerSettings
 /// </summary>
 public sealed record UserConfig
 {
+    internal string? ImageSettingsSourcePath { get; init; }
+
     public string? DefaultProfile { get; init; }
 
     public IReadOnlyList<UserProfile> Profiles { get; init; } = [];

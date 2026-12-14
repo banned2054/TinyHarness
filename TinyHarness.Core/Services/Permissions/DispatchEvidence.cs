@@ -3,6 +3,13 @@ using TinyHarness.Core.Models.Tools;
 namespace TinyHarness.Core.Services.Permissions;
 
 /// <summary>
+///     <para>在最终派发守卫通过后、同步提交前复核外部目标。</para>
+///     <para>Rechecks the external target after the final dispatch guard and before synchronous commit.</para>
+/// </summary>
+internal delegate Task ExternalDispatchCommit(
+    Func<CancellationToken, Task>? validateTarget, Action commit, CancellationToken cancellationToken);
+
+/// <summary>
 ///     <para>
 ///         主循环递交给外部工具的派发证据，绑定权限引擎、冻结计划和已消费的单次凭据。
 ///         工具可据此在最终派发点复核授权，并将许可装填与补充受理串行化。
@@ -15,7 +22,7 @@ namespace TinyHarness.Core.Services.Permissions;
 /// </summary>
 internal sealed class DispatchEvidence(
     PermissionEngine permissions, ToolPreparation preparation, PermissionEngine.DispatchAuthorization authorization,
-    Func<Action, CancellationToken, Task> recheckAndCommit)
+    ExternalDispatchCommit recheckAndCommit)
 {
     /// <summary>
     ///     <para>确认签发时的授权修订和当前非只读限制仍允许派发；不重复消费凭据。</para>
@@ -46,8 +53,9 @@ internal sealed class DispatchEvidence(
     ///     <para>复核本轮派发，并在补充受理边界内执行同步提交；阻断由主循环结算。</para>
     ///     <para>Rechecks dispatch and commits synchronously at the amendment boundary; the loop settles any block.</para>
     /// </summary>
-    internal Task RecheckAndCommitAsync(Action commit, CancellationToken cancellationToken) =>
-        recheckAndCommit(commit, cancellationToken);
+    internal Task RecheckAndCommitAsync(
+        Func<CancellationToken, Task>? validateTarget, Action commit, CancellationToken cancellationToken) =>
+        recheckAndCommit(validateTarget, commit, cancellationToken);
 }
 
 /// <summary>
@@ -75,7 +83,7 @@ internal static class DispatchEvidenceScope
     /// </summary>
     internal static async Task<ToolResult> InvokeAsync(
         PermissionEngine? permissions, ToolPreparation preparation,
-        PermissionEngine.DispatchAuthorization? authorization, Func<Action, CancellationToken, Task> recheckAndCommit,
+        PermissionEngine.DispatchAuthorization? authorization, ExternalDispatchCommit recheckAndCommit,
         Func<Task<ToolResult>> execute)
     {
         var previous = Current.Value;

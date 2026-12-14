@@ -10,9 +10,16 @@ internal sealed record SessionImageObservation(
     string Endpoint, string Protocol, ImageObservationReference[] Images, string Question, string? Background,
     string SourceText, ImageObservationStatus Status, string Output)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? McpMapping { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? McpInvocationId { get; init; }
+
     internal const string Kind = "image-observation";
     internal const string SchemaName = "tinyharness.image-observation/1";
     internal const int MaxOutput = 4096;
+    internal const int MaxToolCallIdLength = 1024;
 
     internal SessionLogRecord ToRecord() =>
         new(string.Empty, Kind, JsonSerializer.SerializeToElement(this, ImageObservationJsonContext.Default.SessionImageObservation));
@@ -24,13 +31,11 @@ internal sealed record SessionImageObservation(
             observation.Schema != SchemaName ||
             observation.Id == Guid.Empty ||
             string.IsNullOrWhiteSpace(observation.RunId) ||
-            observation.ToolCallId is { Length: 0 or > 1024 } ||
+            observation.ToolCallId is { Length: 0 or > MaxToolCallIdLength } ||
             !IsDigest(observation.Key) ||
             string.IsNullOrWhiteSpace(observation.Profile) ||
             string.IsNullOrWhiteSpace(observation.Model) ||
-            !Uri.TryCreate(observation.Endpoint, UriKind.Absolute, out var endpoint) ||
-            endpoint.Scheme is not ("http" or "https") ||
-            observation.Protocol is not ("chat-completions" or "responses") ||
+            !ValidTarget(observation) ||
             observation.Images is not { Length: >= 1 and <= 8 } ||
             observation.Images.Any(image => image is null ||
                                             image.InputId == Guid.Empty || image.ImageId == Guid.Empty ||
@@ -47,6 +52,18 @@ internal sealed record SessionImageObservation(
             throw new InvalidDataException("Invalid image observation record.");
 
         return observation;
+
+        static bool ValidTarget(SessionImageObservation value) =>
+            value.Protocol == "mcp"
+                ? value.McpMapping is "image-v1" or "images-v1" &&
+                  (value.Endpoint == string.Empty && value.Status is ImageObservationStatus.Unread or ImageObservationStatus.NotDispatched ||
+                   Uri.TryCreate(value.Endpoint, UriKind.Absolute, out var destination) &&
+                   destination.Scheme is "http" or "https" or "stdio" &&
+                   string.IsNullOrEmpty(destination.UserInfo + destination.Query + destination.Fragment))
+                : value.McpMapping is null && value.McpInvocationId is null &&
+                  value.Protocol is "chat-completions" or "responses" &&
+                  Uri.TryCreate(value.Endpoint, UriKind.Absolute, out var endpoint) &&
+                  endpoint.Scheme is "http" or "https";
 
         static bool IsDigest(string? hash) => hash is { Length: 64 } && hash.All(char.IsAsciiHexDigitLower);
     }

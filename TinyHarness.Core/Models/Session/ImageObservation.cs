@@ -6,7 +6,8 @@ namespace TinyHarness.Core.Models.Session;
 
 internal enum ImageInputRoute { Unavailable, Native, OnDemand, PreRead }
 
-internal sealed record ImageInputAvailability(ImageInputRoute Route, string Message, ImageAssistanceModel? Target = null)
+internal sealed record ImageInputAvailability(ImageInputRoute Route, string Message, ImageAssistanceModel? Target = null,
+                                               ImageAssistanceMcp? McpTarget = null)
 {
     internal bool IsAvailable => Route != ImageInputRoute.Unavailable;
 }

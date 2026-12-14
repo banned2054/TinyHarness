@@ -11,11 +11,15 @@ internal sealed class InspectMediaTool(RunImageObservation observation) : ITool
     internal const string Name = "inspect_media";
     internal const string Capability = "model.image.inspect";
 
-    public ToolDefinition Definition { get; } = new()
+    public ToolDefinition Definition { get; } = CreateDefinition(8) with
+    {
+        ValidateRawModelArguments = call => observation.Select(call)
+    };
+
+    internal static ToolDefinition CreateDefinition(int maximumImages, int minimumImages = 1) => new()
     {
         Name = Name,
         IsImageObservation = true,
-        ValidateRawModelArguments = call => observation.Select(call),
         Description = "Ask the configured vision model a focused question about one or more published image references. " +
                       "Pixels are sent only after user confirmation. Cite the result as observation and acknowledge gaps.",
         Parameters = new JsonObject
@@ -27,7 +31,7 @@ internal sealed class InspectMediaTool(RunImageObservation observation) : ITool
             {
                 ["attachments"] = new JsonObject
                 {
-                    ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 8, ["uniqueItems"] = true,
+                    ["type"] = "array", ["minItems"] = minimumImages, ["maxItems"] = maximumImages, ["uniqueItems"] = true,
                     ["items"] = new JsonObject { ["type"] = "string" }
                 },
                 ["question"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 1024 },

@@ -112,9 +112,24 @@ public sealed class SessionLogRunRecorder : IRunRecorder
         await PublishHistoryItemsAsync(appended, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task RecordPreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken)
+    public Task RecordPreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken) =>
+        RecordPreparedAsync(preparation, GetCurrentInvocationId(preparation.CallId), cancellationToken);
+
+    /// <summary>
+    ///     <para>宿主预读使用独立执行标识，不占用助手工具组的序号。</para>
+    ///     <para>Host pre-reads use distinct invocation IDs without advancing assistant tool numbering.</para>
+    /// </summary>
+    internal Task RecordHostImagePreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken)
     {
-        var invocationId = GetCurrentInvocationId(preparation.CallId);
+        if (preparation.McpImageApproval is null ||
+            preparation.Capability != ToolCapabilities.McpCall ||
+            !preparation.CallId.StartsWith("host-image-", StringComparison.Ordinal))
+            throw new InvalidOperationException("Invalid host image operation.");
+        return RecordPreparedAsync(preparation, preparation.CallId, cancellationToken);
+    }
+
+    private Task RecordPreparedAsync(ToolPreparation preparation, string invocationId, CancellationToken cancellationToken)
+    {
         EnsureNotCompleted(invocationId);
         var rawCall = _assistantCalls.GetValueOrDefault(invocationId);
         _pendingTools[invocationId]            = new PendingTool(rawCall, preparation, null, null);

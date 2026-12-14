@@ -648,6 +648,7 @@ public sealed partial class McpToolProvider : ISessionMcpToolProvider
                 continue;
             }
 
+            run.AddRegistration(registration);
             tools.Add(WorkspaceAccess.Guard(() => external));
         }
 
@@ -789,6 +790,7 @@ internal static class McpFingerprint
 internal sealed class McpRunToolSet : ISessionMcpToolSet
 {
     private readonly List<McpServerConnection> _connections = [];
+    private readonly Dictionary<(string Server, string Tool), McpToolRegistration> _registrations = [];
     private readonly HashSet<string> _bearers = new(StringComparer.Ordinal);
     private readonly List<McpCredentialFilter> _stdioProtection = [];
     private readonly Func<string, bool>? _containsHostCredential;
@@ -811,6 +813,24 @@ internal sealed class McpRunToolSet : ISessionMcpToolSet
     private McpToolProvider Owner { get; }
 
     internal void Add(McpServerConnection connection) => _connections.Add(connection);
+
+    internal void AddRegistration(McpToolRegistration registration) =>
+        _registrations.Add((registration.ServerId, registration.OriginalToolName), registration);
+
+    /// <summary>
+    ///     <para>用已发现的工具与连接绑定固定的宿主图片映射。</para>
+    ///     <para>Binds a fixed host image mapping to an already discovered tool and connection.</para>
+    /// </summary>
+    internal ITool BindImageTool(string serverId, string originalToolName, string mapping,
+                                 Func<McpImageMapping, McpImageToolBinding> bind)
+    {
+        if (!_registrations.TryGetValue((serverId, originalToolName), out var registration))
+            throw new InvalidDataException("The selected MCP image tool is unavailable in this run's catalog.");
+
+        var imageMapping = McpImageMapping.Bind(mapping, registration.Schema);
+        var tool = new McpExternalTool(Owner, this, registration, bind(imageMapping), imageMapping);
+        return Owner.WorkspaceAccess.Guard(() => tool);
+    }
 
     internal void RegisterBearer(string bearer) => _bearers.Add(bearer);
 
@@ -860,6 +880,7 @@ internal sealed class McpRunToolSet : ISessionMcpToolSet
         }
         finally
         {
+            _registrations.Clear();
             _bearers.Clear();
             _stdioProtection.Clear();
         }

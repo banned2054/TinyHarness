@@ -760,7 +760,7 @@ internal static class Program
                                              Console.IsOutputRedirected, approvalToken),
                 registerScopedSecret: key => new ScopedKnownCredential(selectionSecrets, key));
             if (user.Settings?.Media?.Image is { } image &&
-                (image.Backend == ImageAssistanceBackend.Model || image.ConfigurationError is not null) &&
+                (image.Backend != ImageAssistanceBackend.Disabled || image.ConfigurationError is not null) &&
                 (host.Session.Turns.Any(turn => turn.ImageInput is not null) ||
                  host.Session.Amendments.Any(amendment => amendment.ImageInputId is not null)) &&
                 host.GetImageInputAvailability() is { IsAvailable: false } unavailable)
