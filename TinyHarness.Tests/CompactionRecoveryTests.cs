@@ -188,6 +188,7 @@ public sealed class CompactionRecoveryTests
     [TestCase("truncated", CompactionFailureReason.IncompleteResponse)]
     [TestCase("no-end", CompactionFailureReason.IncompleteResponse)]
     [TestCase("tool-call", CompactionFailureReason.ToolCallsNotAllowed)]
+    [TestCase("protected", CompactionFailureReason.ProtectedSummary)]
     public async Task FailureReasonIsObservable_AndNoSummaryOrToolIsCommitted(
         string mode, CompactionFailureReason expected)
     {
@@ -209,6 +210,7 @@ public sealed class CompactionRecoveryTests
         {
             "empty" => FakeChatClient.Text("  "),
             "tool-call" => FakeChatClient.ToolCall("t", "{}", "forbidden"),
+            "protected" => FakeChatClient.Text("A derived handoff containing generated-summary-credential."),
             "no-end" => [new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "unfinished" }],
             _ =>
             [
@@ -228,7 +230,8 @@ public sealed class CompactionRecoveryTests
         var       session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Identity);
         using var writer  = new SessionStoreWriter(store.Root, session.Id);
         using var host = new ChatSessionHost(session, context, options, client, new ToolRegistry([tool]), "sys",
-                                             events : sink, sessionWriter : writer);
+                                             events : sink, sessionWriter : writer,
+                                             knownSecrets: new Dictionary<string, string> { ["test"] = "generated-summary-credential" });
         var run = await host.SubmitTurnAsync("Keep discussing.", CancellationToken.None);
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(run.Result.Compactions, Is.Zero);
@@ -241,8 +244,8 @@ public sealed class CompactionRecoveryTests
             new FileStream(writer.SnapshotPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
                            4096, FileOptions.Asynchronous);
         using var reader = new StreamReader(stream);
-        Assert.That(await reader.ReadToEndAsync(),
-                    Does.Contain("context.compaction-failed").And.Contain(expected.ToString()));
+        Assert.That(await reader.ReadToEndAsync(), Does.Contain("context.compaction-failed").And.Contain(expected.ToString())
+                                                   .And.Not.Contain("generated-summary-credential"));
         if (mode == "truncated") Assert.That(run.Result.InputTokens, Is.EqualTo(100));
     }
 }
