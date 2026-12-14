@@ -1,0 +1,51 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.ImageAssistanceSettingsView"
+             x:DataType="vm:ImageAssistanceSettingsViewModel">
+    <StackPanel>
+        <TextBlock Classes="settings-group-title" Text="图片辅助读取" />
+        <Border Classes="settings-group">
+            <StackPanel>
+                <Border Classes="settings-row" Classes.last="{Binding !UsesVisionModel}">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <TextBlock Classes="settings-card-title" Text="辅助方式" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" Classes="dropdown" MinWidth="156"
+                                  ItemsSource="{Binding Backends}" SelectedItem="{Binding SelectedBackend, Mode=TwoWay}"
+                                  AutomationProperties.Name="图片辅助方式" />
+                    </Grid>
+                </Border>
+                <Border Classes="settings-row" IsVisible="{Binding UsesVisionModel}">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <TextBlock Classes="settings-card-title" Text="读取时机" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" Classes="dropdown" MinWidth="156"
+                                  ItemsSource="{Binding Timings}" SelectedItem="{Binding SelectedTiming, Mode=TwoWay}"
+                                  AutomationProperties.Name="图片辅助读取时机" />
+                    </Grid>
+                </Border>
+                <Border Classes="settings-row last" IsVisible="{Binding UsesVisionModel}">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+                        <TextBlock Classes="settings-card-title" Text="视觉模型" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" Classes="dropdown" MinWidth="156" MaxWidth="300"
+                                  ItemsSource="{Binding Models}" SelectedItem="{Binding SelectedModel, Mode=TwoWay}"
+                                  PlaceholderText="选择供应商 / 模型" HorizontalAlignment="Right"
+                                  AutomationProperties.Name="辅助视觉模型">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ImageAssistanceModelChoice">
+                                    <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"
+                                               ToolTip.Tip="{Binding Label}" />
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                    </Grid>
+                </Border>
+            </StackPanel>
+        </Border>
+        <TextBlock Classes="settings-card-description" Margin="0,10,0,0" TextWrapping="Wrap"
+                   Text="当前模型支持图片时优先直接读取。辅助读取会把选中的原图和相关文字发给指定视觉模型，可能产生额外用量。确认卡会显示发送目标、图片和文字范围。" />
+        <TextBlock Classes="settings-card-description" Margin="0,8,0,0" TextWrapping="Wrap"
+                   Text="{Binding Notice}" IsVisible="{Binding HasNotice}" />
+        <Button Content="保存图片设置" Command="{Binding SaveCommand}" Classes="settings-secondary"
+                HorizontalAlignment="Right" Margin="0,12,0,0" />
+    </StackPanel>
+</UserControl>

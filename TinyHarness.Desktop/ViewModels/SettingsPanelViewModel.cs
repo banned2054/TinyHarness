@@ -34,9 +34,11 @@ public sealed class SettingsPanelViewModel : ObservableObject
         Network        = network        ?? new NetworkSettingsViewModel(general.ConfigPath);
         WindowsSandbox = windowsSandbox ?? new WindowsSandboxSettingsViewModel(general.ConfigPath);
         SessionTitles  = new SessionTitleSettingsViewModel(general.ConfigPath);
+        ImageAssistance = new ImageAssistanceSettingsViewModel(general.ConfigPath);
         Sections       = [General, Catalog, Network, WindowsSandbox];
         Catalog.ConfigSaved += baseline =>
         {
+            ImageAssistance.AcceptBaseline(baseline);
             SessionTitles.AcceptBaseline(baseline);
             Network.AcceptBaseline(baseline);
             WindowsSandbox.AcceptBaseline(baseline);
@@ -44,6 +46,7 @@ public sealed class SettingsPanelViewModel : ObservableObject
         };
         Network.ConfigSaved += baseline =>
         {
+            ImageAssistance.AcceptBaseline(baseline);
             SessionTitles.AcceptBaseline(baseline);
             Catalog.AcceptBaseline(baseline);
             WindowsSandbox.AcceptBaseline(baseline);
@@ -51,6 +54,7 @@ public sealed class SettingsPanelViewModel : ObservableObject
         };
         WindowsSandbox.ConfigSaved += baseline =>
         {
+            ImageAssistance.AcceptBaseline(baseline);
             SessionTitles.AcceptBaseline(baseline);
             Catalog.AcceptBaseline(baseline);
             Network.AcceptBaseline(baseline);
@@ -58,6 +62,7 @@ public sealed class SettingsPanelViewModel : ObservableObject
         };
         Permissions.ConfigSaved += baseline =>
         {
+            ImageAssistance.AcceptBaseline(baseline);
             SessionTitles.AcceptBaseline(baseline);
             Catalog.AcceptBaseline(baseline);
             Network.AcceptBaseline(baseline);
@@ -65,6 +70,15 @@ public sealed class SettingsPanelViewModel : ObservableObject
         };
         SessionTitles.ConfigSaved += baseline =>
         {
+            ImageAssistance.AcceptBaseline(baseline);
+            Catalog.AcceptBaseline(baseline);
+            Network.AcceptBaseline(baseline);
+            WindowsSandbox.AcceptBaseline(baseline);
+            Permissions.AcceptBaseline(baseline);
+        };
+        ImageAssistance.ConfigSaved += baseline =>
+        {
+            SessionTitles.AcceptBaseline(baseline);
             Catalog.AcceptBaseline(baseline);
             Network.AcceptBaseline(baseline);
             WindowsSandbox.AcceptBaseline(baseline);
@@ -93,6 +107,7 @@ public sealed class SettingsPanelViewModel : ObservableObject
     public WindowsSandboxSettingsViewModel WindowsSandbox { get; }
     public PermissionSettingsViewModel     Permissions    { get; }
     public SessionTitleSettingsViewModel   SessionTitles  { get; }
+    public ImageAssistanceSettingsViewModel ImageAssistance { get; }
 
     public IReadOnlyList<SettingsSectionViewModel> Sections { get; }
 
@@ -166,6 +181,7 @@ public sealed class SettingsPanelViewModel : ObservableObject
             await WindowsSandbox.LoadAsync();
             await Permissions.LoadAsync();
             await SessionTitles.LoadAsync();
+            await ImageAssistance.LoadAsync();
         }
         catch (Exception exception)
         {
