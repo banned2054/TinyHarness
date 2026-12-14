@@ -1,0 +1,265 @@
+using System.Collections.Immutable;
+using TinyHarness.Core.Models.Agent;
+using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Session;
+using TinyHarness.Core.Services.Tools;
+using static TinyHarness.Tests.MultimodalVisionModelTests;
+
+namespace TinyHarness.Tests;
+
+public sealed partial class MultimodalMcpSessionTests
+{
+    private static readonly SessionModelIdentity Identity =
+        new("test-model", "http://127.0.0.1/v1", ChatApiKind.ChatCompletions);
+
+    [Test]
+    public async Task ApprovedCallMatchesReceipt(
+        [Values] bool stdio, [Values] bool preRead, [Values("image-v1", "images-v1")] string mapping)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var token = deadline.Token;
+        using var fixture = new McpProviderFixture();
+        using var store = new TestTempDir();
+        await using var receiver = new McpImageReceiver();
+        await receiver.AddAsync(fixture, mapping, stdio, false, token);
+        var input = Input(mapping);
+        var expected = input.Input.Parts.Where(part => part.AttachmentId.HasValue)
+                            .Select(part => input.Input.Attachments.Single(image => image.Id == part.AttachmentId)).ToArray();
+        Assert.That(expected.Select(image => image.Number), Is.EqualTo(mapping == "image-v1" ? new[] { 1 } : [3, 1, 2]));
+        var model = Model(input, preRead);
+        var approver = new McpApprover
+        {
+            OnPrompt = async (prompt, cancellation) =>
+            {
+                var trace = await receiver.MethodsAsync(cancellation);
+                Assert.That(trace, Does.Not.Contain("tools/call"));
+                if (prompt.IsExternalCall)
+                {
+                    Assert.That(trace, Does.Contain("tools/list"));
+                    Assert.That(model.Requests, Is.EqualTo(preRead ? 0 : 1));
+                }
+                else Assert.That(trace, Is.Empty);
+            }
+        };
+        using var host = Host(fixture, store, model, approver, mapping, preRead);
+        await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
+        var run = await host.SubmitTurnAsync(input, token);
+
+        Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed), run.Result?.Error + fixture.Sink.Text);
+        Assert.That(run.Result!.ToolExecutions, Is.EqualTo(1));
+        Assert.That(model.Requests, Is.EqualTo(preRead ? 1 : 2));
+        Assert.That(approver.Requests.Select(prompt => prompt.IsExternalCall), Is.EqualTo(stdio ? new[] { false, true } : [true]));
+        var request = approver.Requests.Last();
+        Assert.That(request.AllowedScopes, Is.EqualTo(new[] { GrantScope.SingleOperation }));
+        var approved = request.Preparation.McpImageApproval!;
+        Assert.That(approved.Mapping, Is.EqualTo(mapping));
+        Assert.That(approved.Images.Select(image => image.Attachment.Id), Is.EqualTo(expected.Select(image => image.Id)));
+        Assert.That(approved.Question, Does.Contain("Compare"));
+        var methods = await receiver.MethodsAsync(token);
+        Assert.That(methods.Count(method => method == "start"), Is.EqualTo(stdio ? 1 : 0));
+        Assert.That(methods.Count(method => method == (stdio ? "initialize" : "server/discover")), Is.EqualTo(1));
+        Assert.That(methods.Count(method => method == "tools/list"), Is.EqualTo(1));
+        Assert.That(methods.Count(method => method == "tools/call"), Is.EqualTo(1));
+        var receipt = await receiver.ReceiptAsync(token);
+        Assert.That(receipt["tool"]!.GetValue<string>(), Is.EqualTo("observe"));
+        Assert.That(receipt["mapping"]!.GetValue<string>(), Is.EqualTo(mapping));
+        Assert.That(receipt["question"]!.GetValue<string>(), Is.EqualTo(approved.Question));
+        var received = receipt["images"]!.AsArray();
+        Assert.That(received, Has.Count.EqualTo(expected.Length));
+        for (var index = 0; index < expected.Length; index++)
+        {
+            var image = received[index]!;
+            var original = expected[index];
+            Assert.That(image["sha256"]!.GetValue<string>(), Is.EqualTo(original.Sha256));
+            Assert.That(image["mimeType"]!.GetValue<string>(), Is.EqualTo(original.MimeType));
+            Assert.That(image["length"]!.GetValue<int>(), Is.EqualTo(original.ByteLength));
+            if (mapping == "images-v1")
+                Assert.That(image["label"]!.GetValue<string>(), Is.EqualTo(approved.Images[index].Label));
+            var encoded = Convert.ToBase64String(input.Originals[original.Id].AsSpan());
+            Assert.That(request.Preparation.Arguments.ToJsonString(), Does.Not.Contain(encoded));
+            Assert.That(fixture.Sink.Text, Does.Not.Contain(encoded));
+        }
+
+        var log = await ReadLogAsync(store, host, token);
+        foreach (var original in input.Originals.Values)
+            Assert.That(log, Does.Not.Contain(Convert.ToBase64String(original.AsSpan())[..32]));
+        var saved = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        var restored = SessionResume.Restore(saved, fixture.Workspace.Root, "system");
+        Assert.That(restored.NeedsInspection, Is.Null);
+        Assert.That(saved.ImageObservations.Last().Status, Is.EqualTo(ImageObservationStatus.Completed));
+        Assert.That(saved.ImageObservations.Last().ToolCallId, Is.EqualTo(preRead ? null : "read-images"));
+        Assert.That(model.RequestLog.Last().Messages.Any(message => message.Content?.Contains("offline image observation") == true), Is.True);
+        Assert.That(restored.Context.Messages.Count(message => message.Role == ChatRole.Tool), Is.EqualTo(preRead ? 0 : 1));
+        Assert.That(restored.Context.Messages.Count(message => message.ToolCalls?.Count > 0), Is.EqualTo(preRead ? 0 : 1));
+    }
+
+    [Test]
+    public async Task RejectedImageCallNeverReachesReceiver(
+        [Values] bool stdio, [Values] bool preRead, [Values("denied", "too-many", "changed-target", "changed-original")] string reason)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var token = deadline.Token;
+        using var fixture = new McpProviderFixture();
+        using var store = new TestTempDir();
+        await using var receiver = new McpImageReceiver();
+        var mapping = reason == "too-many" ? "image-v1" : "images-v1";
+        var server = await receiver.AddAsync(fixture, mapping, stdio, false, token);
+        var input = CreateImages();
+        var model = Model(input, preRead);
+        var approver = new McpApprover(prompt =>
+        {
+            if (prompt.IsExternalCall)
+            {
+                if (reason == "denied") return ApprovalResolution.Denied("denied");
+                if (reason == "changed-target")
+                {
+                    if (server.Stdio is { } launch)
+                    {
+                        var changed = new McpStdioSettings
+                        {
+                            Command = launch.Command, WorkingDirectory = launch.WorkingDirectory,
+                            Backend = launch.Backend, EnvironmentAllowlist = launch.EnvironmentAllowlist,
+                            Arguments = [.. launch.Arguments, "changed"]
+                        };
+                        fixture.Source.Set(server with { Stdio = changed });
+                    }
+                    else fixture.Source.Set(server with { Url = server.Url + "/changed" });
+                }
+            }
+            return ApprovalResolution.Granted(GrantScope.SingleOperation);
+        });
+        using var host = Host(fixture, store, model, approver, mapping, preRead);
+        var originalChanged = false;
+        if (reason == "changed-original")
+            host.BeforeImageReadForTests = async (image, cancellation) =>
+            {
+                Assert.That(approver.Requests.Last().IsExternalCall, Is.True);
+                var path = Path.Combine(store.Root, host.Session.Id + ".images", $"{image.Id:N}.original");
+                Assert.That(File.Exists(path), Is.True);
+                await File.WriteAllBytesAsync(path, new byte[image.ByteLength], cancellation);
+                originalChanged = true;
+            };
+        await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
+        var run = await host.SubmitTurnAsync(input, token);
+        Assert.That(originalChanged, Is.EqualTo(reason == "changed-original"));
+        var methods = await receiver.MethodsAsync(token);
+        Assert.That(methods, Does.Contain("tools/list"), run.Result?.Error + fixture.Sink.Text);
+        Assert.That(methods, Does.Not.Contain("tools/call"));
+        Assert.That(approver.Requests.Count(prompt => !prompt.IsExternalCall), Is.EqualTo(stdio ? 1 : 0));
+        Assert.That(approver.Requests.Count(prompt => prompt.IsExternalCall), Is.EqualTo(reason == "too-many" ? 0 : 1));
+        Assert.That(run.Result!.ToolExecutions, Is.Zero);
+        Assert.That(host.InspectionPending, Is.False);
+    }
+
+    [Test]
+    public async Task LostResponseBlocksAfterReopen([Values] bool stdio, [Values] bool preRead)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        using var fixture = new McpProviderFixture();
+        using var store = new TestTempDir();
+        await using var receiver = new McpImageReceiver();
+        await receiver.AddAsync(fixture, "images-v1", stdio, true, token);
+        var input = CreateImages();
+        var model = Model(input, preRead);
+        string id;
+        using (var host = Host(fixture, store, model, new McpApprover(), "images-v1", preRead))
+        {
+            id = host.Session.Id;
+            await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
+            var run = await host.SubmitTurnAsync(input, token);
+            Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed), run.Result?.Error);
+            Assert.That(run.Result!.ToolExecutions, Is.EqualTo(1), run.Result.Error + fixture.Sink.Text);
+            Assert.That(host.InspectionPending, Is.True);
+        }
+
+        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, id, token))!;
+        var fact = snapshot.Turns.Single().Runs.Single().ToolCalls!.Single();
+        Assert.That(fact.State, Is.EqualTo(nameof(ToolCallExecutionState.UnknownResult)));
+        Assert.That(fact.InvocationId, Is.Not.Null.And.Not.Empty);
+        Assert.That(snapshot.ImageObservations.Last().Status, Is.EqualTo(ImageObservationStatus.Unknown));
+        var restored = SessionResume.Restore(snapshot, fixture.Workspace.Root, "system");
+        Assert.That(restored.NeedsInspection, Is.Not.Null.And.Not.Empty);
+        var retry = Model(input, false);
+        var prompts = new McpApprover();
+        using var resumed = new ChatSessionHost(restored.Session, restored.Context, Options(), retry, new ToolRegistry([]),
+                                                "system", fixture.Engine, prompts, needsInspection: restored.NeedsInspection,
+                                                mcpTools: fixture.CreateProvider())
+        {
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true)
+        };
+        resumed.ConfigureImageAssistance(Config(fixture, "images-v1", preRead), null);
+        var continued = await resumed.SubmitTurnAsync("try again", token);
+        Assert.That(resumed.InspectionPending, Is.True);
+        Assert.That(continued.Result!.ToolExecutions, Is.Zero);
+        Assert.That(prompts.Requests, Is.Empty);
+        var methods = await receiver.MethodsAsync(token);
+        Assert.That(methods.Count(method => method == "tools/list"), Is.EqualTo(1));
+        Assert.That(methods.Count(method => method == "tools/call"), Is.EqualTo(1));
+        Assert.That((await receiver.ReceiptAsync(token))["images"]!.AsArray(), Has.Count.EqualTo(3));
+    }
+
+    private static PreparedUserImageInput Input(string mapping)
+    {
+        var images = CreateImages();
+        if (mapping == "images-v1") return images;
+        var first = images.Input.Attachments[0];
+        var single = new UserImageInput(images.Input.Id, [UserInputPart.FromText("Compare "), UserInputPart.FromImage(first.Id)], [first]);
+        return new PreparedUserImageInput(single, ImmutableDictionary<Guid, ImmutableArray<byte>>.Empty.Add(first.Id, images.Originals[first.Id]));
+    }
+
+    private static FakeChatClient Model(PreparedUserImageInput input, bool preRead)
+    {
+        var model = new FakeChatClient();
+        var references = References(input);
+        if (!preRead)
+            EnqueueTool(model, references.Length == 1 ? references : [references[2], references[0], references[1]],
+                        "Compare these images.", "read-images");
+        model.Enqueue(FakeChatClient.Text("Done."));
+        return model;
+    }
+
+    internal static async Task<string> ReadLogAsync(TestTempDir store, ChatSessionHost host, CancellationToken token)
+    {
+        var path = Path.Combine(store.Root, host.Session.Id + SessionStoreWriter.LogFileSuffix);
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
+        using var reader = new StreamReader(stream);
+        return await reader.ReadToEndAsync(token);
+    }
+
+    private static AgentOptions Options() => McpDispatch.Options() with { EnableWorkItems = false };
+
+    private static ChatSessionHost Host(McpProviderFixture fixture, TestTempDir store, FakeChatClient model,
+                                        McpApprover approver, string mapping, bool preRead)
+    {
+        var host = new ChatSessionHost(fixture.Workspace.Root, Identity, Options(), model, new ToolRegistry([]),
+                                       "system", fixture.Engine, approver, sessionWriterFactory: id => new SessionStoreWriter(store.Root, id),
+                                       mcpTools: fixture.CreateProvider())
+        {
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true)
+        };
+        host.ConfigureImageAssistance(Config(fixture, mapping, preRead), null);
+        return host;
+    }
+
+    private static UserConfig Config(McpProviderFixture fixture, string mapping, bool preRead) => new()
+    {
+        Settings = new UserConfigSettings
+        {
+            McpServers = fixture.Source.Current.Settings,
+            Media = new MediaSettings
+            {
+                Image = new ImageAssistanceSettings
+                {
+                    Backend = ImageAssistanceBackend.Mcp,
+                    Timing = preRead ? ImageAssistanceTiming.PreRead : ImageAssistanceTiming.OnDemand,
+                    Mcp = new ImageAssistanceMcp("reference", "observe", mapping)
+                }
+            }
+        }
+    };
+}

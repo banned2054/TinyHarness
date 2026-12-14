@@ -24,7 +24,7 @@ public class MicrosoftAiChatClientMcpTests
     private const string McpEndpoint = "https://mcp.invalid/mcp";
     private const string ToolName = "mcp_reference_search";
     private const string ClosedToolName = "mcp_reference_closed";
-    private const string LocalToolName = "mcp_local_tool";
+    internal const string LocalToolName = "mcp_local_tool";
     private const string CallId = "call_mcp_wire";
     private const string LocalCallId = "call_local_wire";
     private const string RewrittenItemId = "fc_other";
@@ -398,7 +398,7 @@ public class MicrosoftAiChatClientMcpTests
         line.Split(' ').Single(part => part.StartsWith(name + "=", StringComparison.Ordinal))[(name.Length + 1)..];
 #endif
 
-    private static MicrosoftAiChatClient CreateModel(HttpClient http, ChatApiKind api)
+    internal static MicrosoftAiChatClient CreateModel(HttpClient http, ChatApiKind api)
     {
 #if DEBUG
         var policy = api == ChatApiKind.ChatCompletions ? null : ResponsesSseDiagnosticPolicy.Instance;
@@ -511,7 +511,7 @@ public class MicrosoftAiChatClientMcpTests
         }
     }
 
-    private static string ToolRound(
+    internal static string ToolRound(
         ChatApiKind api, string mcpName, string? arguments, bool reportsUsage, string? wireVariant = null,
         string? terminalArguments = null)
     {
@@ -639,7 +639,7 @@ public class MicrosoftAiChatClientMcpTests
             ["sequence_number"] = sequence, ["item_id"] = $"fc_{index}", ["output_index"] = index, ["delta"] = arguments
         });
 
-    private static string Answer(ChatApiKind api) => api == ChatApiKind.ChatCompletions
+    internal static string Answer(ChatApiKind api) => api == ChatApiKind.ChatCompletions
         ? Chunk("""{"role":"assistant","content":"done"}""") + Chunk("{}", "stop") + "data: [DONE]\n\n"
         : ResponseEvent("response.created", 0, "resp_final", "in_progress") +
           Event("response.output_text.delta", new JsonObject
