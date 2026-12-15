@@ -111,6 +111,31 @@ internal sealed class ConsoleApprovalProvider(
             await output.WriteLineAsync("  Proposed diff (control characters are escaped):").ConfigureAwait(false);
             await output.WriteLineAsync(TerminalDisplay.Format(patch)).ConfigureAwait(false);
         }
+        else if (preparation.ToolName == "edit_file")
+        {
+            var target = preparation.Arguments["target"]?.GetValue<string>()
+                      ?? throw new InvalidDataException("Cannot approve edit_file without target text.");
+            var replacement = preparation.Arguments["replacement"]?.GetValue<string>()
+                           ?? throw new InvalidDataException("Cannot approve edit_file without replacement text.");
+            var replaceAll = preparation.Arguments["replaceAll"]?.GetValue<bool>() ?? false;
+            await output.WriteLineAsync($"  mode: {(replaceAll ? "replace all occurrences" : "replace unique match")}")
+                        .ConfigureAwait(false);
+            await output.WriteLineAsync("  Proposed edit (control characters are escaped):").ConfigureAwait(false);
+            await output.WriteLineAsync("  --- target").ConfigureAwait(false);
+            await output.WriteLineAsync(TerminalDisplay.Format(target)).ConfigureAwait(false);
+            await output.WriteLineAsync("  +++ replacement").ConfigureAwait(false);
+            await output.WriteLineAsync(TerminalDisplay.Format(replacement)).ConfigureAwait(false);
+        }
+        else if (preparation.ToolName == "write_file")
+        {
+            var content = preparation.Arguments["content"]?.GetValue<string>()
+                       ?? throw new InvalidDataException("Cannot approve write_file without content preview.");
+            var overwrite = preparation.Arguments["overwrite"]?.GetValue<bool>() ?? false;
+            await output.WriteLineAsync($"  mode: {(overwrite ? "create or overwrite existing file" : "create new file only")}")
+                        .ConfigureAwait(false);
+            await output.WriteLineAsync("  Proposed content (control characters are escaped):").ConfigureAwait(false);
+            await output.WriteLineAsync(TerminalDisplay.Format(content)).ConfigureAwait(false);
+        }
 
         if (preparation.RequiresNetworkAccess)
             await output

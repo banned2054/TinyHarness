@@ -410,6 +410,8 @@ public sealed partial class DesktopSessionFactory
             new SearchTextTool(workspace, resourcePolicy : resourcePolicy),
             new ReadFileTool(workspace, resourcePolicy : resourcePolicy),
             new ApplyPatchTool(workspace, resourcePolicy),
+            new EditFileTool(workspace, resourcePolicy),
+            new WriteFileTool(workspace, resourcePolicy),
             // 路由只按 executionScope：host 是显式 Level 3 申请，权限模式不再参与工具路由。
             shellRouter,
             new ListCommandRulesTool(commandRules, root),

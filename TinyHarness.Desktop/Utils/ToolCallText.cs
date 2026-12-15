@@ -97,6 +97,8 @@ public static class ToolCallText
         ["list_files"]             = "read",
         ["search_text"]            = "search",
         ["apply_patch"]            = "edit",
+        ["edit_file"]              = "edit",
+        ["write_file"]             = "write",
         ["work_items"]             = "todo",
         ["bash"]                   = "bash",
         ["pwsh"]                   = "bash",

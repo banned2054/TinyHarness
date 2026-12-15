@@ -1456,7 +1456,7 @@ internal static class Program
                                              "  note      : the sandbox is enabled in settings but was not composed (workspace not trusted or composition failed); " +
                                              "the shell runs as the bare host form, process execution is denied fail-closed, and no host fallback is implied.");
         await
-            Console.Out.WriteLineAsync("  tools     : list_files, search_text, read_file, apply_patch, shell, work_items");
+            Console.Out.WriteLineAsync("  tools     : list_files, search_text, read_file, edit_file, write_file, apply_patch, shell, work_items");
     }
 
     /// <summary>
@@ -1567,6 +1567,8 @@ internal static class Program
             new SearchTextTool(workspace, resourcePolicy : resourcePolicy),
             new ReadFileTool(workspace, resourcePolicy : resourcePolicy),
             new ApplyPatchTool(workspace, resourcePolicy),
+            new EditFileTool(workspace, resourcePolicy),
+            new WriteFileTool(workspace, resourcePolicy),
             shell
         };
         if (commandRules is not null)

@@ -15,6 +15,8 @@ internal static class ToolCallLabels
         ["list_files"]             = "查看目录",
         ["search_text"]            = "搜索文本",
         ["apply_patch"]            = "应用补丁",
+        ["edit_file"]              = "编辑文件",
+        ["write_file"]             = "写入文件",
         ["work_items"]             = "更新工作项",
         ["bash"]                   = "运行命令",
         ["pwsh"]                   = "运行命令",

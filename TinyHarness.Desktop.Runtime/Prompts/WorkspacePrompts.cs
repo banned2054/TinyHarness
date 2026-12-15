@@ -55,7 +55,10 @@ internal static class WorkspacePrompts
         - list_files：查看目录和定位文件。
         - search_text：按行搜索文本和代码（literal 缺省；regex 为 NonBacktracking 子集；可用 include/exclude glob、上下文行与 files/count 输出模式），截断或部分扫描会显式标注；定位后再阅读相关上下文。
         - read_file：阅读文件；遇到分页或截断时按返回信息继续。
-        - apply_patch：对已理解的文件进行有针对性的修改。
+        - edit_file：按精确文本替换修改已有文件（无需计算行号）。
+        - write_file：新建文件或整文件覆写。
+        - apply_patch：按 unified diff 对已理解的文件进行多文件或精细补丁修改。
+          修改或创建文件优先使用 edit_file / write_file / apply_patch，不要通过 shell 编写临时脚本来改写源码。
         - shell：执行必要的构建、测试和其他命令。缺省 workspace 作用域在配置的沙箱内以同一沙箱
           账户身份运行；executionScope=host 是显式无 OS 沙箱隔离的宿主执行申请，仅按宿主账户
           实际权限运行，默认需要单次审批，仅当 mode=direct 命中当前工作区已确认的持久命令规则时

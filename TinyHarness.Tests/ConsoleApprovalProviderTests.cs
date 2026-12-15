@@ -216,6 +216,54 @@ public class ConsoleApprovalProviderTests
         Assert.That(output.ToString(), Does.Contain("AI 无法判断授权范围"));
     }
 
+    [Test]
+    public async Task Prompt_ShowsEditFilePreviewAndMode()
+    {
+        using var dir = new TestTempDir();
+        var preparation = new EditFileTool(dir.Workspace).Prepare(new ChatToolCall("e", "edit_file",
+            new JsonObject
+            {
+                ["path"]        = "src/Program.cs",
+                ["target"]      = "oldLine\u001b[2J",
+                ["replacement"] = "newLine",
+                ["replaceAll"]  = true
+            }.ToJsonString()));
+        using var output = new StringWriter();
+
+        await PromptAsync(preparation, "d", output, () =>
+        {
+            var shown = output.ToString();
+            Assert.That(shown, Does.Contain("replace all occurrences"));
+            Assert.That(shown, Does.Contain("Proposed edit"));
+            Assert.That(shown, Does.Contain("oldLine\\u001B[2J"));
+            Assert.That(shown, Does.Contain("newLine"));
+            TestAssert.DoesNotContain("\u001b", shown, StringComparison.Ordinal);
+        });
+    }
+
+    [Test]
+    public async Task Prompt_ShowsWriteFilePreviewAndOverwriteMode()
+    {
+        using var dir = new TestTempDir();
+        var preparation = new WriteFileTool(dir.Workspace).Prepare(new ChatToolCall("w", "write_file",
+            new JsonObject
+            {
+                ["path"]      = "src/Program.cs",
+                ["content"]   = "Console.WriteLine(\"hi\");\u001b[31m",
+                ["overwrite"] = true
+            }.ToJsonString()));
+        using var output = new StringWriter();
+
+        await PromptAsync(preparation, "d", output, () =>
+        {
+            var shown = output.ToString();
+            Assert.That(shown, Does.Contain("create or overwrite existing file"));
+            Assert.That(shown, Does.Contain("Proposed content"));
+            Assert.That(shown, Does.Contain("Console.WriteLine(\"hi\");\\u001B[31m"));
+            TestAssert.DoesNotContain("\u001b", shown, StringComparison.Ordinal);
+        });
+    }
+
     private static string Describe(ApprovalResolution resolution) => resolution.Kind switch
     {
         ApprovalResolutionKind.Granted when resolution.Scope == GrantScope.Turn  => "turn",
