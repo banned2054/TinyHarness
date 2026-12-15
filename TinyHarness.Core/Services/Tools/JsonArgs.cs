@@ -25,6 +25,18 @@ internal static class JsonArgs
     }
 
     /// <summary>
+    ///     <para>读取必填字符串，允许为空字符串。</para>
+    ///     <para>Reads a required string value, allowing an empty string.</para>
+    /// </summary>
+    public static string RequiredAllowEmpty(JsonObject args, string key)
+    {
+        if (!TryString(args, key, out var value))
+            throw Error(args, key, "a string", "is required");
+
+        return value;
+    }
+
+    /// <summary>
     ///     读取可选字符串，缺失或空白时使用回退值。
     ///     Reads an optional string and uses the fallback when it is absent or blank.
     /// </summary>

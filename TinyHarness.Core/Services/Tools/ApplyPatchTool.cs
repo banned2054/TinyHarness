@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -263,14 +264,9 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                 WriteAttemptStarting?.Invoke(path);
 
                 // CreateNew 同时防止覆盖校验阶段之后才出现的文件（含并发进程创建的文件）。
-                await using (var stream = new FileStream(path, isNew ? FileMode.CreateNew : FileMode.Create,
-                                                         FileAccess.Write, FileShare.None, 64 * 1024,
-                                                         FileOptions.Asynchronous))
-                {
-                    await using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-                    await writer.WriteAsync(text.AsMemory(), cancellationToken).ConfigureAwait(false);
-                    await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-                }
+                await WriteUtf8Async(path, text, isNew, cancellationToken, workspace, resourcePolicy,
+                                     preparation.Coverage is null ? null : preparation.Coverage.EnsureCoveredDirectory)
+                   .ConfigureAwait(false);
 
                 // writer 和 stream 都成功释放后，才能升级为 confirmed。
                 changes[^1] = change with { State = PatchChange.ConfirmedState };
@@ -368,14 +364,195 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
         return builder.ToString();
     }
 
+    // 测试挂钩：仅用于测试覆盖写入中取消与临时文件清理失败分支，生产代码不设置。
+    internal static Action<string>? BeforeReplaceHookForTesting { get; set; }
+    internal static Action<string>? DeleteTempFileHookForTesting { get; set; }
+
     /// <summary>
-    ///     <para>在单文件及调用总预算内异步读取原文件，并额外探测一个字节以发现读取期间增长。</para>
+    ///     <para>通过同目录临时文件原子替换写入 UTF-8（无 BOM）文本，避免取消或写入失败截断原文件。</para>
     ///     <para>
-    ///         Reads the original file within per-file/aggregate budgets and probes one extra byte to detect
-    ///         concurrent growth.
+    ///         Writes UTF-8 (no BOM) text via a same-directory temp file and atomic replace so cancellation or write
+    ///         failures never truncate the target file.
     ///     </para>
     /// </summary>
-    private static async Task<(string Text, int Bytes)> ReadOriginalAsync(
+    internal static Task WriteUtf8Async(
+        string path, string text, bool createNew, CancellationToken cancellationToken,
+        Workspace? workspace = null, ResourceAccessPolicy? resourcePolicy = null,
+        Action<string>? ensureCoveredDirectory = null) =>
+        WriteTextFileAsync(path, text, new UTF8Encoding(false), createNew, cancellationToken,
+                           workspace, resourcePolicy, ensureCoveredDirectory);
+
+    /// <summary>
+    ///     <para>
+    ///         使用指定编码通过同目录临时文件原子替换写入文本，保留符号链接目标、文件权限/ACL 及新建防覆盖语义。
+    ///     </para>
+    ///     <para>
+    ///         Writes text with the specified encoding via a same-directory temp file and atomic replace while
+    ///         preserving symlink targets, file permissions/ACLs, and create-new non-overwrite semantics.
+    ///     </para>
+    /// </summary>
+    internal static async Task WriteTextFileAsync(
+        string path, string text, Encoding encoding, bool createNew, CancellationToken cancellationToken,
+        Workspace? workspace = null, ResourceAccessPolicy? resourcePolicy = null,
+        Action<string>? ensureCoveredDirectory = null)
+    {
+        var targetPath = ResolveWriteTargetPath(path, createNew);
+        if (!createNew)
+        {
+            // 对解析后的最终链接目标再次校验工作区边界、权限策略与指令覆盖，消除检查到替换之间的不一致。
+            workspace?.EnsureFinalTargetInside(targetPath, false, "File");
+            resourcePolicy?.EnsureNotPermissionProtected(targetPath, "File");
+            if (!string.Equals(targetPath, path, StringComparison.Ordinal))
+            {
+                var targetDir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(targetDir)) ensureCoveredDirectory?.Invoke(targetDir);
+            }
+        }
+
+        var directory = Path.GetDirectoryName(targetPath);
+        if (string.IsNullOrEmpty(directory)) directory = Directory.GetCurrentDirectory();
+
+        var        tempPath         = Path.Combine(directory, $".tinyharness-write-{Guid.NewGuid():N}.tmp");
+        Exception? primaryException = null;
+        try
+        {
+            var streamOptions = new FileStreamOptions
+            {
+                Mode       = FileMode.CreateNew,
+                Access     = FileAccess.Write,
+                Share      = FileShare.None,
+                BufferSize = 64 * 1024,
+                Options    = FileOptions.Asynchronous
+            };
+            if (!OperatingSystem.IsWindows())
+                streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+            await using (var stream = new FileStream(tempPath, streamOptions))
+            await using (var writer = new StreamWriter(stream, encoding))
+            {
+                await writer.WriteAsync(text.AsMemory(), cancellationToken).ConfigureAwait(false);
+                await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            BeforeReplaceHookForTesting?.Invoke(tempPath);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (createNew)
+            {
+                File.Move(tempPath, targetPath, overwrite : false);
+            }
+            else if (OperatingSystem.IsWindows())
+            {
+                // File.Replace 调用 Win32 ReplaceFileW，原子替换内容的同时保留目标文件的 ACL 与元数据。
+                File.Replace(tempPath, targetPath, destinationBackupFileName : null, ignoreMetadataErrors : false);
+            }
+            else
+            {
+                UnixFileReplacement.Replace(tempPath, targetPath, cancellationToken);
+            }
+        }
+        catch (Exception ex)
+        {
+            primaryException = ex;
+            throw;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    if (DeleteTempFileHookForTesting is not null)
+                        DeleteTempFileHookForTesting(tempPath);
+                    else
+                        File.Delete(tempPath);
+                }
+            }
+            catch (Exception cleanupError)
+            {
+                Trace.TraceWarning($"Failed to delete temporary file '{tempPath}': {cleanupError.Message}");
+                if (primaryException is null)
+                    throw new IOException($"Failed to delete temporary file '{tempPath}': {cleanupError.Message}",
+                                          cleanupError);
+
+                if (primaryException is not OperationCanceledException)
+                    throw new IOException(
+                                          $"{primaryException.Message} (failed to delete temporary file '{tempPath}': {cleanupError.Message})",
+                                          new AggregateException(primaryException, cleanupError));
+            }
+        }
+    }
+
+    private static string ResolveWriteTargetPath(string path, bool createNew)
+    {
+        var info = new FileInfo(path);
+        if (info.LinkTarget is null) return path;
+
+        if (createNew)
+            throw new IOException($"Cannot create new file '{path}': a symbolic link already exists at this path.");
+
+        var resolved = info.ResolveLinkTarget(returnFinalTarget : true);
+        if (resolved is null || !resolved.Exists)
+            throw new IOException($"Cannot overwrite broken symbolic link '{path}'.");
+
+        return resolved.FullName;
+    }
+
+    internal static async Task<(string Text, int Bytes)> ReadOriginalAsync(
+        string path, int byteLimit, CancellationToken cancellationToken)
+    {
+        var rawBytes = await ReadRawBytesAsync(path, byteLimit, cancellationToken).ConfigureAwait(false);
+        using var stream = new MemoryStream(rawBytes, writable : false);
+        using var reader = new StreamReader(stream, Encoding.UTF8, true);
+        return (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false), rawBytes.Length);
+    }
+
+    /// <summary>
+    ///     <para>读取原文件并严格识别可保留的编码与 BOM；无法可靠解码时拒绝编辑。</para>
+    ///     <para>
+    ///         Reads the original file while strictly identifying its preservable encoding and BOM; rejects files
+    ///         that cannot be decoded reliably.
+    ///     </para>
+    /// </summary>
+    internal static async Task<(string Text, int Bytes, Encoding Encoding)> ReadOriginalWithEncodingAsync(
+        string path, int byteLimit, CancellationToken cancellationToken)
+    {
+        var rawBytes = await ReadRawBytesAsync(path, byteLimit, cancellationToken).ConfigureAwait(false);
+        var (encoding, preambleLength) = DetectEncodingFromBom(rawBytes);
+        try
+        {
+            var text = encoding.GetString(rawBytes, preambleLength, rawBytes.Length - preambleLength);
+            return (text, rawBytes.Length, encoding);
+        }
+        catch (DecoderFallbackException ex)
+        {
+            throw new
+                InvalidDataException($"File '{path}' cannot be decoded reliably as {encoding.EncodingName}: {ex.Message}",
+                                     ex);
+        }
+    }
+
+    private static (Encoding Encoding, int PreambleLength) DetectEncodingFromBom(byte[] bytes)
+    {
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return (new UTF8Encoding(encoderShouldEmitUTF8Identifier : true, throwOnInvalidBytes : true), 3);
+
+        if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+            return (new UTF32Encoding(bigEndian : false, byteOrderMark : true, throwOnInvalidCharacters : true), 4);
+
+        if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+            return (new UTF32Encoding(bigEndian : true, byteOrderMark : true, throwOnInvalidCharacters : true), 4);
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return (new UnicodeEncoding(bigEndian : false, byteOrderMark : true, throwOnInvalidBytes : true), 2);
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            return (new UnicodeEncoding(bigEndian : true, byteOrderMark : true, throwOnInvalidBytes : true), 2);
+
+        return (new UTF8Encoding(encoderShouldEmitUTF8Identifier : false, throwOnInvalidBytes : true), 0);
+    }
+
+    private static async Task<byte[]> ReadRawBytesAsync(
         string path, int byteLimit, CancellationToken cancellationToken)
     {
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -399,9 +576,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
             bytes.Write(buffer, 0, read);
         }
 
-        bytes.Position = 0;
-        using var reader = new StreamReader(bytes, Encoding.UTF8, true);
-        return (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false), (int)bytes.Length);
+        return bytes.ToArray();
     }
 
     /// <summary>
@@ -471,7 +646,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
     ///         before it is created.
     ///     </para>
     /// </summary>
-    private static void EnsureNewFileInside(Workspace workspace, string absolute)
+    internal static void EnsureNewFileInside(Workspace workspace, string absolute)
     {
         var ancestor = Path.GetDirectoryName(absolute);
 
