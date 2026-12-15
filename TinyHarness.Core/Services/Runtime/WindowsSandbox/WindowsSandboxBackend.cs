@@ -617,8 +617,11 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         SlotLeaseGuard            slotGuard)
     {
         var                      spawnAttempted    = false;
+        var                      includeCleanupDetail = true;
+        var                      timedOut          = false;
         SandboxRunnerConnection? launchedConnection = null;
         Exception?               runFailure        = null;
+        var                      useUtf8Console    = false;
         try
         {
             await AppendLegacySlotEnvironmentNoticeAsync(stderrCapture, cancellationToken).ConfigureAwait(false);
@@ -635,6 +638,7 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
             using var desktop = CreateDesktop(account);
             var request = BuildSpawnRequest(execution, effectiveComponents, capabilitySids, desktop.Name,
                                             networkAccessEnabled, spawnEnvironment);
+            useUtf8Console = ShouldUseUtf8Console(execution, request);
             // 统一 spawn 前校验（普通 Shell 与 C2 内层执行同一代码路径）：此刻本租约内绝无沙箱进程进入，
             // 校验失败即按"证据充分"回收租约后 fail-closed。真实校验器在槽位目录被删或 ACL 拒绝时会抛裸
             // Win32Exception/PlatformNotSupportedException，因此除取消外一律包装为启动期失败。
@@ -671,6 +675,7 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
                                   .LaunchAsync(new RunnerLaunchRequest(effectiveComponents.RunnerExecutablePath, account,
                                                                        execution.WorkingDirectory, networkAccessEnabled)
                                                {
+                                                   UseUtf8Console  = useUtf8Console,
                                                    ProcessTreeMode = windowHome is null
                                                        ? SandboxProcessTreeMode.Background
                                                        : SandboxProcessTreeMode.Strict
@@ -692,8 +697,10 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
             }
 
             launchedConnection = connection;
-            return await RunLaunchedRunnerAsync(execution, connection, request, stdoutCapture, stderrCapture,
-                                                cancellationToken, () => spawnAttempted = true)
+            return await RunLaunchedRunnerAsync(execution, connection, request, useUtf8Console, stdoutCapture, stderrCapture,
+                                                cancellationToken, () => spawnAttempted = true,
+                                                include => includeCleanupDetail = include,
+                                                () => timedOut = true)
                .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -707,8 +714,11 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
             {
                 try
                 {
-                    await ConcludeSlotAsync(slotGuard, launchedConnection, windowHome is not null, spawnAttempted,
-                                            runFailure)
+                    // terminate 写入失败或根进程先退出时仍可能有后代存活，按实际执行结果决定是否允许移交。
+                    var requireTreeExit = windowHome is not null ||
+                                          (useUtf8Console && (timedOut || runFailure is OperationCanceledException or ToolExecutionUncertainException));
+                    await ConcludeSlotAsync(slotGuard, launchedConnection, requireTreeExit, spawnAttempted, runFailure,
+                                            useUtf8Console && includeCleanupDetail)
                        .ConfigureAwait(false);
                 }
                 finally
@@ -725,6 +735,9 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         }
     }
 
+    internal static bool ShouldUseUtf8Console(PreparedProcessExecution execution, RunnerSpawnRequest request) =>
+        execution.UsesUtf8Output && !request.Tty;
+
     /// <summary>
     ///     <para>
     ///         在已启动的 runner 连接上完成既有帧协议会话（spawn_request、握手、输出与终态回收），并回报是否已开始
@@ -740,12 +753,15 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         PreparedProcessExecution execution,
         SandboxRunnerConnection  connection,
         RunnerSpawnRequest       request,
+        bool                     useUtf8Console,
         IProcessOutputCapture    stdoutCapture,
         IProcessOutputCapture    stderrCapture,
         CancellationToken        cancellationToken,
-        Action                   onSpawnAttempted)
+        Action                   onSpawnAttempted,
+        Action<bool>             setCleanupDetail,
+        Action                   onTimedOut)
     {
-        using (var session = RunnerSession.Start(connection, stdoutCapture, stderrCapture))
+        using (var session = RunnerSession.Start(connection, stdoutCapture, stderrCapture, useUtf8Console))
         using (var writerGate = new SemaphoreSlim(1, 1))
         {
             if (cancellationToken.IsCancellationRequested)
@@ -762,7 +778,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
             try
             {
                 // 在写入流之前完成序列化与帧长校验：编码失败未向管道写入任何字节，但仍须先确认已启动的 runner 退出。
-                encodedSpawnRequest = RunnerFrameCodec.EncodeFrame("spawn_request", request);
+                var requestType = useUtf8Console ? "spawn_request_utf8" : "spawn_request";
+                encodedSpawnRequest = RunnerFrameCodec.EncodeFrame(requestType, request);
             }
             catch (Exception ex) when (ex is InvalidDataException or JsonException or NotSupportedException
                                           or InvalidOperationException)
@@ -863,9 +880,11 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
             if (handshake.Error is not { } runnerError)
             {
                 // 握手已返回且无 runner 错误；此后取消只会落入会话主体读循环，不会再回到握手期。
+                setCleanupDetail(false);
                 _onHandshakeAccepted?.Invoke();
                 return await RunSessionToEndAsync(execution, connection, session, writerGate,
-                                                  stdoutCapture, stderrCapture, cancellationToken)
+                                                  stdoutCapture, stderrCapture, cancellationToken, onTimedOut, useUtf8Console,
+                                                  setCleanupDetail)
                    .ConfigureAwait(false);
             }
             await ReclaimRunnerOrThrowUncertainAsync(connection, $"after runner error at stage '{runnerError.Stage}'")
@@ -882,8 +901,12 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
                     $"{runnerError.Message}; whether the command was started is unknown.",
                     errorCause);
 
+            var hint = useUtf8Console &&
+                       string.Equals(runnerError.Stage, "read_spawn_request", StringComparison.OrdinalIgnoreCase)
+                ? " The runner rejected spawn_request_utf8. Check that the installed runner supports a private UTF-8 console."
+                : string.Empty;
             throw new ProcessExecutionStartException(
-                $"The sandbox runner failed at stage '{runnerError.Stage}'{windowsCode}: {runnerError.Message}",
+                $"The sandbox runner failed at stage '{runnerError.Stage}'{windowsCode}: {runnerError.Message}{hint}",
                 errorCause);
         }
     }
@@ -1053,7 +1076,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         SandboxRunnerConnection? connection,
         bool                    strictProcessTree,
         bool                    spawnAttempted,
-        Exception?              runFailure)
+        Exception?              runFailure,
+        bool                    includeCleanupDetail)
     {
         // 未开始投递 spawn_request：本租约内没有沙箱进程进入。但"没有进程进入"不等于"已确认整树退出"——
         // launcher 在 runner 已挂载/已恢复后握手或 PID 校验失败、且终止时整树确认失败会抛
@@ -1067,7 +1091,7 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
 
         if (strictProcessTree)
         {
-            await ConcludeStrictAsync(slotGuard, connection, runFailure).ConfigureAwait(false);
+            await ConcludeStrictAsync(slotGuard, connection, runFailure, includeCleanupDetail).ConfigureAwait(false);
             return;
         }
 
@@ -1077,27 +1101,27 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
     /// <summary>
     ///     <para>
     ///         Strict（C2）收尾：spawn 之后无论成功、取消还是失败，都必须先 detach 外层 Job 并确认整树退出；
-    ///         确认失败按"执行结果未知"保留槽位并抛出不确定性异常（原始失败不是不确定性异常时作为 inner 保留），
+    ///         确认失败按"执行结果未知"保留槽位并抛出不确定性异常，保留原始失败，
     ///         确认成功才回收，原始失败由调用方 finally 自然继续上抛。
     ///     </para>
     ///     <para>
     ///         Strict (C2) teardown: after spawn starts, success, cancellation, and failure alike must detach the outer
     ///         job and confirm whole-tree exit first. A failed confirmation retains the slot as an unknown result and
-    ///         throws the uncertainty exception (wrapping the original failure as inner when the original was not
-    ///         uncertain); a successful confirmation reclaims the slot while the original failure keeps propagating from
+    ///         throws an uncertainty exception preserving the original failure.
+    ///         A successful confirmation reclaims the slot while the original failure keeps propagating from
     ///         the caller's finally.
     ///     </para>
     /// </summary>
     [SupportedOSPlatform("windows")]
     private async Task ConcludeStrictAsync(
-        SlotLeaseGuard slotGuard, SandboxRunnerConnection? connection, Exception? runFailure)
+        SlotLeaseGuard slotGuard, SandboxRunnerConnection? connection, Exception? runFailure, bool includeCleanupDetail)
     {
         var tree = connection?.DetachProcessTree();
         if (tree is null)
         {
             // 没有外层 Job 就没有整树证据：不可声称已退出，保留槽位并按执行结果未知处理。
             await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
-            throw CannotConfirmStrictWholeTreeExit(runFailure, "the sandbox runner outer job is unavailable");
+            throw CannotConfirmStrictWholeTreeExit(runFailure, "the sandbox runner outer job is unavailable", includeCleanupDetail);
         }
 
         try
@@ -1108,12 +1132,12 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         catch (ToolExecutionUncertainException confirmFailure)
         {
             await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
-            throw CannotConfirmStrictWholeTreeExit(runFailure, confirmFailure.Message);
+            throw CannotConfirmStrictWholeTreeExit(runFailure, confirmFailure.Message, includeCleanupDetail);
         }
         catch (Exception confirmFailure) when (confirmFailure is Win32Exception or ObjectDisposedException)
         {
             await slotGuard.RetireAsync(wholeTreeExitConfirmed: false).ConfigureAwait(false);
-            throw CannotConfirmStrictWholeTreeExit(runFailure, confirmFailure.Message);
+            throw CannotConfirmStrictWholeTreeExit(runFailure, confirmFailure.Message, includeCleanupDetail);
         }
         finally
         {
@@ -1174,19 +1198,24 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
 
     /// <summary>
     ///     <para>
-    ///         构造"无法确认 Strict 整树退出"的不确定性异常：原始失败已是不确定性异常时优先原样返回它（保留既有
-    ///         语义），否则把原始失败作为 inner 保留，让 C2 协调器据此持久化"回收未知"禁用。
+    ///         整树退出无法确认时保留原始异常。UTF-8 握手未确认或会话协议出错时，为已有的不确定性异常补充回收失败原因。
     ///     </para>
     ///     <para>
-    ///         Builds the "strict whole-tree exit unconfirmed" uncertainty exception: an already-uncertain original
-    ///         failure is returned as-is to preserve the existing semantics, otherwise the original failure is kept as
-    ///         the inner exception so the C2 coordinator persists the unknown-reclamation disable state.
+    ///         Preserves the original failure when whole-tree exit is unconfirmed. For UTF-8 handshake or session protocol failures,
+    ///         adds the cleanup failure to an existing uncertainty exception.
     ///     </para>
     /// </summary>
     private static ToolExecutionUncertainException CannotConfirmStrictWholeTreeExit(
-        Exception? runFailure, string detail)
+        Exception? runFailure, string detail, bool includeCleanupDetail)
     {
-        if (runFailure is ToolExecutionUncertainException originalUncertain) return originalUncertain;
+        if (runFailure is ToolExecutionUncertainException originalUncertain)
+        {
+            if (!includeCleanupDetail) return originalUncertain;
+
+            return new ToolExecutionUncertainException(
+                $"{originalUncertain.Message} The sandbox runner whole process tree exit could not be confirmed " +
+                $"({detail}). The runtime temp slot is retained.", originalUncertain);
+        }
 
         return new ToolExecutionUncertainException(
             $"The sandbox runner whole process tree exit could not be confirmed after a strict authorized execution " +
@@ -1968,7 +1997,7 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
     private async Task<ProcessExecutionResult> RunSessionToEndAsync(
         PreparedProcessExecution execution,  SandboxRunnerConnection connection,    RunnerSession         session,
         SemaphoreSlim            writerGate, IProcessOutputCapture   stdoutCapture, IProcessOutputCapture stderrCapture,
-        CancellationToken        cancellationToken)
+        CancellationToken        cancellationToken, Action onTimedOut, bool useUtf8Console, Action<bool> setCleanupDetail)
     {
         using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(execution.TimeoutSeconds) +
                                                          _limits.CommunicationGrace);
@@ -1981,6 +2010,7 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         catch (OperationCanceledException) when (watchdog.IsCancellationRequested &&
                                                  !cancellationToken.IsCancellationRequested)
         {
+            onTimedOut();
             return await HandleUnresponsiveRunnerAsync(connection, session, writerGate,
                                                        stdoutCapture, stderrCapture).ConfigureAwait(false);
         }
@@ -1991,14 +2021,25 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
                                                      cancellationToken).ConfigureAwait(false);
         }
 
+        // 输出收尾可能抛错，槽位回收不能依赖最终返回值。
+        if (outcome.TimedOut) onTimedOut();
         if (!await ReclaimRunnerAsync(connection).ConfigureAwait(false))
             throw new
                 ToolExecutionUncertainException($"The sandbox runner did not exit within {(int)_limits.RunnerExitTimeout.TotalSeconds}s " +
                                                 "after reporting the command exit and could not be reclaimed.");
 
         await AwaitReadLoopAsync(session).ConfigureAwait(false);
-        await session.FlushDecodersAsync().ConfigureAwait(false);
-        await CompleteCapturesAsync(stdoutCapture, stderrCapture).ConfigureAwait(false);
+        if (outcome.FailureMessage is not null) setCleanupDetail(true);
+        try
+        {
+            await session.FlushDecodersAsync().ConfigureAwait(false);
+            await CompleteCapturesAsync(stdoutCapture, stderrCapture).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (useUtf8Console && outcome.FailureMessage is not null)
+        {
+            // 保留协议故障的不确定性分类，避免收尾异常使存活后代被移交。
+            throw new ToolExecutionUncertainException(outcome.FailureMessage, ex);
+        }
 
         if (outcome.FailureMessage is { } failure)
             throw new ToolExecutionUncertainException(failure);
@@ -2323,10 +2364,10 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         }
 
         public static RunnerSession Start(SandboxRunnerConnection connection, IProcessOutputCapture stdoutCapture,
-                                          IProcessOutputCapture   stderrCapture)
+                                          IProcessOutputCapture   stderrCapture, bool useUtf8Console)
         {
             var session = new RunnerSession(stdoutCapture, stderrCapture);
-            session.ReadTask = session.ReadFramesAsync(connection.Upstream);
+            session.ReadTask = session.ReadFramesAsync(connection.Upstream, useUtf8Console);
             return session;
         }
 
@@ -2360,13 +2401,15 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
                              .ConfigureAwait(false);
         }
 
-        private async Task ReadFramesAsync(Stream upstream)
+        private async Task ReadFramesAsync(Stream upstream, bool useUtf8Console)
         {
             try
             {
                 while (true)
                 {
-                    var frame = await RunnerFrameCodec.ReadFrameAsync(upstream, _disposeSource.Token)
+                    // 确认帧不能靠同名字段的先后顺序决定进程身份或 UTF-8 能力。
+                    var frame = await RunnerFrameCodec.ReadFrameAsync(upstream, _disposeSource.Token,
+                                                                      rejectDuplicateProperties: useUtf8Console && !_handshakeCompleted)
                                                       .ConfigureAwait(false);
                     if (frame is null)
                     {
@@ -2381,6 +2424,12 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
                                 throw new InvalidDataException("The runner sent a duplicate spawn_ready frame.");
 
                             var ready = RunnerFrameCodec.ParsePayload<RunnerSpawnReady>(frame);
+                            if (useUtf8Console && ready.ProcessId == 0)
+                                throw new InvalidDataException("The UTF-8 spawn_ready frame requires a nonzero process_id.");
+                            if (useUtf8Console && ready.Utf8ConsoleApplied is not true)
+                                throw new InvalidDataException(
+                                    "The runner did not confirm UTF-8 console initialization (expected utf8_console_applied=true).");
+
                             CompleteHandshake(new RunnerHandshake(ready.ProcessId, null));
                             break;
                         case "output" :

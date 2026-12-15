@@ -991,6 +991,182 @@ public class WindowsSandboxBackendSlotWiringTests
         });
     }
 
+    private sealed class FailingFinalCapture : IProcessOutputCapture
+    {
+        public ValueTask AppendAsync(ReadOnlyMemory<char> chunk, CancellationToken cancellationToken) =>
+            throw new IOException(chunk.IsEmpty ? "capture end" : $"decoder tail: {chunk}");
+
+        public CapturedProcessOutput Complete() => throw new InvalidOperationException();
+        public void Discard() { }
+    }
+
+    [TestCase("eof", false, "decoder")]
+    [TestCase("eof", false, "capture")]
+    [TestCase("invalid", false, "decoder")]
+    [TestCase("invalid", false, "capture")]
+    [TestCase("watchdog", false, "decoder")]
+    [TestCase("watchdog", true, "capture")]
+    [TestCase("timeout", false, "decoder")]
+    [TestCase("timeout", false, "capture")]
+    [TestCase("cancel", true)]
+    [TestCase("cancel", false)]
+    [TestCase("watchdog", true)]
+    [TestCase("watchdog", false)]
+    [TestCase("timeout", false)]
+    [TestCase("normal", false)]
+    public async Task Execute_Utf8OnlyHandsOffDescendantsOnNormalExit(string outcome, bool disconnect, string? failure = null)
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Ignore("Requires a Windows Job Object.");
+
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var terminateSeen = false;
+        var confirmations = 0;
+        async Task RunAsync(Stream downstream, Stream upstream, CancellationToken end)
+        {
+            await RunnerFrameCodec.ReadFrameAsync(downstream, end);
+            if (disconnect) ((MemoryPipeStream)downstream).DropConnection();
+            var spawn = new RunnerSpawnReady { ProcessId = 41, Utf8ConsoleApplied = true };
+            await RunnerFrameCodec.WriteFrameAsync(upstream, "spawn_ready", spawn, end);
+            if (failure == "decoder")
+            {
+                var tail = new RunnerOutputPayload { Stream = "stdout", DataBase64 = Convert.ToBase64String([0xe4]) };
+                await RunnerFrameCodec.WriteFrameAsync(upstream, "output", tail, end);
+            }
+            if (outcome is "eof" or "invalid")
+            {
+                if (outcome == "invalid")
+                    await RunnerFrameCodec.WriteFrameAsync(upstream, "invalid", spawn, end);
+                ((MemoryPipeStream)upstream).DropConnection();
+                return;
+            }
+            if (disconnect)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, end);
+                return;
+            }
+
+            // 根进程在终止请求到达时正常退出，外层 Job 仍有活跃后代。
+            if (outcome is "cancel" or "watchdog")
+                terminateSeen = (await RunnerFrameCodec.ReadFrameAsync(downstream, end))?.Type == "terminate";
+            var exit = new RunnerExitPayload { ExitCode = 0, TimedOut = outcome == "timeout" };
+            await RunnerFrameCodec.WriteFrameAsync(upstream, "exit", exit, end);
+        }
+
+        using var harness = CreateHarness(RunAsync, () => SandboxProcessTreeJob.Create(),
+                                          readActiveProcessCount : _ => 1,
+                                          confirmWholeTreeExit : (_, _) =>
+                                          {
+                                              confirmations++;
+                                              return Task.CompletedTask;
+                                          },
+                                          onHandshakeAccepted : () => ready.TrySetResult());
+        using var stop = new CancellationTokenSource();
+        var plan = harness.Plan with { UsesUtf8Output = true, TimeoutSeconds = outcome == "watchdog" ? 1 : 10 };
+        var stdout = new RecordingOutputCapture();
+        var stderr = new RecordingOutputCapture();
+        IProcessOutputCapture capture = failure is null ? stdout : new FailingFinalCapture();
+        var run = harness.Backend.ExecuteAsync(plan, capture, stderr, stop.Token);
+        if (outcome is "eof" or "invalid")
+        {
+            var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() => run);
+            var expected = outcome == "eof" ? "pipe closed before the exit frame" : "unknown frame type 'invalid'";
+            Assert.That(error.Message, Does.Contain(expected));
+            Assert.That(error.InnerException, Is.TypeOf<IOException>());
+            Assert.That(error.InnerException!.Message, Is.EqualTo(failure == "decoder" ? "decoder tail: \uFFFD" : "capture end"));
+        }
+        else if (failure is not null)
+        {
+            var error = await TestAssert.ThrowsAsync<IOException>(() => run);
+            Assert.That(error.Message, Is.EqualTo(failure == "decoder" ? "decoder tail: \uFFFD" : "capture end"));
+        }
+        else if (outcome == "cancel")
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await stop.CancelAsync();
+            await Assert.CatchAsync<OperationCanceledException>(() => run);
+            Assert.That(stdout.Discarded && stderr.Discarded, Is.True);
+        }
+        else
+        {
+            var result = await run;
+            Assert.That(result.TimedOut, Is.EqualTo(outcome != "normal"));
+            Assert.That(result.ExitCode, Is.EqualTo(disconnect ? (int?)null : 0));
+        }
+
+        Assert.That(terminateSeen, Is.EqualTo(!disconnect && outcome is "cancel" or "watchdog"));
+        Assert.That(confirmations, Is.EqualTo(outcome == "normal" ? 0 : 1));
+        Assert.That(harness.Lease.HandOffCalls, Is.EqualTo(outcome == "normal" ? 1 : 0));
+        if (outcome != "normal") Assert.That(harness.Lease.RetireArguments.Single().WholeTreeExitConfirmed, Is.True);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Execute_Utf8ProtocolFailure_RetainsOriginalErrorWhenTreeExitFails(bool invalidFrame)
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Ignore("Requires a Windows Job Object.");
+
+        async Task RunAsync(Stream downstream, Stream upstream, CancellationToken end)
+        {
+            await RunnerFrameCodec.ReadFrameAsync(downstream, end);
+            var spawn = new RunnerSpawnReady { ProcessId = 41, Utf8ConsoleApplied = true };
+            await RunnerFrameCodec.WriteFrameAsync(upstream, "spawn_ready", spawn, end);
+            if (invalidFrame) await RunnerFrameCodec.WriteFrameAsync(upstream, "invalid", spawn, end);
+            ((MemoryPipeStream)upstream).DropConnection();
+        }
+
+        using var harness = CreateHarness(RunAsync, () => SandboxProcessTreeJob.Create(),
+                                          readActiveProcessCount : _ => 1,
+                                          confirmWholeTreeExit : (_, _) => throw new ToolExecutionUncertainException("job drain failed"));
+        var plan = harness.Plan with { UsesUtf8Output = true };
+        var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
+            harness.Backend.ExecuteAsync(plan, new RecordingOutputCapture(), new RecordingOutputCapture(), CancellationToken.None));
+
+        var expected = invalidFrame ? "unknown frame type 'invalid'" : "pipe closed before the exit frame";
+        Assert.That(error.Message, Does.Contain(expected).And.Contain("job drain failed").And.Contain("slot is retained"));
+        Assert.That(error.InnerException, Is.TypeOf<ToolExecutionUncertainException>());
+        Assert.That(error.InnerException!.Message, Does.Contain(expected));
+        Assert.That(harness.Lease.HandOffCalls, Is.Zero);
+        Assert.That(harness.Lease.RetireArguments.Single().WholeTreeExitConfirmed, Is.False);
+        Assert.That(harness.Lease.State, Is.EqualTo(SandboxRuntimeTempSlotState.Retained));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Execute_Utf8HandshakeFailure_RequiresWholeTreeExitBeforeSlotReuse(bool confirmed)
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Ignore("Requires a Windows Job Object.");
+
+        var confirmations = new List<SandboxProcessTreeJob>();
+        // 普通确认帧缺少 UTF-8 确认。若误走后台分支，存活后代会触发移交。
+        using var harness = CreateHarness(SpawnAcknowledgingRunner(), () => SandboxProcessTreeJob.Create(),
+                                          readActiveProcessCount : _ => 2,
+                                          confirmWholeTreeExit : (tree, _) =>
+                                          {
+                                              confirmations.Add(tree);
+                                              if (!confirmed) throw new ToolExecutionUncertainException("job drain failed");
+                                              return Task.CompletedTask;
+                                          });
+        var plan = harness.Plan with { UsesUtf8Output = true };
+        var error = await TestAssert.ThrowsAsync<ToolExecutionUncertainException>(() =>
+            harness.Backend.ExecuteAsync(plan, new RecordingOutputCapture(), new RecordingOutputCapture(), CancellationToken.None));
+
+        Assert.That(harness.Launcher.LastRequest!.ProcessTreeMode, Is.EqualTo(SandboxProcessTreeMode.Background));
+        Assert.That(harness.Launcher.CreatedTrees, Has.Count.EqualTo(1));
+        Assert.That(confirmations.Single(), Is.SameAs(harness.Launcher.CreatedTrees[0]));
+        Assert.That(harness.Lease.HandOffCalls, Is.Zero);
+        Assert.That(harness.Lease.RetireCalls, Is.EqualTo(1));
+        Assert.That(harness.Lease.RetireArguments[0].WholeTreeExitConfirmed, Is.EqualTo(confirmed));
+        Assert.That(harness.Lease.State, Is.EqualTo(confirmed ? SandboxRuntimeTempSlotState.Free : SandboxRuntimeTempSlotState.Retained));
+        Assert.That(error.Message, Does.Contain("utf8_console_applied"));
+        if (!confirmed)
+        {
+            Assert.That(error.Message, Does.Contain("job drain failed").And.Contain("slot is retained"));
+            Assert.That(error.InnerException, Is.TypeOf<ToolExecutionUncertainException>());
+            Assert.That(error.InnerException!.Message, Does.Contain("utf8_console_applied"));
+            Assert.That(error.GetBaseException(), Is.TypeOf<InvalidDataException>());
+        }
+    }
+
     [Test]
     public async Task Execute_BackgroundExecutionWithLiveDescendants_HandsOffToBackgroundTracking()
     {

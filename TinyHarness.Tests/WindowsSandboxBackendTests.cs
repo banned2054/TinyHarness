@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
 using TinyHarness.Core.Models.Runtime;
@@ -97,6 +98,161 @@ public class WindowsSandboxBackendTests
     }
 
     private static string Base64(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
+
+    private static PreparedProcessExecution PowerShellPlan(string directory) =>
+        new("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                               "Write-Output \"中文 $env:TEMP\"\r\nexit 37"], directory, 30, false, null)
+        {
+            UsesShellInterpreter = true,
+            UsesUtf8Output       = true
+        };
+
+    // 独立构造线上 JSON，避免收发双方使用同一份错误字段映射仍能通过。
+    private static void AppendReply(MemoryStream upstream, string payload, int version = 6)
+    {
+        var body = Encoding.UTF8.GetBytes($$"""{"version":{{version}},"type":"spawn_ready","payload":{{payload}}}""");
+        Span<byte> length = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(length, body.Length);
+        upstream.Write(length);
+        upstream.Write(body);
+    }
+
+    private static async Task AssertSingleSpawnAsync(
+        MemoryStream downstream, PreparedProcessExecution plan, string expectedType)
+    {
+        using var wire = new MemoryStream(downstream.ToArray());
+        var frame = await RunnerFrameCodec.ReadFrameAsync(wire, CancellationToken.None);
+        Assert.That(frame!.Type, Is.EqualTo(expectedType));
+        Assert.That(frame.Payload.Select(pair => pair.Key), Is.EquivalentTo(new[]
+        {
+            "command", "cwd", "env", "permission_profile", "workspace_roots", "codex_home", "real_codex_home",
+            "cap_sids", "network_proxy_restricting_sid", "timeout_ms", "tty", "stdin_open", "private_desktop_name"
+        }));
+        var request = RunnerFrameCodec.ParsePayload<RunnerSpawnRequest>(frame);
+        Assert.That(request.Command, Is.EqualTo(plan.Arguments.Prepend(plan.Executable)));
+        Assert.That(request.WorkingDirectory, Is.EqualTo(plan.WorkingDirectory));
+        Assert.That(request.TimeoutMilliseconds, Is.EqualTo(30000UL));
+        Assert.That(request.Environment["TEMP"], Is.Not.Empty);
+        Assert.That(request.CapabilitySids, Is.Not.Empty);
+        Assert.That(request.PrivateDesktopName, Is.Not.Empty);
+        Assert.That(request.Tty, Is.False);
+        Assert.That(WindowsSandboxBackend.ShouldUseUtf8Console(plan, request with { Tty = true }), Is.False);
+        Assert.That(request.StdinOpen, Is.False);
+        while (await RunnerFrameCodec.ReadFrameAsync(wire, CancellationToken.None) is { } extra)
+            Assert.That(extra.Type, Is.AnyOf("terminate", "close_stdin"));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    [Platform("Win")]
+    public async Task Execute_Utf8ConsoleSelectsWireTypeAndPreservesStreams(bool utf8)
+    {
+        using var home = new SandboxTestHome();
+        using var downstream = new MemoryStream();
+        using var upstream = new MemoryStream();
+        AppendReply(upstream, utf8 ? """{"process_id":43,"utf8_console_applied":true}""" : """{"process_id":43}""");
+        var output = Encoding.UTF8.GetBytes("😀中文");
+        var error = Encoding.UTF8.GetBytes("日本語");
+        await SendAsync("stdout", output[..2]);
+        await SendAsync("stderr", error[..1]);
+        await SendAsync("stdout", output[2..]);
+        await SendAsync("stderr", error[1..]);
+        await SendAsync("stderr", [0xe4]);
+        await RunnerFrameCodec.WriteFrameAsync(upstream, "exit", new RunnerExitPayload { ExitCode = 37, TimedOut = false },
+                                               CancellationToken.None);
+        upstream.Position = 0;
+        using var connection = new ScriptedRunnerConnection(_ => Task.FromResult(true), downstream, upstream);
+        var launcher = new SingleConnectionLauncher(connection);
+        var backend = CreateBackendWithCustomLauncher(home, launcher, TestLimits, new Dictionary<string, string>());
+        var plan = utf8 ? PowerShellPlan(home.WorkspaceRoot) : Plan(home.WorkspaceRoot);
+        var stdout = new RecordingOutputCapture();
+        var stderr = new RecordingOutputCapture();
+        var result = await backend.ExecuteAsync(plan, stdout, stderr, CancellationToken.None);
+
+        await AssertSingleSpawnAsync(downstream, plan, utf8 ? "spawn_request_utf8" : "spawn_request");
+        Assert.That(launcher.LaunchCount, Is.EqualTo(1));
+        Assert.That(launcher.UseUtf8Console, Is.EqualTo(utf8));
+        var startup = WindowsSandboxRunnerLauncher.CreateStartupInfo(launcher.UseUtf8Console);
+        Assert.That(startup.Flags, Is.EqualTo(utf8 ? 0x21u : 0x20u));
+        Assert.That(startup.ShowWindow, Is.Zero);
+        Assert.That(result.ExitCode, Is.EqualTo(37));
+        Assert.That(result.TimedOut, Is.False);
+        Assert.That(stdout.Content, Is.EqualTo("😀中文"));
+        Assert.That(stderr.Content, Is.EqualTo("日本語\uFFFD"));
+
+        Task SendAsync(string stream, byte[] bytes) =>
+            RunnerFrameCodec.WriteFrameAsync(upstream, "output",
+                                            new RunnerOutputPayload { Stream = stream, DataBase64 = Convert.ToBase64String(bytes) },
+                                            CancellationToken.None);
+    }
+
+    [TestCase("""{"process_id":42,"process_id":43,"utf8_console_applied":true}""")]
+    [TestCase("""{"process_id":43,"utf8_console_applied":false,"utf8_console_applied":true}""")]
+    [TestCase("""{"process_id":43,"utf8_console_applied":true,"utf8_console_applied":false}""")]
+    [TestCase("""{"process_id":43,"utf8_console_applied":true},"type":"spawn_ready" """)]
+    [TestCase("""{"process_id":43,"utf8_console_applied":true},"version":6""")]
+    [TestCase("""{},"payload":{"process_id":43,"utf8_console_applied":true}""")]
+    [TestCase("""{"process_id":43}""")]
+    [TestCase("""{"process_id":43,"utf8_console_applied":false}""")]
+    [TestCase("""{"process_id":43,"utf8_console_applied":null}""")]
+    [TestCase("""{"process_id":43,"utf8_console_applied":"true"}""")]
+    [TestCase("""{"process_id":0,"utf8_console_applied":true}""")]
+    [TestCase("""{"utf8_console_applied":true}""")]
+    [TestCase("[]")]
+    [TestCase("""{"process_id":43,"utf8_console_applied":true}""", 5)]
+    [TestCase(null)]
+    [Platform("Win")]
+    public async Task Execute_Utf8ConsoleInvalidHandshakeNeverReplays(string? payload, int version = 6)
+    {
+        using var upstream = new MemoryStream();
+        if (payload is not null)
+        {
+            AppendReply(upstream, payload, version);
+            await RunnerFrameCodec.WriteFrameAsync(upstream, "exit", new RunnerExitPayload { ExitCode = 0, TimedOut = false },
+                                                   CancellationToken.None);
+        }
+        await AssertUtf8FailureAsync<ToolExecutionUncertainException>(upstream);
+    }
+
+    [TestCase("read_spawn_request", "unknown variant 'spawn_request_utf8'")]
+    [TestCase("spawn_child", "console initialization failed")]
+    [Platform("Win")]
+    public async Task Execute_Utf8ConsoleRunnerRejectionNeverFallsBack(string stage, string message)
+    {
+        using var upstream = new MemoryStream();
+        await RunnerFrameCodec.WriteFrameAsync(upstream, "error", new RunnerErrorPayload { Stage = stage, Message = message },
+                                               CancellationToken.None);
+        var error = await AssertUtf8FailureAsync<ProcessExecutionStartException>(upstream);
+        Assert.That(error.Message, Does.Contain(stage));
+        Assert.That(error.Message, Does.Contain(message));
+        if (stage == "read_spawn_request") Assert.That(error.Message, Does.Contain("UTF-8"));
+    }
+
+    private static async Task<T> AssertUtf8FailureAsync<T>(MemoryStream upstream) where T : Exception
+    {
+        using var home = new SandboxTestHome();
+        using var downstream = new MemoryStream();
+        upstream.Position = 0;
+        var waited = false;
+        using var connection = new ScriptedRunnerConnection(_ =>
+        {
+            waited = true;
+            return Task.FromResult(true);
+        }, downstream, upstream);
+        var launcher = new SingleConnectionLauncher(connection);
+        var backend = CreateBackendWithCustomLauncher(home, launcher, TestLimits);
+        var plan = PowerShellPlan(home.WorkspaceRoot);
+        var stdout = new RecordingOutputCapture();
+        var stderr = new RecordingOutputCapture();
+        var error = await TestAssert.ThrowsAsync<T>(() => backend.ExecuteAsync(plan, stdout, stderr, CancellationToken.None));
+
+        Assert.That(launcher.LaunchCount, Is.EqualTo(1));
+        Assert.That(launcher.UseUtf8Console, Is.True);
+        Assert.That(waited, Is.True);
+        Assert.That(stdout.Discarded && stderr.Discarded, Is.True);
+        await AssertSingleSpawnAsync(downstream, plan, "spawn_request_utf8");
+        return error;
+    }
 
     [Test]
     public async Task Execute_RejectsOverlappingConfiguredReadRootBeforeRefresh()
@@ -2116,7 +2272,8 @@ public class WindowsSandboxBackendTests
     }
 
     private static WindowsSandboxBackend CreateBackendWithCustomLauncher(
-        SandboxTestHome home, ISandboxRunnerLauncher launcher, WindowsSandboxBackendLimits limits)
+        SandboxTestHome home, ISandboxRunnerLauncher launcher, WindowsSandboxBackendLimits limits,
+        IReadOnlyDictionary<string, string>? slotEnvironmentExtras = null)
     {
         // 槽位接线是 Windows-only 的测试替身：本方法在非 Windows 上直接拒绝，避免给调用点增加 CA1416 要求。
         if (!OperatingSystem.IsWindows())
@@ -2140,6 +2297,7 @@ public class WindowsSandboxBackendTests
                                          proxyEnvironment : null,
                                          denyReadRefreshGate : new ScriptedDenyReadGate(),
                                          inspectOnlineAccount : null,
+                                         slotEnvironmentExtras : slotEnvironmentExtras,
                                          slotPoolFactory : SandboxSlotTestWiring.CreatePool,
                                          resolveSlotPrincipals : SandboxSlotTestWiring.ResolveSyntheticPrincipals);
     }
@@ -2147,8 +2305,13 @@ public class WindowsSandboxBackendTests
     private sealed class SingleConnectionLauncher(
         SandboxRunnerConnection connection, Action? onLaunch = null) : ISandboxRunnerLauncher
     {
+        public int LaunchCount { get; private set; }
+        public bool UseUtf8Console { get; private set; }
+
         public Task<SandboxRunnerConnection> LaunchAsync(RunnerLaunchRequest request, CancellationToken cancellationToken)
         {
+            LaunchCount++;
+            UseUtf8Console = request.UseUtf8Console;
             onLaunch?.Invoke();
             return Task.FromResult(connection);
         }

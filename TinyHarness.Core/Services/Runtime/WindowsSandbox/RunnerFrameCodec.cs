@@ -96,7 +96,8 @@ internal static class RunnerFrameCodec
     ///     Mid-frame truncation surfaces as EndOfStreamException, while oversized
     ///     lengths, malformed JSON, or a wrong version throw InvalidDataException.
     /// </summary>
-    public static async Task<RunnerFrame?> ReadFrameAsync(Stream stream, CancellationToken cancellationToken)
+    public static async Task<RunnerFrame?> ReadFrameAsync(
+        Stream stream, CancellationToken cancellationToken, bool rejectDuplicateProperties = false)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
@@ -111,7 +112,7 @@ internal static class RunnerFrameCodec
 
         var body = new byte[length];
         await stream.ReadExactlyAsync(body, cancellationToken).ConfigureAwait(false);
-        return ParseEnvelope(body);
+        return ParseEnvelope(body, rejectDuplicateProperties);
     }
 
     /// <summary>
@@ -156,14 +157,15 @@ internal static class RunnerFrameCodec
         return frameBytes;
     }
 
-    private static RunnerFrame ParseEnvelope(byte[] body)
+    private static RunnerFrame ParseEnvelope(byte[] body, bool rejectDuplicateProperties)
     {
         string     type;
         JsonObject payload;
         try
         {
             // Single parse: validate and read directly on the JsonObject tree.
-            var root = JsonNode.Parse(body) as JsonObject
+            var options = new JsonDocumentOptions { AllowDuplicateProperties = !rejectDuplicateProperties };
+            var root = JsonNode.Parse(body, documentOptions: options) as JsonObject
                     ?? throw new InvalidDataException("Runner frame body is not a JSON object.");
 
             // Must exist, be a JSON number, and decode as an Int32 equal to

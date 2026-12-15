@@ -10,4 +10,9 @@ public sealed record RunnerSpawnReady
 {
     [JsonPropertyName("process_id")]
     public uint ProcessId { get; init; }
+
+    [JsonInclude]
+    [JsonPropertyName("utf8_console_applied")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal bool? Utf8ConsoleApplied { get; init; }
 }

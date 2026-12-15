@@ -68,6 +68,8 @@ public sealed record RunnerLaunchRequest(
     ///     </para>
     /// </summary>
     internal SandboxProcessTreeMode ProcessTreeMode { get; init; } = SandboxProcessTreeMode.Disabled;
+
+    internal bool UseUtf8Console { get; init; }
 }
 
 /// <summary>
@@ -125,6 +127,8 @@ public sealed partial class WindowsSandboxRunnerLauncher(TimeSpan? connectTimeou
     private const uint CreateUnicodeEnvironment    = 0x0000_0400;
     private const uint LogonWithProfile            = 0x0000_0001; // LOGON_WITH_PROFILE
     private const uint StartfForceOffFeedback      = 0x0000_0020;
+    private const uint StartfUseShowWindow         = 0x0000_0001;
+    private const ushort SwHide = 0;
     private const uint ErrorModeFailCriticalErrors = 0x0000_0001;
     private const uint ErrorModeNoGpFaultErrorBox  = 0x0000_0002;
     private const uint WaitFailed                  = 0xFFFF_FFFF; // WAIT_FAILED
@@ -244,6 +248,13 @@ public sealed partial class WindowsSandboxRunnerLauncher(TimeSpan? connectTimeou
         }
     }
 
+    internal static StartupInfoW CreateStartupInfo(bool useUtf8Console) => new()
+    {
+        Size       = (uint)Marshal.SizeOf<StartupInfoW>(),
+        Flags      = StartfForceOffFeedback | (useUtf8Console ? StartfUseShowWindow : 0u),
+        ShowWindow = SwHide
+    };
+
     private static RunnerProcessHandle StartRunnerProcess(
         RunnerLaunchRequest request, string pipeInName, string pipeOutName, SandboxProcessTreeJob? processTree)
     {
@@ -253,15 +264,8 @@ public sealed partial class WindowsSandboxRunnerLauncher(TimeSpan? connectTimeou
         var previousErrorMode = SetErrorMode(ErrorModeFailCriticalErrors | ErrorModeNoGpFaultErrorBox);
         try
         {
-            // Mirrors the library's runner_client.rs: a fully zeroed
-            // STARTUPINFOW with only cb and STARTF_FORCEOFFFEEDBACK set (no
-            // lpDesktop — the runner opens the private desktop for the child
-            // itself, from spawn_request.private_desktop_name).
-            var startupInfo = new StartupInfoW
-            {
-                Size  = (uint)Marshal.SizeOf<StartupInfoW>(),
-                Flags = StartfForceOffFeedback
-            };
+            // 私有桌面仍由 runner 根据 spawn 请求为子进程打开。
+            var startupInfo = CreateStartupInfo(request.UseUtf8Console);
             var processInfo = default(ProcessInformation);
             var password    = request.Account.Password;
             // 启用外层 Job 时以 CREATE_SUSPENDED 启动：先挂入 Job 再恢复主线程，runner 无法在被跟踪前派生逃逸子进程。
@@ -487,7 +491,7 @@ public sealed partial class WindowsSandboxRunnerLauncher(TimeSpan? connectTimeou
     ///     layout reproduces the native alignment.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
-    private struct StartupInfoW
+    internal struct StartupInfoW
     {
         public uint   Size;           // cb
         public IntPtr Reserved;       // lpReserved
