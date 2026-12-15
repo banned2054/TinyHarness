@@ -4,6 +4,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services;
 using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Session;
@@ -808,11 +809,12 @@ public sealed class ConversationContext
         if (message.Role != ChatRole.Tool || message.Content.Length <= _options!.ToolResultViewCharacters)
             return message;
 
-        var cap  = _options.ToolResultViewCharacters;
-        var head = cap / 2;
-        var tail = cap - head;
+        var cap = _options.ToolResultViewCharacters;
+        // 头尾预算以 UTF-16 代码单元计；必要时少保留 1 个单元，避免切成孤立代理项。
+        var head = UnicodeTextBoundary.HeadLength(message.Content, cap / 2);
+        var tail = message.Content.Length - UnicodeTextBoundary.TailStart(message.Content, message.Content.Length - (cap - cap / 2));
         var content = message.Content[..head]                                                     +
-                      $"\n... [model view truncated to {cap} of {message.Content.Length} chars; " +
+                      $"\n... [model view truncated to {head + tail} of {message.Content.Length} chars; " +
                       "the full result stays in the local history] ...\n"                         +
                       message.Content[^tail..];
         return ChatMessage.Tool(message.Name ?? string.Empty, message.ToolCallId ?? string.Empty, content);

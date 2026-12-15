@@ -61,19 +61,14 @@ internal sealed class ProcessOutputCapture(string artifactPath, int modelCharact
 
         await _artifactWriter.WriteAsync(text.AsMemory(), cancellationToken).ConfigureAwait(false);
         _totalCharacters += text.Length;
-        if (!_truncated)
-        {
-            _view.Append(text);
-            if (_view.Length <= _headLimit + _tailLimit) return;
 
-            _truncated = true;
-            var removeCount = _view.Length - _headLimit - _tailLimit;
-            _view.Remove(_headLimit, removeCount);
-            return;
-        }
-
+        // 滚动期间固定头尾槽位，结束时再调整代理对边界，避免旧尾部补入头部。
         _view.Append(text);
-        if (_view.Length > _headLimit + _tailLimit) _view.Remove(_headLimit, _view.Length - _headLimit - _tailLimit);
+        var excess = _view.Length - _headLimit - _tailLimit;
+        if (excess <= 0) return;
+
+        _truncated = true;
+        _view.Remove(_headLimit, excess);
     }
 
     public CapturedProcessOutput Complete()
@@ -85,11 +80,14 @@ internal sealed class ProcessOutputCapture(string artifactPath, int modelCharact
             return new CapturedProcessOutput(_view.ToString(), false, _totalCharacters, null);
         }
 
-        var omitted    = Math.Max(0, _totalCharacters - _view.Length);
+        var headLength = UnicodeTextBoundary.HeadLength(_view, _headLimit);
+        var tailStart  = UnicodeTextBoundary.TailStart(_view, _headLimit);
+        var tailLength = _view.Length - tailStart;
+        var omitted    = _totalCharacters - headLength - tailLength;
         var outputKind = secrets.Count == 0 ? "full output" : "full redacted output";
-        var content = _view.ToString(0, _headLimit)                                            +
+        var content = _view.ToString(0, headLength)                                            +
                       $"\n... [truncated {omitted} chars; {outputKind}: {artifactPath}] ...\n" +
-                      _view.ToString(_view.Length - _tailLimit, _tailLimit);
+                      _view.ToString(tailStart, tailLength);
         return new CapturedProcessOutput(content, true, _totalCharacters, artifactPath);
     }
 
