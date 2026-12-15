@@ -17,6 +17,24 @@ public class ReadOnlyToolsTests
     private static async Task<ToolResult> ExecuteAsync(ITool tool, ToolPreparation preparation) =>
         await tool.ExecuteAsync(preparation, CancellationToken.None);
 
+    [Test]
+    public async Task FileEncoding_ReadAndSearchPreserveBomlessUtf8()
+    {
+        using var dir = new TestTempDir();
+        const string text = "美国 凤凰城 01、日本語 🚀";
+        await File.WriteAllBytesAsync(Path.Combine(dir.Root, "cities.txt"), Encoding.UTF8.GetBytes(text));
+        var reader = new ReadFileTool(dir.Workspace);
+        var search = new SearchTextTool(dir.Workspace);
+
+        var read = await ExecuteAsync(reader, Prepare(reader, """{"path":"cities.txt"}"""));
+        var find = await ExecuteAsync(search, Prepare(search, """{"pattern":"凤凰城"}"""));
+
+        Assert.That(read.Succeeded, Is.True, read.Content);
+        Assert.That(read.Content, Is.EqualTo(text));
+        Assert.That(find.Succeeded, Is.True, find.Content);
+        Assert.That(find.Content, Does.Contain("cities.txt:1: " + text));
+    }
+
     // ---- read_file ---------------------------------------------------------
 
     [Test]

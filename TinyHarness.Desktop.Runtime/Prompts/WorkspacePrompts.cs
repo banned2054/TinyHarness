@@ -64,6 +64,11 @@ internal static class WorkspacePrompts
           实际权限运行，默认需要单次审批，仅当 mode=direct 命中当前工作区已确认的持久命令规则时
           可复用授权，审批拒绝后不得绕过。
 
+        读取和搜索文本优先使用 read_file 和 search_text。Windows PowerShell 5.1 的控制台使用 UTF-8，
+        不代表文件默认按 UTF-8 解码。已知文件为 UTF-8 时，用 Get-Content -Encoding UTF8 或 Select-String -Encoding UTF8。
+        写入时不要依赖 Set-Content、Out-File 或重定向的默认编码。遇到乱码先核实编码，不猜测转码或覆盖原文件。
+        用户要求原样执行命令时，不改写命令。
+
         工具路径按各自 schema 解释，不将工作区相对路径与命令 cwd 混淆。
         参数、格式和限制以当前提供的工具定义为准，不猜测不存在的参数。
         补丁匹配失败时重新读取目标内容并调整，不反复提交同一补丁。

@@ -200,6 +200,11 @@ public sealed class ShellTool : ITool
         Description =
             "Runs either a direct executable/arguments invocation or an explicit shell command inside the workspace. " +
             "Returns exit code, timeout state, stdout, and stderr." +
+            (OperatingSystem.IsWindows()
+                ? " In Windows PowerShell 5.1, UTF-8 console settings do not determine file encoding. " +
+                  "Prefer read_file/search_text. For known UTF-8 files, use Get-Content -Encoding UTF8 " +
+                  "or Select-String -Encoding UTF8. Preserve commands requested verbatim."
+                : string.Empty) +
             (windowsRestrictedTokenSandbox
                 ? " In the Windows restricted-token sandbox, native Windows Schannel TLS clients "          +
                   "(system curl.exe, PowerShell Invoke-WebRequest/Invoke-RestMethod, and .NET HTTPS) "      +

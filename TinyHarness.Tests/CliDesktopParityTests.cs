@@ -65,6 +65,24 @@ public class CliDesktopParityTests
         });
     }
 
+    [Test]
+    public void FileEncoding_BothPromptsGuidePowerShellFileAccess()
+    {
+        foreach (var source in new[] { CliPromptsSource, DesktopPromptsSource })
+        {
+            var block = ExtractBlock(source);
+            Assert.That(block, Does.Contain("优先使用 read_file 和 search_text"));
+            Assert.That(block, Does.Contain("Windows PowerShell 5.1"));
+            Assert.That(block, Does.Contain("不代表文件默认按 UTF-8 解码"));
+            Assert.That(block, Does.Contain("Get-Content -Encoding UTF8"));
+            Assert.That(block, Does.Contain("Select-String -Encoding UTF8"));
+            Assert.That(block, Does.Contain("不要依赖 Set-Content、Out-File 或重定向的默认编码"));
+            Assert.That(block, Does.Contain("先核实编码，不猜测转码或覆盖原文件"));
+            Assert.That(block, Does.Contain("原样执行命令时，不改写命令"));
+            Assert.That(source, Does.Contain("优先使用 edit_file / write_file / apply_patch"));
+        }
+    }
+
     private static string ExtractBlock(string source)
     {
         var start = source.IndexOf(ShellBlockStart, StringComparison.Ordinal);
