@@ -8,8 +8,17 @@ namespace TinyHarness.Core.Models.Agent;
 /// </summary>
 public sealed record RunBudgetLimits
 {
-    public int MaxModelRequests  { get; init; } = 128;
-    public int MaxToolExecutions { get; init; } = 256;
+    /// <summary>
+    ///     <para>单次运行模型请求次数上限；默认 0 表示只记录次数，正数按次数启用上限。</para>
+    ///     <para>Run model-request limit; the default zero records counts only, while positive values enable a cap.</para>
+    /// </summary>
+    public int MaxModelRequests { get; init; }
+
+    /// <summary>
+    ///     <para>单次运行工具执行次数上限；默认 0 表示只记录次数，正数按次数启用上限。</para>
+    ///     <para>Run tool-execution limit; the default zero records counts only, while positive values enable a cap.</para>
+    /// </summary>
+    public int MaxToolExecutions { get; init; }
 
     /// <summary>
     ///     <para>单次运行总时长上限；默认 0 表示只记录耗时，正数按秒启用截止时间。</para>
@@ -24,20 +33,17 @@ public sealed record RunBudgetLimits
     public long MaxTotalTokens { get; init; }
 
     /// <summary>
-    ///     <para>token 与时长上限允许为零；拒绝负值、非正请求／工具上限和超出计时器范围的时长。</para>
-    ///     <para>
-    ///         Allows zero token and duration limits; rejects negative values, nonpositive request/tool limits and invalid
-    ///         timer ranges.
-    ///     </para>
+    ///     <para>各项上限均允许为零；拒绝负值和超出计时器范围的时长。</para>
+    ///     <para>Allows zero limits; rejects negative values and duration limits outside the timer range.</para>
     /// </summary>
     public void Validate()
     {
-        if (MaxModelRequests  <= 0                    ||
-            MaxToolExecutions <= 0                    ||
+        if (MaxModelRequests  < 0                     ||
+            MaxToolExecutions < 0                     ||
             MaxWallClockSeconds is < 0 or > 4_294_966 ||
             MaxTotalTokens < 0)
             throw new ArgumentOutOfRangeException(nameof(RunBudgetLimits),
-                                                  "Request/tool limits must be positive; token and duration limits may be zero, with duration within the timer range.");
+                                                  "Run budget limits must be non-negative, with duration within the timer range.");
     }
 }
 

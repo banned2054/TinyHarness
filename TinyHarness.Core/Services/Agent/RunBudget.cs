@@ -72,14 +72,14 @@ internal sealed class RunBudget : IDisposable
     internal void CheckRequest(int estimatedInputTokens)
     {
         Check();
-        if (_requests >= _limits.MaxModelRequests) Exceeded("model-requests");
+        if (_limits.MaxModelRequests > 0 && _requests >= _limits.MaxModelRequests) Exceeded("model-requests");
         if (_limits.MaxTotalTokens > 0 && estimatedInputTokens >= _limits.MaxTotalTokens - _tokens) Exceeded("tokens");
     }
 
     internal void CheckTool()
     {
         Check();
-        if (_tools >= _limits.MaxToolExecutions) Exceeded("tool-executions");
+        if (_limits.MaxToolExecutions > 0 && _tools >= _limits.MaxToolExecutions) Exceeded("tool-executions");
     }
 
     internal void ToolStarted() => _tools++;

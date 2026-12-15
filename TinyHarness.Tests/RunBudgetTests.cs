@@ -160,6 +160,31 @@ public class RunBudgetTests
     }
 
     [Test]
+    public async Task DefaultLimits_AllowMoreThan128RequestsAnd256ToolExecutions()
+    {
+        var model = new FakeChatClient();
+        var tool  = new ProbeTool();
+        // 130 轮请求，每轮调用 2 次工具（共 260 次工具执行），最后 1 轮返回文本结束。
+        for (var i = 0; i < 130; i++) model.Enqueue(FakeChatClient.ToolCalls("probe", 2, $"step_{i}"));
+        model.Enqueue(FakeChatClient.Text("done"));
+
+        var options = new AgentOptions
+        {
+            Model                     = "test",
+            MaxAgentSteps             = 200,
+            DefaultToolTimeoutSeconds = 30,
+            Budget                    = new RunBudgetLimits()
+        };
+        var result = await new AgentLoop(model, new ToolRegistry([tool]), options).RunAsync("sys", "go", default);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(result.Budget!.ModelRequests, Is.EqualTo(131));
+        Assert.That(result.Budget.ToolExecutions, Is.EqualTo(260));
+        Assert.That(result.Budget.LimitReason, Is.Null);
+        Assert.That(tool.Executions, Is.EqualTo(260));
+    }
+
+    [Test]
     public async Task DefaultTokenLimit_AllowsFurtherToolsAndRequestsAboveTwoMillionTokens()
     {
         var model = new FakeChatClient();
@@ -337,6 +362,8 @@ public class RunBudgetTests
     }
 
     [TestCase("{}")]
+    [TestCase("{\"maxModelRequests\":0}")]
+    [TestCase("{\"maxToolExecutions\":0}")]
     [TestCase("{\"maxTotalTokens\":0}")]
     [TestCase("{\"maxWallClockSeconds\":0}")]
     [TestCase("{\"maxWallClockSeconds\":0,\"maxTotalTokens\":0}")]
@@ -348,13 +375,14 @@ public class RunBudgetTests
         var limits = (await UserConfigStore.LoadAsync(path, default)).Settings!.RunBudget!;
 
         Assert.That(limits.MaxTotalTokens, Is.Zero);
-        Assert.That(limits.MaxModelRequests, Is.EqualTo(128));
-        Assert.That(limits.MaxToolExecutions, Is.EqualTo(256));
+        Assert.That(limits.MaxModelRequests, Is.Zero);
+        Assert.That(limits.MaxToolExecutions, Is.Zero);
         Assert.That(limits.MaxWallClockSeconds, Is.Zero);
     }
 
     [TestCase("null")]
-    [TestCase("{\"maxModelRequests\":0}")]
+    [TestCase("{\"maxModelRequests\":-1}")]
+    [TestCase("{\"maxToolExecutions\":-1}")]
     [TestCase("{\"maxWallClockSeconds\":5000000}")]
     [TestCase("{\"maxWallClockSeconds\":-1}")]
     [TestCase("{\"maxTotalTokens\":-1}")]

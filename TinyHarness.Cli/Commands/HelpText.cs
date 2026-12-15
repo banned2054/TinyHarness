@@ -128,8 +128,8 @@ internal static class HelpText
 
         Trusted cumulative limits live in user-config settings.runBudget: maxModelRequests
         (including summaries), maxToolExecutions, maxWallClockSeconds and maxTotalTokens.
-        maxTotalTokens and maxWallClockSeconds default to 0 (tracking only); positive values
-        enable their limits. Tool timeouts and user cancellation remain active.
+        All four default to 0 (tracking only); positive values enable their limits. Tool
+        timeouts and user cancellation remain active.
         Project configuration cannot override them. Missing usage is estimated; budget
         tokens are not exact charges. BudgetLimitReached preserves its reason and counters.
         Work-item completion is a claim, not test evidence. Saved unapplied amendments
