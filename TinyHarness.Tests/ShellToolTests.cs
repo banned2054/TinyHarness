@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Runtime;
@@ -10,6 +11,39 @@ namespace TinyHarness.Tests;
 
 public class ShellToolTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileEncoding_ShellGuidanceIsWindowsOnly(bool restricted)
+    {
+        var description = ShellTool.CreateDefinition(restricted).Description;
+        foreach (var hint in new[] { "Windows PowerShell 5.1", "read_file/search_text", "Get-Content -Encoding UTF8",
+                                     "Select-String -Encoding UTF8" })
+            Assert.That(description.Contains(hint, StringComparison.Ordinal), Is.EqualTo(OperatingSystem.IsWindows()));
+    }
+
+    [TestCase("Get-Content -Encoding UTF8 -LiteralPath cities.txt", true)]
+    [TestCase("(Select-String -Encoding UTF8 -LiteralPath cities.txt -Pattern '凤凰城').Line", true)]
+    [TestCase("Get-Content cities.txt -TotalCount 40", false)]
+    [Platform("Win")]
+    public async Task FileEncoding_PowerShellPreservesRequestedCommand(string command, bool explicitUtf8)
+    {
+        using var dir = new TestTempDir();
+        const string text = "美国 凤凰城 01、日本語 🚀";
+        var path = Path.Combine(dir.Root, "cities.txt");
+        var bytes = Encoding.UTF8.GetBytes(text);
+        await File.WriteAllBytesAsync(path, bytes);
+        var tool = new ShellTool(dir.Workspace, artifactRoot : dir.CreateDirectory("artifacts"));
+        var preparation = tool.Prepare(ShellCall("powershell", command));
+
+        Assert.That(preparation.Arguments["command"]!.GetValue<string>(), Is.EqualTo(command));
+        var result = await tool.ExecuteAsync(preparation, CancellationToken.None);
+
+        Assert.That(result.Succeeded, Is.True, result.Content);
+        if (explicitUtf8) Assert.That(result.Stdout, Does.Contain(text));
+        else Assert.That(result.Stdout, Does.Contain("01"));
+        Assert.That(await File.ReadAllBytesAsync(path), Is.EqualTo(bytes));
+    }
+
     [Test]
     public void Prepare_NormalizesStructuredCommandAndBindsSessionConstraint()
     {
@@ -95,6 +129,110 @@ public class ShellToolTests
         Assert.That(result.Stdout, Does.Contain("\"a b\""));
         Assert.That(result.Stdout, Does.Contain("combined-ok"));
         TestAssert.DoesNotContain("\\\"a b\\\"", result.Stdout, StringComparison.Ordinal);
+    }
+
+    [Test]
+    public async Task Execute_WindowsPowerShellPreservesChineseStdoutAndStderr()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir  = new TestTempDir();
+        var       tool = new ShellTool(dir.Workspace, artifactRoot : dir.CreateDirectory("artifacts"));
+        const string command =
+            "Write-Output '中文标准输出日本語🙂'; [Console]::Error.WriteLine('中文标准错误')";
+
+        var result = await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", command)), CancellationToken.None);
+
+        Assert.That(result.Succeeded, Is.True, result.Content);
+        Assert.That(result.Stdout, Does.Contain("中文标准输出日本語🙂"));
+        Assert.That(result.Stderr, Does.Contain("中文标准错误"));
+    }
+
+    [Test]
+    public async Task Execute_WindowsPowerShellSupportsScriptHeaderStatements()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir  = new TestTempDir();
+        var       tool = new ShellTool(dir.Workspace, artifactRoot : dir.CreateDirectory("artifacts"));
+
+        const string usingCommand = "using namespace System.Text\n[StringBuilder]::new().Length";
+        var usingResult =
+            await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", usingCommand)), CancellationToken.None);
+        Assert.That(usingResult.Succeeded, Is.True, usingResult.Content);
+        Assert.That(usingResult.Stdout.Trim(), Is.EqualTo("0"));
+
+        const string paramCommand = "[CmdletBinding()]\nparam($x = 42)\nWrite-Output \"值=$x\"";
+        var paramResult =
+            await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", paramCommand)), CancellationToken.None);
+        Assert.That(paramResult.Succeeded, Is.True, paramResult.Content);
+        Assert.That(paramResult.Stdout, Does.Contain("值=42"));
+    }
+
+    [Test]
+    public async Task Execute_WindowsPowerShellPropagatesExitCodesAndErrors()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir  = new TestTempDir();
+        var       tool = new ShellTool(dir.Workspace, artifactRoot : dir.CreateDirectory("artifacts"));
+
+        foreach (var (command, expected) in new[]
+                 {
+                     ("param(); try { throw 1 } catch { Write-Output ok }", 0),
+                     ("param(); cmd /c exit 7; Write-Output ok", 0),
+                     ("param(); Get-Item Z:\\missing-no-file -ErrorAction Ignore", 1)
+                 })
+        {
+            var result = await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", command)), CancellationToken.None);
+            Assert.That(result.ExitCode, Is.EqualTo(expected), result.Content);
+        }
+
+        var nativeFail = await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", "cmd /c exit 7")),
+                                                 CancellationToken.None);
+        Assert.That(nativeFail.Succeeded, Is.False);
+        Assert.That(nativeFail.ExitCode, Is.Not.EqualTo(0));
+
+        var writeError = await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", "Write-Error bad")),
+                                                 CancellationToken.None);
+        Assert.That(writeError.Succeeded, Is.False);
+        Assert.That(writeError.ExitCode, Is.Not.EqualTo(0));
+
+        var missingItem = await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", "Get-Item Z:\\missing-no-file")),
+                                                  CancellationToken.None);
+        Assert.That(missingItem.Succeeded, Is.False);
+        Assert.That(missingItem.ExitCode, Is.Not.EqualTo(0));
+
+        var explicitExit = await tool.ExecuteAsync(tool.Prepare(ShellCall("powershell", "exit 7")),
+                                                   CancellationToken.None);
+        Assert.That(explicitExit.Succeeded, Is.False);
+        Assert.That(explicitExit.ExitCode, Is.EqualTo(7));
+
+        var usingError = await tool.ExecuteAsync(
+            tool.Prepare(ShellCall("powershell", "using namespace System.Text\nWrite-Error bad")),
+            CancellationToken.None);
+        Assert.That(usingError.Succeeded, Is.False);
+        Assert.That(usingError.ExitCode, Is.Not.EqualTo(0));
+    }
+
+    [Test]
+    public async Task Execute_WindowsPowerShellSupportsLongChineseCommandAndRejectsOverflow()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir  = new TestTempDir();
+        var       tool = new ShellTool(dir.Workspace, artifactRoot : dir.CreateDirectory("artifacts"));
+        var       text = new string('中', 9000);
+
+        var result = await tool.ExecuteAsync(
+            tool.Prepare(ShellCall("powershell", $"$s = '{text}'; Write-Output $s.Length")),
+            CancellationToken.None);
+        Assert.That(result.Succeeded, Is.True, result.Content);
+        Assert.That(result.Stdout.Trim(), Is.EqualTo("9000"));
+
+        tool.Prepare(ShellCall("powershell", "# " + new string('\\', 30000) + "end"));
+        var oversizedUsing = "using namespace System.Text\n" + $"# {new string('a', 32700)}";
+        TestAssert.Throws<InvalidDataException>(() => tool.Prepare(ShellCall("powershell", oversizedUsing)));
     }
 
     [Test]

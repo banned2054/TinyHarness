@@ -53,6 +53,9 @@ internal static class Program
     /// </returns>
     public static async Task<int> Main(string[] args)
     {
+        if (OperatingSystem.IsWindows() && args is [TinyHarness.Core.Services.Runtime.WindowsJobProcess.ConsoleHostArgument])
+            return TinyHarness.Core.Services.Runtime.WindowsJobProcess.RunConsoleHost();
+
         ModelRequestDiagnosticLog.Initialize();
         try
         {

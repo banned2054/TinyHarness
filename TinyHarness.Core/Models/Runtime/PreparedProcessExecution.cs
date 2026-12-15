@@ -48,6 +48,10 @@ public sealed record PreparedProcessExecution(
     // RawCmdCommand 只编码 cmd 的原始命令尾；其他 shell 模式同样经解释器执行。
     internal bool UsesShellInterpreter { get; init; }
 
+    // 仅在能够确认子进程输出为 UTF-8（如注入 UTF-8 初始化前缀的 Windows PowerShell）时显式指定 UTF-8 解码，
+    // 避免把 cmd 或原生命令的系统代码页输出误按 UTF-8 解码。
+    internal bool UsesUtf8Output { get; init; }
+
     internal bool IsDirectInvocation => !UsesShellInterpreter && RawCmdCommand is null;
 }
 

@@ -373,6 +373,7 @@ public sealed class ShellTool : ITool
                                                              : null)
             {
                 UsesShellInterpreter = mode == "shell",
+                UsesUtf8Output       = mode == "shell" && command.Shell == "powershell" && OperatingSystem.IsWindows(),
                 // 经对象初始化器赋值：兼容位置参数默认值与 init 属性两种契约形态。
                 NetworkAccessEnabled = requiresNetwork,
                 // R-identity：接入快照源的计划恒存冻结范围（Empty=冻结时无活动 grant）；
@@ -563,7 +564,7 @@ public sealed class ShellTool : ITool
     ///     将显式 shell flavor 与完整命令转换为一个冻结的直接进程计划；不会使用 Start-Process。
     ///     Converts an explicit shell flavor and complete command into a frozen direct process plan; never uses Start-Process.
     /// </summary>
-    private static PreparedCommand PrepareShell(JsonObject args)
+    private PreparedCommand PrepareShell(JsonObject args)
     {
         if (args["executable"] is not null || args["arguments"] is not null)
             throw new InvalidDataException("Shell mode does not accept 'executable' or 'arguments'.");
@@ -577,9 +578,7 @@ public sealed class ShellTool : ITool
         var shell = JsonArgs.Optional(args, "shell", DefaultShell()).ToLowerInvariant();
         var invocation = shell switch
         {
-            "powershell" => new PreparedCommand(OperatingSystem.IsWindows() ? "powershell.exe" : "pwsh",
-                                                ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
-                                                shell, command),
+            "powershell" => PrepareWindowsOrPosixPowerShell(shell, command),
             "cmd" when OperatingSystem.IsWindows() =>
                 new PreparedCommand(Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
                                     ["/d", "/s", "/c", command], shell, command),
@@ -594,6 +593,18 @@ public sealed class ShellTool : ITool
         args["shell"]   = shell;
         args["command"] = command;
         return invocation;
+    }
+
+    private PreparedCommand PrepareWindowsOrPosixPowerShell(string shell, string command)
+    {
+        if (!OperatingSystem.IsWindows())
+            return new PreparedCommand("pwsh", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+                                       shell, command);
+
+        string[] arguments = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command];
+        var executable = _processBackend is HostProcessBackend ? WindowsJobProcess.SystemPowerShell : "powershell.exe";
+        WindowsJobProcess.PowerShellLine(executable, arguments);
+        return new PreparedCommand(executable, arguments, shell, command);
     }
 
     private static string DefaultShell()

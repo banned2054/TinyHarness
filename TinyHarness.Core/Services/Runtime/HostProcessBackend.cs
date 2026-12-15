@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Services.Permissions;
@@ -207,7 +208,16 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
             RedirectStandardError  = true,
             CreateNoWindow         = true
         };
-        foreach (var argument in execution.Arguments) startInfo.ArgumentList.Add(argument);
+        if (execution.UsesUtf8Output)
+        {
+            WindowsJobProcess.PrepareConsoleHost(startInfo, execution.Arguments);
+            startInfo.StandardOutputEncoding = Encoding.UTF8;
+            startInfo.StandardErrorEncoding  = Encoding.UTF8;
+        }
+        else
+        {
+            foreach (var argument in execution.Arguments) startInfo.ArgumentList.Add(argument);
+        }
 
         foreach (var secret in _knownSecrets) startInfo.Environment.Remove(secret.Key);
 

@@ -77,7 +77,7 @@ internal static partial class WindowsJobProcess
             var startupInfo = new StartupInfo
             {
                 Size           = (uint)Marshal.SizeOf<StartupInfo>(),
-                Flags          = StartfUseStdHandles,
+                Flags          = StartfUseStdHandles | (startInfo.ArgumentList is [ConsoleHostArgument] ? 1u : 0u),
                 StandardInput  = stdinChild.DangerousGetHandle(),
                 StandardOutput = stdoutWrite.DangerousGetHandle(),
                 StandardError  = stderrWrite.DangerousGetHandle()

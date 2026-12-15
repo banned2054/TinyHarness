@@ -16,6 +16,23 @@ namespace TinyHarness.Tests;
 public class ShellToolBackendTests
 {
     [Test]
+    [Platform("Win")]
+    public void HostPowerShellUsesSystemInterpreterInPlanAndConsoleHost()
+    {
+        using var dir = new TestTempDir();
+        var tool = new ShellTool(dir.Workspace);
+        var preparation = tool.Prepare(ShellCall("powershell", "Write-Output '中文'"));
+        var plan = TestAssert.TypeOf<PreparedProcessExecution>(preparation.ExecutionPlan);
+        var expected = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        Assert.That(plan.Executable, Is.EqualTo(expected));
+        Assert.That(preparation.Arguments["executable"]!.GetValue<string>(), Is.EqualTo(expected));
+        var info = new System.Diagnostics.ProcessStartInfo("powershell.exe") { WorkingDirectory = dir.Root };
+        WindowsJobProcess.PrepareConsoleHost(info, plan.Arguments);
+        Assert.That(info.Environment["TINYHARNESS_INTERNAL_PS_LINE"],
+                    Is.EqualTo(WindowsJobProcess.PowerShellLine(expected, plan.Arguments)));
+    }
+
+    [Test]
     public async Task Execute_SendsFrozenShellModePlanToBackend()
     {
         using var dir     = new TestTempDir();
@@ -41,6 +58,7 @@ public class ShellToolBackendTests
         Assert.That(received.TimeoutSeconds, Is.EqualTo(45));
         Assert.That(received.WorkspaceExecutable, Is.False);
         Assert.That(received.RawCmdCommand, Is.Null);
+        Assert.That(received.UsesUtf8Output, Is.EqualTo(OperatingSystem.IsWindows()));
         // 后端收到的计划必须与已审批的冻结视图一致。
         Assert.That(received.Executable, Is.EqualTo(preparation.Arguments["executable"]!.GetValue<string>()));
         Assert.That(received.TimeoutSeconds, Is.EqualTo(preparation.Arguments["timeoutSeconds"]!.GetValue<int>()));
@@ -63,6 +81,7 @@ public class ShellToolBackendTests
         Assert.That(received.WorkingDirectory, Is.EqualTo(dir.Root));
         Assert.That(received.WorkspaceExecutable, Is.True);
         Assert.That(received.RawCmdCommand, Is.Null);
+        Assert.That(received.UsesUtf8Output, Is.False);
     }
 
     [Test]
@@ -81,6 +100,7 @@ public class ShellToolBackendTests
         Assert.That(received.Executable, Is.EqualTo(Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe"));
         Assert.That(received.Arguments, Is.EqualTo(["/d", "/s", "/c", command]));
         Assert.That(received.RawCmdCommand, Is.EqualTo(command));
+        Assert.That(received.UsesUtf8Output, Is.False);
     }
 
     [Test]
