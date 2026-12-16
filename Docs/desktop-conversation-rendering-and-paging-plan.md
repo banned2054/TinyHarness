@@ -1,66 +1,133 @@
-# Desktop 会话渲染懒加载与尾部优先分页计划
+# Desktop 无缝会话时间线与按需历史渲染计划
 
-状态：后续方案（2026-11-27 登记，待 `runtime-tmp-v2` 完成后排期实施）。
+状态：2026-12-16 修订，待实施。按 M1 → M4 推进，完成 M4 并取得实测数据后再评估 M5、M6。
 
-## 1. 背景与现场问题
+## 1. 背景与已确认瓶颈
 
-2026-11-26 ～ 2026-11-27 在真实长会话（单会话 1,045 行日志、1.66 MB、308 条 `history` 记录：158 条 `tool` + 144 条 `process` + 4 条 `user` + 1 条 `final` + 1 条 `project-instructions`）中暴露出两类 Desktop 展示与性能问题：
+在真实长会话（单会话 1,045 行日志、1.66 MB、308 条 `history` 记录：158 条 `tool` + 144 条 `process` + 4 条 `user` + 1 条 `final` + 1 条 `project-instructions`，过程记录占比 98.05%）及源码排查中，确认存在以下四类核心问题：
 
-1. **重开超长会话停在最早前 200 条，最新回复不可见**：
-   - [SessionHistoryReader.cs](../TinyHarness.Core/Services/Persistence/SessionHistoryReader.cs) 按每页上限 `MaxPageItems = 200`、`MaxPageBytes = 8 MiB` 从最早记录向后正序分页；
+1. **手动分页破坏桌面端无缝体验，且打开长会话看不到最新回复**：
+   - [SessionHistoryReader.cs](../TinyHarness.Core/Services/Persistence/SessionHistoryReader.cs) 按 `MaxPageItems = 200`、`MaxPageBytes = 8 MiB` 从最早记录向后正序分页；
    - [SessionViewModel.cs](../TinyHarness.Desktop/ViewModels/SessionViewModel.cs) 打开历史会话只读第一页，[MainWindow.axaml](../TinyHarness.Desktop/Presentation/Views/MainWindow.axaml) 在底部渲染「加载后续历史」按钮；
-   - 结果超过 200 条 `history`（长编码任务约 100 步即触发，因每轮思考 `process` 与每次工具 `tool` 各占 1 条）的会话重开时停在较早阶段，最新已完成的答复被藏在分页按钮之后，容易误判为未完成或卡在旧错误上。
-2. **折叠态提前实例化全部视觉树，直接放开分页上限存在卡顿与内存风险**：
-   - 主时间线为 `BottomFollowScrollViewer` → `StackPanel` → `ItemsControl`，无 UI 虚拟化；
-   - [ProcessGroupView.axaml](../TinyHarness.Desktop/Presentation/Views/Conversation/ProcessGroupView.axaml) 仅用 `IsVisible="{Binding IsExpanded}"` 隐藏折叠内容，内部 `ItemsControl` 在折叠态已将全部过程消息与工具卡实例化；
-   - [MessageView.axaml](../TinyHarness.Desktop/Presentation/Views/Conversation/MessageView.axaml) 与 [ToolActivityView.axaml](../TinyHarness.Desktop/Presentation/Views/Tooling/ToolActivityView.axaml) 的思考正文、工具参数/结果详情同样在折叠态常驻视觉树，且每条 `MessageView` 均实例化完整的用户/助手分支、`Path` 图标、`BottomFollowScrollViewer` 与 `LiveMarkdown.Avalonia` 的 `MarkdownRenderer`。
+   - 一次正常的长编码任务即可超过 200 条 `history`，导致重开会话停在早期阶段，最新已完成的答复被藏在手动按钮之后。即使改为顶部手动「加载更早历史」按钮，仍属于割裂的 Web 分页交互，不符合桌面端无缝滚动的预期。
+2. **日志读取存在重复全前缀扫描与首次完整投影**：
+   - 每次调用 `SessionHistoryReader.ReadPageAsync` 仍会通过 `SessionLogScanner` 扫描完整可靠日志前缀（`O(P × S)`；含图片恢复时最坏每页最多三轮扫描），且每条返回项会重新序列化计算 8 MiB 预算；
+   - 打开会话首屏还会先执行完整的 `SessionStoreReader.ReadAsync` 重建 `PersistedSession`。
+3. **ViewModel 历史重建存在二次复杂度与提前分配**：
+   - [ProcessGroupItemViewModel.cs](../TinyHarness.Desktop/ViewModels/ProcessGroupItemViewModel.cs) 在逐条 `group.Items.Add(...)` 时每次都触发 `RefreshSegments()` 遍历全组重建分段，单 Run `N` 条记录产生 `O(N²)` 遍历（302 条即约 4.5 万次遍历）；
+   - [MessageItemViewModel.cs](../TinyHarness.Desktop/ViewModels/MessageItemViewModel.cs) 在构造时即初始化 `ObservableStringBuilder`，对纯思考项、用户消息和历史折叠过程正文造成不必要的提前分配。
+4. **四层折叠态视觉树未真正懒加载，且存在实时耦合隐患**：
+   - [ProcessGroupView.axaml](../TinyHarness.Desktop/Presentation/Views/Conversation/ProcessGroupView.axaml)、[ProcessSegmentView.axaml](../TinyHarness.Desktop/Presentation/Views/Conversation/ProcessSegmentView.axaml)、[MessageView.axaml](../TinyHarness.Desktop/Presentation/Views/Conversation/MessageView.axaml) 与 [ToolActivityView.axaml](../TinyHarness.Desktop/Presentation/Views/Tooling/ToolActivityView.axaml) 均只用 `IsVisible` 隐藏折叠内容，未在模板构造边界阻止内部控件与 `LiveMarkdown.Avalonia` 的 `MarkdownRenderer` 实例化；
+   - 发送续聊、确认权限迁移、切换模型、切换权限四处路径均存在 `while (HasMoreHistory) await LoadHistoryAsync()` 强耦合；同时 `ApplyHistory()` 直接触发 `ReplaceStream()`、工具 `Settle()` 依赖正序到达、`GetTurnCopyText()` 依赖 UI 已加载的 `Items`，均会在尾部优先或后台补全时引入正确性风险。
 
-> 注：该分页仅影响 Desktop UI 投影展示，不影响恢复后发送给模型的完整对话上下文。
+> 注：Desktop 展示投影与模型上下文恢复（`SessionResume.Restore`）相互独立，展示层的按需加载与资源预算不得改变发送给模型的完整对话上下文。
 
 ## 2. 目标与非目标
 
 ### 目标
-1. **折叠态彻底懒加载（零尺寸跳变）**：过程组、思考正文与工具详情在折叠状态下不实例化内部子控件与 `MarkdownRenderer`，显著降低视觉节点与内存占用。
-2. **尾部优先历史分页（打开即看最新）**：打开已有会话默认从最新记录往回加载并落底；向上回溯时按需点击顶部「加载更早历史」（与 [Conversation.axaml](../TinyHarness.Desktop/Presentation/Styles/Conversation.axaml) 原定样式注释对齐），并通过锚点补偿保持当前阅读位置不跳动。
-3. **保留安全预算边界与离线/NativeAOT 兼容性**：不引入无界内存加载，保持编译期绑定（`AvaloniaUseCompiledBindingsByDefault`）与零 trim/AOT 警告。
+1. **彻底取消手动分页按钮，实现无缝时间线**：打开已有会话直接定位到最新回复并落底；普通长会话（例如合成的 2,000 条历史、几十个顶层项场景，实际分布待测）一次建立完整轻量时间线，用户自由滚动，无「加载后续历史」或「加载更早历史」按钮。
+2. **四层折叠态彻底懒加载（保留折叠布局高度）**：过程组、过程分段、思考正文、工具详情与非正文消息在折叠/不需要时不实例化内部视觉树、`MarkdownRenderer` 与 `ObservableStringBuilder`。
+3. **消除读取放大与二次重建，解除续聊强耦合**：历史加载改为批量投影与有界扫描建立轻量目录；续聊、切换模型、切换权限不再等待加载全部历史 UI。
+4. **超大规模会话自动无感补全与安全兜底**：当历史规模超过常驻预算时，尾部优先首屏 + 滚动接近顶部自动无感预取 + 真实消息锚点防跳动；仅在触发极端资源上限或日志异常时给出降级提示。
+5. **保持硬约束**：保持 `net11.0`、`AvaloniaUseCompiledBindingsByDefault=true`、`System.Text.Json` source generation 与 `win-x64` NativeAOT 零新增 trim/AOT 警告。
 
 ### 非目标
-- 首版不默认引入全主时间线变高虚拟化，避免与 `BottomFollowScrollViewer` 流式追底及变高 Markdown/代码块测量产生滚动抖动；仅在单会话数百轮以上仍出现明显主列表瓶颈时作为可选阶段评估。
-- 不改变底层 `SessionStoreWriter` 日志格式或发送给模型的上下文历史构造逻辑。
+- 不另建 M0 基准框架。各阶段修改前先按第 4 节记录最小基线，修改后用相同数据复测。
+- 首版不默认引入全主时间线变高虚拟化，不修改 `SessionStoreWriter` 日志格式，也不立即修改 SQLite schema。
 
-## 3. 核心优化方案
+## 3. 分阶段实施方案
 
-### 3.1 阶段 1：折叠态视觉树懒加载（优先落地、零跳变）
-- **过程组懒加载**（`ProcessGroupView` / `ProcessGroupItemViewModel`）：
-  - 折叠时仅渲染 1 行折叠头，不挂载内部 `ItemsControl` 的子项视图（例如展开时才暴露 `VisibleSegmentedItems` 或使用条件模板创建内容）；
-  - 折叠态原本就不占布局高度，卸载/延迟创建子项不会造成任何尺寸跳变；
-  - 对 300+ 条过程记录的长会话，折叠态主时间线视觉节点可削减 95% 以上。
-- **消息与工具详情懒加载**（`MessageView` / `ToolActivityView`）：
-  - `MessageView`：用户消息、助手正文与纯思考过程按角色/形态分离模板或延迟构建 `MarkdownRenderer`（纯思考过程项不创建 `MarkdownRenderer`）；思考正文展开区在 `IsReasoningExpanded == false` 时不实例化内部 `BottomFollowScrollViewer` 与文本块；
-  - `ToolActivityView`：参数与结果详情区在 `IsExpanded == false` 时不实例化内部预览控件；
-  - 保持流式生成中自动展开/折叠既有交互与复制（`GetTurnCopyText`）行为不变。
+### 3.1 M1：四层折叠态视觉树与 Markdown 真正懒加载
+在现有分页与投影结构不变的前提下，先把折叠态视觉树与文本容器的浪费彻底消除：
 
-### 3.2 阶段 2：尾部优先历史分页与顶部锚点补偿
-- **Core 层倒序/尾部页读取**（`SessionHistoryReader`）：
-  - 补充从日志尾部向前读取一页的能力（仍受 `MaxPageItems` 与 `MaxPageBytes` 内存预算保护），返回按时间正序排列的末尾页面与指向更早记录的稳定游标；
-  - 保留原有正序接口与既有游标契约不破坏调用方/测试，或明确迁移策略。
-- **Desktop 顶部「加载更早历史」与锚点补偿**（`SessionViewModel` / `MainWindow.axaml` / `BottomFollowScrollViewer`）：
-  - 打开会话默认加载最新一页并贴底显示；
-  - 将分页按钮移至时间线顶部（「加载更早历史」），前置插入更早历史页时保留同一 `RunId` 过程组的跨页合并语义（避免把同一个 `Run` 拆成两个过程组）；
-  - 前置插入完成后，在同一布局帧按 `Extent.Height` 增量 Δh 同步补偿 `ScrollViewer.Offset.Y += Δh`，确保用户当前视野内的消息不发生跳变；
-  - 核对续聊启动路径（当前 `OpenRuntimeAsync` 前会循环拉完剩余历史）在尾部优先分页下的行为，避免无必要阻塞或重复插入。
+- **过程组与过程分段懒加载**（`ProcessGroupView` / `ProcessGroupItemViewModel`、`ProcessSegmentView` / `ProcessSegmentItemViewModel`）：
+  - 折叠态仅渲染 1 行折叠头，不实例化内部 `ItemsControl` 及子项视图（使用带明确 `x:DataType` 的延迟内容模板/条件承载边界，而非仅靠 `IsVisible` 隐藏）；
+  - 保留组头、模型标签、分隔线和原有间距。展开时挂载内容，收起后解除子树绑定与订阅。允许显式展开改变高度，避免异步挂载造成额外阅读位移。
+- **消息视图分离与延迟创建**（`MessageView` / `MessageItemViewModel`）：
+  - 按角色与形态分离或延迟创建用户消息、助手正文、纯思考与系统消息的视觉分支：用户消息、系统消息、纯思考过程项不实例化 `MarkdownRenderer`；
+  - 思考正文展开区在 `IsReasoningExpanded == false` 时不实例化内部 `BottomFollowScrollViewer` 与正文 `TextBlock`；
+  - 延迟创建 `MessageItemViewModel.MarkdownBuilder`（仅在需要渲染 Markdown 正文时初始化，避免纯思考项和普通用户消息提前分配）；
+  - 正文缓冲作为流式内容来源。未创建 Builder 时只写缓冲，首次渲染从完整正文初始化。`AppendText` 在写缓冲前记录已有 Builder，仅向该实例追加一次，避免属性通知触发首次绑定后重复追加。重新挂载时恢复完整正文，历史替换后解除旧订阅。
+  - 保留 `MessageView.axaml.cs` 中的图片附件内联渲染（`UserText` / `UserImageText`）、流式自动展开/折叠交互、以及复制按钮行为不变。
+  - 延迟模板具有独立 NameScope。若拆分用户消息视图，将命名控件与内联构建逻辑放在同一作用域，挂载及数据上下文变化时重建，卸载时释放旧引用。根视图不得访问尚未创建的模板字段。
+- **工具详情懒加载**（`ToolActivityView`）：
+  - 参数、结果与错误详情区在 `IsExpanded == false` 时不实例化内部边框与预览 `TextBlock`。
 
-### 3.3 阶段 3（按需评估）：超长主时间线与超长展开过程组虚拟化
-- 仅在阶段 1 + 阶段 2 落地后，若仍出现单会话数百轮对话或单次展开上百条工具记录时的滚动卡顿，再评估：
-  - 为展开态 `ProcessGroupView` 内部或主时间线引入 `VirtualizingStackPanel` + 已测高度缓存；
-  - 处理变高项向上滚动时的锚点补偿与 `BottomFollowScrollViewer` 流式追底互斥规则。
+### 3.2 M2：历史批量投影、延迟分段与实时流式分离
+解决历史重建的 `O(Σn²)` 复杂度，并为后续尾部优先/后台补全扫清并发与状态覆盖隐患：
 
-## 4. 验收要点（待实施时细化）
+**迁移 M1 测试时注意**：同步调整 [DesktopCollapsedVisualTreeTests.cs](../TinyHarness.Desktop.Tests/DesktopCollapsedVisualTreeTests.cs) 中的 `CollapsedGroupWithRenderedBodyDoesNotPreCreateBuildersForFoldedChildren`。现有断言要求折叠时分段非空，与延迟分段冲突。保留原始消息引用，加入非空过程正文，折叠时直接断言未构建分段且消息未创建 Builder，避免遍历空集合导致漏测。首次展开后再核对分段内容、顺序和构建次数。保留 308 条样本，并在修改前后对照单 Run 1,000、2,000 个独立过程项的投影耗时与累计遍历量。
 
-- **离线单元测试（`TinyHarness.Tests` / `TinyHarness.Desktop.Tests`）**：
-  - 尾部优先分页的边界条件（少于 1 页、恰好 1 页、跨多页、字节预算截断、跨页同一 `RunId` 过程组合并、不重不漏）；
-  - 折叠态懒加载下 `GetTurnCopyText`、流式替换 `ReplaceStream` 与展开/折叠切换状态保持。
-- **Desktop 验证**：
-  - 打开 300+ 条 `history` 的真实长会话样本时，首屏直接定位到最新回复，无需手动翻页；
-  - 顶部点击「加载更早历史」时，当前阅读锚点无明显跳变；
-  - NativeAOT 发布（`win-x64`）零新增 trim/AOT 警告，`--offline-smoke` 退出码 `0`。
+- **历史批量归组与延迟分段**（`ProcessGroupItemViewModel` / `SessionViewModel`）：
+  - 将历史恢复与实时增量更新拆分为两条路径：历史加载批量归组并一次提交，不逐条触发 `RefreshSegments()`；
+  - 历史组和实时组折叠时均只更新顺序、摘要、计数及必要状态，分段标记为待刷新。首次展开或再次展开有变化的组时一次构建，保留 `SegmentIdentity`、分段展开选择和 `_userToggled`。展开态实时尾部追加优先更新末段，跨段变化仅重建受影响范围。
+- **明确区分历史投影与实时流式事件**：
+  - 拆分 `HistoricalSnapshot` / `HistoricalPrepend` / `LiveEvent` 处理边界：只有匹配当前活动 Run 的实时事件才允许消费 `_stream`（`ReplaceStream`），杜绝历史补全误删正在生成的流式消息；
+  - 历史工具归并按日志原始顺序合并，较早调用事实不得覆盖较晚结算结果；
+  - 按 `RunId`（缺失时沿用 `TurnId` 回退）复用过程组，以批次序号和批内位置稳定合并，修正组起点及跨批分段边界。保留消息身份和用户选择，历史重放不得消费当前草稿、改变活动 Run 或用较晚用户消息推断首条标题。
+
+### 3.3 M3：有界扫描、轻量目录与续聊解耦
+
+#### 读取与元数据
+
+- Desktop 首次打开复用 `SessionLogScanner` 的可靠前缀校验。普通纯文本日志一次正向扫描同时建立元数据和目录。图片对账与兼容恢复允许在同一前缀内追加至多两次扫描，保留先确定图片来源、再关联早期 Turn、Run 和补充输入的语义。每个有效快照最多三次全前缀扫描，滚动、展开、复制只定位所需批次。冷启动仍为 O(S)，尾部优先指先呈现最新内容。
+- 用轻量投影替代 Desktop 首屏完整构造 `PersistedSession` 的路径。对照 [SessionStoreReader](../TinyHarness.Core/Services/Persistence/SessionLogStore.cs) 保留删除墓碑优先、路径校验、项目归属叠加、损坏处理和警告语义。投影涵盖标题、当前与历史模型选择、Run 标签、权限选择及迁移判定、末次运行错误、图片输入与观察状态。延迟挂载的消息也须恢复图片提示。
+- 保持正序 `ReadPageAsync`、游标、原有预算和调用方兼容。运行时继续从严格快照执行 `SessionResume.Restore`，展示目录不得用于构造模型上下文。
+
+#### 快照与按需读取
+
+- 目录记录会话与文件身份、捕获长度、可靠前缀上界 `UpperSequence`、警告、批次字节偏移与长度、序号和批内位置，以及 Turn、Run、消息 ID 和工具关联键。只保留必要值，不跨回调持有依赖已释放 `JsonDocument` 的元素。
+- 正常追加不移动旧快照上界。按原始位置合并后续记录，按稳定历史 ID 去重，工具多条事实仍按 M2 结算。读取时核对文件身份、批次身份与目标记录，检查偏移和长度非负、加法不溢出且落在可靠范围内。截断、替换或不匹配时废弃目录和关联缓存，重新校验后有界重建。删除后取消请求并丢弃迟到结果，不得复活会话。
+- 保留日志 256 MiB、批次 8 MiB、单次历史读取 200 项及 8 MiB 投影预算。原始批次字节数不能替代投影后的 UTF-8 计量。仅复用同一快照、同一投影版本的已验证尺寸，无法证明等价时继续按原规则计量。单项超限明确报错，禁止无界分配或静默跳过。
+
+#### Desktop 生命周期与复制
+
+- 分开元数据就绪、首屏展示和详情读取。移除发送、确认权限迁移、切换模型、切换权限四处全量翻页循环，保留各自必要的模型、图片路由、迁移和权限检查。首屏尚未完成时到达的实时事件也须按 M2 有序归并。
+- 切换会话取消旧视口请求，提交前核对会话、快照及选择代次，覆盖 A → B → A。共享元数据读取由仍在等待的调用方维持，后台 Runtime 独立运行。失败或取消后清除对应任务，允许重试。正常取消不进入 `MainWindowViewModel.LoadSelectedHistoryAsync` 的错误提示。
+- 整轮复制改为异步，从目录读取缺失正文并合并快照之后及未可靠落盘的内存消息。沿用 `GetTurnCopyText` 的相邻助手回复、过程组边界、正文过滤、`Seq <= reply.Seq` 截止、排序与空行拼接规则。按身份去重，排除纯思考和工具输出。仅完整成功时更新剪贴板，超限或失败时明确提示，取消时保留原剪贴板。
+
+### 3.4 M4：无按钮时间线、双向窗口与资源预算
+
+#### 展示与预取
+
+- 移除 [MainWindow.axaml](../TinyHarness.Desktop/Presentation/Views/MainWindow.axaml) 的历史按钮。普通会话一次提交完整轻量时间线并落底。先呈现最新回复或实际末尾的未完成状态，保留过程组和运行提示。首屏不满时在预算内自动补至覆盖视口或到达边界。
+- 顶层项目数或常驻正文超预算时启用双向有界窗口。维护首尾位置、`HasEarlierHistory`、`HasLaterHistory`、阅读锚点及两端缓冲。接近任一端时预取相邻范围，初始试验距离为 `max(2 × Viewport.Height, 1200 DIP)`。同会话视口预取最多一个在途请求，合并重叠区间，方向变化时优先当前需求。无进展或失败时停止自动循环。
+- 批量插入并淘汰远离视口的一端，保留当前可见项、锚点、展开选择和活动 Run 必要状态。向下滚动自动恢复已淘汰的新内容。阅读旧历史期间，实时更新独立保留，不能将局部窗口底部当成最新位置。返回最新时重建尾窗，确认到达真实底部后恢复追底。
+
+#### 滚动稳定性
+
+- 先验证 Avalonia 12.2.0 的 `IScrollAnchorProvider` 和 `ScrollViewer.RegisterAnchorCandidate`。框架与手动补偿只选一个负责同一次变化。手动模式在提交前记录稳定可见消息身份和视口相对 Y，布局后按同一消息的 Y 差修正当前 Offset，保留水平位置。锚点失效时回退到仍可见的相邻项，禁止直接按总 Extent 增量补偿并发变化。
+- `BottomFollowScrollViewer` 区分用户滚动、追底、布局钳制和锚点修正。拖动滑块及惯性滚动时继续预取，尽量延迟改变 Extent，接近窗口边界时优先使用已准备的缓冲。提交前重取锚点，用户改变意图或切换会话时取消过期补偿和排队追底。内部思考滚动与主时间线独立。
+
+#### 资源边界
+
+- M3 建目录时即检查记录数和累计字节，M4 实施前根据基线确定并记录各层数值上限、计量单位和淘汰顺序。分别限制目录、窗口项目、正文、Markdown、展开组、复制临时缓冲、在途读取及跨会话缓存。后台解析和批次投影不得阻塞 UI，UI 线程仅分批提交结果。
+- 优先释放折叠详情和远端缓存，再缩小预取与窗口。单个超长组按预算分段挂载，不能依赖可选 M5 才具备保护。目录或单项超过硬上限时明确标注可展示范围，禁止伪装完整结果。正常分批不提示，极端资源限制或读取异常才提示，历史警告与运行状态分别维护。
+
+### 3.5 M5（按需评估）：超长展开过程组或 Turn 分块虚拟化
+- 仅在 M1～M4 落地后，若实测单次展开数百/数千条工具记录或单会话数百轮对话仍存在明显滚动掉帧，再优先为展开态过程组或主时间线引入按块加载 / Turn 分块虚拟化。
+
+### 3.6 M6（按需评估）：持久化历史偏移索引（SQLite）
+- 仅在 M1～M4 落地后，若实测数十 MiB 超大日志冷启动目录构建耗时明显，再评估在现有 SQLite 中追加仅存元数据与字节偏移（不复制敏感正文）的可重建索引，保持 JSONL 权威地位。
+
+## 4. 验收与测量
+
+### 4.1 最小前后对照
+
+每阶段修改前后使用同一设备、构建配置、视口和离线数据，区分冷开与重复打开。按阶段记录下表相关指标，注明未测项。真实样本仅已有 308 条的结构统计，按比例构造的数据标为合成，不能据此推断真实 Run 分布。
+
+| 数据 | 主要指标 |
+|---|---|
+| 308 条，按第 1 节分布构造 | 选择到最新回复首次绘制、稳定落底耗时，折叠态控件和 Builder 数 |
+| 2,000 条，分别集中单 Run、分散到 20 个 Run、以长 Markdown 回复为主 | 投影耗时、分段构建次数、累计遍历项数、滚动帧时间、峰值托管内存 |
+| 图片补充、超长工具输出、超过窗口预算及接近日志上限 | 完整扫描次数、累计读取字节、缓存峰值、切换会话后保留量及降级行为 |
+
+### 4.2 分阶段通过条件
+
+- **M1 Headless**：实际挂载并完成布局，统计构造次数和挂载数量。折叠组与分段内部列表、未展开工具详情及思考正文控件构造数为零，用户、系统、纯思考消息不创建 Markdown Renderer 或 Builder。覆盖首片段、空白后首个正文、绑定重入、折叠期间生成、反复展开后继续生成及历史替换，正文逐字一致。验证图片内联、右键再引用、复制和自动展开收起。
+- **M2**：折叠历史及实时组不重建分段，展开时一次构建，已展开组每批至多一次整体重建。验证跨批同 Run、工具逆序结算、分段状态保留、旧历史与新流并发、草稿不被误消费。对照累计遍历量排查批处理内部的二次增长。
+- **M3**：与旧读取结果逐字段对照元数据、图片补充与缺失历史恢复、警告及整轮复制。验证纯文本一次、图片及兼容恢复至多三次完整扫描，多次滚动不增加完整扫描次数。覆盖正常追加、同长度替换、截断、错误偏移、损坏尾行、墓碑、项目归属、预算临界与单项超限。
+- **M3 并发**：阻塞详情读取时四条操作路径均可完成必要检查并进入运行时流程。验证 A → B → A、取消后重试、后台运行不中断、迟到结果丢弃。验证未落盘回复、多条 final 的复制截止和失败时剪贴板不变。
+- **M4**：308 条及 2,000 条样本首屏显示最新内容，无双向手动分页按钮。强制小预算连续往返多个窗口，验证首屏不足自动补齐、双向淘汰恢复、不重不漏、返回最新后追底、读取失败不空转。核对各层预算与跨会话释放，极端单组和单条内容不得突破硬限制。
+- **真实 Desktop**：覆盖滚轮、触控板惯性、拖动滑块、部分可见超长消息、窗口宽度与 DPI 变化、审批面板、独立思考滚动、展开收起及顶部插入同时底部流式增长。无主动位移且锚点仍在时，稳定布局后相对 Y 误差 ≤ 1 DIP。持续输入按用户位移扣除后评估额外跳动，确认惯性不中断、暂停追底不被覆盖。
+- **兼容性**：保持编译期绑定与源码生成，验证 win-x64 NativeAOT 发布零新增 trim/AOT 警告及 `--offline-smoke` 退出码 0。单独记录实际产物的 GUI 结果，Headless 和离线 smoke 不替代真实输入验收。完成 M4 后据测量决定是否进入 M5、M6。
