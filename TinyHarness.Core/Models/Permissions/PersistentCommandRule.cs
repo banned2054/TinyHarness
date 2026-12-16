@@ -67,6 +67,9 @@ public enum PersistentCommandRuleAction
 /// </summary>
 public sealed record PersistentCommandRule
 {
+    // 同名规则共存后保持授权键稳定，删除其他工作区的规则也不回退到旧键。
+    internal bool ScopedAuthorization { get; init; }
+
     public const string AllowDecision  = "allow";
     public const string HostScope      = "host";
     public const int    CurrentVersion = 1;

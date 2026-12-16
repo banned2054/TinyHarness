@@ -238,7 +238,7 @@ public static class PersistentCommandRuleStore
                         throw new JsonException("Expected a non-empty ruleStates object.");
                     foreach (var item in states.EnumerateObject())
                     {
-                        ValidateRuleId(item.Name);
+                        ValidateAuthorizationKey(item.Name);
                         var state = item.Value;
                         if (state.ValueKind != JsonValueKind.Object ||
                             state.GetPropertyCount() != 2 ||
@@ -318,7 +318,7 @@ public static class PersistentCommandRuleStore
 
         public RuleRevocationChange PlanRuleChange(string ruleId, string? activeRevision, bool revoke)
         {
-            ValidateRuleId(ruleId);
+            ValidateAuthorizationKey(ruleId);
             RuleStates.TryGetValue(ruleId, out var before);
             var advance = revoke || (before is not null && before.ActiveRevision != activeRevision);
             var after = new RuleRevocationState(advance ? Guid.NewGuid() : before?.Generation, activeRevision);
@@ -996,6 +996,7 @@ public static class PersistentCommandRuleStore
 
         return new PersistentCommandRule
         {
+            ScopedAuthorization = rule.ScopedAuthorization,
             Id               = id,
             Enabled          = rule.Enabled,
             Decision         = PersistentCommandRule.AllowDecision,
@@ -1019,12 +1020,15 @@ public static class PersistentCommandRuleStore
             throw new InvalidDataException($"Unsupported command rules schemaVersion '{ruleSet.SchemaVersion}'; expected {PersistentCommandRule.CurrentVersion}.");
 
         var seen       = new HashSet<string>(StringComparer.Ordinal);
+        var legacyIds  = new HashSet<string>(StringComparer.Ordinal);
         var normalized = new List<PersistentCommandRule>(ruleSet.Rules.Count);
         foreach (var rule in ruleSet.Rules)
         {
             var clean = NormalizeRule(rule);
-            if (!seen.Add(clean.Id))
+            if (!seen.Add(ScopedKey(clean)))
                 throw new InvalidDataException($"Duplicate command rule id '{clean.Id}'.");
+            if (!clean.ScopedAuthorization && !legacyIds.Add(clean.Id))
+                clean = clean with { ScopedAuthorization = true };
             normalized.Add(clean);
         }
 
@@ -1134,6 +1138,8 @@ public static class PersistentCommandRuleStore
 
                 rules.Add(new PersistentCommandRule
                 {
+                    ScopedAuthorization = item.ContainsKey("scopedAuthorization") &&
+                                          ReadRequiredBool(item, "scopedAuthorization", filePath, $"rules[{i}].scopedAuthorization"),
                     Id               = id,
                     Enabled          = enabled,
                     Decision         = decision,
@@ -1193,6 +1199,7 @@ public static class PersistentCommandRuleStore
                 ["match"]            = MatchToString(rule.Match),
                 ["arguments"]        = BuildStringArray(rule.Arguments)
             };
+            if (rule.ScopedAuthorization) node["scopedAuthorization"] = true;
             rulesArray.Add((JsonNode?)node);
         }
 
@@ -1262,6 +1269,25 @@ public static class PersistentCommandRuleStore
         {
             return null;
         }
+    }
+
+    internal static bool InWorkspace(this PersistentCommandRule rule, string workspace) =>
+        string.Equals(rule.WorkspaceRoot, Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)), PathComparison);
+
+    // 冒号不属于合法规则 ID，保证派生键与旧版裸 ID 的取值范围互斥。
+    private static string ScopedKey(PersistentCommandRule rule) =>
+        ComputeSha256(NormalizeCaseForHash(rule.WorkspaceRoot) + "\0" + rule.Id);
+
+    internal static string AuthorizationKey(this PersistentCommandRule rule) =>
+        rule.ScopedAuthorization ? ScopedKey(rule) : rule.Id;
+
+    internal static bool IsAuthorizationKey(string key) =>
+        IsValidRuleId(key) || (key.Length == 71 && key.StartsWith("sha256:", StringComparison.Ordinal) &&
+                               key.AsSpan(7).IndexOfAnyExcept("0123456789abcdef") < 0);
+
+    private static void ValidateAuthorizationKey(string key)
+    {
+        if (!IsAuthorizationKey(key)) throw new InvalidDataException("Invalid command rule authorization key.");
     }
 
     internal static bool IsValidRuleId(string id) =>

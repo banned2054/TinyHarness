@@ -416,14 +416,15 @@ internal static class HelpText
           tinyharness rules list
           tinyharness rules add <id> --executable <path-or-name> [--workspace <abs>] [--cwd <rel>] [--match exact|prefix] [--yes] [-- <args...>]
           tinyharness rules edit <id> [--workspace <abs>] [--executable <path-or-name>] [--cwd <rel>] [--match exact|prefix] [--enabled true|false] [--yes] [-- <args...>]
-          tinyharness rules enable <id> [--yes]
-          tinyharness rules disable <id>
-          tinyharness rules delete <id>
-          tinyharness rules confirm <id> [--yes]
+          tinyharness rules enable <id> [--workspace <path>] [--yes]
+          tinyharness rules disable <id> [--workspace <path>]
+          tinyharness rules delete <id> [--workspace <path>]
+          tinyharness rules confirm <id> [--workspace <path>] [--yes]
           tinyharness rules reset-invalid [--yes]
           tinyharness rules reset-revocation-ledger [--yes]
 
         Manages persistent host command rules stored under <user-config-dir>/rules/default.rules.json.
+        IDs are unique within a workspace. Select it with --workspace or run from its root.
         Rules apply only to shell mode=direct with executionScope=host inside the bound workspace.
         Create, enable, confirm, and scope-widening edits require explicit confirmation and bind the
         rule revision plus verified executable file identity in trusted user settings.

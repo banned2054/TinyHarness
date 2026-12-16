@@ -1,4 +1,5 @@
 using NUnit.Framework;
+using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Desktop.ViewModels;
@@ -7,6 +8,42 @@ namespace TinyHarness.Desktop.Tests;
 
 public sealed class CommandRulesSettingsRecoveryTests
 {
+    [Test]
+    public async Task SameIdActionsTargetTheSelectedWorkspace()
+    {
+        var root = Directory.CreateTempSubdirectory("tinyharness-desktop-rules-scope-");
+        try
+        {
+            var config = Path.Combine(root.FullName, UserConfigStore.FileName);
+            var service = new PersistentCommandRuleService(config);
+            var executable = Path.Combine(root.FullName, "probe.exe");
+            await File.WriteAllTextAsync(executable, "test");
+            foreach (var name in new[] { "first", "second" })
+            {
+                var rule = new PersistentCommandRule
+                {
+                    Id = "build", Enabled = false, Executable = executable,
+                    WorkspaceRoot = root.CreateSubdirectory(name).FullName
+                };
+                var proposal = await service.PrepareProposalAsync(PersistentCommandRuleAction.Create, rule.Id, rule,
+                                                                  null, "desktop-rules", CancellationToken.None);
+                await service.CommitProposalAsync(proposal, CancellationToken.None);
+            }
+
+            var settings = new CommandRulesSettingsViewModel(config);
+            await settings.LoadAsync();
+            var selected = settings.Rules.Single(item => Path.GetFileName(item.Rule.WorkspaceRoot) == "second").Rule;
+            await settings.PreviewActionAsync(PersistentCommandRuleAction.Enable, selected);
+            Assert.That(settings.PendingProposal?.After?.WorkspaceRoot, Is.EqualTo(selected.WorkspaceRoot));
+            await settings.CommitImmediateAsync(PersistentCommandRuleAction.Delete, selected);
+            Assert.That(settings.Rules.Single().Rule.WorkspaceRoot, Is.EqualTo(Path.Combine(root.FullName, "first")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [TestCase(PersistentCommandRuleStore.RevocationLedgerFileName, false, false, true)]
     [TestCase(PersistentCommandRuleStore.RevocationLedgerFileName, true, false, true)]
     [TestCase(PersistentCommandRuleStore.RulesFileName, false, true, false)]

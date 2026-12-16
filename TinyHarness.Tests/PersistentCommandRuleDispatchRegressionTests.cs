@@ -20,6 +20,31 @@ namespace TinyHarness.Tests;
 [TestFixture]
 public sealed class PersistentCommandRuleDispatchRegressionTests
 {
+    [TestCase(true, "latest revision")]
+    [TestCase(false, "already exists in the current workspace")]
+    public async Task RuleProposalReportsConflictBeforeApproval(bool stale, string expected)
+    {
+        using var root = new TestTempDir();
+        var (workspace, _, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "approved target");
+        var tool = CreateWritableAccess(workspace).Guard(() => new ManageCommandRulesTool(rules, workspace.Root));
+        var args = await RuleChangeArgumentsAsync(rules, executable);
+        var prompts = 0;
+        var approver = new Approver(_ =>
+        {
+            prompts++;
+            return ApprovalResolution.Granted(GrantScope.SingleOperation);
+        });
+        var first = CreateLoop(ScriptTool(tool.Definition.Name, args), tool, CreateEngine(workspace, rules), approver);
+        await first.RunTurnAsync("system", "create", CancellationToken.None);
+        if (!stale) args = await RuleChangeArgumentsAsync(rules, executable);
+        var model = ScriptTool(tool.Definition.Name, args);
+        var second = CreateLoop(model, tool, CreateEngine(workspace, rules), approver);
+        await second.RunTurnAsync("system", "repeat", CancellationToken.None);
+        Assert.That(prompts, Is.EqualTo(1));
+        Assert.That(LastToolMessage(model), Does.Contain(expected));
+    }
+
     [TestCase("unchanged", true)]
     [TestCase("workspace revision", false)]
     [TestCase("target content", false)]

@@ -124,13 +124,15 @@ internal static class CommandLine
             case "delete" :
             case "confirm" :
             {
-                if (args.Length < 2 || args[1].StartsWith('-'))
+                var id = args.Length > 1 ? args[1].Trim() : string.Empty;
+                if (id.Length == 0 || id.StartsWith('-'))
                     throw new CliUsageException($"rules {subcommand} requires <id>.", usage);
-                var id        = args[1];
                 var assumeYes = false;
+                string? workspace = null;
                 for (var i = 2; i < args.Length; i++)
                 {
                     if (args[i] == "--yes") assumeYes = true;
+                    else if (args[i] == "--workspace" && i + 1 < args.Length) workspace = args[++i];
                     else throw new CliUsageException($"Unknown argument '{args[i]}' for rules {subcommand}.", usage);
                 }
 
@@ -139,6 +141,7 @@ internal static class CommandLine
                     Kind       = CliCommandKind.Rules,
                     Subcommand = subcommand,
                     Primary    = id,
+                    RuleWorkspace = workspace,
                     AssumeYes  = assumeYes
                 };
             }
@@ -146,9 +149,9 @@ internal static class CommandLine
             case "add" :
             case "edit" :
             {
-                if (args.Length < 2 || args[1].StartsWith('-'))
+                var id = args.Length > 1 ? args[1].Trim() : string.Empty;
+                if (id.Length == 0 || id.StartsWith('-'))
                     throw new CliUsageException($"rules {subcommand} requires <id>.", usage);
-                var     id         = args[1];
                 string? workspace  = null, cwd = null, executable = null, match = null;
                 bool?   enabled    = null;
                 var     assumeYes  = false;

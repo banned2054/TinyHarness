@@ -215,7 +215,7 @@ public sealed class PersistentCommandRuleService
 
         // 账本不可读时只处理规则文本与既有待撤记录，不核查任何目标身份或内容。
         var observedCandidates = ledger is null ? trustedConfirmations : eligible;
-        var activeRevisions = ruleSet.Rules.ToDictionary(r => r.Id, GetActiveRevision, StringComparer.Ordinal);
+        var activeRevisions = ruleSet.Rules.ToDictionary(r => r.AuthorizationKey(), GetActiveRevision, StringComparer.Ordinal);
         var stale = observedCandidates.Where(c => activeRevisions.GetValueOrDefault(c.RuleId) != c.RuleRevision).ToArray();
         var ruleChanges = ledger is null ? [] : PlanObservedRuleRevocations(ledger, activeRevisions, stale);
         var changedRules = ruleChanges.Select(change => change.RuleId).ToHashSet(StringComparer.Ordinal);
@@ -400,7 +400,7 @@ public sealed class PersistentCommandRuleService
         foreach (var rule in ruleSet.Rules)
         {
             var revision = PersistentCommandRuleStore.ComputeRuleRevision(rule);
-            confirmationById.TryGetValue(rule.Id, out var confirmation);
+            confirmationById.TryGetValue(rule.AuthorizationKey(), out var confirmation);
 
             if (!rule.Enabled)
             {
@@ -613,9 +613,10 @@ public sealed class PersistentCommandRuleService
         if (!loaded.IsValid)
             throw new InvalidDataException($"Cannot save a rule while '{_rulesFilePath}' is invalid: {loaded.FileError}");
 
+        var localIds = loaded.Entries.Where(e => e.Rule.InWorkspace(fullWorkspace)).Select(e => e.Rule.Id);
         var candidate = PersistentCommandRuleStore.NormalizeRule(new PersistentCommandRule
         {
-            Id               = GenerateRuleId(liveExec.Path, execution.Arguments, loaded.Entries.Select(e => e.Rule.Id)),
+            Id               = GenerateRuleId(liveExec.Path, execution.Arguments, localIds),
             Enabled          = true,
             Decision         = PersistentCommandRule.AllowDecision,
             ExecutionScope   = PersistentCommandRule.HostScope,
@@ -640,7 +641,7 @@ public sealed class PersistentCommandRuleService
                 ? PersistentCommandRuleAction.Confirm
                 : PersistentCommandRuleAction.Enable;
             return await PrepareProposalCoreAsync(action, existing.Rule.Id, null, loaded.FileRevision, source,
-                                                  cancellationToken, approvedTarget, readAllowed, workspaceIdentity)
+                                                  cancellationToken, approvedTarget, readAllowed, workspaceIdentity, fullWorkspace)
                         .ConfigureAwait(false);
         }
 
@@ -713,10 +714,12 @@ public sealed class PersistentCommandRuleService
         CancellationToken           cancellationToken,
         PermissionEngine.ApprovedHostTarget? approvedTarget,
         PersistentCommandExecutableResolver.ReadAdmissionCheck? readAllowed,
-        SandboxFileIdentity? expectedWorkspaceIdentity = null)
+        SandboxFileIdentity? expectedWorkspaceIdentity = null, string? workspace = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ruleId);
         ArgumentException.ThrowIfNullOrWhiteSpace(source);
+        // 查重、授权键选择和持久化必须使用同一个规范化 ID。
+        ruleId = ruleId.Trim();
 
         var loaded = await LoadAsync(cancellationToken).ConfigureAwait(false);
         if (!loaded.IsValid)
@@ -724,9 +727,19 @@ public sealed class PersistentCommandRuleService
 
         if (!string.IsNullOrWhiteSpace(expectedFileRevision) &&
             !string.Equals(expectedFileRevision, loaded.FileRevision, StringComparison.Ordinal))
-            throw new InvalidDataException("Command rules changed since they were last loaded; reload and review the latest revision before retrying.");
+            throw ProposalError("Command rules changed since they were last loaded; reload and review the latest revision before retrying.",
+                                "Command rules changed. List rules again and retry with the latest revision.");
 
-        var existingEntry = loaded.Entries.FirstOrDefault(e => string.Equals(e.Rule.Id, ruleId, StringComparison.Ordinal));
+        if (workspace is not null && candidate is not null &&
+            !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidate.WorkspaceRoot)),
+                           Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)), PathComparison))
+            throw new InvalidDataException("The candidate does not belong to the selected workspace.");
+        workspace ??= candidate?.WorkspaceRoot;
+        var matches = loaded.Entries.Where(e => e.Rule.Id == ruleId &&
+                                                (workspace is null || e.Rule.InWorkspace(workspace))).ToArray();
+        if (matches.Length > 1)
+            throw new InvalidDataException("Ambiguous command rule ID. Specify --workspace to select a project.");
+        var existingEntry = matches.SingleOrDefault();
         var before        = existingEntry?.Rule;
         PersistentCommandRule? after;
 
@@ -734,7 +747,8 @@ public sealed class PersistentCommandRuleService
         {
             case PersistentCommandRuleAction.Create :
                 if (before is not null)
-                    throw new InvalidDataException($"Command rule '{ruleId}' already exists.");
+                    throw ProposalError($"Command rule '{ruleId}' already exists.",
+                                        "Rule ID already exists in the current workspace. List rules and update it or choose another ID.");
                 if (candidate is null)
                     throw new InvalidDataException("Rule definition is required to create a command rule.");
                 after = NormalizeForProposal(candidate with { Id = ruleId }, readAllowed);
@@ -742,7 +756,7 @@ public sealed class PersistentCommandRuleService
 
             case PersistentCommandRuleAction.Update :
                 if (before is null)
-                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                    throw ProposalError($"Command rule '{ruleId}' does not exist.", "Rule does not exist in the current workspace.");
                 if (candidate is null)
                     throw new InvalidDataException("Rule definition is required to update a command rule.");
                 after = NormalizeForProposal(candidate with { Id = ruleId }, readAllowed);
@@ -750,13 +764,13 @@ public sealed class PersistentCommandRuleService
 
             case PersistentCommandRuleAction.Enable :
                 if (before is null)
-                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                    throw ProposalError($"Command rule '{ruleId}' does not exist.", "Rule does not exist in the current workspace.");
                 after = NormalizeForProposal(before with { Enabled = true }, readAllowed);
                 break;
 
             case PersistentCommandRuleAction.Confirm :
                 if (before is null)
-                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                    throw ProposalError($"Command rule '{ruleId}' does not exist.", "Rule does not exist in the current workspace.");
                 if (!before.Enabled)
                     throw new InvalidDataException($"Command rule '{ruleId}' is disabled; enable it instead of confirming.");
                 after = NormalizeForProposal(before, readAllowed);
@@ -764,18 +778,24 @@ public sealed class PersistentCommandRuleService
 
             case PersistentCommandRuleAction.Disable :
                 if (before is null)
-                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                    throw ProposalError($"Command rule '{ruleId}' does not exist.", "Rule does not exist in the current workspace.");
                 after = before with { Enabled = false };
                 break;
 
             case PersistentCommandRuleAction.Delete :
                 if (before is null)
-                    throw new InvalidDataException($"Command rule '{ruleId}' does not exist.");
+                    throw ProposalError($"Command rule '{ruleId}' does not exist.", "Rule does not exist in the current workspace.");
                 after = null;
                 break;
 
             default :
                 throw new InvalidDataException($"Unsupported command rule action '{action}'.");
+        }
+
+        if (after is not null)
+        {
+            var scoped = before?.ScopedAuthorization ?? loaded.Entries.Any(e => e.Rule.Id == ruleId);
+            after = after with { ScopedAuthorization = scoped };
         }
 
         SandboxFileIdentity? frozenExecIdentity      = null;
@@ -927,7 +947,8 @@ public sealed class PersistentCommandRuleService
             throw new InvalidDataException("Command rules changed before this proposal was committed; reload and confirm the updated diff.");
 
         var updatedRules = currentSet.Rules.ToList();
-        var existingIdx  = updatedRules.FindIndex(r => string.Equals(r.Id, proposal.RuleId, StringComparison.Ordinal));
+        var target = proposal.Before ?? proposal.After ?? throw new InvalidDataException("Missing rule scope.");
+        var existingIdx = updatedRules.FindIndex(r => r.Id == proposal.RuleId && r.InWorkspace(target.WorkspaceRoot));
 
         PersistentCommandRule?             committedRule   = null;
         PersistentCommandRuleConfirmation? newConfirmation = null;
@@ -976,7 +997,7 @@ public sealed class PersistentCommandRuleService
 
         var previousRule = existingIdx < 0 ? null : currentSet.Rules[existingIdx];
         var activeRevision = GetActiveRevision(committedRule);
-        var ledgerChange = ledger.PlanRuleChange(proposal.RuleId, activeRevision,
+        var ledgerChange = ledger.PlanRuleChange(target.AuthorizationKey(), activeRevision,
                                                  revoke: activeRevision is null ||
                                                          (previousRule is not null &&
                                                           GetActiveRevision(previousRule) != activeRevision));
@@ -1017,7 +1038,7 @@ public sealed class PersistentCommandRuleService
                 var workingDirFinal = workingDirIdentity.FinalPath;
                 var revision        = PersistentCommandRuleStore.ComputeRuleRevision(committedRule);
                 var confirmationId  = ledger.CreateConfirmationId(ledgerChange.After.Generation);
-                newConfirmation = new PersistentCommandRuleConfirmation(committedRule.Id,
+                newConfirmation = new PersistentCommandRuleConfirmation(committedRule.AuthorizationKey(),
                                                                         revision,
                                                                         _clock.GetUtcNow(),
                                                                         expectedExecIdentity.FinalPath,
@@ -1074,7 +1095,7 @@ public sealed class PersistentCommandRuleService
             proposal.Action.ToString().ToLowerInvariant(), proposal.RuleId,
             committedRevision, nextFileRevision, newConfirmation?.ConfirmationId,
             proposal.Source, resultingStatus?.ToString().ToLowerInvariant() ?? "deleted",
-            null, cancellationToken).ConfigureAwait(false);
+            null, cancellationToken, target.WorkspaceRoot).ConfigureAwait(false);
 
         var auditSummary = BuildAuditSummary(proposal.Action, proposal.RuleId, committedRevision,
                                              newConfirmation?.ConfirmationId, proposal.Source, resultingStatus);
@@ -1093,7 +1114,7 @@ public sealed class PersistentCommandRuleService
         var configSnapshot = await UserConfigStore.LoadSnapshotAsync(_userConfigPath, cancellationToken,
                                                                     strictFileAccess: true).ConfigureAwait(false);
         var confirmations = configSnapshot.Config.Settings?.Permissions?.CommandRuleConfirmations ?? [];
-        var previousConfirmations = confirmations.Where(c => string.Equals(c.RuleId, rule.Id, StringComparison.Ordinal))
+        var previousConfirmations = confirmations.Where(c => string.Equals(c.RuleId, rule.AuthorizationKey(), StringComparison.Ordinal))
                                                  .ToArray();
         var previousRevision = previousRule is { Enabled: true }
             ? PersistentCommandRuleStore.ComputeRuleRevision(previousRule)
@@ -1202,7 +1223,7 @@ public sealed class PersistentCommandRuleService
 
         try
         {
-            var updatedConfirmations = confirmations.Where(c => !string.Equals(c.RuleId, rule.Id, StringComparison.Ordinal))
+            var updatedConfirmations = confirmations.Where(c => !string.Equals(c.RuleId, rule.AuthorizationKey(), StringComparison.Ordinal))
                                                     .ToList();
             updatedConfirmations.Add(confirmation);
             var updatedConfig = WithCommandRuleConfirmations(configSnapshot.Config, updatedConfirmations);
@@ -1366,7 +1387,7 @@ public sealed class PersistentCommandRuleService
         var config          = await UserConfigStore.LoadAsync(_userConfigPath, cancellationToken, strictFileAccess : true)
                                                    .ConfigureAwait(false);
         var confirmationIds = (config.Settings?.Permissions?.CommandRuleConfirmations ?? [])
-                              .Where(c => string.Equals(c.RuleId, proposal.RuleId, StringComparison.Ordinal))
+                              .Where(c => string.Equals(c.RuleId, ledgerChange.RuleId, StringComparison.Ordinal))
                               .Select(c => c.ConfirmationId).ToArray();
 
         if (validateBeforeCommitAsync is not null)
@@ -1439,7 +1460,7 @@ public sealed class PersistentCommandRuleService
 
         try
         {
-            await SyncConfirmationAsync(proposal.RuleId, null, cancellationToken).ConfigureAwait(false);
+            await SyncConfirmationAsync(ledgerChange.RuleId, null, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1698,6 +1719,18 @@ public sealed class PersistentCommandRuleService
         }
     }
 
+    internal static readonly object ProposalDiagnostic = new();
+
+    private static InvalidDataException ProposalError(string message, string diagnostic) =>
+        new(message) { Data = { [ProposalDiagnostic] = diagnostic } };
+
+    internal Task<PersistentCommandRuleProposal> PrepareInWorkspaceAsync(
+        string workspace, PersistentCommandRuleAction action, string ruleId, PersistentCommandRule? candidate,
+        string? revision, string source, CancellationToken cancellationToken,
+        PersistentCommandExecutableResolver.ReadAdmissionCheck? readAllowed = null) =>
+        PrepareProposalCoreAsync(action, ruleId, candidate, revision, source, cancellationToken, null, readAllowed,
+                                 workspace: workspace);
+
     private bool IsPendingRevocation(string confirmationId) =>
         PendingRevokedConfirmationsByConfig.TryGetValue(_userConfigPath, out var set) &&
         set.ContainsKey(confirmationId);
@@ -1719,7 +1752,7 @@ public sealed class PersistentCommandRuleService
                            .Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
         // 旧账本没有记录规则定义，当前代次的可信确认可以提供首次撤销依据。
         changed.UnionWith(stale.Select(c => c.RuleId)
-                               .Where(id => !ledger.RuleStates.ContainsKey(id) && PersistentCommandRuleStore.IsValidRuleId(id)));
+                               .Where(id => !ledger.RuleStates.ContainsKey(id) && PersistentCommandRuleStore.IsAuthorizationKey(id)));
 
         if (PendingRuleRevocationsByFile.TryGetValue(_rulesFilePath, out var pending))
         {
@@ -1934,11 +1967,13 @@ public sealed class PersistentCommandRuleService
 
     private async Task<string?> TryAppendAuditLockedAsync(
         string action, string ruleId, string? ruleRevision, string fileRevision,
-        string? confirmationId, string source, string outcome, string? note, CancellationToken cancellationToken = default)
+        string? confirmationId, string source, string outcome, string? note, CancellationToken cancellationToken = default,
+        string? workspaceRoot = null)
     {
         try
         {
             var entry = BuildAuditJson(action, ruleId, ruleRevision, fileRevision, confirmationId, source, outcome, note);
+            if (workspaceRoot is not null) entry["workspaceRoot"] = workspaceRoot;
             await PersistentCommandRuleStore.AppendAuditLockedAsync(_rulesFilePath, entry, cancellationToken)
                                             .ConfigureAwait(false);
             return null;

@@ -137,7 +137,8 @@ internal static class RulesCommand
         if (!loaded.IsValid)
             throw new InvalidDataException($"Cannot edit rules while file is invalid: {loaded.FileError}");
 
-        var existing = loaded.Entries.FirstOrDefault(e => string.Equals(e.Rule.Id, id, StringComparison.Ordinal))?.Rule
+        var workspace = options.RuleWorkspace ?? context.ResolveWorkingDirectory();
+        var existing = loaded.Entries.FirstOrDefault(e => e.Rule.Id == id && e.Rule.InWorkspace(workspace))?.Rule
                     ?? throw new InvalidDataException($"Command rule '{id}' does not exist.");
 
         var workspaceRoot    = options.RuleWorkspace ?? existing.WorkspaceRoot;
@@ -179,7 +180,8 @@ internal static class RulesCommand
         PersistentCommandRuleAction action, CancellationToken cancellationToken)
     {
         var id = options.Primary ?? throw new CliUsageException($"rules {options.Subcommand} requires <id>.", HelpText.Rules);
-        var proposal = await service.PrepareProposalAsync(action, id, null, null, "cli-rules", cancellationToken)
+        var proposal = await service.PrepareInWorkspaceAsync(options.RuleWorkspace ?? context.ResolveWorkingDirectory(),
+                                                                action, id, null, null, "cli-rules", cancellationToken)
                                     .ConfigureAwait(false);
         return await ConfirmAndCommitAsync(context, service, proposal, options.AssumeYes, cancellationToken)
            .ConfigureAwait(false);

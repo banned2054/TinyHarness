@@ -19,13 +19,13 @@ public sealed class CommandRuleItemViewModel
         Entry = entry;
         Rule  = entry.Rule;
         EditCommand    = new RelayCommand(() => owner.LoadIntoEditor(entry.Rule));
-        ConfirmCommand = new AsyncCommand(() => owner.PreviewActionAsync(PersistentCommandRuleAction.Confirm, entry.Rule.Id),
+        ConfirmCommand = new AsyncCommand(() => owner.PreviewActionAsync(PersistentCommandRuleAction.Confirm, entry.Rule),
                                           owner.ShowError);
-        EnableCommand  = new AsyncCommand(() => owner.PreviewActionAsync(PersistentCommandRuleAction.Enable, entry.Rule.Id),
+        EnableCommand  = new AsyncCommand(() => owner.PreviewActionAsync(PersistentCommandRuleAction.Enable, entry.Rule),
                                           owner.ShowError);
-        DisableCommand = new AsyncCommand(() => owner.CommitImmediateAsync(PersistentCommandRuleAction.Disable, entry.Rule.Id),
+        DisableCommand = new AsyncCommand(() => owner.CommitImmediateAsync(PersistentCommandRuleAction.Disable, entry.Rule),
                                           owner.ShowError);
-        DeleteCommand  = new AsyncCommand(() => owner.CommitImmediateAsync(PersistentCommandRuleAction.Delete, entry.Rule.Id),
+        DeleteCommand  = new AsyncCommand(() => owner.CommitImmediateAsync(PersistentCommandRuleAction.Delete, entry.Rule),
                                           owner.ShowError);
     }
 
@@ -244,19 +244,19 @@ public sealed class CommandRulesSettingsViewModel : ObservableObject
         StatusNotice           = $"已载入规则 '{rule.Id}' 到编辑区。";
     }
 
-    internal async Task PreviewActionAsync(PersistentCommandRuleAction action, string ruleId)
+    internal async Task PreviewActionAsync(PersistentCommandRuleAction action, PersistentCommandRule rule)
     {
         StatusNotice = string.Empty;
-        var proposal = await _service.PrepareProposalAsync(action, ruleId, null, _fileRevision, "desktop-rules",
+        var proposal = await _service.PrepareInWorkspaceAsync(rule.WorkspaceRoot, action, rule.Id, null, _fileRevision, "desktop-rules",
                                                            CancellationToken.None);
         PendingResetProposal = null;
         PendingProposal      = proposal;
     }
 
-    internal async Task CommitImmediateAsync(PersistentCommandRuleAction action, string ruleId)
+    internal async Task CommitImmediateAsync(PersistentCommandRuleAction action, PersistentCommandRule rule)
     {
         StatusNotice = string.Empty;
-        var proposal = await _service.PrepareProposalAsync(action, ruleId, null, _fileRevision, "desktop-rules",
+        var proposal = await _service.PrepareInWorkspaceAsync(rule.WorkspaceRoot, action, rule.Id, null, _fileRevision, "desktop-rules",
                                                            CancellationToken.None);
         var commit = await _service.CommitProposalAsync(proposal, CancellationToken.None);
         PendingProposal = null;
@@ -283,7 +283,7 @@ public sealed class CommandRulesSettingsViewModel : ObservableObject
 
         var arguments = ParseEditorArguments(EditorArgumentsText);
 
-        var existingItem = Rules.FirstOrDefault(r => string.Equals(r.Id, id, StringComparison.Ordinal));
+        var existingItem = Rules.FirstOrDefault(r => r.Id == id && r.Rule.InWorkspace(workspace));
         var action       = existingItem is not null ? PersistentCommandRuleAction.Update : PersistentCommandRuleAction.Create;
         var candidate = new PersistentCommandRule
         {

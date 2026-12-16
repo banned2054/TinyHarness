@@ -180,15 +180,15 @@ public sealed partial class AgentLoop
                 {
                     // 规则变更的差异在全部硬限制通过后才构建：受保护或敏感目标在读取前就被拒绝，
                     // 审批卡展示的正是随后提交的冻结提案。
+                    string? ruleError = null;
                     if (_permissions.CommandRules is { } ruleWriteService)
-                        ruleWriteProposal = await TryBuildRuleWriteProposalAsync(preparation, ruleWriteService,
+                        (ruleWriteProposal, ruleError) = await TryBuildRuleWriteProposalAsync(preparation, ruleWriteService,
                                                                                  cancellationToken).ConfigureAwait(false);
                     // 没有可核实的冻结差异时不弹一张「可批准但提交必然失败」的卡：
                     // 直接按通道不可用如实报告原因，规则保持原状态。
                     if (ruleWriteProposal is null)
                         return await UnavailableAsync(preparation, evaluation, records,
-                                                      "the rule change target could not be verified against the " +
-                                                      "resource boundary or the rules baseline; nothing was committed",
+                                                      (ruleError ?? "Command rule service unavailable.") + " Nothing was committed.",
                                                       cancellationToken).ConfigureAwait(false);
                 }
 
@@ -407,13 +407,11 @@ public sealed partial class AgentLoop
     ///         validation failure returns null and the card never shows unverified diff content.
     ///     </para>
     /// </summary>
-    private async Task<PersistentCommandRuleProposal?> TryBuildRuleWriteProposalAsync(
+    private async Task<(PersistentCommandRuleProposal? Proposal, string? Error)> TryBuildRuleWriteProposalAsync(
         ToolPreparation preparation, PersistentCommandRuleService ruleService, CancellationToken cancellationToken)
     {
-        if (_permissions is null) return null;
-
-        if (FrozenCapabilityScopeReader.TryGetRuleChange(preparation) is not { } change)
-            return null;
+        if (_permissions is null || FrozenCapabilityScopeReader.TryGetRuleChange(preparation) is not { } change)
+            return (null, "Missing command rule preparation.");
 
         try
         {
@@ -437,9 +435,10 @@ public sealed partial class AgentLoop
                 {
                     var loaded = await ruleService.LoadAsync(cancellationToken).ConfigureAwait(false);
                     var existing = loaded.Entries
-                                         .FirstOrDefault(entry => string.Equals(entry.Rule.Id, change.RuleId,
-                                                                                StringComparison.Ordinal))?.Rule;
-                    if (existing is null) return null;
+                                         .FirstOrDefault(entry => entry.Rule.Id == change.RuleId &&
+                                                                  entry.Rule.InWorkspace(change.Workspace))?.Rule;
+                    if (!loaded.IsValid) return (null, "Cannot load the command rules or revocation ledger.");
+                    if (existing is null) return (null, "Rule does not exist in the current workspace.");
                     targetExecutable       = existing.Executable;
                     targetWorkingDirectory = existing.WorkingDirectory;
                 }
@@ -448,19 +447,29 @@ public sealed partial class AgentLoop
                 if (!PersistentCommandExecutableResolver.TryResolveCandidatePath(
                         targetExecutable, targetWorkingDirectory, out var candidatePath, out _) ||
                     candidatePath is null)
-                    return null;
-                if (!_permissions.IsReadAllowedWithoutApproval(candidatePath)) return null;
+                    return (null, "The rule executable could not be resolved or is unsupported.");
+                if (!_permissions.IsReadAllowedWithoutApproval(candidatePath))
+                    return (null, "The rule executable is outside the resource boundary for pre-approval reads.");
             }
 
             // 读取准入随提案构建一起下传：服务解析目标句柄的最终落点同样受该判定约束。
-            return await ruleService.PrepareProposalAsync(change.Action, change.RuleId, change.Candidate,
-                                                          change.ExpectedRevision, "model-proposal",
-                                                          _permissions.IsReadAllowedWithoutApproval,
-                                                          cancellationToken).ConfigureAwait(false);
+            var proposal = await ruleService.PrepareInWorkspaceAsync(change.Workspace, change.Action, change.RuleId,
+                change.Candidate, change.ExpectedRevision, "model-proposal", cancellationToken,
+                _permissions.IsReadAllowedWithoutApproval).ConfigureAwait(false);
+            return (proposal, null);
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {
-            return null;
+            // 只返回可操作的原因，避免把宿主路径或底层异常直接暴露给模型。
+            var reason = ex switch
+            {
+                InvalidDataException when ex.Data[PersistentCommandRuleService.ProposalDiagnostic] is string diagnostic =>
+                    diagnostic,
+                UnauthorizedAccessException => "Access denied while verifying the command rule.",
+                IOException => "I/O failure while verifying the command rule.",
+                _ => "Cannot verify the rule definition, executable or workspace. Check the rules and target paths."
+            };
+            return (null, reason);
         }
     }
 

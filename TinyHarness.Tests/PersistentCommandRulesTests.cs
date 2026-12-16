@@ -454,6 +454,58 @@ public sealed class PersistentCommandRulesTests
         Assert.That(legacyEngine.Evaluate(prep).Decision, Is.EqualTo(PermissionDecision.Ask));
     }
 
+    [TestCase("build")]
+    [TestCase(" build ")]
+    public async Task SameIdInTwoProjectsKeepsLegacyConfirmationAndRevokesIndependently(string secondId)
+    {
+        var token = CancellationToken.None;
+        var context = new CommandContext
+        {
+            Io = new FakeCliConsole(interactive: false), Credentials = new FakeCredentialStore(),
+            UserConfigPath = _userConfigPath, WorkingDirectory = _workspaceA
+        };
+
+        async Task Run(params string[] args) =>
+            Assert.That(await RulesCommand.ExecuteAsync(context, CommandLine.Parse(args), token), Is.Zero);
+
+        async Task<PersistentCommandRuleEntry> Reload(string workspace)
+        {
+            var loaded = await new PersistentCommandRuleService(_userConfigPath).LoadAsync(token);
+            Assert.That(loaded.IsValid, Is.True, loaded.FileError);
+            return loaded.Entries.Single(e => e.Rule.WorkspaceRoot == workspace);
+        }
+
+        await Run("rules", "add", "build", "--workspace", _workspaceA, "--executable", _probeExe, "--yes", "--", "build");
+        var legacy = (await Reload(_workspaceA)).Confirmation!;
+        Assert.That(legacy.RuleId, Is.EqualTo("build"));
+        await Run("rules", "add", secondId, "--workspace", _workspaceB, "--executable", _probeExe, "--yes", "--", "test");
+        Assert.That((await Reload(_workspaceA)).Confirmation, Is.EqualTo(legacy));
+        Assert.That((await Reload(_workspaceB)).Status, Is.EqualTo(PersistentCommandRuleStatus.Active));
+        var service = new PersistentCommandRuleService(_userConfigPath);
+        var existing = (await Reload(_workspaceA)).Rule;
+        var duplicate = await Assert.ThrowsAsync<InvalidDataException>(() => service.PrepareProposalAsync(
+            PersistentCommandRuleAction.Create, " build ", existing, null, "cli-rules", token));
+        Assert.That(duplicate!.Message, Does.Contain("already exists"));
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.PrepareProposalAsync(
+            PersistentCommandRuleAction.Delete, "build", null, null, "cli-rules", token));
+        var (shell, engine) = CreateShellAndEngine(_workspaceB, service);
+        Assert.That(engine.Evaluate(shell.Prepare(CreateHostDirectCall(_probeExe, ["build"]))).Decision,
+                    Is.EqualTo(PermissionDecision.Ask));
+        Assert.That(engine.Evaluate(shell.Prepare(CreateHostDirectCall(_probeExe, ["test"]))).Decision,
+                    Is.EqualTo(PermissionDecision.Allow));
+        await Run("rules", "edit", secondId, "--workspace", _workspaceB, "--yes", "--", "other");
+        await Run("rules", "disable", secondId, "--workspace", _workspaceB);
+        Assert.That((await Reload(_workspaceB)).Status, Is.EqualTo(PersistentCommandRuleStatus.Disabled));
+        Assert.That((await Reload(_workspaceA)).Confirmation, Is.EqualTo(legacy));
+        await Run("rules", "enable", secondId, "--workspace", _workspaceB, "--yes");
+        var second = (await Reload(_workspaceB)).Confirmation!;
+        Assert.That(second, Is.Not.Null);
+        await Run("rules", "delete", "build");
+        Assert.That((await Reload(_workspaceB)).Confirmation, Is.EqualTo(second));
+        await Run("rules", "delete", secondId, "--workspace", _workspaceB);
+        Assert.That((await service.LoadAsync(token)).Entries, Is.Empty);
+    }
+
     [Test]
     public async Task CliRulesCommand_AddListDisableEnableDelete_WorksEndToEnd()
     {

@@ -135,7 +135,7 @@ public sealed class ManageCommandRulesTool(
             ["ruleId"] = new JsonObject
             {
                 ["type"]        = "string",
-                ["description"] = "Rule identifier (ASCII letters, digits, '-', '_', '.')."
+                ["description"] = "Identifier unique within the current workspace (ASCII letters, digits, '-', '_', '.')."
             },
             ["expectedRevision"] = new JsonObject
             {
@@ -145,7 +145,7 @@ public sealed class ManageCommandRulesTool(
             ["workspaceRoot"] = new JsonObject
             {
                 ["type"]        = "string",
-                ["description"] = "Optional absolute workspace root; defaults to the current session workspace."
+                ["description"] = "Optional absolute root; must match the current session workspace."
             },
             ["workingDirectory"] = new JsonObject
             {
@@ -204,7 +204,13 @@ public sealed class ManageCommandRulesTool(
             ? ReadChangeIntent(args, ruleId)
             : null;
 
-        var constraint = $"manage_command_rules:{rawAction}:{ruleId}:{expectedRevision}";
+        var workspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
+        var requested = JsonArgs.Optional(args, "workspaceRoot", workspace).Trim();
+        if (!Path.IsPathFullyQualified(requested) ||
+            !string.Equals(workspace, Path.TrimEndingDirectorySeparator(Path.GetFullPath(requested)),
+                           OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            throw new InvalidDataException("Command rules can only be managed in the current workspace.");
+        var constraint = $"manage_command_rules:{rawAction}:{ruleId}:{expectedRevision}:{workspace}";
         return new ToolPreparation
         {
             ToolName          = Definition.Name,
@@ -214,7 +220,7 @@ public sealed class ManageCommandRulesTool(
             Summary           = $"manage_command_rules: {rawAction} '{ruleId}'",
             RiskLevel         = ToolRiskLevel.Elevated,
             SessionConstraint = constraint,
-            ExecutionPlan     = new PreparedRuleChange(action, ruleId, expectedRevision, intent)
+            ExecutionPlan     = new PreparedRuleChange(action, ruleId, expectedRevision, intent, workspace)
         };
     }
 
@@ -388,12 +394,14 @@ public sealed class ManageCommandRulesTool(
         PersistentCommandRuleAction Action,
         string                      RuleId,
         string                      ExpectedRevision,
-        RuleChangeIntent?           Intent)
+        RuleChangeIntent?           Intent,
+        string                      Workspace)
     {
         public PersistentCommandRule? Candidate => Intent?.Candidate;
 
         internal bool Matches(PersistentCommandRuleProposal proposal) =>
             proposal.Action == Action &&
+            (proposal.Before ?? proposal.After)?.InWorkspace(Workspace) == true &&
             string.Equals(proposal.RuleId, RuleId, StringComparison.Ordinal) &&
             string.Equals(proposal.ExpectedFileRevision, ExpectedRevision, StringComparison.Ordinal);
     }
