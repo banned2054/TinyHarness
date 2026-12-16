@@ -107,4 +107,62 @@ public class SessionStorageBoundaryTests
         Assert.That(summary.Title, Is.EqualTo("第一条输入"));
         Assert.That(summary.TurnCount, Is.EqualTo(1));
     }
+
+    /// <summary>
+    ///     <para>回退标题跨 CRLF、CR、LS 等换行形式都只取首行，且不把后续行拼进摘要标题。</para>
+    ///     <para>
+    ///         The fallback title takes only the first line across CRLF, CR, LS and similar breaks, never joining
+    ///         later lines into the summary title.
+    /// </para>
+    /// </summary>
+    [TestCase("第一行\r\n第二行", "第一行")]
+    [TestCase("第一行\r第二行", "第一行")]
+    [TestCase("第一行\u2028第二行", "第一行")]
+    [TestCase("第一行\v第二行", "第一行")]
+    public void WithoutTitleEvent_FallbackStopsAtEveryLineBreakForm(string input, string expected)
+    {
+        var created    = DateTimeOffset.FromUnixTimeMilliseconds(1_000_000);
+        var projection = new SessionSummaryBuilder.Projection(SessionId);
+        projection.Apply(Batch(created, IdentityRecord(created)));
+        projection.Apply(Batch(created.AddMinutes(1), TurnRecord("turn-1", input, created.AddMinutes(1))));
+        Assert.That(projection.ToSummary(2, 200).Title, Is.EqualTo(expected));
+    }
+
+    /// <summary>
+    ///     <para>回退标题按 Unicode 标量截断到 48，不拆开代理对；末尾标点原样保留。</para>
+    ///     <para>
+    ///         The fallback title truncates to 48 Unicode scalars without splitting surrogate pairs and keeps
+    ///         terminal punctuation intact.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void WithoutTitleEvent_FallbackTruncatesByRunesAndKeepsPunctuation()
+    {
+        var created    = DateTimeOffset.FromUnixTimeMilliseconds(1_000_000);
+        var projection = new SessionSummaryBuilder.Projection(SessionId);
+        projection.Apply(Batch(created, IdentityRecord(created)));
+        var input = new string('中', 47) + "😀问题？";
+        projection.Apply(Batch(created.AddMinutes(1), TurnRecord("turn-1", input, created.AddMinutes(1))));
+        Assert.That(projection.ToSummary(2, 200).Title, Is.EqualTo(new string('中', 47) + "😀"));
+
+        var punctuated = new SessionSummaryBuilder.Projection(SessionId);
+        punctuated.Apply(Batch(created, IdentityRecord(created)));
+        punctuated.Apply(Batch(created.AddMinutes(1),
+                               TurnRecord("turn-1", "如何修复？\n说明", created.AddMinutes(1))));
+        Assert.That(punctuated.ToSummary(2, 200).Title, Is.EqualTo("如何修复？"));
+    }
+
+    /// <summary>
+    ///     <para>首行为空白时摘要标题回退为会话 ID 前 8 位，而不是空白文本。</para>
+    ///     <para>A blank first line falls back to the first 8 id characters instead of blank text.</para>
+    /// </summary>
+    [Test]
+    public void WithoutTitleEvent_BlankFirstLineFallsBackToSessionIdPrefix()
+    {
+        var created    = DateTimeOffset.FromUnixTimeMilliseconds(1_000_000);
+        var projection = new SessionSummaryBuilder.Projection(SessionId);
+        projection.Apply(Batch(created, IdentityRecord(created)));
+        projection.Apply(Batch(created.AddMinutes(1), TurnRecord("turn-1", "\n只有后续行", created.AddMinutes(1))));
+        Assert.That(projection.ToSummary(2, 200).Title, Is.EqualTo(SessionId[..8]));
+    }
 }

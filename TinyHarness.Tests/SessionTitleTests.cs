@@ -18,6 +18,50 @@ public sealed class SessionTitleTests
     public void NormalizationRemovesQuotesWhitespaceAndPunctuation(string input, string expected) =>
         Assert.That(SessionTitle.Normalize(input), Is.EqualTo(expected));
 
+    [TestCase("第一行\r\n第二行", "第一行")]
+    [TestCase("第一行\n第二行", "第一行")]
+    [TestCase("第一行\r第二行", "第一行")]
+    [TestCase("第一行\u2028第二行", "第一行")]
+    [TestCase("第一行\u2029第二行", "第一行")]
+    [TestCase("第一行\u0085第二行", "第一行")]
+    [TestCase("第一行\f第二行", "第一行")]
+    [TestCase("第一行\v第二行", "第一行")]
+    [TestCase("只有一行", "只有一行")]
+    public void PreviewTakesOnlyTheFirstLineAcrossLineBreakForms(string input, string expected) =>
+        Assert.That(SessionTitlePreview.FirstLine(input), Is.EqualTo(expected));
+
+    [Test]
+    public void PreviewNeverJoinsLaterLinesOrKeepsTrailingLineBreaks()
+    {
+        Assert.That(SessionTitlePreview.FirstLine("第一行\n\n第三行"), Is.EqualTo("第一行"));
+        Assert.That(SessionTitlePreview.FirstLine("\n只有后续行"), Is.EqualTo(string.Empty));
+        Assert.That(SessionTitlePreview.FirstLine("第一行   \r\n第二行"), Is.EqualTo("第一行"));
+        Assert.That(SessionTitlePreview.FirstLine(string.Empty), Is.EqualTo(string.Empty));
+    }
+
+    [Test]
+    public void PreviewTruncatesByRunesWithoutSplittingSurrogatePairs()
+    {
+        var input = new string('中', 47) + "😀更多";
+        var title = SessionTitlePreview.FirstLine(input);
+        Assert.That(title, Is.EqualTo(new string('中', 47) + "😀"));
+        Assert.That(title.EnumerateRunes().Count(), Is.EqualTo(SessionTitlePreview.MaxCharacters));
+        Assert.That(char.IsHighSurrogate(title[^1]), Is.False);
+
+        var emojiFirst = "😀😀" + new string('a', 60);
+        var truncated  = SessionTitlePreview.FirstLine(emojiFirst);
+        Assert.That(truncated, Is.EqualTo("😀😀" + new string('a', 46)));
+        Assert.That(truncated.EnumerateRunes().Count(), Is.EqualTo(SessionTitlePreview.MaxCharacters));
+    }
+
+    [Test]
+    public void PreviewKeepsTerminalPunctuation()
+    {
+        Assert.That(SessionTitlePreview.FirstLine("如何修复这个问题？"), Is.EqualTo("如何修复这个问题？"));
+        Assert.That(SessionTitlePreview.FirstLine("Fix the sidebar title!"), Is.EqualTo("Fix the sidebar title!"));
+        Assert.That(SessionTitlePreview.FirstLine("“带引号的首行”\n后续"), Is.EqualTo("“带引号的首行”"));
+    }
+
     [Test]
     public void UnicodeLengthLimitDoesNotSplitSurrogatePairs()
     {

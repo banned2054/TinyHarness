@@ -2,6 +2,7 @@ using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Persistence;
 
@@ -71,10 +72,13 @@ public sealed record SessionSummaryBuild(
 public static class SessionSummaryBuilder
 {
     /// <summary>
-    ///     <para>侧栏标题的最大字符数；与 Desktop 会话行构造保持一致。</para>
-    ///     <para>The sidebar title's maximum character count; kept identical to the Desktop row construction.</para>
+    ///     <para>侧栏标题的最大字符数；共享首行规则的定义在 <see cref="SessionTitlePreview" />。</para>
+    ///     <para>
+    ///         The sidebar title's maximum character count; the shared first-line rule is defined in
+    ///         <see cref="SessionTitlePreview" />.
+    ///     </para>
     /// </summary>
-    public const int MaxTitleCharacters = 48;
+    public const int MaxTitleCharacters = SessionTitlePreview.MaxCharacters;
 
     /// <summary>
     ///     <para>严格扫描整份日志并构建摘要；日志不存在时返回 null，损坏或半行按既有扫描异常抛出。</para>
@@ -308,18 +312,16 @@ public static class SessionSummaryBuilder
         }
 
         /// <summary>
-        ///     <para>按侧栏规则截取标题：输入首行，最多 48 字符；空白输入回退为会话 ID 前 8 位。</para>
+        ///     <para>按侧栏规则取标题：首行首条输入，最多 48 个 Unicode 标量；空白输入回退为会话 ID 前 8 位。</para>
         ///     <para>
-        ///         Summarizes the title by the sidebar rule: the input's first line, 48 characters at most; blank
+        ///         Builds the title by the sidebar rule: the input's first line, 48 Unicode scalars at most; blank
         ///         input falls back to the first 8 id characters.
         ///     </para>
         /// </summary>
         private string SummarizeTitle(string userInput)
         {
-            var title = string.IsNullOrWhiteSpace(userInput)
-                ? _sessionId[..8]
-                : userInput.Split('\n')[0];
-            return title[..Math.Min(title.Length, MaxTitleCharacters)];
+            var title = SessionTitlePreview.FirstLine(userInput ?? string.Empty);
+            return title.Length == 0 ? _sessionId[..8] : title;
         }
     }
 }

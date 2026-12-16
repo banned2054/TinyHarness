@@ -120,7 +120,9 @@ public sealed partial class SessionViewModel : ObservableObject
         ProjectId              = projectId;
         ProjectAssignmentState = projectAssignmentState;
         LastActivityUtc        = lastActivityUtc ?? DateTimeOffset.UtcNow;
-        _title                 = title           ?? "新对话";
+        // 旧索引可能保留 CRLF 中的回车，侧栏在加载历史之前就会显示缓存标题。
+        var cachedTitle = SessionTitlePreview.FirstLine(title ?? string.Empty, int.MaxValue);
+        _title = cachedTitle.Length == 0 ? "新对话" : cachedTitle;
         SendCommand            = new AsyncCommand(SendAsync, ShowError) { Enabled = () => ImageDraft.CanSend };
         ImageDraft.Changed += OnImageDraftChanged;
         LoadHistoryCommand     = new AsyncCommand(LoadHistoryAsync, ShowError);
@@ -1143,8 +1145,8 @@ public sealed partial class SessionViewModel : ObservableObject
             var role           = item.Kind == SessionHistoryKind.User ? MessageRole.User : MessageRole.Assistant;
             if (role == MessageRole.User && Title == "新对话" && !string.IsNullOrWhiteSpace(item.Text))
             {
-                var firstLine = item.Text.Split('\n')[0];
-                Title = firstLine[..Math.Min(firstLine.Length, 48)];
+                var preview = SessionTitlePreview.FirstLine(item.Text);
+                if (preview.Length > 0) Title = preview;
             }
 
             var message = new MessageItemViewModel(new ConversationMessage(item.Sequence, item.Id, role,

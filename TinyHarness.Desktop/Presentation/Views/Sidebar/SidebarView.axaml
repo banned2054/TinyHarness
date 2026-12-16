@@ -410,10 +410,12 @@
                                               ToolTip.Tip="已置顶"
                                               IsVisible="{Binding IsPinned}" />
                                     </Panel>
+                                    <!-- 侧栏标题恒为单行：首行摘要语义在 SessionTitlePreview，这里显式 NoWrap 让截断只走尾部省略。 -->
                                     <TextBlock Grid.Column="1"
                                                Text="{Binding Title}"
                                                FontSize="14"
                                                VerticalAlignment="Center"
+                                               TextWrapping="NoWrap"
                                                TextTrimming="CharacterEllipsis"
                                                ToolTip.Tip="{Binding WorkspaceRoot}" />
                                     <Panel Grid.Column="4" Classes="session-status" IsHitTestVisible="False"
