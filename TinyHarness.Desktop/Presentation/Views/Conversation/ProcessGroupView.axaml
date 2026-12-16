@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             xmlns:conversation="using:TinyHarness.Desktop.Presentation.Views.Conversation"
              x:Class="TinyHarness.Desktop.Presentation.Views.Conversation.ProcessGroupView"
              x:DataType="vm:ProcessGroupItemViewModel">
     <StackPanel>
@@ -24,11 +25,28 @@
                     <TextBlock Grid.Column="1" Text="{Binding Summary}" FontSize="13" />
                 </Grid>
             </Button>
-            <Border Margin="7,8,0,8" Padding="14,0,0,0" BorderThickness="1,0,0,0"
-                    BorderBrush="{DynamicResource SubtleBorderBrush}"
-                    IsVisible="{Binding IsExpanded}">
-                <ItemsControl ItemsSource="{Binding SegmentedItems}" />
-            </Border>
+            <!-- 折叠时不实例化内容模板；ExpandedContent 仅在展开后给出条目，收起即卸载子树。 -->
+            <ContentControl Content="{Binding ExpandedContent}">
+                <ContentControl.ContentTemplate>
+                    <DataTemplate x:DataType="vm:ProcessGroupItemViewModel">
+                        <Border Margin="7,8,0,8" Padding="14,0,0,0" BorderThickness="1,0,0,0"
+                                BorderBrush="{DynamicResource SubtleBorderBrush}">
+                            <ItemsControl ItemsSource="{Binding SegmentedItems}">
+                                <ItemsControl.DataTemplates>
+                                    <DataTemplate DataType="vm:ProcessSegmentItemViewModel"
+                                                  x:DataType="vm:ProcessSegmentItemViewModel">
+                                        <conversation:ProcessSegmentView />
+                                    </DataTemplate>
+                                    <DataTemplate DataType="vm:MessageItemViewModel"
+                                                  x:DataType="vm:MessageItemViewModel">
+                                        <conversation:MessageView />
+                                    </DataTemplate>
+                                </ItemsControl.DataTemplates>
+                            </ItemsControl>
+                        </Border>
+                    </DataTemplate>
+                </ContentControl.ContentTemplate>
+            </ContentControl>
         </StackPanel>
     </StackPanel>
 </UserControl>

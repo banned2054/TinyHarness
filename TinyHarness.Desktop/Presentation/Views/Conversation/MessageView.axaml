@@ -11,101 +11,117 @@
              d:DesignHeight="120" d:DesignWidth="480">
     <!-- 消息气泡：主时间线与过程组内的中间消息复用（DataTemplate 实例化本视图）。
          用户消息不带角色标签；时间与复制按钮同行移出气泡，悬停整条消息时淡入（user-message-meta）。
-         助手/系统消息的底部间距由内部块与各自样式管理（思考行零间距）。 -->
+         助手/系统消息的底部间距由内部块与各自样式管理（思考行零间距）。
+         角色分支经 ContentControl 承载：只有对应角色的条目才提供内容，其余角色不实例化模板，
+         用户、系统与纯思考条目因此不创建 MarkdownRenderer，思考正文与助手正文各自再有独立延迟边界。 -->
     <Grid>
-        <StackPanel Classes="user-message" IsVisible="{Binding IsUserMessage}">
-            <Border Classes="message-bubble user-bubble">
-                <Panel>
-                    <SelectableTextBlock x:Name="UserText" Text="{Binding UserDisplayText}" TextWrapping="Wrap"
-                                         LineHeight="22" Foreground="{DynamicResource OnAccentBrush}" />
-                    <TextBlock x:Name="UserImageText" TextWrapping="Wrap" Foreground="{DynamicResource OnAccentBrush}"
-                               IsVisible="False" />
-                </Panel>
-            </Border>
-            <TextBlock Text="{Binding ImageObservationHint}" Classes="caption" TextWrapping="Wrap"
-                       IsVisible="{Binding HasImageObservationHint}" />
-            <StackPanel Classes="user-message-meta" Orientation="Horizontal" Spacing="4">
-                <TextBlock Text="{Binding CreatedAtText}" Classes="caption" VerticalAlignment="Center" />
-                <Button Classes="message-action-copy" Click="OnCopyMessageClick"
-                        AutomationProperties.Name="复制消息" ToolTip.Tip="复制">
-                    <Viewbox Width="12" Height="12">
-                        <Path Width="24" Height="24" Data="{DynamicResource Icon.CodeCopy}"
-                              Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="2" />
-                    </Viewbox>
-                </Button>
-            </StackPanel>
-        </StackPanel>
+        <!-- 用户消息分支：UserMessageView 使用独立 NameScope，自带图片内联构建与复制入口。 -->
+        <ContentControl Content="{Binding UserContent}">
+            <ContentControl.ContentTemplate>
+                <DataTemplate x:DataType="vm:MessageItemViewModel">
+                    <conversation:UserMessageView />
+                </DataTemplate>
+            </ContentControl.ContentTemplate>
+        </ContentControl>
         <!-- 助手消息不用气泡包装：思考行与工具调用行同一互锁节奏（行内 4px 呼吸位，
              与 tool-card 机制相同），块间用 Margin 而非容器 Spacing——子块折叠不留幻影间距。
              纯思考消息（无正文）只出思考行，与相邻行零额外空隙。 -->
-        <StackPanel IsVisible="{Binding IsAssistantMessage}">
-            <!-- 状态行仅在生成中/已中断时出现。 -->
-            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,4"
-                        IsVisible="{Binding HasStatusHint}">
-                <TextBlock Text="生成中…" Classes="caption"
-                           IsVisible="{Binding IsStreaming}" />
-                <TextBlock Text="已中断" Classes="caption"
-                           Foreground="{DynamicResource StatusErrorBrush}"
-                           IsVisible="{Binding IsInterrupted}" />
-            </StackPanel>
-            <!-- 思考行（reasoning）：对齐官方 ReasoningRow——思考图标 + 标题 + 分隔点 +
-                 首行摘要，整行可点击；悬停/展开的图标切换与工具行共用 reason-row 样式。
-                 展开正文按官方口径缩进 22px（对齐标题位）、无卡片底。 -->
-            <StackPanel IsVisible="{Binding HasVisibleReasoning}">
-                <Button Classes="reason-row" Classes.expanded="{Binding IsReasoningExpanded}"
-                        Command="{Binding ToggleReasoningCommand}">
-                    <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="6">
-                        <Panel Grid.Column="0" Classes="row-leading" Width="16" Height="16"
-                               VerticalAlignment="Center">
-                            <Path Classes="row-icon" Data="{Binding ThinkingIconStroke}"
-                                  Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
-                            <Path Classes="row-icon" Data="{Binding ThinkingIconFill}"
-                                  Fill="{Binding $parent[Button].Foreground}" />
-                            <Path Classes="row-chev row-chev-hover" Data="{StaticResource Icon.RowChevronDown}"
-                                  Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
-                            <Path Classes="row-chev row-chev-open" Data="{StaticResource Icon.RowChevronUp}"
-                                  Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
-                        </Panel>
-                        <TextBlock Grid.Column="1" Text="思考" FontSize="13"
-                                   VerticalAlignment="Center" />
-                        <Ellipse Grid.Column="2" Width="2" Height="2" Margin="2,0"
-                                 Fill="{DynamicResource ToolRowCaptionBrush}"
-                                 VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="3" Text="{Binding ReasoningSummary}"
-                                   Classes="tool-summary" />
-                    </Grid>
-                </Button>
-                <conversation:BottomFollowScrollViewer MaxHeight="{StaticResource ReasoningBodyMaxHeight}"
-                                                       HorizontalScrollBarVisibility="Disabled"
-                                                       VerticalScrollBarVisibility="Auto"
-                                                       Margin="22,4,0,4"
-                                                       IsVisible="{Binding IsReasoningExpanded}">
-                    <TextBlock Text="{Binding ReasoningDisplayText}" Classes="reason-body" />
-                </conversation:BottomFollowScrollViewer>
-            </StackPanel>
-            <!-- 正文块：上下呼吸位由本块 Margin 提供；按 Markdown 渲染，
-                 流式增量经 MarkdownBuilder 增量更新。底部元信息行挂本块悬停淡入。 -->
-            <StackPanel Classes="assistant-body" Margin="0,10,0,16" Spacing="7"
-                        IsVisible="{Binding HasContent}">
-                <md:MarkdownRenderer MarkdownBuilder="{Binding MarkdownBuilder}" />
-                <!-- 底部元信息行：复制按钮居左、时间随行；过程组内的中间条目不显示
-                     （HasResponseMetadata）。复制取整轮可见正文，见 TurnCopyText。 -->
-                <StackPanel Classes="assistant-message-meta" Orientation="Horizontal" Spacing="4"
-                            IsVisible="{Binding HasResponseMetadata}">
-                    <Button Classes="message-action-copy" Click="OnCopyAssistantClick"
-                            AutomationProperties.Name="复制回复" ToolTip.Tip="复制">
-                        <Viewbox Width="12" Height="12">
-                            <Path Width="24" Height="24" Data="{DynamicResource Icon.CodeCopy}"
-                                  Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="2" />
-                        </Viewbox>
-                    </Button>
-                    <TextBlock Text="{Binding CreatedAtText}" Classes="caption" VerticalAlignment="Center" />
-                </StackPanel>
-            </StackPanel>
-        </StackPanel>
-        <Border Classes="message-bubble system-bubble"
-                IsVisible="{Binding IsSystemMessage}">
-            <TextBlock Text="{Binding SystemDisplayText}" Classes="caption" TextWrapping="Wrap" />
-        </Border>
+        <ContentControl Content="{Binding AssistantContent}">
+            <ContentControl.ContentTemplate>
+                <DataTemplate x:DataType="vm:MessageItemViewModel">
+                    <StackPanel>
+                        <!-- 状态行仅在生成中/已中断时出现。 -->
+                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,4"
+                                    IsVisible="{Binding HasStatusHint}">
+                            <TextBlock Text="生成中…" Classes="caption"
+                                       IsVisible="{Binding IsStreaming}" />
+                            <TextBlock Text="已中断" Classes="caption"
+                                       Foreground="{DynamicResource StatusErrorBrush}"
+                                       IsVisible="{Binding IsInterrupted}" />
+                        </StackPanel>
+                        <!-- 思考行（reasoning）：对齐官方 ReasoningRow——思考图标 + 标题 + 分隔点 +
+                             首行摘要，整行可点击；悬停/展开的图标切换与工具行共用 reason-row 样式。
+                             展开正文按官方口径缩进 22px（对齐标题位）、无卡片底；正文滚动区与
+                             正文 TextBlock 只在展开时创建，收起即卸载。 -->
+                        <StackPanel IsVisible="{Binding HasVisibleReasoning}">
+                            <Button Classes="reason-row" Classes.expanded="{Binding IsReasoningExpanded}"
+                                    Command="{Binding ToggleReasoningCommand}">
+                                <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="6">
+                                    <Panel Grid.Column="0" Classes="row-leading" Width="16" Height="16"
+                                           VerticalAlignment="Center">
+                                        <Path Classes="row-icon" Data="{Binding ThinkingIconStroke}"
+                                              Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+                                        <Path Classes="row-icon" Data="{Binding ThinkingIconFill}"
+                                              Fill="{Binding $parent[Button].Foreground}" />
+                                        <Path Classes="row-chev row-chev-hover"
+                                              Data="{StaticResource Icon.RowChevronDown}"
+                                              Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+                                        <Path Classes="row-chev row-chev-open"
+                                              Data="{StaticResource Icon.RowChevronUp}"
+                                              Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+                                    </Panel>
+                                    <TextBlock Grid.Column="1" Text="思考" FontSize="13"
+                                               VerticalAlignment="Center" />
+                                    <Ellipse Grid.Column="2" Width="2" Height="2" Margin="2,0"
+                                             Fill="{DynamicResource ToolRowCaptionBrush}"
+                                             VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="3" Text="{Binding ReasoningSummary}"
+                                               Classes="tool-summary" />
+                                </Grid>
+                            </Button>
+                            <ContentControl Content="{Binding ReasoningBodyContent}">
+                                <ContentControl.ContentTemplate>
+                                    <DataTemplate x:DataType="vm:MessageItemViewModel">
+                                        <conversation:BottomFollowScrollViewer
+                                            MaxHeight="{StaticResource ReasoningBodyMaxHeight}"
+                                            HorizontalScrollBarVisibility="Disabled"
+                                            VerticalScrollBarVisibility="Auto"
+                                            Margin="22,4,0,4"
+                                            IsVisible="{Binding IsReasoningExpanded}">
+                                            <TextBlock Text="{Binding ReasoningDisplayText}" Classes="reason-body" />
+                                        </conversation:BottomFollowScrollViewer>
+                                    </DataTemplate>
+                                </ContentControl.ContentTemplate>
+                            </ContentControl>
+                        </StackPanel>
+                        <!-- 正文块：上下呼吸位由本块 Margin 提供；按 Markdown 渲染，
+                             流式增量经 MarkdownBuilder 增量更新。底部元信息行挂本块悬停淡入。
+                             仅助手正文非空时创建模板，纯思考条目因此不实例化渲染器。 -->
+                        <ContentControl Content="{Binding MarkdownBodyContent}">
+                            <ContentControl.ContentTemplate>
+                                <DataTemplate x:DataType="vm:MessageItemViewModel">
+                                    <StackPanel Classes="assistant-body" Margin="0,10,0,16" Spacing="7">
+                                        <md:MarkdownRenderer MarkdownBuilder="{Binding MarkdownBuilder}" />
+                                        <!-- 底部元信息行：复制按钮居左、时间随行；过程组内的中间条目不显示
+                                             （HasResponseMetadata）。复制取整轮可见正文，见 TurnCopyText。 -->
+                                        <StackPanel Classes="assistant-message-meta" Orientation="Horizontal" Spacing="4"
+                                                    IsVisible="{Binding HasResponseMetadata}">
+                                            <Button Classes="message-action-copy" Click="OnCopyAssistantClick"
+                                                    AutomationProperties.Name="复制回复" ToolTip.Tip="复制">
+                                                <Viewbox Width="12" Height="12">
+                                                    <Path Width="24" Height="24" Data="{DynamicResource Icon.CodeCopy}"
+                                                          Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="2" />
+                                                </Viewbox>
+                                            </Button>
+                                            <TextBlock Text="{Binding CreatedAtText}" Classes="caption" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ContentControl.ContentTemplate>
+                        </ContentControl>
+                    </StackPanel>
+                </DataTemplate>
+            </ContentControl.ContentTemplate>
+        </ContentControl>
+        <!-- 系统消息分支：非系统条目没有内容，气泡模板不实例化。 -->
+        <ContentControl Content="{Binding SystemContent}">
+            <ContentControl.ContentTemplate>
+                <DataTemplate x:DataType="vm:MessageItemViewModel">
+                    <Border Classes="message-bubble system-bubble">
+                        <TextBlock Text="{Binding SystemDisplayText}" Classes="caption" TextWrapping="Wrap" />
+                    </Border>
+                </DataTemplate>
+            </ContentControl.ContentTemplate>
+        </ContentControl>
     </Grid>
 </UserControl>

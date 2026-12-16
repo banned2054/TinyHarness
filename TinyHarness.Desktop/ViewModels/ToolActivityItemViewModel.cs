@@ -130,8 +130,20 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
     public bool IsExpanded
     {
         get => _isExpanded;
-        set => SetProperty(ref _isExpanded, value);
+        set
+        {
+            if (SetProperty(ref _isExpanded, value)) OnPropertyChanged(nameof(ExpandedContent));
+        }
     }
+
+    /// <summary>
+    ///     <para>展开时返回自身，供视图按需实例化参数、结果与错误详情模板；折叠时为 null。</para>
+    ///     <para>
+    ///         Returns the item itself while expanded so the view instantiates the details template on demand;
+    ///         null while collapsed.
+    ///     </para>
+    /// </summary>
+    public ToolActivityItemViewModel? ExpandedContent => IsExpanded ? this : null;
 
     public RelayCommand ToggleDetailsCommand { get; }
 

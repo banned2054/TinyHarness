@@ -38,8 +38,20 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     public bool IsExpanded
     {
         get => _isExpanded;
-        set => SetProperty(ref _isExpanded, value);
+        set
+        {
+            if (SetProperty(ref _isExpanded, value)) OnPropertyChanged(nameof(ExpandedContent));
+        }
     }
+
+    /// <summary>
+    ///     <para>展开时返回自身，供视图按需实例化段内条目模板；折叠时为 null。</para>
+    ///     <para>
+    ///         Returns the item itself while expanded so the view instantiates the item list template on demand;
+    ///         null while collapsed.
+    ///     </para>
+    /// </summary>
+    public ProcessSegmentItemViewModel? ExpandedContent => IsExpanded ? this : null;
 
     /// <summary>
     ///     <para>切换过程段的展开状态。</para>

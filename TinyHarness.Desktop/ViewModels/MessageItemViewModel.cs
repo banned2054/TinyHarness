@@ -36,9 +36,10 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     private bool           _isReasoningProjected;
     private bool           _isStreaming;
 
-    private MessageItemViewModel? _processReasoningProjection;
-    private string?               _reasoning;
-    private StringBuilder?        _reasoningBuffer;
+    private ObservableStringBuilder? _markdownBuilder;
+    private MessageItemViewModel?   _processReasoningProjection;
+    private string?                 _reasoning;
+    private StringBuilder?          _reasoningBuffer;
 
     public MessageItemViewModel(ConversationMessage message) : base(message.Seq)
     {
@@ -51,7 +52,6 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         HasProcessBody         = !string.IsNullOrWhiteSpace(message.Content);
         _isInterrupted         = message.IsInterrupted;
         CreatedAtText          = message.CreatedAt.ToLocalTime().ToString("HH:mm");
-        MarkdownBuilder        = new ObservableStringBuilder(message.Content);
         ToggleReasoningCommand = new RelayCommand(() => IsReasoningExpanded = !IsReasoningExpanded);
     }
 
@@ -63,7 +63,6 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         _reasoning             = null;
         CreatedAtText          = string.Empty;
         _isStreaming           = true;
-        MarkdownBuilder        = new ObservableStringBuilder(content);
         ToggleReasoningCommand = new RelayCommand(() => IsReasoningExpanded = !IsReasoningExpanded);
     }
 
@@ -78,7 +77,6 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         _reasoningSummary      = source._reasoningSummary;
         _isReasoningExpanded   = source.IsReasoningExpanded;
         CreatedAtText          = source.CreatedAtText;
-        MarkdownBuilder        = new ObservableStringBuilder(string.Empty);
         ToggleReasoningCommand = new RelayCommand(() => IsReasoningExpanded = !IsReasoningExpanded);
         IsInProcessGroup       = true;
     }
@@ -99,7 +97,7 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     public bool HasReasoning { get; private set; }
 
     /// <summary>
-    ///     <para>仅展开时提供正文快照；折叠行不因流式增量反复生成完整字符串。</para>
+    ///     <para>思考行展开时提供正文快照；折叠行不因流式增量反复生成完整字符串。</para>
     ///     <para>Provides a body snapshot only when expanded, avoiding full-string copies for collapsed streaming rows.</para>
     /// </summary>
     public string? ReasoningDisplayText => IsReasoningExpanded ? Reasoning : null;
@@ -113,7 +111,10 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         get => _isReasoningProjected;
         private set
         {
-            if (SetProperty(ref _isReasoningProjected, value)) OnPropertyChanged(nameof(HasVisibleReasoning));
+            if (!SetProperty(ref _isReasoningProjected, value)) return;
+
+            OnPropertyChanged(nameof(HasVisibleReasoning));
+            OnPropertyChanged(nameof(ReasoningBodyContent));
         }
     }
 
@@ -131,9 +132,21 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         get => _isReasoningExpanded;
         private set
         {
-            if (SetProperty(ref _isReasoningExpanded, value)) OnPropertyChanged(nameof(ReasoningDisplayText));
+            if (!SetProperty(ref _isReasoningExpanded, value)) return;
+
+            OnPropertyChanged(nameof(ReasoningDisplayText));
+            OnPropertyChanged(nameof(ReasoningBodyContent));
         }
     }
+
+    /// <summary>
+    ///     <para>已展开思考行时返回自身，供视图按需实例化思考正文模板；折叠时为 null。</para>
+    ///     <para>
+    ///         Returns the item itself while the reasoning row is expanded so the view instantiates the reasoning body
+    ///         template on demand; null while collapsed.
+    ///     </para>
+    /// </summary>
+    public MessageItemViewModel? ReasoningBodyContent => HasVisibleReasoning && IsReasoningExpanded ? this : null;
 
     /// <summary>思考行收起时的首行摘要；去掉 Markdown 强调标记并截断。</summary>
     public string? ReasoningSummary => HasReasoning ? _reasoningSummary.Text : null;
@@ -155,6 +168,38 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     public string? SystemDisplayText => IsSystemMessage ? Content : null;
 
     /// <summary>
+    ///     <para>仅助手正文需要 Markdown 渲染：用户、系统与纯思考条目返回 null，视图据此不实例化渲染器。</para>
+    ///     <para>
+    ///         Only assistant bodies need Markdown rendering: user, system and reasoning-only items return null so the
+    ///         view instantiates no renderer for them.
+    ///     </para>
+    /// </summary>
+    public MessageItemViewModel? MarkdownBodyContent => IsAssistantMessage && HasContent ? this : null;
+
+    /// <summary>
+    ///     <para>
+    ///         用户消息的展示载体；非用户消息返回 null，视图据此跳过用户气泡模板与图片内联构建。
+    ///     </para>
+    ///     <para>
+    ///         Display carrier for user messages; null for other roles so the view skips the user bubble template and
+    ///         inline image construction.
+    ///     </para>
+    /// </summary>
+    public MessageItemViewModel? UserContent => IsUserMessage ? this : null;
+
+    /// <summary>
+    ///     <para>助手分支的展示载体；非助手消息返回 null，视图据此跳过助手模板。</para>
+    ///     <para>Display carrier for assistant messages; null for other roles so the view skips the assistant template.</para>
+    /// </summary>
+    public MessageItemViewModel? AssistantContent => IsAssistantMessage ? this : null;
+
+    /// <summary>
+    ///     <para>系统消息分支的展示载体；非系统消息返回 null，视图据此跳过系统模板。</para>
+    ///     <para>Display carrier for system messages; null for other roles so the view skips that template.</para>
+    /// </summary>
+    public MessageItemViewModel? SystemContent => IsSystemMessage ? this : null;
+
+    /// <summary>
     ///     <para>正文非空时作为相邻思考与工具段之间的独立边界。</para>
     ///     <para>Indicates whether a non-empty body separates adjacent reasoning and tool segments.</para>
     /// </summary>
@@ -173,10 +218,26 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     public string CreatedAtText { get; }
 
     /// <summary>
-    ///     助手气泡的 Markdown 渲染源。流式增量直接追加，渲染端按块增量更新；
-    ///     与 <see cref="Content" /> 保持一致，仅在 UI 线程上修改。
+    ///     <para>助手正文的 Markdown 渲染源；仅在助手正文需要渲染时按需初始化，其他条目返回 null。</para>
+    ///     <para>
+    ///         Markdown rendering source for assistant bodies; initialized on demand only when an assistant body needs
+    ///         rendering, and null for other items.
+    ///     </para>
     /// </summary>
-    public ObservableStringBuilder MarkdownBuilder { get; }
+    public ObservableStringBuilder? MarkdownBuilder
+    {
+        get
+        {
+            if (!IsAssistantMessage || !HasContent) return null;
+            return _markdownBuilder ??= new ObservableStringBuilder(Content);
+        }
+    }
+
+    /// <summary>
+    ///     <para>是否已经为助手正文创建 Markdown 渲染源。</para>
+    ///     <para>Indicates whether the Markdown rendering source for the assistant body has been created.</para>
+    /// </summary>
+    internal bool HasMarkdownBuilder => _markdownBuilder is not null;
 
     public bool IsStreaming
     {
@@ -258,14 +319,21 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     public void AppendText(string text)
     {
         if (text.Length <= 0) return;
-        var hadContent = HasContent;
+        var hadContent  = HasContent;
+        var hadBuilder  = _markdownBuilder;
         _contentBuffer ??= new StringBuilder(_content);
         _contentBuffer.Append(text);
         _content = null;
         var bodyChanged = !HasProcessBody && !string.IsNullOrWhiteSpace(text);
         HasProcessBody |= bodyChanged;
         OnPropertyChanged(nameof(Content));
-        if (!hadContent) OnPropertyChanged(nameof(HasContent));
+        if (!hadContent)
+        {
+            OnPropertyChanged(nameof(HasContent));
+            OnPropertyChanged(nameof(MarkdownBodyContent));
+            OnPropertyChanged(nameof(MarkdownBuilder));
+        }
+
         if (IsUserMessage) OnPropertyChanged(nameof(UserDisplayText));
         if (IsSystemMessage) OnPropertyChanged(nameof(SystemDisplayText));
         if (bodyChanged)
@@ -274,7 +342,8 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
             OnPropertyChanged(nameof(HasProcessBody));
         }
 
-        MarkdownBuilder.Append(text);
+        // 只有增量前已有的 Builder 才能接收追加；首次创建由属性通知触发，构造时已含完整正文。
+        hadBuilder?.Append(text);
     }
 
     /// <summary>
@@ -309,6 +378,7 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         {
             OnPropertyChanged(nameof(HasReasoning));
             OnPropertyChanged(nameof(HasVisibleReasoning));
+            OnPropertyChanged(nameof(ReasoningBodyContent));
         }
 
         if (previousSummary != ReasoningSummary) OnPropertyChanged(nameof(ReasoningSummary));

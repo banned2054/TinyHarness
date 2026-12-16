@@ -53,10 +53,22 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     public bool         IsRunning     => _isRunning;
     public string       Summary       => IsRunning ? "执行过程 · 运行中" : $"执行过程 · {Items.Count} 项";
 
+    /// <summary>
+    ///     <para>展开时返回自身，供视图按需实例化分段内容模板；折叠时为 null。</para>
+    ///     <para>
+    ///         Returns the item itself while expanded so the view instantiates the segment content template on
+    ///         demand; null while collapsed.
+    ///     </para>
+    /// </summary>
+    public ProcessGroupItemViewModel? ExpandedContent => IsExpanded ? this : null;
+
     public bool IsExpanded
     {
         get => _isExpanded;
-        private set => SetProperty(ref _isExpanded, value);
+        private set
+        {
+            if (SetProperty(ref _isExpanded, value)) OnPropertyChanged(nameof(ExpandedContent));
+        }
     }
 
     /// <summary>

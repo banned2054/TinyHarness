@@ -1,6 +1,8 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             xmlns:conversation="using:TinyHarness.Desktop.Presentation.Views.Conversation"
+             xmlns:tooling="using:TinyHarness.Desktop.Presentation.Views.Tooling"
              x:Class="TinyHarness.Desktop.Presentation.Views.Conversation.ProcessSegmentView"
              x:DataType="vm:ProcessSegmentItemViewModel">
     <StackPanel>
@@ -21,10 +23,27 @@
                 <TextBlock Grid.Column="1" Text="{Binding SummaryText}" Classes="tool-summary" />
             </Grid>
         </Button>
-        <Border Margin="7,4,0,8" Padding="14,0,0,0" BorderThickness="1,0,0,0"
-                BorderBrush="{DynamicResource SubtleBorderBrush}"
-                IsVisible="{Binding IsExpanded}">
-            <ItemsControl ItemsSource="{Binding Items}" />
-        </Border>
+        <!-- 折叠时不实例化段内条目模板；ExpandedContent 仅在展开后给出条目，收起即卸载子树。 -->
+        <ContentControl Content="{Binding ExpandedContent}">
+            <ContentControl.ContentTemplate>
+                <DataTemplate x:DataType="vm:ProcessSegmentItemViewModel">
+                    <Border Margin="7,4,0,8" Padding="14,0,0,0" BorderThickness="1,0,0,0"
+                            BorderBrush="{DynamicResource SubtleBorderBrush}">
+                        <ItemsControl ItemsSource="{Binding Items}">
+                            <ItemsControl.DataTemplates>
+                                <DataTemplate DataType="vm:ToolActivityItemViewModel"
+                                              x:DataType="vm:ToolActivityItemViewModel">
+                                    <tooling:ToolActivityView />
+                                </DataTemplate>
+                                <DataTemplate DataType="vm:MessageItemViewModel"
+                                              x:DataType="vm:MessageItemViewModel">
+                                    <conversation:MessageView />
+                                </DataTemplate>
+                            </ItemsControl.DataTemplates>
+                        </ItemsControl>
+                    </Border>
+                </DataTemplate>
+            </ContentControl.ContentTemplate>
+        </ContentControl>
     </StackPanel>
 </UserControl>

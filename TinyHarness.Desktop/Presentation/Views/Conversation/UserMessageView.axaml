@@ -1,0 +1,30 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.Conversation.UserMessageView"
+             x:DataType="vm:MessageItemViewModel">
+    <!-- 用户消息分支：消息气泡、图片内联文本与底部时间/复制行同处一个独立 NameScope；
+         由 MessageView 的角色模板按需实例化，非用户消息不创建本视图。 -->
+    <StackPanel Classes="user-message">
+        <Border Classes="message-bubble user-bubble">
+            <Panel>
+                <SelectableTextBlock x:Name="UserText" Text="{Binding UserDisplayText}" TextWrapping="Wrap"
+                                     LineHeight="22" Foreground="{DynamicResource OnAccentBrush}" />
+                <TextBlock x:Name="UserImageText" TextWrapping="Wrap" Foreground="{DynamicResource OnAccentBrush}"
+                           IsVisible="False" />
+            </Panel>
+        </Border>
+        <TextBlock Text="{Binding ImageObservationHint}" Classes="caption" TextWrapping="Wrap"
+                   IsVisible="{Binding HasImageObservationHint}" />
+        <StackPanel Classes="user-message-meta" Orientation="Horizontal" Spacing="4">
+            <TextBlock Text="{Binding CreatedAtText}" Classes="caption" VerticalAlignment="Center" />
+            <Button Classes="message-action-copy" Click="OnCopyMessageClick"
+                    AutomationProperties.Name="复制消息" ToolTip.Tip="复制">
+                <Viewbox Width="12" Height="12">
+                    <Path Width="24" Height="24" Data="{DynamicResource Icon.CodeCopy}"
+                          Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="2" />
+                </Viewbox>
+            </Button>
+        </StackPanel>
+    </StackPanel>
+</UserControl>

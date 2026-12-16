@@ -9,7 +9,8 @@
              d:DesignHeight="80" d:DesignWidth="480">
     <!-- 工具调用行式条目：顶层（运行中的轮次）与过程组展开时复用（DataTemplate 实例化本视图）。
          对齐官方 DisclosureRow/ToolRow：类型图标 + 口语化标题 + 2×2 分隔点 + 参数摘要 +
-         状态；整行可点击展开，悬停时图标淡出、折叠 chevron 淡入（见 reason-row 样式）。 -->
+         状态；整行可点击展开，悬停时图标淡出、折叠 chevron 淡入（见 reason-row 样式）。
+         错误、参数与结果详情仅在展开时按其内容模板实例化，折叠时卸载。 -->
     <StackPanel Spacing="4">
         <Button Classes="reason-row" Classes.expanded="{Binding IsExpanded}"
                 Command="{Binding ToggleDetailsCommand}">
@@ -38,27 +39,34 @@
                            IsVisible="{Binding ShowStatusText}" />
             </Grid>
         </Button>
-        <StackPanel Spacing="8" IsVisible="{Binding IsExpanded}">
-            <Border Background="{DynamicResource ChatBackgroundBrush}"
-                    CornerRadius="{DynamicResource AppPanelCornerRadius}" Padding="10,8"
-                    IsVisible="{Binding HasError}">
-                <TextBlock Text="{Binding ErrorReason}" FontSize="12"
-                           TextWrapping="Wrap"
-                           Foreground="{DynamicResource StatusErrorBrush}" />
-            </Border>
-            <StackPanel Spacing="4"
-                        IsVisible="{Binding ArgumentsText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                <TextBlock Text="参数" Classes="caption" />
-                <TextBlock Classes="tool-mono" Text="{Binding ArgumentsPreview}" />
-            </StackPanel>
-            <StackPanel Spacing="4"
-                        IsVisible="{Binding ResultText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                <TextBlock Text="结果" Classes="caption" />
-                <Border Background="{DynamicResource ChatBackgroundBrush}"
-                        CornerRadius="{DynamicResource AppPanelCornerRadius}" Padding="10,8" MaxHeight="320">
-                    <TextBlock Classes="tool-mono" Text="{Binding ResultPreview}" />
-                </Border>
-            </StackPanel>
-        </StackPanel>
+        <ContentControl Content="{Binding ExpandedContent}">
+            <ContentControl.ContentTemplate>
+                <DataTemplate x:DataType="vm:ToolActivityItemViewModel">
+                    <StackPanel Spacing="8">
+                        <Border Background="{DynamicResource ChatBackgroundBrush}"
+                                CornerRadius="{DynamicResource AppPanelCornerRadius}" Padding="10,8"
+                                IsVisible="{Binding HasError}">
+                            <TextBlock Text="{Binding ErrorReason}" FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Foreground="{DynamicResource StatusErrorBrush}" />
+                        </Border>
+                        <StackPanel Spacing="4"
+                                    IsVisible="{Binding ArgumentsText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                            <TextBlock Text="参数" Classes="caption" />
+                            <TextBlock Classes="tool-mono" Text="{Binding ArgumentsPreview}" />
+                        </StackPanel>
+                        <StackPanel Spacing="4"
+                                    IsVisible="{Binding ResultText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                            <TextBlock Text="结果" Classes="caption" />
+                            <Border Background="{DynamicResource ChatBackgroundBrush}"
+                                    CornerRadius="{DynamicResource AppPanelCornerRadius}" Padding="10,8"
+                                    MaxHeight="320">
+                                <TextBlock Classes="tool-mono" Text="{Binding ResultPreview}" />
+                            </Border>
+                        </StackPanel>
+                    </StackPanel>
+                </DataTemplate>
+            </ContentControl.ContentTemplate>
+        </ContentControl>
     </StackPanel>
 </UserControl>
