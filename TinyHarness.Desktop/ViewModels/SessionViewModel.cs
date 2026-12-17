@@ -1,5 +1,7 @@
 using Avalonia.Threading;
 using System.Collections.ObjectModel;
+using System.Text;
+using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
@@ -31,6 +33,17 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private const int MaximumMcpDiagnosticLines = 5;
 
+    /// <summary>
+    ///     <para>
+    ///         整轮复制文本的 UTF-8 字节预算；超限明确报错并保留原剪贴板，与历史页投影预算一致。
+    ///     </para>
+    ///     <para>
+    ///         The UTF-8 byte budget for turn copy text; overflow errors explicitly and keeps the original clipboard,
+    ///         matching the history-page projection budget.
+    ///     </para>
+    /// </summary>
+    private const int MaxTurnCopyBytes = SessionHistoryReader.MaxPageBytes;
+
     private readonly Func<Action, ValueTask>                       _dispatch;
     private readonly DesktopSessionFactory                         _factory;
     private readonly HashSet<string>                               _historyIds = new(StringComparer.Ordinal);
@@ -61,8 +74,14 @@ public sealed partial class SessionViewModel : ObservableObject
     private          bool                                          _established;
     private          bool                                          _hasUnreadCompletion;
     private          SessionModelIdentity?                         _historicalIdentity;
+    private          SessionHistoryCatalog?                        _catalog;
+    private          Task?                                         _metadataConfigTask;
+    private          int                                           _historyGeneration;
+    private          CancellationTokenSource?                      _viewportCancellation;
+    private          Task?                                         _viewportLoad;
     private          SessionHistoryCursor?                         _historyCursor;
     private          Task?                                         _historyLoad;
+    private          Task?                                         _metadataLoad;
     private          bool                                          _historyLoaded;
     private          bool                                          _isArchived;
     private          bool                                          _isPinned;
@@ -178,6 +197,7 @@ public sealed partial class SessionViewModel : ObservableObject
         {
             if (!SetProperty(ref _selected, value)) return;
             if (value) HasUnreadCompletion = false;
+            else CancelViewportLoads();
         }
     }
 
@@ -638,6 +658,7 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     internal async Task ReleaseRuntimeForDeletionAsync()
     {
+        CancelViewportLoads();
         if (_runtime is not { } runtime) return;
         try
         {
@@ -739,74 +760,251 @@ public sealed partial class SessionViewModel : ObservableObject
         if (Id is null || StoreDirectory is null || (_historyLoaded && _historyCursor is null)) return;
         if (!_historyLoaded)
         {
-            var stored = await SessionStoreReader.ReadAsync(StoreDirectory, Id, CancellationToken.None);
-            if (stored is not null)
-            {
-                _savedSelection = stored.ModelSelection;
-                _historicalIdentity = stored.Model;
-                _permissionMigrationPending = stored.PermissionMigration is null &&
-                                              PermissionSelectionMigration
-                                                 .Evaluate(stored.PermissionSelection is not null,
-                                                           stored.PermissionSelectionV2 is not null,
-                                                           stored.Turns.Any(turn => turn.Runs.Count > 0)) ==
-                                              PermissionSelectionMigrationStatus.MigrationPending;
-                OnPropertyChanged(nameof(PermissionMigrationPending));
-                var needsMigrationSummary = _permissionMigrationPending && PermissionMigrationSummary.Length == 0;
-                if (needsMigrationSummary || (_savedSelection?.Model ?? _historicalIdentity) is not null)
-                    try
-                    {
-                        var imageConfig = _imageConfig;
-                        var config = await _factory.LoadUserConfigAsync(CancellationToken.None);
-                        if (ReferenceEquals(imageConfig, _imageConfig)) ApplyImageConfig(config);
-                        if (needsMigrationSummary)
-                            PermissionMigrationSummary = PermissionSettingsViewModel.BuildMigrationSummary(config);
-                    }
-                    catch (Exception exception)
-                    {
-                        if (needsMigrationSummary)
-                            PermissionMigrationError = _factory.Redact(exception.Message);
-                    }
-
-                if (stored.PermissionSelectionV2 is { } selectionV2)
-                {
-                    SetPermissionMode(selectionV2.ApprovalMode, false);
-                }
-                else if (stored.PermissionSelection is { } legacy)
-                {
-                    SetPermissionMode(SessionApprovalMode.HumanApproval, false);
-                    _storedPermissionLabel = null;
-                    OnPropertyChanged(nameof(PermissionPickerLabel));
-                }
-
-                _runError = _factory.Redact(stored.Turns.LastOrDefault()?.Runs.LastOrDefault()?.Error ?? string.Empty);
-                foreach (var observation in stored.ImageObservations)
-                foreach (var group in observation.Images.GroupBy(image => image.InputId))
-                    ApplyImageObservation(new ImageObservationUpdate(group.Key, observation.Status, string.Empty,
-                                                                      group.Select(image => image.ImageId).ToArray()));
-                foreach (var run in stored.Turns.SelectMany(turn => turn.Runs))
-                {
-                    var selection =
-                        stored.ModelSelections.FirstOrDefault(item => item.Revision == run.ModelSelectionRevision);
-                    _runLabels[run.Id] =
-                        selection is null ? $"{stored.Model?.ModelId} · 强度未记录" : SelectionLabel(selection);
-                }
-
-                NotifyModelSelection();
-            }
+            await EnsureHistoryLoadedAsync();
+            return;
         }
 
-        var page = await new SessionHistoryReader().ReadPageAsync(StoreDirectory, Id, 200, _historyCursor,
-                                                                  CancellationToken.None);
+        var task = _viewportLoad ??= LoadViewportPageAsync();
+        try
+        {
+            await task;
+        }
+        finally
+        {
+            // 只清除本次观察到的任务：切换期间可能已被新任务替换。
+            // Only clears the task this call observed: a switch may already have replaced it.
+            if (ReferenceEquals(_viewportLoad, task)) _viewportLoad = null;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         确保元数据就绪并加载首屏：共享任务只运行一次，后续调用方等待同一任务；后台运行时独立于此读取。
+    ///     </para>
+    ///     <para>
+    ///         Ensures metadata readiness and the first screen: the shared task runs once and later callers await the
+    ///         same task; a background runtime runs independently of this read.
+    ///     </para>
+    /// </summary>
+    public async Task EnsureHistoryLoadedAsync()
+    {
+        var task = _historyLoad ??= LoadFirstHistoryAsync();
+        try
+        {
+            await task;
+        }
+        catch
+        {
+            if (ReferenceEquals(_historyLoad, task)) _historyLoad = null;
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     <para>取消旧视口的分页请求并前进选择代次；迟到结果按代次丢弃。</para>
+    ///     <para>Cancels the old viewport's paging requests and advances the selection generation; late results are discarded.</para>
+    /// </summary>
+    internal void CancelViewportLoads()
+    {
+        _historyGeneration++;
+        var cancellation = _viewportCancellation;
+        _viewportCancellation = null;
+        _viewportLoad         = null;
+        // 在途读取持有同一实例并自行释放；此处只触发取消，不释放以避免与读取竞争。
+        // The in-flight read owns the same instance and disposes it; only trigger cancellation here to avoid racing it.
+        cancellation?.Cancel();
+    }
+
+    /// <summary>
+    ///     <para>共享首屏加载：从轻量目录建立元数据与首屏，不构造完整 <c>PersistedSession</c>。</para>
+    ///     <para>
+    ///         The shared first-screen load: builds metadata and the first page from the lightweight catalog without
+    ///         constructing a full <c>PersistedSession</c>.
+    ///     </para>
+    /// </summary>
+    private async Task LoadFirstHistoryAsync()
+    {
+        if (Id is null || StoreDirectory is null) return;
+        await EnsureMetadataLoadedAsync();
+        if (_catalog is { } catalog)
+            await ReadCatalogPageAsync(catalog, null, CancellationToken.None, requireSelected: false);
+    }
+
+    internal async Task EnsureMetadataLoadedAsync()
+    {
+        var task = _metadataLoad ??= LoadMetadataAsync();
+        try { await task; }
+        catch
+        {
+            if (ReferenceEquals(_metadataLoad, task)) _metadataLoad = null;
+            throw;
+        }
+    }
+
+    private async Task LoadMetadataAsync()
+    {
+        if (Id is null || StoreDirectory is null) return;
+        var catalog = await SessionHistoryCatalog.LoadAsync(StoreDirectory, Id, CancellationToken.None);
+        if (catalog is null) throw new SessionStoreException($"Session log for '{Id}' does not exist.");
+        _catalog = catalog;
+        ApplyCatalogMetadata(catalog.Metadata);
+    }
+    /// <summary>
+    ///     <para>视口后续页：先核对追加，再读取一页；取消与切换代次不进入错误提示。</para>
+    ///     <para>
+    ///         A viewport continuation page: reconciles appends first, then reads one page; cancellation and a stale
+    ///         selection generation never surface as errors.
+    ///     </para>
+    /// </summary>
+    private async Task LoadViewportPageAsync()
+    {
+        if (_catalog is null || _historyCursor is null) return;
+        var cancellation = _viewportCancellation ??= new CancellationTokenSource();
+        var token        = cancellation.Token;
+        var generation   = _historyGeneration;
+        try
+        {
+            var catalog = _catalog;
+            var cursor = _historyCursor;
+            await catalog.EnsureFreshAsync(token);
+            await ReadCatalogPageAsync(catalog, cursor with { UpperSequence = catalog.ReliableUpperSequence }, token,
+                                       requireSelected: true);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // 正常取消（切换会话或视口重置）：清空在途状态，允许后续重试，不进入错误提示。
+            // A normal cancellation (session switch or viewport reset): clear in-flight state, allow retries, no error notice.
+        }
+        catch (SessionStoreException) when (generation != _historyGeneration)
+        {
+            // 切换后的迟到失败按迟到结果丢弃，不打扰当前选中会话。
+            // A late failure after a switch counts as a late result and never disturbs the currently selected session.
+        }
+        finally
+        {
+            if (ReferenceEquals(_viewportCancellation, cancellation)) _viewportCancellation = null;
+            cancellation.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     <para>读取一页目录历史并按 M2 批次边界归并；提交前核对选择代次，过时页直接丢弃。</para>
+    ///     <para>
+    ///         Reads one catalog history page and merges it at the M2 batch boundary; the selection generation is
+    ///         checked before commit, and stale pages are discarded.
+    ///     </para>
+    /// </summary>
+    private async Task ReadCatalogPageAsync(
+        SessionHistoryCatalog catalog, SessionHistoryCursor? cursor, CancellationToken token, bool requireSelected)
+    {
+        var generation = _historyGeneration;
+        var page = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, cursor, token);
+        if (requireSelected && generation != _historyGeneration) return;
         // 正序向后分页：后续页是追加，不是向前补入，不需要按逆序 prepend 重排。
         ApplyHistoryBatch(page.Items);
         _historyCursor = page.NextCursor;
         _historyLoaded = true;
-        if (!string.IsNullOrEmpty(_runError) || page.Warning is not null)
-            Notice = string.Join('\n', new[] { _runError, page.Warning }.Where(value => !string.IsNullOrEmpty(value)));
+        var warning = catalog.Warning ?? page.Warning;
+        if (!string.IsNullOrEmpty(_runError) || !string.IsNullOrEmpty(warning))
+            Notice = string.Join('\n', new[] { _runError, warning }.Where(value => !string.IsNullOrEmpty(value)));
         OnPropertyChanged(nameof(HasMoreHistory));
     }
 
-    public Task EnsureHistoryLoadedAsync() => _historyLoad ??= LoadHistoryAsync();
+    /// <summary>
+    ///     <para>
+    ///         把轻量元数据投影到页面状态：标题沿用缓存回退规则，模型选择、权限判定、Run 标签、图片观察与
+    ///         末次运行错误均来自一次有界扫描。
+    ///     </para>
+    ///     <para>
+    ///         Projects lightweight metadata onto page state: the title keeps its cached-fallback rule, while model
+    ///         selections, the permission verdict, run labels, image observations, and the last run error all come
+    ///         from one bounded scan.
+    ///     </para>
+    /// </summary>
+    private void ApplyCatalogMetadata(SessionCatalogMetadata metadata)
+    {
+        _savedSelection     = metadata.ModelSelection;
+        _historicalIdentity = metadata.Model;
+        _permissionMigrationPending = metadata.PermissionMigration is null &&
+                                      PermissionSelectionMigration
+                                         .Evaluate(metadata.PermissionSelection is not null,
+                                                   metadata.PermissionSelectionV2 is not null,
+                                                   metadata.HasHistoricalRuns) ==
+                                      PermissionSelectionMigrationStatus.MigrationPending;
+        OnPropertyChanged(nameof(PermissionMigrationPending));
+        var needsMigrationSummary = _permissionMigrationPending && PermissionMigrationSummary.Length == 0;
+        if (needsMigrationSummary || (_savedSelection?.Model ?? _historicalIdentity) is not null)
+            _metadataConfigTask = ApplyMetadataConfigAsync(needsMigrationSummary);
+
+        if (metadata.PermissionSelectionV2 is { } selectionV2)
+        {
+            SetPermissionMode(selectionV2.ApprovalMode, false);
+        }
+        else if (metadata.PermissionSelection is { } legacy)
+        {
+            SetPermissionMode(SessionApprovalMode.HumanApproval, false);
+            _storedPermissionLabel = null;
+            OnPropertyChanged(nameof(PermissionPickerLabel));
+        }
+
+        _runError = _factory.Redact(metadata.LastRunError ?? string.Empty);
+        foreach (var observation in metadata.ImageObservations)
+        foreach (var group in observation.Images.GroupBy(image => image.InputId))
+            ApplyImageObservation(new ImageObservationUpdate(group.Key, observation.Status, string.Empty,
+                                                             group.Select(image => image.ImageId).ToArray()));
+        foreach (var run in metadata.RunRevisions)
+        {
+            var selection =
+                metadata.ModelSelections.FirstOrDefault(item => item.Revision == run.ModelSelectionRevision);
+            _runLabels[run.RunId] =
+                selection is null ? $"{metadata.Model?.ModelId} · 强度未记录" : SelectionLabel(selection);
+        }
+
+        NotifyModelSelection();
+    }
+
+    /// <summary>
+    ///     <para>按元数据就绪后的需要刷新图片配置与迁移摘要；过时的刷新结果按配置引用校验丢弃。</para>
+    ///     <para>
+    ///         Refreshes the image config and migration summary once metadata is ready; stale refresh results are
+    ///         discarded by config-reference checks.
+    ///     </para>
+    /// </summary>
+    private async Task ApplyMetadataConfigAsync(bool needsMigrationSummary)
+    {
+        try
+        {
+            var imageConfig = _imageConfig;
+            var config = await _factory.LoadUserConfigAsync(CancellationToken.None);
+            if (ReferenceEquals(imageConfig, _imageConfig)) ApplyImageConfig(config);
+            if (needsMigrationSummary && _permissionMigrationPending)
+                PermissionMigrationSummary = PermissionSettingsViewModel.BuildMigrationSummary(config);
+        }
+        catch (Exception exception)
+        {
+            if (needsMigrationSummary && _permissionMigrationPending)
+                PermissionMigrationError = _factory.Redact(exception.Message);
+        }
+        finally
+        {
+            _metadataConfigTask = null;
+        }
+    }
+
+    /// <summary>
+    ///     <para>元数据刷新任务的观察缝；未触发时返回已完成任务，供测试等待迁移摘要就绪。</para>
+    ///     <para>
+    ///         Observation seam for the metadata refresh task; a completed task when idle so tests can await
+    ///         migration-summary readiness.
+    ///     </para>
+    /// </summary>
+    internal Task MetadataConfigCompletion => _metadataConfigTask ?? Task.CompletedTask;
+
+    /// <summary>
+    ///     <para>目录的内部测试注入点；生产不读取。</para>
+    ///     <para>Internal test seam for the history catalog; production never reads it.</para>
+    /// </summary>
+    internal SessionHistoryCatalog? CatalogForTests => _catalog;
 
     /// <summary>
     ///     <para>用目录刷新结果更新归属与活动时间；不替换实例、宿主、草稿或历史投影，活动只前进不回退。</para>
@@ -920,11 +1118,15 @@ public sealed partial class SessionViewModel : ObservableObject
                 _openingCancellation = new CancellationTokenSource();
                 OnPropertyChanged(nameof(CanConfigure));
                 OnPropertyChanged(nameof(CanChooseWorkspace));
-                // 必须先完成历史读取，避免实时条目插在未加载的旧记录之前。
-                await EnsureHistoryLoadedAsync();
+                await EnsureMetadataLoadedAsync();
+                if (IsSavedSelectionMissing)
+                {
+                    IsRunning = false;
+                    ShowError(new InvalidOperationException("会话原模型已不在配置中，请重新选择模型后再发送。"));
+                    return;
+                }
                 if (images is not null)
                     await EnsureUnopenedImageRouteAsync(_openingCancellation.Token);
-                while (HasMoreHistory) await LoadHistoryAsync();
                 await OpenRuntimeAsync(false);
             }
 
@@ -1308,7 +1510,9 @@ public sealed partial class SessionViewModel : ObservableObject
 
             var finalGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
             ReplaceStream(finalGroup, message.GetProcessReasoningProjection(), stream);
-            message.TurnCopyTextSource = () => GetTurnCopyText(message);
+            message.TurnCopyTextSource  = () => GetTurnCopyText(message);
+            message.TurnCopyTextProvider = GetTurnCopyTextAsync;
+            message.ReportCopyFailure    = ShowError;
             InsertTopLevel(message, isPrepend);
             return;
         }
@@ -1460,6 +1664,7 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private void InsertTopLevel(ConversationItemViewModel item, bool isPrepend)
     {
+        if (Items.Count > 0 && TimelineSortKey(Items[^1]) > TimelineSortKey(item)) _timelineNeedsSort = true;
         Items.Add(item);
         // 批内不在逐条记录排序：登记本次插入可能改变顶层顺序，由批次收尾统一整理一次。
         if (isPrepend) _timelineNeedsSort = true;
@@ -1600,6 +1805,125 @@ public sealed partial class SessionViewModel : ObservableObject
         return string.Join("\n\n", segments.OrderBy(segment => segment.Seq).Select(segment => segment.Text));
     }
 
+    /// <summary>
+    ///     <para>
+    ///         异步计算整轮复制文本：时间线段沿用同步规则；目录中尚未挂载的更早记录按需读取、按序号去重并
+    ///         应用截止序号。取消返回 null，超限或读取失败抛出；仅在完整成功时由调用方更新剪贴板。
+    ///     </para>
+    ///     <para>
+    ///         Computes the turn copy text asynchronously: timeline segments keep the synchronous rules; earlier
+    ///         unloaded records are read on demand from the catalog, deduplicated by sequence with the same cutoff.
+    ///         Cancellation returns null while overflow or read failures throw; only full success lets the caller
+    ///         touch the clipboard.
+    ///     </para>
+    /// </summary>
+    /// <param name="reply">
+    ///     <para>本轮截止回复条目。</para>
+    ///     <para>The reply bounding this turn's copy.</para>
+    /// </param>
+    /// <param name="cancellationToken">
+    ///     <para>取消按需读取。</para>
+    ///     <para>Cancels on-demand reads.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>完整复制文本；取消时为 null。</para>
+    ///     <para>The complete copy text, or null on cancellation.</para>
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    ///     <para>合并文本超过复制预算时抛出。</para>
+    ///     <para>Thrown when the merged text exceeds the copy budget.</para>
+    /// </exception>
+    internal async Task<string?> GetTurnCopyTextAsync(MessageItemViewModel reply, CancellationToken cancellationToken)
+    {
+        // 已取消的请求不读取目录也不产生文本：调用方据此保留原剪贴板且不提示。
+        // An already-cancelled request reads nothing and yields no text: the caller keeps the clipboard and stays silent.
+        if (cancellationToken.IsCancellationRequested) return null;
+        // 时间线段按（序号，批内位置）排序：同批多条记录保持日志书序，而不是回溯顺序。
+        // Timeline segments sort by (sequence, in-batch position): multiple records of one batch keep log order
+        // instead of the walk-back order.
+        long bytes = 0;
+        var count = 0;
+        void AddSegment(List<(long Seq, int RecordIndex, string Text)> target, long seq, int recordIndex, string text)
+        {
+            bytes += Encoding.UTF8.GetByteCount(text) + (count++ == 0 ? 0 : 2);
+            if (bytes > MaxTurnCopyBytes)
+                throw new InvalidOperationException($"整轮复制超过 {MaxTurnCopyBytes:N0} 字节预算，未能复制。");
+            target.Add((seq, recordIndex, text));
+        }
+
+        var segments = new List<(long Seq, int RecordIndex, string Text)>();
+        AddSegment(segments, reply.Seq, reply.RecordIndex, reply.Content);
+        var mounted   = new HashSet<string>(StringComparer.Ordinal) { reply.Id };
+        ProcessGroupItemViewModel? turnGroup = null;
+        for (var index = Items.IndexOf(reply) - 1; index >= 0; index--)
+        {
+            if (cancellationToken.IsCancellationRequested) return null;
+            if (Items[index] is MessageItemViewModel { IsInProcessGroup: false, IsAssistantMessage: true } answer)
+            {
+                AddSegment(segments, answer.Seq, answer.RecordIndex, answer.Content);
+                mounted.Add(answer.Id);
+                continue;
+            }
+
+            // 过程组即本轮起点；说明段按本条序号截止，其后落盘的段落不得并入更早回复的复制文本。
+            if (Items[index] is ProcessGroupItemViewModel group)
+            {
+                turnGroup = group;
+                foreach (var item in group.Items)
+                {
+                    if (cancellationToken.IsCancellationRequested) return null;
+                    if (item is not MessageItemViewModel note) continue;
+                    mounted.Add(note.Id);
+                    if (note.HasProcessBody && note.Seq <= reply.Seq)
+                        AddSegment(segments, note.Seq, note.RecordIndex, note.Content);
+                }
+            }
+
+            break;
+        }
+
+        // 目录只补充时间线尚未挂载、且位于本轮过程组之前的更早记录；已挂载条目按稳定历史 ID 去重。
+        // The catalog only supplements earlier records before this turn's process group that the timeline has not
+        // mounted yet; mounted items are deduplicated by their stable history IDs.
+        var catalogSegments = new List<(long Seq, int RecordIndex, string Text)>();
+        if (turnGroup is { Seq: >= 0 } owner && _catalog is { } catalog)
+        {
+            // 按需读取期间的取消同样保留原剪贴板：目录门与扫描都会观察同一令牌。
+            // Cancellation during on-demand reads also keeps the clipboard: the catalog gate and scans observe the same token.
+            try
+            {
+                var (version, entries) = catalog.SnapshotEntries();
+                foreach (var entry in entries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (entry.RunId != owner.RunId || entry.IsProjectedInput || mounted.Contains(entry.Id) ||
+                        entry.Kind is not (SessionHistoryKind.Process or SessionHistoryKind.Final) ||
+                        entry.DisplaySequence >= owner.Seq) continue;
+                    var item = await catalog.ReadEntryItemAsync(entry, version, cancellationToken);
+                    if (item is null) return null;
+                    if (!mounted.Add(item.Id)) continue;
+                    // 纯思考说明没有可见正文，不并入复制文本；其位置仍在更早批次，天然满足截止序号。
+                    // Reasoning-only notes carry no visible body and never join the copy; they sit in earlier
+                    // batches, so the reply cutoff holds by construction.
+                    if (item.Kind == SessionHistoryKind.Process && string.IsNullOrWhiteSpace(item.Text)) continue;
+                    AddSegment(catalogSegments, item.Sequence, entry.DisplayRecordIndex, item.Text ?? string.Empty);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+        }
+
+        var ordered = catalogSegments.OrderBy(segment => segment.Seq).ThenBy(segment => segment.RecordIndex)
+                                     .Select(segment => segment.Text)
+                                     .Concat(segments.OrderBy(segment => segment.Seq)
+                                                     .ThenBy(segment => segment.RecordIndex)
+                                                     .Select(segment => segment.Text));
+        if (cancellationToken.IsCancellationRequested) return null;
+        return string.Join("\n\n", ordered);
+    }
+
     private void StopStream()
     {
         if (_stream is null) return;
@@ -1678,9 +2002,8 @@ public sealed partial class SessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(CanChooseWorkspace));
                 try
                 {
-                    await EnsureHistoryLoadedAsync();
-                    while (HasMoreHistory) await LoadHistoryAsync();
-                    await OpenRuntimeAsync(true);
+                    await EnsureMetadataLoadedAsync();
+                    await OpenRuntimeAsync(false);
                 }
                 finally
                 {

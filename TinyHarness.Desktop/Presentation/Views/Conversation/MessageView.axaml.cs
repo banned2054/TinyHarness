@@ -10,10 +10,17 @@ namespace TinyHarness.Desktop.Presentation.Views.Conversation;
 
 public partial class MessageView : UserControl
 {
+    private CancellationTokenSource? _copyCancellation;
+
     public MessageView()
     {
         InitializeComponent();
-        DetachedFromVisualTree += (_, _) => DetachMarkdownRenderer();
+        DetachedFromVisualTree += (_, _) =>
+        {
+            _copyCancellation?.Cancel();
+            DetachMarkdownRenderer();
+        };
+        DataContextChanged += (_, _) => _copyCancellation?.Cancel();
     }
 
     /// <summary>
@@ -42,30 +49,60 @@ public partial class MessageView : UserControl
     private void OnCopyAssistantClick(object? sender, RoutedEventArgs args)
     {
         if (DataContext is MessageItemViewModel { IsAssistantMessage: true, IsInProcessGroup: false } message)
-            CopyTextToClipboard(message.TurnCopyText);
+            _ = CopyTurnTextToClipboardAsync(message);
     }
 
     /// <summary>
-    ///     <para>把文本写入系统剪贴板；无剪贴板时跳过，失败转诊断输出。</para>
     ///     <para>
-    ///         Writes text to the system clipboard; skips when none is available and reports failures to diagnostic
-    ///         output.
+    ///         异步计算并写入整轮正文：仅在完整成功时更新剪贴板；取消保留原剪贴板，计算失败交给会话提示。
+    ///     </para>
+    ///     <para>
+    ///         Computes and writes the turn body asynchronously: the clipboard updates only on full success;
+    ///         cancellation keeps the original clipboard and computation failures go to the session's notice channel.
     ///     </para>
     /// </summary>
-    private async void CopyTextToClipboard(string text)
+    private async Task CopyTurnTextToClipboardAsync(MessageItemViewModel message)
     {
         if (TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
 
+        _copyCancellation?.Cancel();
+        using var cancellation = new CancellationTokenSource();
+        _copyCancellation = cancellation;
         try
         {
-            var transfer = new DataTransfer();
-            transfer.Add(DataTransferItem.CreateText(text));
-            await clipboard.SetDataAsync(transfer);
+            string? text;
+            try
+            {
+                text = message.TurnCopyTextProvider is { } provider
+                    ? await provider(message, cancellation.Token)
+                    : message.TurnCopyText;
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                if (!cancellation.IsCancellationRequested) message.ReportCopyFailure?.Invoke(exception);
+                return;
+            }
+
+            if (text is null || cancellation.IsCancellationRequested) return;
+
+            try
+            {
+                var transfer = new DataTransfer();
+                transfer.Add(DataTransferItem.CreateText(text));
+                await clipboard.SetDataAsync(transfer);
+            }
+            catch (Exception exception)
+            {
+                Trace.WriteLine($"Copy message to clipboard failed: {exception}");
+            }
         }
-        catch (Exception exception)
+        finally
         {
-            // 视图无通知通道：剪贴板占用等失败转诊断输出，不静默吞栈。
-            Trace.WriteLine($"Copy message to clipboard failed: {exception}");
+            if (ReferenceEquals(_copyCancellation, cancellation)) _copyCancellation = null;
         }
     }
 }

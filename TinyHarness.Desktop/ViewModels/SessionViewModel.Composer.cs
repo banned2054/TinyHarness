@@ -574,8 +574,7 @@ public sealed partial class SessionViewModel
         Status = "正在切换模型";
         try
         {
-            await EnsureHistoryLoadedAsync();
-            while (HasMoreHistory) await LoadHistoryAsync();
+            await EnsureMetadataLoadedAsync();
             if (_runtime is null) await OpenRuntimeAsync(true);
             var revision = _runtime!.Host.Session.ModelSelection!.Revision;
             _savedSelection = await _runtime.ChangeModelAsync(choice.ProfileName, choice.ModelId, effort, revision);
@@ -841,8 +840,7 @@ public sealed partial class SessionViewModel
         OnPropertyChanged(nameof(CanDeleteArchived));
         try
         {
-            await EnsureHistoryLoadedAsync();
-            while (HasMoreHistory) await LoadHistoryAsync();
+            await EnsureMetadataLoadedAsync();
             if (_runtime is null) await OpenRuntimeAsync(false);
             var applied = await _runtime!.ChangeApprovalModeAsync(mode);
             SetPermissionMode(applied, true);

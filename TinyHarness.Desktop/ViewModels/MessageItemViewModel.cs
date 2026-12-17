@@ -280,6 +280,28 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     /// </summary>
     internal Func<string>? TurnCopyTextSource { get; set; }
 
+    /// <summary>
+    ///     <para>
+    ///         会话注入的异步整轮复制入口：按需从目录读取缺失正文；为 null 时视图回退同步
+    ///         <see cref="TurnCopyText" />。取消返回 null，超限或失败抛出。
+    ///     </para>
+    ///     <para>
+    ///         The session-injected async turn-copy entry reading missing bodies from the catalog on demand; when
+    ///         null the view falls back to the synchronous <see cref="TurnCopyText" />. Cancellation returns null;
+    ///         overflow or failures throw.
+    ///     </para>
+    /// </summary>
+    internal Func<MessageItemViewModel, CancellationToken, Task<string?>>? TurnCopyTextProvider { get; set; }
+
+    /// <summary>
+    ///     <para>复制计算失败时的会话提示通道；保留原剪贴板，由会话决定如何展示。</para>
+    ///     <para>
+    ///         The session's notice channel for copy-computation failures; the original clipboard is kept and the
+    ///         session decides how to present it.
+    ///     </para>
+    /// </summary>
+    internal Action<Exception>? ReportCopyFailure { get; set; }
+
     /// <summary>过程组收纳条目时置位；最终回复留在组外，不受影响。</summary>
     public void MarkInProcessGroup()
     {
