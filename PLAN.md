@@ -1,10 +1,12 @@
 # TinyHarness.NET 计划入口
 
-更新日期：2026-12-16。
+更新日期：2026-12-17。
 
 项目当前处于预览阶段，已发布版本见[更新日志](Docs/CHANGELOG.md)。本页维护当前活动计划、后续方案和文档入口。
 
 ## 当前活动计划
+
+- [Desktop 无缝会话时间线与按需历史渲染计划](Docs/desktop-conversation-rendering-and-paging-plan.md) 已开展 M1、M2，当前处理 M2 历史批量投影与实时流式分离。M3、M4 尚未实施。
 
 - [多模态输入支持计划](Docs/multimodal-input-plan.md#native-image-progress)的三个图片阶段均已在本地提交。[辅助视觉模型](Docs/multimodal-input-plan.md#vision-model)完成 8 轮审查，[MCP 图片理解](Docs/multimodal-input-plan.md#vision-mcp)完成 5 轮审查。各阶段记录保留原生图片遗留项、受限环境回归失败及真实环境未验范围。
 
@@ -13,8 +15,13 @@
 - [用量统计与会话上下文计划](Docs/usage-and-context-plan.md)（草案，未排期）。展示单个会话的上下文占用与累计用量，支持从全局按月、周、日、小时下钻到分钟。建议先统一请求计数，再接入子智能体。
 - [内置子智能体（Subagent）计划](Docs/subagent-plan.md)（草案，未排期）。先支持单个只读调查任务，再支持有并发上限的多任务协作。写入与跨轮恢复单独评审。
 - [MCP 客户端接入计划](Docs/mcp-client-plan.md)（待评审）。让 CLI 和 Desktop 会话调用用户配置的外部 MCP 工具，先完成 Streamable HTTP，再接入本地 stdio。
-- [Desktop 无缝会话时间线与按需历史渲染计划](Docs/desktop-conversation-rendering-and-paging-plan.md)：2026-12-16 修订，待实施。M1～M4 计划取消手动分页，实施折叠态懒加载、批量投影、有界扫描建目录与双向历史窗口。完成 M4 后按实测评估虚拟化和持久化索引。
 - 无项目会话独立工具目录（写目录与内置文件工具隔离）及新平台沙箱后端评估（如 Windows 11 24H2+ MXC）。
+
+### Windows 文件替换失败触发检查阻断（2026-12-17，待处理）
+
+16:42:53，Desktop M2 自举修复的 Run `fd7604b9691449cc8341c08c3aaeb31a` 中，`call-00000074` 编辑 `ProcessSegmentItemViewModel.cs`。会话日志第 466 批允许执行，第 468 批记录“无法删除要被替换的文件。”，未超时，第 470 批记录 Failed 和待检查状态。当时磁盘仍匹配原始目标，未匹配替换内容。错误文本与 Win32 1175 一致，日志未保存 HRESULT，具体占用者或冲突原因未知。没有证据关联到另一路径的 ACL 提示。
+
+`EditFileTool` 写前登记 unknown，`ApplyPatchTool.WriteTextFileAsync` 在 Windows 直接调用 `File.Replace`。异常时已有变更记录，工具返回 `ExecutionIncomplete`，`AgentLoop` 据此标记 `UnknownResult` 并阻断后续副作用。后续评估复用 `AtomicFileReplacement` 的 32、33、1175 有界重试，保留权限校验和真正未知结果的阻断，补充失败阶段、HRESULT、重试次数和界面原始错误。独立于 M2，本轮未修改文件工具。
 
 ### 实施任务中的过度调查（研究备忘，未排期）
 

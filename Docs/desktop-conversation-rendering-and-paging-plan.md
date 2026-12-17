@@ -54,6 +54,11 @@
   - 参数、结果与错误详情区在 `IsExpanded == false` 时不实例化内部边框与预览 `TextBlock`。
 
 ### 3.2 M2：历史批量投影、延迟分段与实时流式分离
+
+**2026-12-17 本地实施与验证**：历史按批归组，折叠时推迟分段，空组也结束批次，仅对触及的尾段合并摘要发布。前插同步组内及顶层顺序，工具分别保留首次展示与最新结算位置。首次展开直接填充空集合，大批重排保留条目对象并发送一次 Reset，小变更保留增量通知。Reset 可能导致控件重新绑定，真实窗口的滚动与焦点尚未验证。
+
+针对性测试 136 项通过。Desktop Debug 全套通过 598 项，跳过 4 项。合成单 Run 1,000／2,000 条独立正文首次展开约 0.06／0.12 ms，已展开组再前插同量较早正文约 5.74／17.39 ms。单次 ViewModel 测量不含绘制，未取得相同输入的修复前基准。win-x64 Release NativeAOT 发布通过，未见 trim/AOT 警告。受限宿主启动失败，普通宿主默认临时目录创建工作区被拒，改用进程独立 TEMP/TMP 后原生产物 `--offline-smoke` 退出 0。未执行真实 GUI 或 ACL 验收。
+
 解决历史重建的 `O(Σn²)` 复杂度，并为后续尾部优先/后台补全扫清并发与状态覆盖隐患：
 
 **迁移 M1 测试时注意**：同步调整 [DesktopCollapsedVisualTreeTests.cs](../TinyHarness.Desktop.Tests/DesktopCollapsedVisualTreeTests.cs) 中的 `CollapsedGroupWithRenderedBodyDoesNotPreCreateBuildersForFoldedChildren`。现有断言要求折叠时分段非空，与延迟分段冲突。保留原始消息引用，加入非空过程正文，折叠时直接断言未构建分段且消息未创建 Builder，避免遍历空集合导致漏测。首次展开后再核对分段内容、顺序和构建次数。保留 308 条样本，并在修改前后对照单 Run 1,000、2,000 个独立过程项的投影耗时与累计遍历量。
