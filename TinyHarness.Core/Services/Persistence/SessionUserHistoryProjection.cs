@@ -52,7 +52,8 @@ internal sealed class SessionUserHistoryProjection
                 {
                     var turn = record.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogTurn)!;
                     if (!_imageTurns.Contains(turn.Id)) break;
-                    var source = new InputSource(position, turn.Id, null, Digest(turn.UserInput), turn.ImageInputId);
+                    var source = new InputSource(position, record.Id, true, turn.Id, null,
+                                                 Digest(turn.UserInput), turn.ImageInputId);
                     if (!_turns.TryAdd(turn.Id, source)) break;
                     _sources.Add(position, source);
                     if (source.ImageId is { } imageId) _images.TryAdd(imageId, source);
@@ -76,8 +77,8 @@ internal sealed class SessionUserHistoryProjection
                         !_runs.Contains((amendment.TurnId, amendment.RunId)) ||
                         !IsImageRun(amendment.TurnId, amendment.RunId)) break;
 
-                    var source = new InputSource(position, amendment.TurnId, amendment.RunId, Digest(amendment.DisplayText),
-                                                 amendment.ImageInputId);
+                    var source = new InputSource(position, record.Id, false, amendment.TurnId, amendment.RunId,
+                                                 Digest(amendment.DisplayText), amendment.ImageInputId);
                     if (!_amendments.TryAdd(amendment.Id, source)) break;
                     _sources.Add(position, source);
                     if (source.ImageId is { } imageId) _images.TryAdd(imageId, source);
@@ -103,6 +104,37 @@ internal sealed class SessionUserHistoryProjection
     internal bool ReplacesHistory(long sequence, int index) => _boundHistory.Contains((sequence, index));
 
     internal bool HasInput(long sequence, int index) => _sources.ContainsKey((sequence, index));
+
+    /// <summary>
+    ///     <para>
+    ///         描述某个输入位置的轻量目录投影：来源记录、绑定的历史位置、Turn、Run 与图片来源，只含值。
+    ///     </para>
+    ///     <para>
+    ///         Describes the lightweight catalog projection of one input position: source record, bound history
+    ///         position, turn, run and image source, as plain values only.
+    ///     </para>
+    /// </summary>
+    /// <param name="sequence">
+    ///     <para>输入来源所在批次序号。</para>
+    ///     <para>The batch sequence containing the input source.</para>
+    /// </param>
+    /// <param name="index">
+    ///     <para>输入来源的批内位置。</para>
+    ///     <para>The record position of the input source within its batch.</para>
+    /// </param>
+    internal UserInputCatalogProjection DescribeInput(long sequence, int index)
+    {
+        var source = _sources[(sequence, index)];
+        return new UserInputCatalogProjection(source.RecordId,
+                                              source.IsTurn,
+                                              source.History?.Id,
+                                              source.HistoryPosition,
+                                              source.HistoryImageId,
+                                              source.TurnId,
+                                              source.RunId,
+                                              source.ImageId,
+                                              source.ImageId.HasValue && source.HistoryImageId is null);
+    }
 
     internal SessionHistoryItem ProjectInput(SessionLogBatch batch, int index)
     {
@@ -164,12 +196,19 @@ internal sealed class SessionUserHistoryProjection
         if (candidate.History is null)
         {
             var history = payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!;
-            candidate.History = history;
+            candidate.History           = history;
+            candidate.HistoryPosition   = (batch.Sequence, index);
+            candidate.HistoryImageId    = history.ImageInput?.Id;
             _representedSources++;
             if (candidate.ImageId is not null && history.ImageInput is null)
                 _requiresRecovery = true;
         }
-        else _requiresRecovery = true;
+        else
+        {
+            candidate.HistoryPosition = (batch.Sequence, index);
+            candidate.HistoryImageId  = candidate.History.ImageInput?.Id;
+            _requiresRecovery = true;
+        }
         _boundHistory.Add((batch.Sequence, index));
         return candidate;
     }
@@ -207,14 +246,38 @@ internal sealed class SessionUserHistoryProjection
 
     private static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
-    private sealed class InputSource((long Sequence, int Index) position, string turnId, string? runId,
-                                     string digest, Guid? imageId)
+    private sealed class InputSource((long Sequence, int Index) position, string recordId, bool isTurn, string turnId,
+                                     string? runId, string digest, Guid? imageId)
     {
         internal (long Sequence, int Index) Position { get; } = position;
-        internal string TurnId { get; } = turnId;
-        internal string? RunId { get; set; } = runId;
-        internal string Digest { get; } = digest;
-        internal Guid? ImageId { get; } = imageId;
+        internal string RecordId { get; } = recordId;
+        internal bool   IsTurn   { get; } = isTurn;
+        internal string TurnId   { get; } = turnId;
+        internal string? RunId   { get; set; } = runId;
+        internal string Digest   { get; } = digest;
+        internal Guid?  ImageId  { get; } = imageId;
         internal SessionHistoryItem? History { get; set; }
+        internal (long Sequence, int Index)? HistoryPosition { get; set; }
+        internal Guid?                       HistoryImageId { get; set; }
     }
 }
+
+/// <summary>
+///     <para>
+///         输入位置在轻量目录中的投影描述；仅保存值，不持有已释放 JSON 文档的元素。
+///     </para>
+///     <para>
+///         The lightweight catalog projection of an input position; stores only values and never retains elements of
+///         a released JSON document.
+///     </para>
+/// </summary>
+internal sealed record UserInputCatalogProjection(
+    string SourceRecordId,
+    bool   IsTurn,
+    string? BoundHistoryId,
+    (long Sequence, int Index)? BoundHistoryPosition,
+    Guid?  BoundHistoryImageId,
+    string TurnId,
+    string? RunId,
+    Guid?  ImageId,
+    bool   NeedsImageFact);
