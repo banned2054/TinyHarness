@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Context;
@@ -65,6 +66,31 @@ internal static class SessionLogScanner
     ///     <para>取消扫描。</para>
     ///     <para>Cancels the scan.</para>
     /// </param>
+    /// <param name="onBatchSpan">
+    ///     <para>
+    ///         可选批次字节区间回调，参数为行起始偏移（含）、长度（含换行）与该行内容的 SHA-256 摘要。
+    ///     </para>
+    ///     <para>
+    ///         Optional batch byte-span callback receiving the line start offset (inclusive), the length including
+    ///         the newline, and the line content's SHA-256 digest.
+    ///     </para>
+    /// </param>
+    /// <param name="startOffset">
+    ///     <para>可选的起始字节偏移；为 0 时从头校验整个前缀。</para>
+    ///     <para>Optional starting byte offset; zero validates the whole prefix from the beginning.</para>
+    /// </param>
+    /// <param name="startSequence">
+    ///     <para>与起始偏移匹配的预期批次序号；从头扫描时为 1。</para>
+    ///     <para>The expected batch sequence at the start offset; 1 when scanning from zero.</para>
+    /// </param>
+    /// <param name="initialBoundProjectId">
+    ///     <para>起始偏移处已校验前缀的当前项目归属；由调用方在同一日志快照上延续。</para>
+    ///     <para>The current project binding of the already validated prefix at the start offset.</para>
+    /// </param>
+    /// <param name="initialAssignmentState">
+    ///     <para>起始偏移处已校验前缀的归属状态。</para>
+    ///     <para>The assignment state of the already validated prefix at the start offset.</para>
+    /// </param>
     /// <returns>
     ///     <para>扫描边界、有效序号、读取字节数及可能的尾部警告。</para>
     ///     <para>The scan ceiling, valid sequence, bytes read, and optional tail warning.</para>
@@ -80,7 +106,13 @@ internal static class SessionLogScanner
         long?                                               upperSequence,
         bool                                                allowIncompleteTail,
         Func<SessionLogBatch, CancellationToken, ValueTask> onBatch,
-        CancellationToken                                   cancellationToken)
+        CancellationToken                                   cancellationToken,
+        Action<long, int, string>?                          onBatchSpan = null,
+        long                                                startOffset = 0,
+        long                                                startSequence = 1,
+        string?                                             initialBoundProjectId = null,
+        SessionProjectAssignmentState initialAssignmentState =
+            SessionProjectAssignmentState.PendingInitialization)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
@@ -92,6 +124,11 @@ internal static class SessionLogScanner
                 SessionStoreException($"Session log ceiling must be between 0 and {SessionStoreWriter.MaxLogBytes:N0} bytes.");
         if (upperSequence is < 1)
             throw new SessionStoreException("A session log upper sequence must be positive.");
+        if (startOffset is < 0 or > SessionStoreWriter.MaxLogBytes)
+            throw new
+                SessionStoreException($"Session log scan start must be between 0 and {SessionStoreWriter.MaxLogBytes:N0} bytes.");
+        if (startSequence < 1)
+            throw new SessionStoreException("A session log scan start sequence must be positive.");
 
         sessionId = sessionId.ToLowerInvariant();
         var fullPath  = Path.GetFullPath(path);
@@ -106,13 +143,16 @@ internal static class SessionLogScanner
         if (capturedLength > SessionStoreWriter.MaxLogBytes)
             throw new
                 SessionStoreException($"Session log '{path}' exceeds the {SessionStoreWriter.MaxLogBytes:N0}-byte limit.");
+        if (capturedLength < startOffset)
+            throw new SessionStoreException($"Session log '{path}' was shortened below its captured read ceiling.");
+        if (startOffset > 0) stream.Position = startOffset;
 
-        var     expectedSequence       = 1L;
+        var     expectedSequence       = startSequence;
         long    bytesFetched           = 0;
-        long    bytesScanned           = 0;
+        long    bytesScanned           = startOffset;
         // 跨批次归属状态：初始归属只能写一次；删除项目时允许一次匹配的解除归属。
-        string? boundProjectId         = null;
-        var     projectAssignmentState = SessionProjectAssignmentState.PendingInitialization;
+        string? boundProjectId         = initialBoundProjectId;
+        var     projectAssignmentState = initialAssignmentState;
         var     line                   = ArrayPool<byte>.Shared.Rent(4 * 1024);
         var     lineLength             = 0;
         var     buffer                 = new byte[BufferSize];
@@ -157,7 +197,12 @@ internal static class SessionLogScanner
                         var batch = ReadBatch(document.RootElement);
                         ValidateBatch(batch, sessionId, expectedSequence, path, ref boundProjectId,
                                       ref projectAssignmentState);
+                        var rawLength = lineLength;
+                        var lineStart = bytesScanned - rawLength - 1;
                         lineLength = 0;
+                        if (onBatchSpan is not null)
+                            onBatchSpan(lineStart, rawLength + 1,
+                                        Convert.ToHexString(SHA256.HashData(line.AsSpan(0, jsonLength))));
                         await onBatch(batch, cancellationToken).ConfigureAwait(false);
                         expectedSequence++;
                         if (upperSequence == batch.Sequence)

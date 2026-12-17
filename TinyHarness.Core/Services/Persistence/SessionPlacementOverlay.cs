@@ -49,6 +49,40 @@ internal static class SessionPlacementOverlay
     }
 
     /// <summary>
+    ///     <para>用全量归属快照覆盖轻量元数据投影的归属字段；快照为 null 时原样返回。</para>
+    ///     <para>Overrides a lightweight metadata projection's placement fields from the full snapshot; null returns the input.</para>
+    /// </summary>
+    public static SessionCatalogMetadata Apply(
+        SessionCatalogMetadata metadata, IReadOnlyDictionary<string, SessionStorePlacement>? placements)
+    {
+        if (placements is null) return metadata;
+        if (!placements.TryGetValue(metadata.SessionId, out var placement))
+            return metadata with
+            {
+                ProjectId              = null,
+                ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
+            };
+        return placement.State switch
+        {
+            SessionProjectAssignmentState.Project => metadata with
+            {
+                ProjectId              = placement.ProjectId,
+                ProjectAssignmentState = SessionProjectAssignmentState.Project
+            },
+            SessionProjectAssignmentState.NoProject => metadata with
+            {
+                ProjectId              = null,
+                ProjectAssignmentState = SessionProjectAssignmentState.NoProject
+            },
+            _ => metadata with
+            {
+                ProjectId              = null,
+                ProjectAssignmentState = SessionProjectAssignmentState.PendingInitialization
+            }
+        };
+    }
+
+    /// <summary>
     ///     <para>用全量归属快照覆盖完整恢复会话的归属字段；快照为 null 时原样返回。</para>
     ///     <para>Overrides a recovered session's placement fields from the full snapshot; a null snapshot returns the input unchanged.</para>
     /// </summary>

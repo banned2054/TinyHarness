@@ -1321,7 +1321,7 @@ public static class SessionStoreReader
         return builder.Build(scan.LastSequence);
     }
 
-    private sealed class ProjectionBuilder(string sessionId, string logPath)
+    internal sealed class ProjectionBuilder(string sessionId, string logPath)
     {
         private readonly Dictionary<string, RunAmendment> _amendments = new(StringComparer.Ordinal);
         private readonly Dictionary<string, PersistedToolCallRecord> _completedToolFacts = new(StringComparer.Ordinal);
@@ -1785,6 +1785,54 @@ public static class SessionStoreReader
                     FoldEndMessageIndex              = checkpoint.FoldEndMessageIndex,
                     CheckpointModelSelectionRevision = checkpoint.ModelSelectionRevision
                 }
+            };
+        }
+
+        /// <summary>
+        ///     <para>
+        ///         构建首屏所需的轻量元数据投影，不构造完整 <see cref="PersistedSession" /> 或对话正文投影。
+        ///     </para>
+        ///     <para>
+        ///         Builds the lightweight metadata projection needed by the first screen without constructing a full
+        ///         <see cref="PersistedSession" /> or the conversation-body projection.
+        ///     </para>
+        /// </summary>
+        /// <param name="sequence">
+        ///     <para>本次快照的可靠前缀上界序号。</para>
+        ///     <para>The reliable-prefix upper sequence of this snapshot.</para>
+        /// </param>
+        /// <returns>
+        ///     <para>包含标题、模型选择、权限判定输入、图片事实与运行摘要的元数据。</para>
+        ///     <para>Metadata containing the title, model selections, permission-verdict inputs, image facts, and run summaries.</para>
+        /// </returns>
+        /// <exception cref="SessionStoreException">
+        ///     <para>缺少有效身份记录时抛出。</para>
+        ///     <para>Thrown when the identity record is missing or invalid.</para>
+        /// </exception>
+        internal SessionCatalogMetadata BuildMetadata(long sequence)
+        {
+            if (_identity?.Model is null)
+                throw new SessionStoreException($"Session '{sessionId}' has no valid identity record.");
+            return new SessionCatalogMetadata
+            {
+                SessionId              = _identity.Id,
+                Title                  = _title,
+                WorkspaceRoot          = _identity.WorkspaceRoot,
+                ProjectId              = _projectId,
+                ProjectAssignmentState = _projectAssignmentState,
+                Model                  = _identity.Model,
+                ModelSelections        = _modelSelections.ToArray(),
+                PermissionSelection    = _permissionSelection,
+                PermissionSelectionV2  = _permissionSelectionV2,
+                PermissionMigration    = _permissionMigration,
+                CreatedUtc             = _identity.CreatedUtc,
+                CommitSequence         = sequence,
+                HasHistoricalRuns      = _turns.Any(turn => turn.Runs.Count > 0),
+                LastRunError           = _turns.LastOrDefault()?.Runs.LastOrDefault()?.Error,
+                RunRevisions = _turns.SelectMany(turn => turn.Runs)
+                                     .Select(run => new SessionRunRevision(run.Id, run.ModelSelectionRevision)).ToArray(),
+                ImageInputs       = _imageInputs.ToArray(),
+                ImageObservations = _imageObservations.Values.ToArray()
             };
         }
 
