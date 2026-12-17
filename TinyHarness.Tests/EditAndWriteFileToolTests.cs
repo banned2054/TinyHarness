@@ -2,8 +2,11 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
+using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Agent;
+using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Tools;
 
@@ -463,6 +466,375 @@ public class EditAndWriteFileToolTests
                                            r.FileSystemRights.HasFlag(FileSystemRights.ReadData) &&
                                            r.AccessControlType == AccessControlType.Allow),
                     Is.True);
+    }
+
+    [TestCase(unchecked((int)0x80070020))] // ERROR_SHARING_VIOLATION (32)
+    [TestCase(unchecked((int)0x80070021))] // ERROR_LOCK_VIOLATION (33)
+    [TestCase(unchecked((int)0x80070497))] // ERROR_UNABLE_TO_REMOVE_REPLACED (1175)
+    public async Task EditFile_TransientWindowsReplaceConflict_RetriesAndSucceeds(int hresult)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir      = new TestTempDir();
+        var       path     = dir.WriteFile("retry.cs", "private bool _summaryPublishPending;\n");
+        var       attempts = 0;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 1000;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 5;
+            ApplyPatchTool.ReplaceFileHookForTesting = (temp, dest) =>
+            {
+                if (++attempts < 3)
+                    throw new IOException("无法删除要被替换的文件。", hresult);
+
+                File.Replace(temp, dest, destinationBackupFileName : null, ignoreMetadataErrors : false);
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "retry.cs",
+                ["target"]      = "_summaryPublishPending",
+                ["replacement"] = "_summaryBatchDepth"
+            }));
+            var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+            Assert.That(result.Succeeded, Is.True, result.Content);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(attempts, Is.EqualTo(3));
+            Assert.That(result.PatchChanges, Is.Not.Null);
+            Assert.That(result.PatchChanges![0].State, Is.EqualTo(PatchChange.ConfirmedState));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("private bool _summaryBatchDepth;\n"));
+            Assert.That(Directory.GetFiles(dir.Root, ".tinyharness-write-*"), Is.Empty);
+        }
+        finally
+        {
+            ResetReplaceHooks();
+        }
+    }
+
+    [Test]
+    public async Task EditFile_ExhaustedUnableToRemoveReplaced_ReturnsNormalFailureWithoutUnknownResult()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir      = new TestTempDir();
+        var       path     = dir.WriteFile("locked.cs", "private bool _summaryPublishPending;\n");
+        var       attempts = 0;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 60;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 10;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+            {
+                attempts++;
+                throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "locked.cs",
+                ["target"]      = "_summaryPublishPending",
+                ["replacement"] = "_summaryBatchDepth"
+            }));
+            var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.PatchChanges, Is.Null);
+            Assert.That(attempts, Is.GreaterThanOrEqualTo(2));
+            Assert.That(result.Content, Does.Contain("stage 'replace'"));
+            Assert.That(result.Content, Does.Contain("IOException"));
+            Assert.That(result.Content, Does.Contain("0x80070497"));
+            Assert.That(result.Content, Does.Contain($"retries: {attempts - 1}"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("private bool _summaryPublishPending;\n"));
+            Assert.That(Directory.GetFiles(dir.Root, ".tinyharness-write-*"), Is.Empty);
+        }
+        finally
+        {
+            ResetReplaceHooks();
+        }
+    }
+
+    [Test]
+    public async Task WriteFile_ExhaustedUnableToRemoveReplaced_ReturnsNormalFailureWithoutUnknownResult()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir  = new TestTempDir();
+        var       path = dir.WriteFile("overwrite.txt", "original-content");
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 40;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 10;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+                throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+
+            var tool = new WriteFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("write_file", new JsonObject
+            {
+                ["path"]      = "overwrite.txt",
+                ["content"]   = "new-content",
+                ["overwrite"] = true
+            }));
+            var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.PatchChanges, Is.Null);
+            Assert.That(result.Content, Does.Contain("stage 'replace'"));
+            Assert.That(result.Content, Does.Contain("0x80070497"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("original-content"));
+        }
+        finally
+        {
+            ResetReplaceHooks();
+        }
+    }
+
+    [Test]
+    public async Task EditFile_NonRetryableReplaceFailure1176_RemainsExecutionIncomplete()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir      = new TestTempDir();
+        var       path     = dir.WriteFile("unknown.cs", "before\n");
+        var       attempts = 0;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 1000;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 5;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+            {
+                attempts++;
+                throw new IOException("unable to move replacement", unchecked((int)0x80070498));
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "unknown.cs",
+                ["target"]      = "before",
+                ["replacement"] = "after"
+            }));
+            var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+            Assert.That(attempts, Is.EqualTo(1));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.PatchChanges, Is.Not.Null);
+            Assert.That(result.PatchChanges![0].State, Is.EqualTo(PatchChange.UnknownState));
+            Assert.That(result.Content, Does.Contain("stage 'replace'"));
+            Assert.That(result.Content, Does.Contain("0x80070498"));
+            Assert.That(result.Content, Does.Contain("retries: 0"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+        }
+        finally
+        {
+            ResetReplaceHooks();
+        }
+    }
+
+    [Test]
+    public async Task ApplyPatch_PartialMultiFileFailure_ReportsSucceededFailedAndRemainingFiles()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir    = new TestTempDir();
+        var       first  = dir.WriteFile("first.txt", "a\n");
+        var       second = dir.WriteFile("second.txt", "b\n");
+        var       third  = dir.WriteFile("third.txt", "c\n");
+        var       calls  = 0;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 40;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 10;
+            ApplyPatchTool.ReplaceFileHookForTesting = (temp, dest) =>
+            {
+                calls++;
+                if (dest.EndsWith("second.txt", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+
+                File.Replace(temp, dest, destinationBackupFileName : null, ignoreMetadataErrors : false);
+            };
+
+            var tool = new ApplyPatchTool(dir.Workspace);
+            var prep = tool.Prepare(Call("apply_patch", new JsonObject
+            {
+                ["patch"] = """
+                            --- a/first.txt
+                            +++ b/first.txt
+                            @@ -1 +1 @@
+                            -a
+                            +A
+                            --- a/second.txt
+                            +++ b/second.txt
+                            @@ -1 +1 @@
+                            -b
+                            +B
+                            --- a/third.txt
+                            +++ b/third.txt
+                            @@ -1 +1 @@
+                            -c
+                            +C
+                            """
+            }));
+            var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+            Assert.That(calls, Is.GreaterThanOrEqualTo(2));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.PatchChanges, Is.Not.Null);
+            Assert.That(result.PatchChanges!, Has.Length.EqualTo(1));
+            Assert.That(result.PatchChanges![0].Path, Is.EqualTo("first.txt"));
+            Assert.That(result.PatchChanges[0].State, Is.EqualTo(PatchChange.ConfirmedState));
+            Assert.That(result.Content, Does.Contain("succeeded=[first.txt]"));
+            Assert.That(result.Content, Does.Contain("failed=[second.txt]"));
+            Assert.That(result.Content, Does.Contain("not_started=[third.txt]"));
+            Assert.That(await File.ReadAllTextAsync(first), Is.EqualTo("A\n"));
+            Assert.That(await File.ReadAllTextAsync(second), Is.EqualTo("b\n"));
+            Assert.That(await File.ReadAllTextAsync(third), Is.EqualTo("c\n"));
+        }
+        finally
+        {
+            ResetReplaceHooks();
+        }
+    }
+
+    [Test]
+    public async Task EditFile_ConcurrentModificationDuring1175Retry_AbortsWithoutOverwriting()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir      = new TestTempDir();
+        var       path     = dir.WriteFile("concurrent.cs", "value = A;\n");
+        var       attempts = 0;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 1000;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 5;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, dest) =>
+            {
+                attempts++;
+                File.WriteAllText(dest, "value = C;\n");
+                throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "concurrent.cs",
+                ["target"]      = "value = A;",
+                ["replacement"] = "value = B;"
+            }));
+            var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+            Assert.That(attempts, Is.EqualTo(1));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.PatchChanges, Is.Null);
+            Assert.That(result.Content, Does.Contain("modified concurrently"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("value = C;\n"));
+        }
+        finally
+        {
+            ResetReplaceHooks();
+        }
+    }
+
+    [Test]
+    public async Task EditFile_Exhausted1175AndTempCleanupFailure_RemainsBlockedWithOriginalHResult()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir          = new TestTempDir();
+        var       path         = dir.WriteFile("double-fail.cs", "before\n");
+        string?   capturedTemp = null;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 40;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 10;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+                throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+            ApplyPatchTool.DeleteTempFileHookForTesting = temp =>
+            {
+                capturedTemp = temp;
+                throw new IOException("injected cleanup failure");
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "double-fail.cs",
+                ["target"]      = "before",
+                ["replacement"] = "after"
+            }));
+            var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.True);
+            Assert.That(result.PatchChanges, Is.Not.Null);
+            Assert.That(result.PatchChanges![0].State, Is.EqualTo(PatchChange.UnknownState));
+            Assert.That(result.Content, Does.Contain("0x80070497"));
+            Assert.That(result.Content, Does.Contain("injected cleanup failure"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+        }
+        finally
+        {
+            ApplyPatchTool.DeleteTempFileHookForTesting = null;
+            ResetReplaceHooks();
+            if (capturedTemp is not null && File.Exists(capturedTemp)) File.Delete(capturedTemp);
+        }
+    }
+
+    [Test]
+    public async Task ApplyPatch_SecondFileDirectoryCreationFails_RemainsNonBlockingWithPartialSummary()
+    {
+        using var dir   = new TestTempDir();
+        var       first = dir.WriteFile("first.txt", "a\n");
+        dir.WriteFile("blocked", "not a directory");
+
+        var tool = new ApplyPatchTool(dir.Workspace);
+        var prep = tool.Prepare(Call("apply_patch", new JsonObject
+        {
+            ["patch"] = """
+                        --- a/first.txt
+                        +++ b/first.txt
+                        @@ -1 +1 @@
+                        -a
+                        +A
+                        --- /dev/null
+                        +++ b/blocked/second.txt
+                        @@ -0,0 +1 @@
+                        +B
+                        """
+        }));
+        var result = await tool.ExecuteAsync(prep, CancellationToken.None);
+
+        Assert.That(result.Succeeded, Is.False);
+        Assert.That(result.ExecutionIncomplete, Is.False);
+        Assert.That(result.PatchChanges, Is.Not.Null);
+        Assert.That(result.PatchChanges!, Has.Length.EqualTo(1));
+        Assert.That(result.PatchChanges![0].Path, Is.EqualTo("first.txt"));
+        Assert.That(result.PatchChanges[0].State, Is.EqualTo(PatchChange.ConfirmedState));
+        Assert.That(result.Content, Does.Contain("succeeded=[first.txt]"));
+        Assert.That(result.Content, Does.Contain("failed=[blocked/second.txt]"));
+        Assert.That(await File.ReadAllTextAsync(first), Is.EqualTo("A\n"));
+    }
+
+    private static void ResetReplaceHooks()
+    {
+        ApplyPatchTool.ReplaceFileHookForTesting      = null;
+        ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = null;
+        ApplyPatchTool.ReplaceRetryDelayMsForTesting   = null;
     }
 
     private static ChatToolCall Call(string name, JsonObject args) => new("call_1", name, args.ToJsonString());

@@ -147,12 +147,13 @@ public sealed class WriteFileTool(Workspace workspace, ResourceAccessPolicy? res
             var change    = new PatchChange(display, operation, plan.Content, PatchChange.UnknownState);
             changes.Add(change);
 
-            await ApplyPatchTool.WriteUtf8Async(absolute, plan.Content, !exists, cancellationToken,
-                                                workspace, resourcePolicy,
-                                                preparation.Coverage is null
-                                                    ? null
-                                                    : preparation.Coverage.EnsureCoveredDirectory)
-                                .ConfigureAwait(false);
+            var failure = await ApplyPatchTool.WriteUtf8WithOutcomeAsync(
+                absolute, plan.Content, !exists, cancellationToken, workspace, resourcePolicy,
+                preparation.Coverage is null ? null : preparation.Coverage.EnsureCoveredDirectory)
+                .ConfigureAwait(false);
+            if (failure is not null)
+                return ApplyPatchTool.CreateWriteFailureResult("write_file", failure, changes);
+
             changes[^1] = change with { State = PatchChange.ConfirmedState };
 
             return new ToolResult
@@ -176,13 +177,7 @@ public sealed class WriteFileTool(Workspace workspace, ResourceAccessPolicy? res
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {
-            return new ToolResult
-            {
-                Succeeded           = false,
-                ExecutionIncomplete = changes.Count > 0,
-                Content             = $"write_file failed: {ex.Message}",
-                PatchChanges        = changes.Count == 0 ? null : changes.ToArray()
-            };
+            return ApplyPatchTool.CreateExceptionFailureResult("write_file", ex, changes);
         }
     }
 

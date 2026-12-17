@@ -171,12 +171,13 @@ public sealed class EditFileTool(Workspace workspace, ResourceAccessPolicy? reso
             var change  = new PatchChange(display, PatchChange.ModifyOperation, preview, PatchChange.UnknownState);
             changes.Add(change);
 
-            await ApplyPatchTool.WriteTextFileAsync(absolute, updated, encoding, false, cancellationToken,
-                                                    workspace, resourcePolicy,
-                                                    preparation.Coverage is null
-                                                        ? null
-                                                        : preparation.Coverage.EnsureCoveredDirectory)
-                                .ConfigureAwait(false);
+            var failure = await ApplyPatchTool.WriteTextFileWithOutcomeAsync(
+                absolute, updated, encoding, false, cancellationToken, workspace, resourcePolicy,
+                preparation.Coverage is null ? null : preparation.Coverage.EnsureCoveredDirectory, input.Sha256)
+                .ConfigureAwait(false);
+            if (failure is not null)
+                return ApplyPatchTool.CreateWriteFailureResult("edit_file", failure, changes);
+
             changes[^1] = change with { State = PatchChange.ConfirmedState };
 
             return new ToolResult
@@ -200,13 +201,7 @@ public sealed class EditFileTool(Workspace workspace, ResourceAccessPolicy? reso
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {
-            return new ToolResult
-            {
-                Succeeded           = false,
-                ExecutionIncomplete = changes.Count > 0,
-                Content             = $"edit_file failed: {ex.Message}",
-                PatchChanges        = changes.Count == 0 ? null : changes.ToArray()
-            };
+            return ApplyPatchTool.CreateExceptionFailureResult("edit_file", ex, changes);
         }
     }
 

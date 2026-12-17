@@ -52,6 +52,68 @@ public class AgentLoopPermissionTests
     }
 
     [Test]
+    public async Task EditFile_Exhausted1175ContinuesWhile1176StopsWithToolError()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir = new TestTempDir();
+        dir.WriteFile("loop.cs", "before\n");
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 40;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 10;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+                throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+
+            var editArgs = new JsonObject
+            {
+                ["path"]        = "loop.cs",
+                ["target"]      = "before",
+                ["replacement"] = "after"
+            }.ToJsonString();
+
+            var client1 = new FakeChatClient();
+            client1.Enqueue(FakeChatClient.ToolCall("edit_file", editArgs, "e1"));
+            client1.Enqueue(FakeChatClient.Text("handled recoverable failure"));
+
+            var loop1 = new AgentLoop(client1,
+                                      new ToolRegistry([new EditFileTool(dir.Workspace)]),
+                                      Options(),
+                                      new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root)),
+                                      new ScriptedApprover());
+            var result1 = await loop1.RunAsync("sys", "edit file", CancellationToken.None);
+
+            Assert.That(result1.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(result1.FinalMessage, Is.EqualTo("handled recoverable failure"));
+
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+                throw new IOException("unable to move replacement", unchecked((int)0x80070498));
+
+            var client2 = new FakeChatClient();
+            client2.Enqueue(FakeChatClient.ToolCall("edit_file", editArgs, "e2"));
+            client2.Enqueue(FakeChatClient.Text("should not run"));
+
+            var loop2 = new AgentLoop(client2,
+                                      new ToolRegistry([new EditFileTool(dir.Workspace)]),
+                                      Options(),
+                                      new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root)),
+                                      new ScriptedApprover());
+            var result2 = await loop2.RunAsync("sys", "edit file", CancellationToken.None);
+
+            Assert.That(result2.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(result2.Error, Does.Contain("Tool error:"));
+            Assert.That(result2.Error, Does.Contain("0x80070498"));
+        }
+        finally
+        {
+            ApplyPatchTool.ReplaceFileHookForTesting      = null;
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = null;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = null;
+        }
+    }
+
+    [Test]
     public async Task OrdinaryOutsideRead_ExecutesWithoutPrompt_UnderBroadReadBaseline()
     {
         using var dir     = new TestTempDir();

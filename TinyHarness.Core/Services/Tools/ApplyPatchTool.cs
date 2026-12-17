@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
 
 namespace TinyHarness.Core.Services.Tools;
@@ -173,7 +175,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
             foreach (var file in plan)
                 preparation.Coverage?.EnsureCoveredDirectory(Path.GetDirectoryName(file.Path)!);
             // 第一阶段：逐目标读取并在内存中应用 hunk；任何不匹配都在写入前抛出。
-            var applied    = new List<(string Path, string Text, bool IsNew)>(plan.Count);
+            var applied = new List<(string Path, string Text, bool IsNew, byte[]? ExpectedOriginalSha256)>(plan.Count);
             var totalBytes = 0;
             foreach (var file in plan)
             {
@@ -216,13 +218,15 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                         break;
                 }
 
-                var original = string.Empty;
+                var     original               = string.Empty;
+                byte[]? expectedOriginalSha256 = null;
                 if (exists)
                 {
                     var input = await ReadOriginalAsync(absolute, Math.Min(MaxFileBytes, MaxTotalBytes - totalBytes),
                                                         cancellationToken).ConfigureAwait(false);
-                    original   =  input.Text;
-                    totalBytes += input.Bytes;
+                    original               =  input.Text;
+                    expectedOriginalSha256 =  input.Sha256;
+                    totalBytes             += input.Bytes;
                 }
 
                 var text = PatchApplier.Apply(original, file.Hunks);
@@ -237,40 +241,61 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                 if (totalBytes > MaxTotalBytes)
                     throw new InvalidDataException("Patch exceeds the 16 MiB combined input/output budget.");
 
-                applied.Add((absolute, text, file.IsNewFile));
+                applied.Add((absolute, text, file.IsNewFile, expectedOriginalSha256));
             }
 
             // 第二阶段：全部目标匹配成功，开始提交写入。
-            for (var index = 0; index < applied.Count; index++)
+            var currentFileIndex = -1;
+            try
             {
-                var (path, text, isNew) = applied[index];
-                cancellationToken.ThrowIfCancellationRequested();
-                if (isNew)
+                for (var index = 0; index < applied.Count; index++)
                 {
-                    EnsureNewFileInside(workspace, path);
-                    resourcePolicy?.EnsureNotPermissionProtected(path, "File");
-                    var parent = Path.GetDirectoryName(path);
-                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    currentFileIndex = index;
+                    var (path, text, isNew, expectedOriginalSha256) = applied[index];
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (isNew)
+                    {
+                        EnsureNewFileInside(workspace, path);
+                        resourcePolicy?.EnsureNotPermissionProtected(path, "File");
+                        var parent = Path.GetDirectoryName(path);
+                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    }
+                    else
+                    {
+                        workspace.EnsureFinalTargetInside(path, false, "File");
+                        resourcePolicy?.EnsureNotPermissionProtected(path, "File");
+                    }
+
+                    var file   = plan[index];
+                    var change = CreateChange(file, PatchChange.UnknownState);
+                    changes.Add(change);
+                    WriteAttemptStarting?.Invoke(path);
+
+                    // CreateNew 同时防止覆盖校验阶段之后才出现的文件（含并发进程创建的文件）。
+                    var failure = await WriteUtf8WithOutcomeAsync(path, text, isNew, cancellationToken, workspace,
+                                                                  resourcePolicy,
+                                                                  preparation.Coverage is null
+                                                                      ? null
+                                                                      : preparation.Coverage.EnsureCoveredDirectory,
+                                                                  expectedOriginalSha256)
+                        .ConfigureAwait(false);
+                    if (failure is not null)
+                    {
+                        var summary = BuildPartialProgressSummary(plan, index, workspace);
+                        return CreateWriteFailureResult("apply_patch", failure, changes, summary);
+                    }
+
+                    // writer 和 stream 都成功释放后，才能升级为 confirmed。
+                    changes[^1] = change with { State = PatchChange.ConfirmedState };
+                    WriteCompleted?.Invoke(path);
                 }
-                else
-                {
-                    workspace.EnsureFinalTargetInside(path, false, "File");
-                    resourcePolicy?.EnsureNotPermissionProtected(path, "File");
-                }
-
-                var file   = plan[index];
-                var change = CreateChange(file, PatchChange.UnknownState);
-                changes.Add(change);
-                WriteAttemptStarting?.Invoke(path);
-
-                // CreateNew 同时防止覆盖校验阶段之后才出现的文件（含并发进程创建的文件）。
-                await WriteUtf8Async(path, text, isNew, cancellationToken, workspace, resourcePolicy,
-                                     preparation.Coverage is null ? null : preparation.Coverage.EnsureCoveredDirectory)
-                   .ConfigureAwait(false);
-
-                // writer 和 stream 都成功释放后，才能升级为 confirmed。
-                changes[^1] = change with { State = PatchChange.ConfirmedState };
-                WriteCompleted?.Invoke(path);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                var summary = currentFileIndex >= 0
+                    ? BuildPartialProgressSummary(plan, currentFileIndex, workspace)
+                    : null;
+                return CreateExceptionFailureResult("apply_patch", ex, changes, summary);
             }
 
             var changed = plan.Select(f => workspace.ToDisplay(f.Path)).ToList();
@@ -297,13 +322,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {
-            return new ToolResult
-            {
-                Succeeded           = false,
-                ExecutionIncomplete = changes.Count > 0,
-                Content             = $"apply_patch failed: {ex.Message}",
-                PatchChanges        = changes.Count == 0 ? null : changes.ToArray()
-            };
+            return CreateExceptionFailureResult("apply_patch", ex, changes);
         }
     }
 
@@ -364,9 +383,22 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
         return builder.ToString();
     }
 
-    // 测试挂钩：仅用于测试覆盖写入中取消与临时文件清理失败分支，生产代码不设置。
-    internal static Action<string>? BeforeReplaceHookForTesting { get; set; }
-    internal static Action<string>? DeleteTempFileHookForTesting { get; set; }
+    // 测试挂钩：仅用于测试覆盖写入中取消、临时文件清理失败与 Windows 替换重试分支，生产代码不设置。
+    internal static Action<string>?         BeforeReplaceHookForTesting    { get; set; }
+    internal static Action<string>?         DeleteTempFileHookForTesting   { get; set; }
+    internal static Action<string, string>? ReplaceFileHookForTesting      { get; set; }
+    internal static int?                    ReplaceRetryTimeoutMsForTesting { get; set; }
+    internal static int?                    ReplaceRetryDelayMsForTesting   { get; set; }
+
+    /// <summary>
+    ///     <para>记录单次文件写入失败的阶段、重试次数、原始异常、目标是否确定未变更及可选清理异常。</para>
+    ///     <para>
+    ///         Captures the stage, retry count, underlying exception, target-unchanged guarantee, and optional temp
+    ///         cleanup exception for a file write failure.
+    ///     </para>
+    /// </summary>
+    internal sealed record FileWriteFailure(
+        string Stage, int RetryCount, Exception Exception, bool TargetUnchanged, Exception? CleanupException = null);
 
     /// <summary>
     ///     <para>通过同目录临时文件原子替换写入 UTF-8（无 BOM）文本，避免取消或写入失败截断原文件。</para>
@@ -383,6 +415,20 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                            workspace, resourcePolicy, ensureCoveredDirectory);
 
     /// <summary>
+    ///     <para>通过同目录临时文件原子替换写入 UTF-8（无 BOM）文本，并返回结构化写入失败诊断而非抛出写入异常。</para>
+    ///     <para>
+    ///         Writes UTF-8 (no BOM) text via a same-directory temp file and atomic replace, returning structured
+    ///         failure diagnostics instead of throwing write exceptions.
+    ///     </para>
+    /// </summary>
+    internal static Task<FileWriteFailure?> WriteUtf8WithOutcomeAsync(
+        string path, string text, bool createNew, CancellationToken cancellationToken,
+        Workspace? workspace = null, ResourceAccessPolicy? resourcePolicy = null,
+        Action<string>? ensureCoveredDirectory = null, byte[]? expectedOriginalSha256 = null) =>
+        WriteTextFileWithOutcomeAsync(path, text, new UTF8Encoding(false), createNew, cancellationToken,
+                                      workspace, resourcePolicy, ensureCoveredDirectory, expectedOriginalSha256);
+
+    /// <summary>
     ///     <para>
     ///         使用指定编码通过同目录临时文件原子替换写入文本，保留符号链接目标、文件权限/ACL 及新建防覆盖语义。
     ///     </para>
@@ -396,26 +442,60 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
         Workspace? workspace = null, ResourceAccessPolicy? resourcePolicy = null,
         Action<string>? ensureCoveredDirectory = null)
     {
-        var targetPath = ResolveWriteTargetPath(path, createNew);
-        if (!createNew)
-        {
-            // 对解析后的最终链接目标再次校验工作区边界、权限策略与指令覆盖，消除检查到替换之间的不一致。
-            workspace?.EnsureFinalTargetInside(targetPath, false, "File");
-            resourcePolicy?.EnsureNotPermissionProtected(targetPath, "File");
-            if (!string.Equals(targetPath, path, StringComparison.Ordinal))
-            {
-                var targetDir = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(targetDir)) ensureCoveredDirectory?.Invoke(targetDir);
-            }
-        }
+        var failure = await WriteTextFileWithOutcomeAsync(path, text, encoding, createNew, cancellationToken,
+                                                          workspace, resourcePolicy, ensureCoveredDirectory)
+            .ConfigureAwait(false);
+        if (failure is null) return;
 
-        var directory = Path.GetDirectoryName(targetPath);
-        if (string.IsNullOrEmpty(directory)) directory = Directory.GetCurrentDirectory();
+        if (failure.CleanupException is not null)
+            throw new IOException(
+                $"{failure.Exception.Message} (failed to delete temporary file: {failure.CleanupException.Message})",
+                new AggregateException(failure.Exception, failure.CleanupException));
 
-        var        tempPath         = Path.Combine(directory, $".tinyharness-write-{Guid.NewGuid():N}.tmp");
+        throw failure.Exception;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         使用指定编码通过同目录临时文件原子替换写入文本；在 Windows 上对瞬时替换冲突执行有界重试，
+    ///         在每次重试前校验目标未被并发修改，并返回包含失败阶段、重试次数与目标未变更判定的诊断结果。
+    ///     </para>
+    ///     <para>
+    ///         Writes text with the specified encoding via a same-directory temp file and atomic replace, applying
+    ///         bounded retries for transient Windows replacement conflicts, checking for concurrent target edits
+    ///         before attempts, and returning structured failure diagnostics.
+    ///     </para>
+    /// </summary>
+    internal static async Task<FileWriteFailure?> WriteTextFileWithOutcomeAsync(
+        string path, string text, Encoding encoding, bool createNew, CancellationToken cancellationToken,
+        Workspace? workspace = null, ResourceAccessPolicy? resourcePolicy = null,
+        Action<string>? ensureCoveredDirectory = null, byte[]? expectedOriginalSha256 = null)
+    {
+        var        stage            = "resolve-target";
+        var        attempts         = 0;
+        var        inReplaceAttempt = false;
+        string?    tempPath         = null;
         Exception? primaryException = null;
+        Exception? cleanupException = null;
+        var        targetUnchanged  = true;
+
         try
         {
+            var targetPath = ResolveWriteTargetPath(path, createNew);
+            if (!createNew)
+            {
+                ValidateWriteTarget(path, targetPath, workspace, resourcePolicy, ensureCoveredDirectory);
+                if (expectedOriginalSha256 is not null)
+                    await EnsureTargetMatchesHashAsync(targetPath, expectedOriginalSha256, cancellationToken)
+                        .ConfigureAwait(false);
+            }
+
+            var directory = Path.GetDirectoryName(targetPath);
+            if (string.IsNullOrEmpty(directory)) directory = Directory.GetCurrentDirectory();
+
+            tempPath = Path.Combine(directory, $".tinyharness-write-{Guid.NewGuid():N}.tmp");
+
+            stage = "create-temp";
             var streamOptions = new FileStreamOptions
             {
                 Mode       = FileMode.CreateNew,
@@ -430,6 +510,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
             await using (var stream = new FileStream(tempPath, streamOptions))
             await using (var writer = new StreamWriter(stream, encoding))
             {
+                stage = "write-temp";
                 await writer.WriteAsync(text.AsMemory(), cancellationToken).ConfigureAwait(false);
                 await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -439,17 +520,55 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
 
             if (createNew)
             {
+                stage = "create-new";
                 File.Move(tempPath, targetPath, overwrite : false);
             }
             else if (OperatingSystem.IsWindows())
             {
-                // File.Replace 调用 Win32 ReplaceFileW，原子替换内容的同时保留目标文件的 ACL 与元数据。
-                File.Replace(tempPath, targetPath, destinationBackupFileName : null, ignoreMetadataErrors : false);
+                stage = "replace";
+                var retryTimeoutMs = ReplaceRetryTimeoutMsForTesting ?? AtomicFileReplacement.DefaultRetryTimeoutMs;
+                var retryDelayMs   = ReplaceRetryDelayMsForTesting   ?? AtomicFileReplacement.DefaultRetryDelayMs;
+                var replaceAction  = ReplaceFileHookForTesting       ?? DefaultWindowsReplace;
+
+                await AtomicFileReplacement.CommitAsync(
+                    tempPath, targetPath, retryTimeoutMs, retryDelayMs, cancellationToken,
+                    beforeAttempt : () =>
+                    {
+                        inReplaceAttempt = false;
+                        ValidateWriteTarget(path, targetPath, workspace, resourcePolicy, ensureCoveredDirectory);
+                    },
+                    destinationExists : _ => true,
+                    commitAction : (source, destination, _) =>
+                    {
+                        attempts++;
+                        inReplaceAttempt = true;
+                        replaceAction(source, destination);
+                        inReplaceAttempt = false;
+                    },
+                    validateBeforeAttemptAsync : expectedOriginalSha256 is null
+                        ? null
+                        : async ct =>
+                        {
+                            inReplaceAttempt = false;
+                            ValidateWriteTarget(path, targetPath, workspace, resourcePolicy, ensureCoveredDirectory);
+                            await EnsureTargetMatchesHashAsync(targetPath, expectedOriginalSha256, ct)
+                                .ConfigureAwait(false);
+                        }).ConfigureAwait(false);
             }
             else
             {
+                stage = "unix-replace";
                 UnixFileReplacement.Replace(tempPath, targetPath, cancellationToken);
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            primaryException = ex;
+            targetUnchanged  = IsTargetGuaranteedUnchanged(stage, inReplaceAttempt, ex);
         }
         catch (Exception ex)
         {
@@ -458,28 +577,179 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
         }
         finally
         {
-            try
+            if (tempPath is not null)
             {
-                if (File.Exists(tempPath))
+                try
                 {
-                    if (DeleteTempFileHookForTesting is not null)
-                        DeleteTempFileHookForTesting(tempPath);
-                    else
-                        File.Delete(tempPath);
+                    if (File.Exists(tempPath))
+                    {
+                        if (DeleteTempFileHookForTesting is not null)
+                            DeleteTempFileHookForTesting(tempPath);
+                        else
+                            File.Delete(tempPath);
+                    }
+                }
+                catch (Exception cleanupError)
+                {
+                    Trace.TraceWarning($"Failed to delete temporary file '{tempPath}': {cleanupError.Message}");
+                    if (primaryException is null)
+                    {
+                        primaryException = new IOException(
+                            $"Failed to delete temporary file '{tempPath}': {cleanupError.Message}", cleanupError);
+                        stage           = "cleanup-temp";
+                        targetUnchanged = false;
+                    }
+                    else if (primaryException is not OperationCanceledException)
+                    {
+                        // 保留原始主异常及其 HRESULT，仅单独记录清理失败以阻断降级。
+                        cleanupException = cleanupError;
+                        targetUnchanged  = false;
+                    }
                 }
             }
-            catch (Exception cleanupError)
-            {
-                Trace.TraceWarning($"Failed to delete temporary file '{tempPath}': {cleanupError.Message}");
-                if (primaryException is null)
-                    throw new IOException($"Failed to delete temporary file '{tempPath}': {cleanupError.Message}",
-                                          cleanupError);
+        }
 
-                if (primaryException is not OperationCanceledException)
-                    throw new IOException(
-                                          $"{primaryException.Message} (failed to delete temporary file '{tempPath}': {cleanupError.Message})",
-                                          new AggregateException(primaryException, cleanupError));
-            }
+        if (primaryException is null) return null;
+
+        var retryCount = Math.Max(0, attempts - 1);
+        return new FileWriteFailure(stage, retryCount, primaryException, targetUnchanged, cleanupException);
+    }
+
+    /// <summary>
+    ///     <para>根据结构化写入失败构建工具结果；仅当目标确定未变更且临时文件无残留时移除未知变更记录。</para>
+    ///     <para>
+    ///         Builds a tool result from a structured write failure, removing the uncommitted unknown change entry only
+    ///         when the target file is guaranteed unchanged and temporary file cleanup succeeded.
+    ///     </para>
+    /// </summary>
+    internal static ToolResult CreateWriteFailureResult(
+        string toolName, FileWriteFailure failure, List<PatchChange> changes, string? partialProgressSummary = null)
+    {
+        var targetConfirmedUnchanged = failure.TargetUnchanged && failure.CleanupException is null;
+        if (targetConfirmedUnchanged && changes.Count > 0 && changes[^1].State == PatchChange.UnknownState)
+            changes.RemoveAt(changes.Count - 1);
+
+        var hresult = failure.Exception.HResult != 0
+            ? $", HRESULT 0x{failure.Exception.HResult:X8}"
+            : string.Empty;
+        var cleanupNote = failure.CleanupException is not null
+            ? $" (failed to delete temporary file: {failure.CleanupException.Message})"
+            : string.Empty;
+        var progressNote = string.IsNullOrWhiteSpace(partialProgressSummary)
+            ? string.Empty
+            : $" {partialProgressSummary}";
+        var message =
+            $"{toolName} failed at stage '{failure.Stage}' ({failure.Exception.GetType().Name}{hresult}, retries: {failure.RetryCount}): {failure.Exception.Message}{cleanupNote}{progressNote}";
+
+        return new ToolResult
+        {
+            Succeeded           = false,
+            ExecutionIncomplete = !targetConfirmedUnchanged && (changes.Count > 0 || failure.CleanupException is not null),
+            Content             = message,
+            PatchChanges        = changes.Count == 0 ? null : changes.ToArray()
+        };
+    }
+
+    private static string? BuildPartialProgressSummary(
+        IReadOnlyList<ResolvedPatchFile> plan, int failedIndex, Workspace workspace)
+    {
+        if (plan.Count <= 1) return null;
+
+        var succeeded  = plan.Take(failedIndex).Select(f => workspace.ToDisplay(f.Path)).ToList();
+        var failed     = workspace.ToDisplay(plan[failedIndex].Path);
+        var notStarted = plan.Skip(failedIndex + 1).Select(f => workspace.ToDisplay(f.Path)).ToList();
+
+        return $"Partial apply_patch progress: succeeded=[{string.Join(", ", succeeded)}], " +
+               $"failed=[{failed}], not_started=[{string.Join(", ", notStarted)}].";
+    }
+
+    private static async Task EnsureTargetMatchesHashAsync(
+        string targetPath, byte[] expectedOriginalSha256, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(targetPath, FileMode.Open, FileAccess.Read,
+                                                FileShare.ReadWrite | FileShare.Delete, 64 * 1024,
+                                                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (stream.Length > MaxFileBytes)
+            throw new IOException(
+                $"Target file '{targetPath}' was modified concurrently (exceeds {MaxFileBytes} byte limit); aborting replacement to avoid overwriting newer changes.");
+
+        using var hasher     = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var       buffer     = new byte[64 * 1024];
+        var       totalBytes = 0;
+        while (true)
+        {
+            var count = Math.Min(buffer.Length, MaxFileBytes - totalBytes + 1);
+            var read  = await stream.ReadAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+            if (read == 0) break;
+
+            totalBytes += read;
+            if (totalBytes > MaxFileBytes)
+                throw new IOException(
+                    $"Target file '{targetPath}' was modified concurrently (exceeds {MaxFileBytes} byte limit); aborting replacement to avoid overwriting newer changes.");
+
+            hasher.AppendData(buffer, 0, read);
+        }
+
+        var actualHash = hasher.GetHashAndReset();
+        if (!CryptographicOperations.FixedTimeEquals(actualHash, expectedOriginalSha256))
+            throw new IOException(
+                $"Target file '{targetPath}' was modified concurrently; aborting replacement to avoid overwriting newer changes.");
+    }
+
+    /// <summary>
+    ///     <para>将未进入写入阶段或外层捕获的文件工具异常转换为包含异常类型与 HRESULT 的工具失败结果。</para>
+    ///     <para>Converts a tool exception into a failed <see cref="ToolResult" /> with exception type and HRESULT.</para>
+    /// </summary>
+    internal static ToolResult CreateExceptionFailureResult(
+        string toolName, Exception exception, List<PatchChange> changes, string? partialProgressSummary = null)
+    {
+        var hresult = exception.HResult != 0 ? $", HRESULT 0x{exception.HResult:X8}" : string.Empty;
+        var progressNote = string.IsNullOrWhiteSpace(partialProgressSummary)
+            ? string.Empty
+            : $" {partialProgressSummary}";
+        return new ToolResult
+        {
+            Succeeded           = false,
+            ExecutionIncomplete = changes.Any(change => change.State == PatchChange.UnknownState),
+            Content             = $"{toolName} failed ({exception.GetType().Name}{hresult}): {exception.Message}{progressNote}",
+            PatchChanges        = changes.Count == 0 ? null : changes.ToArray()
+        };
+    }
+
+    private static void ValidateWriteTarget(
+        string path, string targetPath, Workspace? workspace, ResourceAccessPolicy? resourcePolicy,
+        Action<string>? ensureCoveredDirectory)
+    {
+        // 对解析后的最终链接目标再次校验工作区边界、权限策略与指令覆盖，消除检查到替换之间的不一致。
+        workspace?.EnsureFinalTargetInside(targetPath, false, "File");
+        resourcePolicy?.EnsureNotPermissionProtected(targetPath, "File");
+        if (!string.Equals(targetPath, path, StringComparison.Ordinal))
+        {
+            var targetDir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(targetDir)) ensureCoveredDirectory?.Invoke(targetDir);
+        }
+    }
+
+    private static void DefaultWindowsReplace(string tempPath, string targetPath)
+    {
+        // File.Replace 调用 Win32 ReplaceFileW，原子替换内容的同时保留目标文件的 ACL 与元数据。
+        File.Replace(tempPath, targetPath, destinationBackupFileName : null, ignoreMetadataErrors : false);
+    }
+
+    private static bool IsTargetGuaranteedUnchanged(string stage, bool inReplaceAttempt, Exception ex)
+    {
+        switch (stage)
+        {
+            case "resolve-target":
+            case "create-temp":
+            case "write-temp":
+            case "create-new":
+                return true;
+            case "replace":
+                if (!inReplaceAttempt) return true;
+                return ex is IOException ioEx && AtomicFileReplacement.IsTransientCommitFailure(ioEx);
+            default:
+                return false;
         }
     }
 
@@ -498,13 +768,14 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
         return resolved.FullName;
     }
 
-    internal static async Task<(string Text, int Bytes)> ReadOriginalAsync(
+    internal static async Task<(string Text, int Bytes, byte[] Sha256)> ReadOriginalAsync(
         string path, int byteLimit, CancellationToken cancellationToken)
     {
         var rawBytes = await ReadRawBytesAsync(path, byteLimit, cancellationToken).ConfigureAwait(false);
         using var stream = new MemoryStream(rawBytes, writable : false);
         using var reader = new StreamReader(stream, Encoding.UTF8, true);
-        return (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false), rawBytes.Length);
+        return (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false), rawBytes.Length,
+                SHA256.HashData(rawBytes));
     }
 
     /// <summary>
@@ -514,7 +785,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
     ///         that cannot be decoded reliably.
     ///     </para>
     /// </summary>
-    internal static async Task<(string Text, int Bytes, Encoding Encoding)> ReadOriginalWithEncodingAsync(
+    internal static async Task<(string Text, int Bytes, Encoding Encoding, byte[] Sha256)> ReadOriginalWithEncodingAsync(
         string path, int byteLimit, CancellationToken cancellationToken)
     {
         var rawBytes = await ReadRawBytesAsync(path, byteLimit, cancellationToken).ConfigureAwait(false);
@@ -522,7 +793,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
         try
         {
             var text = encoding.GetString(rawBytes, preambleLength, rawBytes.Length - preambleLength);
-            return (text, rawBytes.Length, encoding);
+            return (text, rawBytes.Length, encoding, SHA256.HashData(rawBytes));
         }
         catch (DecoderFallbackException ex)
         {

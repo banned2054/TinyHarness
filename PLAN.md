@@ -17,11 +17,11 @@
 - [MCP 客户端接入计划](Docs/mcp-client-plan.md)（待评审）。让 CLI 和 Desktop 会话调用用户配置的外部 MCP 工具，先完成 Streamable HTTP，再接入本地 stdio。
 - 无项目会话独立工具目录（写目录与内置文件工具隔离）及新平台沙箱后端评估（如 Windows 11 24H2+ MXC）。
 
-### Windows 文件替换失败触发检查阻断（2026-12-17，待处理）
+### Windows 文件替换失败触发检查阻断（2026-12-17，已修复）
 
 16:42:53，Desktop M2 自举修复的 Run `fd7604b9691449cc8341c08c3aaeb31a` 中，`call-00000074` 编辑 `ProcessSegmentItemViewModel.cs`。会话日志第 466 批允许执行，第 468 批记录“无法删除要被替换的文件。”，未超时，第 470 批记录 Failed 和待检查状态。当时磁盘仍匹配原始目标，未匹配替换内容。错误文本与 Win32 1175 一致，日志未保存 HRESULT，具体占用者或冲突原因未知。没有证据关联到另一路径的 ACL 提示。
 
-`EditFileTool` 写前登记 unknown，`ApplyPatchTool.WriteTextFileAsync` 在 Windows 直接调用 `File.Replace`。异常时已有变更记录，工具返回 `ExecutionIncomplete`，`AgentLoop` 据此标记 `UnknownResult` 并阻断后续副作用。后续评估复用 `AtomicFileReplacement` 的 32、33、1175 有界重试，保留权限校验和真正未知结果的阻断，补充失败阶段、HRESULT、重试次数和界面原始错误。独立于 M2，本轮未修改文件工具。
+已于同日修复：`ApplyPatchTool.WriteTextFileWithOutcomeAsync` 在 Windows 覆写路径复用 `AtomicFileReplacement.CommitAsync` 对 32、33、1175 执行有界重试并保留每次尝试前的目标边界/权限校验；`EditFileTool`、`WriteFileTool`、`ApplyPatchTool` 对可证明目标未变更的失败（替换前阶段、新建防覆盖、Windows 32/33/1175 瞬时冲突耗尽）返回普通工具失败并携带阶段、异常类型、HRESULT 与重试次数，1176/1177 与只读等未知/未完成结果仍保持阻断；`AgentLoop` 在阻断 `AgentResult.Error` 中附带原始工具错误。相关离线测试 `AtomicFileReplacementTests` / `EditAndWriteFileToolTests` / `ApplyPatchToolTests` 73/74 通过（1 项因受限环境缺少符号链接权限跳过）。
 
 ### 实施任务中的过度调查（研究备忘，未排期）
 

@@ -1087,13 +1087,17 @@ public sealed partial class AgentLoop
                         await PublishEventAsync(HostEventKind.ToolFinished,
                                                 new ToolExecutionOutcome(item.RoundCall.Preparation!, result),
                                                 CancellationToken.None).ConfigureAwait(false);
+                        const string baseError =
+                            "The tool execution is incomplete or left file outcomes unknown; later tools were stopped pending inspection.";
+                        var error = string.IsNullOrWhiteSpace(result.Content)
+                            ? baseError
+                            : $"{baseError} Tool error: {result.Content}";
                         return await FinishAsync(new AgentResult
                         {
                             Status = cancellationToken.IsCancellationRequested
                                 ? AgentStatus.Cancelled
                                 : AgentStatus.Failed,
-                            Error =
-                                "The tool execution is incomplete or left file outcomes unknown; later tools were stopped pending inspection.",
+                            Error          = error,
                             Steps          = steps,
                             ToolExecutions = toolExecutions,
                             Compactions    = compactions
