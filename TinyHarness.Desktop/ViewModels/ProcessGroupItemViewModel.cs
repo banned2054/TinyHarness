@@ -9,6 +9,19 @@ namespace TinyHarness.Desktop.ViewModels;
 ///     <para>承载一次运行的标题与过程；回答正文由时间线独立展示。</para>
 ///     <para>Holds one run's header and process; answer bodies remain separate timeline items.</para>
 /// </summary>
+/// <remarks>
+///     <para>
+///         折叠态只维护条目顺序、摘要与计数，并把分段标记为待刷新；首次展开或变化后再次展开时一次构建分段。
+///         已展开组的尾部追加只更新末段，更早位置或状态变化才按受影响范围刷新。组起点按日志原始位置维护，
+///         供时间线排序直接读取，无需扫描组内条目。
+///     </para>
+///     <para>
+///         While collapsed the group only maintains item order, summary and counts and marks segments stale; the
+///         first expansion, or re-expansion after changes, builds them once. Once expanded a tail append updates
+///         the last segment only, while earlier positions or state changes refresh the affected range. The run start
+///         tracks the original log position so timeline sorting reads it without scanning the group.
+///     </para>
+/// </remarks>
 public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
 {
     private readonly Dictionary<MessageItemViewModel, (bool HasBody, bool HasReasoning, bool IsInterrupted)>
@@ -16,8 +29,15 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
 
     private readonly HashSet<ConversationItemViewModel> _observedItems = [];
 
+    private readonly List<((Type ItemType, long Seq, string? Id) Old,
+        (Type ItemType, long Seq, string? Id) New)> _replacedIdentities = [];
+
+    private readonly HashSet<ProcessSegmentItemViewModel> _batchedSegments = [];
+    private int  _batchDepth;
     private bool _isExpanded;
     private bool _isRunning;
+    private bool _itemsOutOfOrder;
+    private bool _segmentsStale;
     private bool _userToggled;
 
     public ProcessGroupItemViewModel(long seq, string runId, string? modelLabel, bool isRunning) : base(seq)
@@ -37,7 +57,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     public string                                          RunId            { get; }
     public string                                          ModelLabel       { get; }
     public bool                                            HasRunModelLabel => !string.IsNullOrWhiteSpace(ModelLabel);
-    public ObservableCollection<ConversationItemViewModel> Items            { get; } = [];
+    public ObservableCollection<ConversationItemViewModel> Items            { get; } = new ConversationCollection();
 
     /// <summary>
     ///     <para>按正文边界分段后的展示投影；相邻思考和工具条目合并为独立折叠段。</para>
@@ -46,12 +66,61 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     ///         segment.
     ///     </para>
     /// </summary>
-    public ObservableCollection<ConversationItemViewModel> SegmentedItems { get; } = [];
+    public ObservableCollection<ConversationItemViewModel> SegmentedItems { get; } = new ConversationCollection();
 
     public RelayCommand ToggleCommand { get; }
     public bool         HasItems      => Items.Count > 0;
     public bool         IsRunning     => _isRunning;
     public string       Summary       => IsRunning ? "执行过程 · 运行中" : $"执行过程 · {Items.Count} 项";
+
+    /// <summary>
+    ///     <para>分段是否尚未反映当前条目；折叠态与批内保持待刷新。</para>
+    ///     <para>Whether segments still fail to reflect the current items; pending while collapsed and inside batches.</para>
+    /// </summary>
+    internal bool HasPendingSegments => _segmentsStale;
+
+    /// <summary>
+    ///     <para>已经执行的分段构建次数，供投影基准对照。</para>
+    ///     <para>Number of segment builds performed, for projection benchmarks.</para>
+    /// </summary>
+    internal int SegmentBuildCount { get; private set; }
+
+    /// <summary>
+    ///     <para>维护分段时累计访问的条目数，用于排查批处理内部的二次增长。</para>
+    ///     <para>Cumulative items visited while maintaining segments, used to detect quadratic growth inside a batch.</para>
+    /// </summary>
+    internal long SegmentTraversalCount { get; private set; }
+
+    /// <summary>
+    ///     <para>
+    ///         组内条目是否可能已偏离日志原始位置；跨批插入较早条目后置真，由批次收尾统一重排。
+    ///     </para>
+    ///     <para>
+    ///         Whether the items may have diverged from original log order; a cross-batch earlier insert sets it and
+    ///         the batch tail reorders once.
+    ///     </para>
+    /// </summary>
+    internal bool NeedsLogOrderSort => _itemsOutOfOrder;
+
+    /// <summary>
+    ///     <para>外部改动（如工具卡片换位）把组内条目移到更早位置时，登记为该批末需要重排。</para>
+    ///     <para>
+    ///         Marks the group as needing a batch-tail reorder when an external change moves an item to an earlier
+    ///         position.
+    ///     </para>
+    /// </summary>
+    internal void MarkItemsOutOfOrder() => _itemsOutOfOrder = true;
+
+    /// <summary>
+    ///     <para>
+    ///         组起点的日志排序键；未知占位（负序号）落到键空间末尾。
+    ///     </para>
+    ///     <para>
+    ///         The group start's log sort key; an unknown placeholder (negative sequence) lands at the end of the key
+    ///         space.
+    ///     </para>
+    /// </summary>
+    internal long StartKey => ConversationItemViewModel.LogOrderKey(Seq, RecordIndex);
 
     /// <summary>
     ///     <para>展开时返回自身，供视图按需实例化分段内容模板；折叠时为 null。</para>
@@ -67,7 +136,13 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         get => _isExpanded;
         private set
         {
-            if (SetProperty(ref _isExpanded, value)) OnPropertyChanged(nameof(ExpandedContent));
+            if (_isExpanded == value) return;
+
+            _isExpanded = value;
+            // 先在展开时补齐分段，再通知绑定，避免视图看到尚未构建的集合。
+            if (value && _segmentsStale) RefreshSegments();
+            OnPropertyChanged(nameof(IsExpanded));
+            OnPropertyChanged(nameof(ExpandedContent));
         }
     }
 
@@ -82,7 +157,167 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         OnPropertyChanged(nameof(Summary));
     }
 
+    /// <summary>
+    ///     <para>把组起点对齐到更早的有效日志位置；未知占位（负序号）由首个真实记录替换。</para>
+    ///     <para>
+    ///         Aligns the run start to an earlier valid log position; an unknown placeholder (negative sequence) is
+    ///         replaced by the first real record.
+    ///     </para>
+    /// </summary>
+    internal void AlignStart(long sequence, int recordIndex)
+    {
+        if (sequence < 0) return;
+        if (Seq < 0)
+        {
+            SetLogPosition(sequence, recordIndex);
+            return;
+        }
+
+        MoveToEarliest(sequence, recordIndex);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按日志原始位置稳定重排组内条目；只在确实出现逆序或跨批插入时执行，并交给调用方一次重建分段。
+    ///     </para>
+    ///     <para>
+    ///         Stably reorders the group's items by original log position; runs only after a real out-of-order or
+    ///         cross-batch insert, leaving the caller to rebuild segments once.
+    ///     </para>
+    /// </summary>
+    /// <returns>
+    ///     <para>是否实际改动了条目顺序。</para>
+    ///     <para>Whether the item order actually changed.</para>
+    /// </returns>
+    internal bool SortItemsInLogOrder()
+    {
+        _itemsOutOfOrder = false;
+        if (Items.Count < 2) return false;
+
+        var ordered = Items.Select((item, position) => (Item: item, Key: SortKey(item), Position: position))
+                           .OrderBy(entry => entry.Key).ThenBy(entry => entry.Position)
+                           .Select(entry => entry.Item).ToList();
+        if (ordered.SequenceEqual(Items)) return false;
+
+        // 排序本身就是集合重排；随后调用方按需重建一次分段，避免中途重分段。
+        ConversationProjection.Synchronize(Items, ordered);
+        _itemsOutOfOrder = false;
+        RefreshStart(ordered);
+        _segmentsStale = true;
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>合并一批条目期间挂起逐条计数、摘要通知与跨项分段重建。</para>
+    ///     <para>
+    ///         Suspends per-item count and summary notifications and cross-item segment rebuilds while a batch of
+    ///         items is merged.
+    ///     </para>
+    /// </summary>
+    internal void BeginBatch() => _batchDepth++;
+
+    private void BeginSegmentBatch(ProcessSegmentItemViewModel segment)
+    {
+        if (_batchedSegments.Add(segment)) segment.BeginSummaryBatch();
+    }
+
+    /// <summary>
+    ///     <para>结束一批合并：摘要与计数只通知一次，展开组待刷新的分段在此重建一次。</para>
+    ///     <para>
+    ///         Ends a batch: summary and counts notify once, and pending segments of an expanded group rebuild once
+    ///         here.
+    ///     </para>
+    /// </summary>
+    /// <summary>
+    ///     <para>批次收尾的一次性整理：先重排乱序条目，再重建待刷新的分段并通知一次计数与摘要。</para>
+    ///     <para>
+    ///         The batch-tail pass: reorders out-of-order items first, then rebuilds pending segments and notifies
+    ///         counts and summary once.
+    ///     </para>
+    /// </summary>
+    internal void CompleteBatch()
+    {
+        if (--_batchDepth > 0) return;
+
+        if (_segmentsStale && _isExpanded) RefreshSegments();
+        foreach (var segment in _batchedSegments) segment.CompleteSummaryBatch();
+        _batchedSegments.Clear();
+        OnPropertyChanged(nameof(HasItems));
+        OnPropertyChanged(nameof(Summary));
+    }
+
     private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs args)
+    {
+        TrackObservations(args);
+        if (args.Action == NotifyCollectionChangedAction.Replace && args.OldItems is not null &&
+            args.NewItems is not null)
+            for (var index = 0; index < Math.Min(args.OldItems.Count, args.NewItems.Count); index++)
+                if (args.OldItems[index] is ConversationItemViewModel oldItem &&
+                    args.NewItems[index] is ConversationItemViewModel newItem)
+                    _replacedIdentities.Add((SegmentIdentity(oldItem), SegmentIdentity(newItem)));
+        if (IsOutOfOrderChange(args)) _itemsOutOfOrder = true;
+
+        if (_batchDepth == 0)
+        {
+            OnPropertyChanged(nameof(HasItems));
+            OnPropertyChanged(nameof(Summary));
+        }
+
+        if (!_isExpanded)
+        {
+            _segmentsStale = true;
+            return;
+        }
+
+        // 已展开组总是先尝试尾部增量；批内其他结构变化推迟到批末重建一次。
+        if (TryAppendTail(args)) return;
+
+        _segmentsStale = true;
+        if (_batchDepth == 0) RefreshSegments(args);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         以常数次比较判断一次集合变化是否让组内条目偏离日志顺序。
+    ///     </para>
+    ///     <para>
+    ///         Decides with constant comparisons whether a collection change leaves the items out of log order.
+    ///     </para>
+    /// </summary>
+    private bool IsOutOfOrderChange(NotifyCollectionChangedEventArgs args)
+    {
+        if (Items.Count < 2) return false;
+        if (args.Action == NotifyCollectionChangedAction.Reset) return true;
+
+        // 尾部追加只在追加项日志位置早于其前驱时才破坏顺序（跨批逆序补入常见于此）。
+        if (args.Action == NotifyCollectionChangedAction.Add && args.NewStartingIndex == Items.Count - 1)
+        {
+            var last     = Items[^1];
+            var previous = Items[^2];
+            return ConversationItemViewModel.CompareLogPosition(previous.Seq, previous.RecordIndex, last.Seq,
+                                                                last.RecordIndex) > 0;
+        }
+
+        // 只比较变更位置前后的相邻项，避免每条记录都全量扫描。
+        var start = args.NewStartingIndex >= 0 ? args.NewStartingIndex : 0;
+        var end   = Math.Min(start + 1, Items.Count - 1);
+        for (var index = Math.Max(1, start); index <= end; index++)
+            if (ConversationItemViewModel.CompareLogPosition(Items[index - 1].Seq, Items[index - 1].RecordIndex,
+                                                             Items[index].Seq, Items[index].RecordIndex) > 0)
+                return true;
+        return false;
+    }
+
+    private void RefreshStart(List<ConversationItemViewModel> ordered)
+    {
+        var first = ordered[0];
+        AlignStart(first.Seq, first.RecordIndex);
+    }
+
+    private static long SortKey(ConversationItemViewModel item) =>
+        ConversationItemViewModel.LogOrderKey(item.Seq, item.RecordIndex);
+
+    private void TrackObservations(NotifyCollectionChangedEventArgs args)
     {
         if (args.Action == NotifyCollectionChangedAction.Reset)
         {
@@ -90,21 +325,16 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
             _observedItems.Clear();
             _messageStates.Clear();
             foreach (var item in Items) ObserveItem(item);
-        }
-        else
-        {
-            if (args.OldItems is not null)
-                foreach (var item in args.OldItems.OfType<ConversationItemViewModel>())
-                    StopObservingItem(item);
-
-            if (args.NewItems is not null)
-                foreach (var item in args.NewItems.OfType<ConversationItemViewModel>())
-                    ObserveItem(item);
+            return;
         }
 
-        OnPropertyChanged(nameof(HasItems));
-        OnPropertyChanged(nameof(Summary));
-        RefreshSegments(args);
+        if (args.OldItems is not null)
+            foreach (var item in args.OldItems.OfType<ConversationItemViewModel>())
+                StopObservingItem(item);
+
+        if (args.NewItems is not null)
+            foreach (var item in args.NewItems.OfType<ConversationItemViewModel>())
+                ObserveItem(item);
     }
 
     private void ObserveItem(ConversationItemViewModel item)
@@ -134,18 +364,128 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
             if (_messageStates.GetValueOrDefault(message) == state) return;
 
             _messageStates[message] = state;
-            RefreshSegments();
+            if (!_isExpanded || _batchDepth > 0)
+            {
+                _segmentsStale = true;
+                return;
+            }
+
+            if (!TryRefreshMessageState(message)) RefreshSegments();
             return;
         }
 
         if (sender is ToolActivityItemViewModel tool &&
-            args.PropertyName == nameof(ToolActivityItemViewModel.Name))
+            args.PropertyName == nameof(ToolActivityItemViewModel.Name) &&
+            _isExpanded                               && !_segmentsStale)
             foreach (var segment in SegmentedItems.OfType<ProcessSegmentItemViewModel>())
                 if (segment.Items.Contains(tool))
                 {
                     segment.RefreshSummary();
                     break;
                 }
+    }
+
+    /// <summary>
+    ///     <para>尾部追加单个条目时只更新末段，不重扫整组。</para>
+    ///     <para>Appends a single tail item by updating the last segment only, without rescanning the group.</para>
+    /// </summary>
+    private bool TryAppendTail(NotifyCollectionChangedEventArgs args)
+    {
+        if (_segmentsStale || _itemsOutOfOrder || args.Action != NotifyCollectionChangedAction.Add ||
+            args.NewItems is not { Count: 1 } added || added[0] is not ConversationItemViewModel item ||
+            args.NewStartingIndex != Items.Count - 1)
+            return false;
+
+        SegmentTraversalCount++;
+        if (item is MessageItemViewModel { HasProcessBody: true } message)
+        {
+            if (message.GetProcessReasoningProjection() is { } reasoning) AppendToTailSegment(reasoning);
+            SegmentedItems.Add(message);
+            return true;
+        }
+
+        AppendToTailSegment(item);
+        return true;
+    }
+
+    private void AppendToTailSegment(ConversationItemViewModel item)
+    {
+        if (SegmentedItems.Count > 0 && SegmentedItems[^1] is ProcessSegmentItemViewModel tail)
+        {
+            if (_batchDepth > 0) BeginSegmentBatch(tail);
+            tail.AppendItem(item);
+            return;
+        }
+
+        var segment = new ProcessSegmentItemViewModel([item]);
+        if (_batchDepth > 0) BeginSegmentBatch(segment);
+        SegmentedItems.Add(segment);
+    }
+
+    /// <summary>
+    ///     <para>按受影响范围刷新分段：末项状态变化就地刷新，其余位置的结构变化重建分段。</para>
+    ///     <para>
+    ///         Refreshes segments within the affected range: a last-item state change refreshes in place, while a
+    ///         structural change elsewhere rebuilds the segmentation.
+    ///     </para>
+    /// </summary>
+    private bool TryRefreshMessageState(MessageItemViewModel message)
+    {
+        if (_segmentsStale) return false;
+
+        if (TryRefreshTailMessage(message)) return true;
+
+        foreach (var segment in SegmentedItems.OfType<ProcessSegmentItemViewModel>())
+        {
+            if (!segment.Items.Contains(message)) continue;
+
+            if (message.HasProcessBody)
+            {
+                // 正文边界会改变分段结构，必须重建。
+                RefreshSegments();
+                return true;
+            }
+
+            SegmentTraversalCount++;
+            segment.RefreshSummary();
+            return true;
+        }
+
+        return SegmentedItems.Contains(message);
+    }
+
+    /// <summary>
+    ///     <para>末项在过程条目与正文边界之间变化时，只调整末段并追加正文条目。</para>
+    ///     <para>
+    ///         When the last item turns into a body boundary or changes within the last segment, only the last
+    ///         segment is adjusted and the body entry appended.
+    ///     </para>
+    /// </summary>
+    private bool TryRefreshTailMessage(MessageItemViewModel message)
+    {
+        if (SegmentedItems.Count == 0 || Items.Count == 0 || !ReferenceEquals(Items[^1], message)) return false;
+
+        SegmentTraversalCount++;
+        if (ReferenceEquals(SegmentedItems[^1], message)) return true;
+        if (SegmentedItems[^1] is not ProcessSegmentItemViewModel tail || !tail.Items.Contains(message)) return false;
+
+        if (!message.HasProcessBody)
+        {
+            tail.RefreshSummary();
+            return true;
+        }
+
+        var remaining = new List<ConversationItemViewModel>(tail.Items.Count);
+        foreach (var item in tail.Items)
+            if (!ReferenceEquals(item, message))
+                remaining.Add(item);
+
+        if (message.GetProcessReasoningProjection() is { } reasoning) remaining.Add(reasoning);
+        if (remaining.Count == 0) SegmentedItems.RemoveAt(SegmentedItems.Count - 1);
+        else tail.UpdateItems(remaining);
+
+        SegmentedItems.Add(message);
+        return true;
     }
 
     /// <summary>
@@ -157,6 +497,8 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     /// </summary>
     private void RefreshSegments(NotifyCollectionChangedEventArgs? change = null)
     {
+        SegmentBuildCount++;
+        SegmentTraversalCount += Items.Count;
         var previous = new Dictionary<(Type ItemType, long Seq, string? Id),
             (ProcessSegmentItemViewModel Segment, bool Expanded)>();
         foreach (var segment in SegmentedItems.OfType<ProcessSegmentItemViewModel>())
@@ -173,6 +515,12 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
                     newItems[index] is ConversationItemViewModel newItem &&
                     previous.TryGetValue(SegmentIdentity(oldItem), out var state))
                     previous[SegmentIdentity(newItem)] = state;
+
+        // 批内替换的条目未携带集合通知，用登记的身份映射补回分段复用。
+        foreach (var (oldIdentity, newIdentity) in _replacedIdentities)
+            if (previous.TryGetValue(oldIdentity, out var state))
+                previous[newIdentity] = state;
+        _replacedIdentities.Clear();
 
         var                              desired  = new List<ConversationItemViewModel>();
         var                              reused   = new HashSet<ProcessSegmentItemViewModel>();
@@ -195,6 +543,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
 
         AppendSegment(adjacent);
         ConversationProjection.Synchronize(SegmentedItems, desired);
+        _segmentsStale = false;
 
         void AppendSegment(List<ConversationItemViewModel>? items)
         {

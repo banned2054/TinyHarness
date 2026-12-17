@@ -8,19 +8,38 @@ namespace TinyHarness.Desktop.ViewModels;
 ///     <para>把正文消息之间连续的思考和工具活动作为一个可折叠过程段展示。</para>
 ///     <para>Groups consecutive reasoning and tool activity between body messages into a collapsible segment.</para>
 /// </summary>
+/// <remarks>
+///     <para>
+///         摘要与首图标由增量状态维护：追加条目只更新计数与有序去重标题，批量替换时一次重算，不再逐次遍历整段。
+///     </para>
+///     <para>
+///         The summary and leading icon are maintained incrementally: appending updates counters and ordered deduped
+///         tool titles only, while a batch replacement recomputes once instead of scanning the segment each time.
+///     </para>
+/// </remarks>
 public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
 {
-    private bool   _isExpanded;
+    private readonly List<string> _toolTitles = [];
+    private readonly HashSet<string> _toolTitleSet = new(StringComparer.Ordinal);
+    private bool _isExpanded;
+    private bool _hasInterrupted;
+    private bool _hasReasoning;
     private string _summaryText = string.Empty;
+    private ToolActivityItemViewModel? _firstTool;
+
+    // 摘要状态签名：标题集合或状态位变化才递增，用于跳过内容未变的重复拼接。
+    private int  _summaryRevision;
+    private int  _publishedSummaryRevision = -1;
+    private int _summaryBatchDepth;
 
     /// <summary>
     ///     <para>根据时间线顺序创建过程段，并默认收起。</para>
     ///     <para>Creates a process segment in timeline order and collapses it by default.</para>
     /// </summary>
     public ProcessSegmentItemViewModel(IReadOnlyList<ConversationItemViewModel> items) : base(
-         items.Count > 0 ? items[0].Seq : -1)
+        items.Count > 0 ? items[0].Seq : -1)
     {
-        Items         = new ObservableCollection<ConversationItemViewModel>(items);
+        Items         = new ConversationCollection(items);
         ToggleCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
         RefreshSummary();
     }
@@ -70,55 +89,166 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     }
 
     /// <summary>
+    ///     <para>
+    ///         段内摘要与首图标维护时累计访问的条目数，用于排查批处理内部的二次增长。
+    ///     </para>
+    ///     <para>
+    ///         Cumulative items visited while maintaining the summary and leading icon, used to detect quadratic
+    ///         growth inside a batch.
+    ///     </para>
+    /// </summary>
+    internal long SummaryTraversalCount { get; private set; }
+
+    /// <summary>
     ///     <para>优先使用段内首个工具的图标，没有工具时显示思考图标。</para>
     ///     <para>Uses the first tool icon when present, otherwise shows the reasoning icon.</para>
     /// </summary>
     public StreamGeometry LeadingIconStroke =>
-        Items.OfType<ToolActivityItemViewModel>().FirstOrDefault()?.IconStroke ?? ToolCallText.ThinkingIconStroke;
+        _firstTool?.IconStroke ?? ToolCallText.ThinkingIconStroke;
 
     /// <summary>
     ///     <para>段内首个工具或思考图标的填充路径；纯描边图标时为空。</para>
     ///     <para>Fill path for the first tool or reasoning icon; null for outline-only icons.</para>
     /// </summary>
-    public StreamGeometry? LeadingIconFill
-    {
-        get
-        {
-            var tool = Items.OfType<ToolActivityItemViewModel>().FirstOrDefault();
-            if (tool is not null) return tool.IconFill;
-
-            return Items.OfType<MessageItemViewModel>().Any(message => message.HasReasoning)
+    public StreamGeometry? LeadingIconFill =>
+        _firstTool is not null ? _firstTool.IconFill
+            : _hasReasoning
                 ? ToolCallText.ThinkingIconFill
                 : null;
-        }
-    }
 
     /// <summary>
-    ///     <para>增量更新段内条目，保留展开选择和未变化条目的控件。</para>
-    ///     <para>Updates segment items incrementally, retaining expansion and controls for unchanged items.</para>
+    ///     <para>
+    ///         增量更新段内条目，保留展开选择和未变化条目的控件。
+    ///     </para>
+    ///     <para>
+    ///         Updates segment items incrementally, retaining expansion and controls for unchanged items.
+    ///     </para>
     /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         集合同步与摘要重算都是整段遍历，统一计入 <see cref="SummaryTraversalCount" />。
+    ///     </para>
+    ///     <para>
+    ///         Both the collection sync and the summary recomputation walk the whole segment, so both are counted in
+    ///         <see cref="SummaryTraversalCount" />.
+    ///     </para>
+    /// </remarks>
     internal void UpdateItems(IReadOnlyList<ConversationItemViewModel> items)
     {
-        ConversationProjection.Synchronize(Items, items);
+        SummaryTraversalCount += ConversationProjection.Synchronize(Items, items);
         RefreshSummary();
     }
 
     /// <summary>
-    ///     <para>原地刷新折叠行文案和图标，不替换分段。</para>
-    ///     <para>Refreshes the collapsed row text and icons in place without replacing the segment.</para>
+    ///     <para>
+    ///         在段尾追加一条过程项并增量更新摘要，不替换分段实例，也不重扫整段。
+    ///     </para>
+    ///     <para>
+    ///         Appends one process item at the segment tail and updates the summary incrementally without replacing
+    ///         the segment or rescanning its items.
+    ///     </para>
+    /// </summary>
+    internal void AppendItem(ConversationItemViewModel item)
+    {
+        Items.Add(item);
+        SummaryTraversalCount++;
+        Accumulate(item);
+        PublishSummary();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         进入批处理：期间累积的摘要变化推迟到 <see cref="CompleteSummaryBatch" /> 统一发布一次。
+    ///     </para>
+    ///     <para>
+    ///         Enters batch mode: accumulated summary changes are deferred and published once by
+    ///         <see cref="CompleteSummaryBatch" />.
+    ///     </para>
+    /// </summary>
+    internal void BeginSummaryBatch() => _summaryBatchDepth++;
+
+    /// <summary>
+    ///     <para>结束批处理并发布一次摘要；未变化时跳过拼接。</para>
+    ///     <para>Ends batch mode and publishes the summary once, skipping the join when nothing changed.</para>
+    /// </summary>
+    internal void CompleteSummaryBatch()
+    {
+        if (--_summaryBatchDepth > 0) return;
+
+        PublishSummary();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         重算段内摘要与首图标：先按当前条目重建增量状态，再发布一次摘要，避免逐项扫描。
+    ///     </para>
+    ///     <para>
+    ///         Recomputes the summary and leading icon: rebuilds the incremental state from the current items and
+    ///         publishes it once instead of scanning per item.
+    ///     </para>
     /// </summary>
     internal void RefreshSummary()
     {
-        var tools       = Items.OfType<ToolActivityItemViewModel>().ToArray();
-        var messages    = Items.OfType<MessageItemViewModel>().ToArray();
-        var hasThinking = messages.Any(message => message.HasReasoning);
-        var labels      = new List<string>();
+        _toolTitles.Clear();
+        _toolTitleSet.Clear();
+        _firstTool       = null;
+        _hasReasoning    = false;
+        _hasInterrupted  = false;
+        _summaryRevision = 0;
+        // 重算后整体状态可能以不同顺序给出同样数量的变化，故强制发布一次。
+        _publishedSummaryRevision = -1;
+        SummaryTraversalCount    += Items.Count;
+        foreach (var item in Items) Accumulate(item);
+        PublishSummary();
+    }
 
-        if (hasThinking) labels.Add("已思考");
-        labels.AddRange(tools.Select(tool => tool.Title).Distinct(StringComparer.Ordinal));
-        if (messages.Any(message => message.IsInterrupted)) labels.Add("已中断");
+    private void Accumulate(ConversationItemViewModel item)
+    {
+        switch (item)
+        {
+            case ToolActivityItemViewModel tool:
+                if (_firstTool is null)
+                {
+                    _firstTool = tool;
+                    _summaryRevision++;
+                }
 
-        SummaryText = labels.Count == 0 ? "执行过程" : string.Join(" · ", labels);
+                if (_toolTitleSet.Add(tool.Title))
+                {
+                    _toolTitles.Add(tool.Title);
+                    _summaryRevision++;
+                }
+
+                break;
+            case MessageItemViewModel message:
+                if (message.HasReasoning && !_hasReasoning)
+                {
+                    _hasReasoning = true;
+                    _summaryRevision++;
+                }
+
+                if (message.IsInterrupted && !_hasInterrupted)
+                {
+                    _hasInterrupted = true;
+                    _summaryRevision++;
+                }
+
+                break;
+        }
+    }
+
+    private void PublishSummary()
+    {
+        if (_summaryBatchDepth > 0 || _summaryRevision == _publishedSummaryRevision) return;
+
+        _publishedSummaryRevision = _summaryRevision;
+        var labels = new List<string>(_toolTitles.Count + 2);
+        if (_hasReasoning) labels.Add("已思考");
+        labels.AddRange(_toolTitles);
+        if (_hasInterrupted) labels.Add("已中断");
+
+        SummaryText           =  labels.Count == 0 ? "执行过程" : string.Join(" · ", labels);
+        SummaryTraversalCount += labels.Count;
         OnPropertyChanged(nameof(LeadingIconStroke));
         OnPropertyChanged(nameof(LeadingIconFill));
     }

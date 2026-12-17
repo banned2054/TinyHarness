@@ -24,6 +24,17 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
 
     private ToolActivityStatus _status;
 
+    /// <summary>
+    ///     <para>
+    ///         最近一次结算事实的日志位置；早于它的事实不得覆盖当前展示。与继承的展示位置（最早调用事实）分离。
+    ///     </para>
+    ///     <para>
+    ///         The log position of the latest settlement fact; earlier facts never overwrite the display. It is
+    ///         kept apart from the inherited display position, which tracks the earliest invocation fact.
+    ///     </para>
+    /// </summary>
+    private (long Sequence, int RecordIndex) _settledPosition;
+
     public ToolActivityItemViewModel(ToolActivity activity, string? todoDiffSummary = null) : base(activity.Seq)
     {
         CallId               = activity.CallId;
@@ -36,7 +47,20 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
         _todoDiffSummary     = todoDiffSummary;
         CreatedAtText        = activity.CreatedAt.ToLocalTime().ToString("HH:mm");
         ToggleDetailsCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
+        _settledPosition     = (activity.Seq, 0);
     }
+
+    /// <summary>
+    ///     <para>最近一次结算事实的日志批次序号；较早事实不得覆盖它。</para>
+    ///     <para>The log batch sequence of the latest settlement fact; earlier facts never overwrite it.</para>
+    /// </summary>
+    internal long SettledSequence => _settledPosition.Sequence;
+
+    /// <summary>
+    ///     <para>最近结算事实在批次内的记录位置。</para>
+    ///     <para>The record position of the latest settlement fact inside its batch.</para>
+    /// </summary>
+    internal int SettledRecordIndex => _settledPosition.RecordIndex;
 
     public string CallId { get; }
 
@@ -169,8 +193,60 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
         return string.IsNullOrEmpty(summary) ? diffSummary : $"{summary} · {diffSummary}";
     }
 
-    /// <summary>结果事件到达：保持发起位置与参数，落定状态与结果。</summary>
-    public void Settle(ToolActivity settled)
+    /// <summary>
+    ///     <para>
+    ///         结果事件到达：保持发起位置与参数，落定状态与结果；日志合并时拒绝让较早事实覆盖较晚结算。
+    ///     </para>
+    ///     <para>
+    ///         Applies a result event in place while keeping the invocation position and arguments; during log merging
+    ///         an earlier fact never overwrites a later settlement.
+    ///     </para>
+    /// </summary>
+    /// <param name="settled">
+    ///     <para>本次落定事实；其 <c>Seq</c> 是日志批次序号。</para>
+    ///     <para>The settlement fact; its <c>Seq</c> is the log batch sequence.</para>
+    /// </param>
+    /// <param name="recordIndex">
+    ///     <para>该事实在其批次中的记录位置。</para>
+    ///     <para>The fact's record position inside its batch.</para>
+    /// </param>
+    public void Settle(ToolActivity settled) => Settle(settled, 0);
+
+    /// <summary>
+    ///     <para>按日志位置落定：拒绝早于最近结算的事实，避免历史合并时用较早事实覆盖较晚结果。</para>
+    ///     <para>
+    ///         Settles at a log position, rejecting facts earlier than the latest settlement so history merging never
+    ///         overwrites a later result with an earlier fact.
+    ///     </para>
+    /// </summary>
+    internal void Settle(ToolActivity settled, int recordIndex)
+    {
+        if (!IsLaterFact(settled.Seq, recordIndex)) return;
+        _settledPosition = (settled.Seq, recordIndex);
+        SettleCore(settled);
+    }
+
+    /// <summary>
+    ///     <para>比较两个日志位置，判断候选事实是否不早于当前结算结果。</para>
+    ///     <para>
+    ///         Compares two log positions to decide whether a candidate fact is not earlier than the current
+    ///         settlement.
+    ///     </para>
+    /// </summary>
+    internal static bool IsLaterFact(long sequence, int recordIndex, long currentSequence, int currentRecordIndex)
+    {
+        var sequenceComparison = sequence.CompareTo(currentSequence);
+        return sequenceComparison != 0 ? sequenceComparison > 0 : recordIndex >= currentRecordIndex;
+    }
+
+    private bool IsLaterFact(long sequence, int recordIndex) =>
+        IsLaterFact(sequence, recordIndex, _settledPosition.Sequence, _settledPosition.RecordIndex);
+
+    /// <summary>
+    ///     <para>应用已确认更新的落定事实，不重复做顺序校验。</para>
+    ///     <para>Applies an already validated settlement fact without repeating the order check.</para>
+    /// </summary>
+    internal void SettleCore(ToolActivity settled)
     {
         if (settled.McpSourceTitle is { } source && source != _mcpSourceTitle)
         {

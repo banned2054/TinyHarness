@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using TinyHarness.Desktop.ViewModels;
 
 namespace TinyHarness.Desktop.Utils;
@@ -10,23 +12,108 @@ namespace TinyHarness.Desktop.Utils;
 internal static class ConversationProjection
 {
     /// <summary>
-    ///     <para>按目标顺序插入、移动或移除条目，不清空集合。</para>
-    ///     <para>Inserts, moves, or removes items in target order without resetting the collection.</para>
+    ///     <para>
+    ///         按目标顺序同步集合。小变更保留逐项通知，大规模重排使用一次重置通知。
+    ///     </para>
+    ///     <para>
+    ///         Synchronizes the target order with individual notifications for small changes and one reset for
+    ///         large reorders.
+    ///     </para>
     /// </summary>
-    internal static void Synchronize(ObservableCollection<ConversationItemViewModel> current,
-                                     IReadOnlyList<ConversationItemViewModel>        desired)
+    /// <returns>
+    ///     <para>本次同步累计访问的元素次数，供投影基准计量。</para>
+    ///     <para>The number of element visits performed, used by projection benchmarks.</para>
+    /// </returns>
+    internal static int Synchronize(ObservableCollection<ConversationItemViewModel> current,
+                                    IReadOnlyList<ConversationItemViewModel>        desired)
     {
+        if (current.Count == 0)
+        {
+            foreach (var item in desired) current.Add(item);
+            return desired.Count;
+        }
+
+        // 大规模重排使用一次通知，避免逐次移动和维护索引造成二次增长。
+        if (current is ConversationCollection bulk && current.Count >= 64 && desired.Count >= 64)
+        {
+            var differences = 0;
+            for (var index = 0; index < Math.Min(current.Count, desired.Count); index++)
+                if (!ReferenceEquals(current[index], desired[index])) differences++;
+            if (differences >= 64)
+            {
+                bulk.ReplaceAll(desired);
+                return current.Count + desired.Count;
+            }
+        }
+
+        var desiredItems = new HashSet<ConversationItemViewModel>(desired);
+        var positions    = new Dictionary<ConversationItemViewModel, int>(current.Count);
+        for (var index = 0; index < current.Count; index++) positions[current[index]] = index;
+
+        var visited = desired.Count + current.Count;
         for (var index = 0; index < desired.Count; index++)
         {
             var item = desired[index];
+            visited++;
             if (index < current.Count && ReferenceEquals(current[index], item)) continue;
 
-            var existing = current.IndexOf(item);
-            if (existing >= 0) current.Move(existing, index);
-            else if (index < current.Count && !desired.Contains(current[index])) current[index] = item;
-            else current.Insert(index, item);
+            if (positions.TryGetValue(item, out var existing))
+            {
+                current.Move(existing, index);
+                // Move 只平移一个区间，同步区间内的映射即可保持索引有效。
+                visited += Reindex(positions, current, Math.Min(existing, index), Math.Max(existing, index));
+                continue;
+            }
+
+            if (index < current.Count && !desiredItems.Contains(current[index]))
+            {
+                positions.Remove(current[index]);
+                current[index] = item;
+                positions[item] = index;
+                continue;
+            }
+
+            current.Insert(index, item);
+            positions[item] = index;
+            visited += Reindex(positions, current, index + 1, current.Count - 1);
         }
 
-        while (current.Count > desired.Count) current.RemoveAt(current.Count - 1);
+        while (current.Count > desired.Count)
+        {
+            positions.Remove(current[^1]);
+            current.RemoveAt(current.Count - 1);
+        }
+
+        return visited;
+    }
+
+    /// <summary>
+    ///     <para>区间内元素位置变化后同步索引映射，返回访问次数。</para>
+    ///     <para>Re-indexes the given range after a positional change and returns the visits performed.</para>
+    /// </summary>
+    private static int Reindex(Dictionary<ConversationItemViewModel, int> positions,
+                               ObservableCollection<ConversationItemViewModel> current, int from, int to)
+    {
+        if (from > to) return 0;
+
+        for (var index = from; index <= to; index++) positions[current[index]] = index;
+        return to - from + 1;
+    }
+}
+
+internal sealed class ConversationCollection : ObservableCollection<ConversationItemViewModel>
+{
+    internal ConversationCollection() { }
+
+    internal ConversationCollection(IEnumerable<ConversationItemViewModel> items) : base(items) { }
+
+    internal void ReplaceAll(IReadOnlyList<ConversationItemViewModel> desired)
+    {
+        CheckReentrancy();
+        Items.Clear();
+        foreach (var item in desired) Items.Add(item);
+        OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+        OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+        OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
     }
 }

@@ -68,6 +68,8 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
 
     private MessageItemViewModel(MessageItemViewModel source) : base(source.Seq)
     {
+        // 投影副本沿用原条目的批内位置，避免在按日志位置排序时被排到批首。
+        CopyLogPositionFrom(source);
         Id                     = source.Id;
         Role                   = source.Role;
         _content               = string.Empty;
