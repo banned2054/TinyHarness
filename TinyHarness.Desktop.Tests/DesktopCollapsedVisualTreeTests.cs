@@ -612,14 +612,31 @@ public sealed class DesktopCollapsedVisualTreeTests
     {
         var group = new ProcessGroupItemViewModel(1, "run", "model", false);
         for (var index = 0; index < 20; index++) group.Items.Add(Tool(index + 1, "read_file"));
-        var thinking = Message(100, string.Empty, "thinking");
+        var thinking   = Message(100, string.Empty, "thinking");
+        var answerBody = Message(101, "intermediate answer");
         group.Items.Add(thinking);
+        group.Items.Add(answerBody);
+
+        Assert.That(group.IsExpanded, Is.False);
+        Assert.That(group.HasPendingSegments, Is.True, "折叠态把分段标记为待刷新。");
+        Assert.That(group.SegmentedItems, Is.Empty, "折叠时不得预先构建分段集合。");
         Assert.That(thinking.HasMarkdownBuilder, Is.False, "纯思考条目不创建 Builder。");
-        Assert.That(group.SegmentedItems.OfType<ProcessSegmentItemViewModel>().Sum(segment => segment.Items.Count),
-                    Is.GreaterThan(0));
-        foreach (var message in group.SegmentedItems.OfType<ProcessSegmentItemViewModel>()
-                                     .SelectMany(segment => segment.Items).OfType<MessageItemViewModel>())
-            Assert.That(message.HasMarkdownBuilder, Is.False, "折叠分组内消息不提前创建 Builder。");
+        Assert.That(answerBody.HasMarkdownBuilder, Is.False, "折叠分组内的正文消息不提前创建 Builder。");
+        Assert.That(group.Items.OfType<MessageItemViewModel>().All(message => !message.HasMarkdownBuilder), Is.True,
+                    "折叠分组内任何消息都不提前创建 Builder。");
+
+        group.ToggleCommand.Execute(null);
+
+        Assert.That(group.IsExpanded, Is.True);
+        Assert.That(group.HasPendingSegments, Is.False, "首次展开后补齐分段。");
+        var segments = group.SegmentedItems.OfType<ProcessSegmentItemViewModel>().ToArray();
+        Assert.That(segments, Has.Length.EqualTo(1), "正文边界前的工具与思考合成一个过程段。");
+        Assert.That(group.SegmentBuildCount, Is.EqualTo(1), "首次展开只构建一次分段。");
+        Assert.That(segments[0].Items.OfType<ToolActivityItemViewModel>().Count(), Is.EqualTo(20));
+        Assert.That(segments[0].Items.OfType<MessageItemViewModel>().Single(), Is.SameAs(thinking));
+        Assert.That(group.SegmentedItems[1], Is.SameAs(answerBody), "正文边界条目独立于分段集合。");
+        Assert.That(thinking.HasMarkdownBuilder, Is.False, "思考投影仍不创建 Builder。");
+        Assert.That(answerBody.HasMarkdownBuilder, Is.False, "分段折叠时不创建正文 Builder。");
         return Task.CompletedTask;
     }
 
