@@ -50,6 +50,13 @@ public sealed partial class SessionViewModel : ObservableObject
     private          bool                                          _consumeDraftWhenPasteSettles;
     internal ComposerImageDraft ImageDraft { get; } = new();
     private          long                                          _draftRevision;
+    private          bool                                          _historyBatchOpen;
+    private readonly List<ProcessGroupItemViewModel>               _historyTouchedGroups = [];
+    private          bool                                          _timelineNeedsSort;
+    private          long                                          _historySequenceCursor = -1;
+    private          int                                           _historyRecordIndex;
+    private          bool                                          _titleFromFallback;
+    private          (long Sequence, int RecordIndex)?             _titleSourcePosition;
     private          ModelReasoningEffort?                         _effort;
     private          bool                                          _established;
     private          bool                                          _hasUnreadCompletion;
@@ -277,7 +284,7 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     internal bool TargetIntentPending { get; private set; }
 
-    public ObservableCollection<ConversationItemViewModel> Items { get; } = [];
+    public ObservableCollection<ConversationItemViewModel> Items { get; } = new ConversationCollection();
     public ObservableCollection<string>                    WorkItems { get; } = [];
     public Task                                            Completion => _completion ?? Task.CompletedTask;
     public IReadOnlyList<ModelChoice>                      ModelOptions { get; init; } = [];
@@ -790,7 +797,8 @@ public sealed partial class SessionViewModel : ObservableObject
 
         var page = await new SessionHistoryReader().ReadPageAsync(StoreDirectory, Id, 200, _historyCursor,
                                                                   CancellationToken.None);
-        foreach (var item in page.Items) ApplyHistory(item);
+        // 正序向后分页：后续页是追加，不是向前补入，不需要按逆序 prepend 重排。
+        ApplyHistoryBatch(page.Items);
         _historyCursor = page.NextCursor;
         _historyLoaded = true;
         if (!string.IsNullOrEmpty(_runError) || page.Warning is not null)
@@ -1039,6 +1047,15 @@ public sealed partial class SessionViewModel : ObservableObject
 
     internal Task FlushStreamingAsync() => _streamingEvents.FlushAsync();
 
+    /// <summary>
+    ///     <para>直接应用一条实时事件，供回归测试在既定调度外验证历史与实时路径的隔离。</para>
+    ///     <para>
+    ///         Applies one live event directly so regression tests can verify isolation of the history and live paths
+    ///         outside the normal dispatcher schedule.
+    ///     </para>
+    /// </summary>
+    internal void ApplyLiveEvent(DesktopEvent update) => ApplyEvent(update);
+
     private ValueTask OnEventAsync(DesktopEvent update) => _streamingEvents.PublishAsync(update);
 
     private async ValueTask OnApprovalAsync(DesktopApproval? approval)
@@ -1068,7 +1085,9 @@ public sealed partial class SessionViewModel : ObservableObject
         switch (update.Kind)
         {
             case "title" when !string.IsNullOrWhiteSpace(update.Text) :
-                Title = update.Text;
+                Title                = update.Text;
+                _titleFromFallback   = false;
+                _titleSourcePosition = null;
                 break;
             case "text" when !string.IsNullOrEmpty(update.Text) :
                 EnsureStream(update.RunId).AppendText(update.Text);
@@ -1101,7 +1120,9 @@ public sealed partial class SessionViewModel : ObservableObject
                 UpdateNotices();
                 break;
             case "workspace-repair" when update.WorkspaceRepair is { } repair : ApplyWorkspaceRepair(repair); break;
-            case "history" when update.History is { } history :                 ApplyHistory(history); break;
+            case "history" when update.History is { } history :
+                ApplyLiveHistory(history, update.RunId);
+                break;
             case "image-observation" when update.ImageObservation is { } observation :
                 ApplyImageObservation(observation);
                 if (!string.IsNullOrWhiteSpace(observation.Message))
@@ -1121,7 +1142,7 @@ public sealed partial class SessionViewModel : ObservableObject
     {
         if (_stream is null)
         {
-            var group = EnsureProcessGroup(runId ?? _activeRunId ?? "unidentified-run", -1);
+            var group = EnsureProcessGroup(runId ?? _activeRunId ?? "unidentified-run", -1, 0);
             _stream = MessageItemViewModel.CreateStreaming();
             _stream.MarkInProcessGroup();
             group.Items.Add(_stream);
@@ -1130,125 +1151,419 @@ public sealed partial class SessionViewModel : ObservableObject
         return _stream;
     }
 
-    internal void ApplyHistory(SessionHistoryItem item)
+    /// <summary>
+    ///     <para>
+    ///         把一次历史读取作为批次提交：归组、摘要与计数只通知一次，展开组的分段在批末各重建至多一次。
+    ///     </para>
+    ///     <para>
+    ///         Commits one history read as a batch: grouping, summaries and counts notify once, and expanded groups
+    ///         rebuild their segments at most once at the end of the batch.
+    ///     </para>
+    /// </summary>
+    internal void ApplyHistoryBatch(IReadOnlyList<SessionHistoryItem> items, bool isPrepend = false)
     {
-        if (!_historyIds.Add(item.Id)) return;
-        if (item.ImageInput is { } input &&
-            _submittedImageDraft is { } submitted && submitted.Id == input.Id)
+        if (_historyBatchOpen)
         {
-            _submittedImageDraft = null;
-            ConfirmDraftConsumption(submitted.Revision);
+            foreach (var item in items) ApplyHistory(item, isPrepend);
+            return;
         }
-        if (item.Kind is SessionHistoryKind.User or SessionHistoryKind.Process or SessionHistoryKind.Final)
+
+        _historyBatchOpen = true;
+        if (isPrepend) _timelineNeedsSort = true;
+        try
         {
-            var replacedStream = item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Final ? _stream : null;
-            var role           = item.Kind == SessionHistoryKind.User ? MessageRole.User : MessageRole.Assistant;
-            if (role == MessageRole.User && Title == "新对话" && !string.IsNullOrWhiteSpace(item.Text))
-            {
-                var preview = SessionTitlePreview.FirstLine(item.Text);
-                if (preview.Length > 0) Title = preview;
-            }
-
-            var message = new MessageItemViewModel(new ConversationMessage(item.Sequence, item.Id, role,
-                                                                           item.Text ?? string.Empty,
-                                                                           DateTimeOffset.Now,
-                                                                           Reasoning : item.Reasoning))
-            {
-                ImageInput = item.ImageInput,
-                ReadImage = item.ImageInput is not null && StoreDirectory is { } directory
-                    ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
-                    : null,
-                ImageDraft = item.ImageInput is null ? null : ImageDraft,
-                ReportImageError = ShowError
-            };
-            if (replacedStream is not null) message.PreserveReasoningExpansion(replacedStream);
-
-            if (role == MessageRole.User)
-            {
-                if (item.ImageInput is { } imageInput) UpdateImageObservationHint(message, imageInput);
-                Items.Add(message);
-            }
-            else
-            {
-                var group = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence);
-                if (item.Kind == SessionHistoryKind.Process)
-                {
-                    message.MarkInProcessGroup();
-                    ReplaceStream(group, message);
-                }
-                else
-                {
-                    ReplaceStream(group, message.GetProcessReasoningProjection());
-                    message.TurnCopyTextSource = () => GetTurnCopyText(message);
-                    Items.Add(message);
-                }
-            }
+            foreach (var item in items) ApplyHistory(item, isPrepend);
         }
-        else if (item.Kind == SessionHistoryKind.Tool)
+        finally
         {
-            var key       = $"{item.RunId}:{item.InvocationId ?? item.CallId}";
-            var succeeded = item.Succeeded == true && item.State != "UnknownResult";
-            var status = item.State switch
-            {
-                "UnknownResult" => ToolActivityStatus.Unknown,
-                "KnownNotStarted" => item.Approval?.Contains("den", StringComparison.OrdinalIgnoreCase) == true
-                    ? ToolActivityStatus.Denied
-                    : ToolActivityStatus.NotStarted,
-                _ => succeeded ? ToolActivityStatus.Succeeded : ToolActivityStatus.Failed
-            };
-            var activity = new ToolActivity(item.Sequence, key, item.ToolName ?? "tool", item.ArgumentsJson,
-                                            status,
-                                            item.Text ?? item.Stdout,
-                                            item.NotStartedReason ??
-                                            item.PreparationError ?? (succeeded ? null : item.State),
-                                            DateTimeOffset.Now)
-            {
-                McpSourceTitle = item is { McpServerId: { } server, McpOriginalToolName: { } toolName }
-                    ? ToolCallText.FormatMcpSourceTitle(server, toolName, _factory.Redact)
-                    : item.Capability == ToolCapabilities.McpCall
-                        ? ToolCallText.GetMcpSourceTitle(item.Summary, _factory.Redact)
-                        : null
-            };
-            if (_tools.TryGetValue(key, out var existing))
-            {
-                existing.Settle(activity);
-            }
-            else
-            {
-                var tool = new ToolActivityItemViewModel(activity);
-                _tools.Add(key, tool);
-                tool.MarkInProcessGroup();
-                EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence).Items.Add(tool);
-            }
+            _historyBatchOpen = false;
+            CompleteHistoryBatch();
         }
     }
 
     /// <summary>
-    ///     <para>在原位置用正式过程条目替换临时流，避免移除再添加造成中间重分段。</para>
-    ///     <para>Replaces a temporary stream in place with its recorded process item, avoiding intermediate regrouping.</para>
+    ///     <para>
+    ///         批次收尾：重排可能乱序的过程组，并在需要时对受影响的顶层时间线排序一次，避免逐条排序。
+    ///     </para>
+    ///     <para>
+    ///         Ends a history batch: reorders groups that may be out of log order and sorts the affected top-level
+    ///         timeline once when needed, instead of sorting per record.
+    ///     </para>
     /// </summary>
-    private void ReplaceStream(ProcessGroupItemViewModel group, MessageItemViewModel? historyItem)
+    private void CompleteHistoryBatch()
     {
-        var stream = _stream;
-        _stream = null;
-        if (stream is not null)
-            foreach (var existing in _processGroups.Values)
-            {
-                var index = existing.Items.IndexOf(stream);
-                if (index < 0) continue;
+        var reordered = _timelineNeedsSort;
+        _timelineNeedsSort = false;
+        foreach (var group in _historyTouchedGroups)
+        {
+            if (group.Items.Count > 0 && group.NeedsLogOrderSort && group.SortItemsInLogOrder()) reordered = true;
+            group.CompleteBatch();
+        }
 
-                if (ReferenceEquals(existing, group) && historyItem is not null)
+        _historyTouchedGroups.Clear();
+        if (reordered) SortTimeline();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按日志原始顺序（批次序号与批内位置）归并一条历史记录，供测试和单条补全使用；历史路径从不消费实时流。
+    ///     </para>
+    ///     <para>
+    ///         Merges one history record in original log order (batch sequence and record position) for tests and
+    ///         single-item backfill; the history path never consumes the live stream.
+    ///     </para>
+    /// </summary>
+    internal void ApplyHistory(SessionHistoryItem item, bool isPrepend = false) =>
+        ApplyHistoryCore(item, isPrepend, false);
+
+    /// <summary>
+    ///     <para>实时历史事件：只有匹配当前活动 Run 的条目才允许消费临时流，其他来源按历史归并处理。</para>
+    ///     <para>
+    ///         A live history event: only an item matching the active run may consume the temporary stream; any
+    ///         other source merges as history.
+    ///     </para>
+    /// </summary>
+    private void ApplyLiveHistory(SessionHistoryItem item, string? eventRunId)
+    {
+        var targetRunId = item.RunId ?? eventRunId ?? item.TurnId;
+        ApplyHistoryCore(item, false, _activeRunId is not null && targetRunId == _activeRunId);
+    }
+
+    private void ApplyHistoryCore(SessionHistoryItem item, bool isPrepend, bool consumeStream)
+    {
+        if (!_historyIds.Add(item.Id)) return;
+        var recordIndex = NextRecordIndex(item.Sequence);
+        if (_historyBatchOpen)
+        {
+            ApplyHistoryRecord(item, recordIndex, isPrepend, consumeStream);
+            return;
+        }
+
+        // 批外单条归并同样进入一次微批：尾部整理乱序、分段与顶层排序，避免半途状态残留在组上。
+        _historyBatchOpen = true;
+        try
+        {
+            ApplyHistoryRecord(item, recordIndex, isPrepend, consumeStream);
+        }
+        finally
+        {
+            _historyBatchOpen = false;
+            CompleteHistoryBatch();
+        }
+    }
+
+    /// <summary>
+    ///     <para>同批次记录按到达顺序取得批内位置，跨批次重置；缺失序号按 0 处理。</para>
+    ///     <para>
+    ///         Records of the same batch take consecutive positions in arrival order and reset across batches;
+    ///         missing sequences use position zero.
+    ///     </para>
+    /// </summary>
+    private int NextRecordIndex(long sequence)
+    {
+        // 缺失序号的记录视为同一批，批内位置按到达顺序递增。
+        var cursor = Math.Max(sequence, 0);
+        if (cursor != _historySequenceCursor)
+        {
+            _historySequenceCursor = cursor;
+            _historyRecordIndex    = 0;
+        }
+
+        return _historyRecordIndex++;
+    }
+
+    private void ApplyHistoryRecord(SessionHistoryItem item, int recordIndex, bool isPrepend, bool consumeStream)
+    {
+        // 只有匹配当前活动请求的实时事件才可消费待确认的图片草稿；历史重放不得清空或消费当前草稿。
+        if (consumeStream &&
+            item.ImageInput is { } input &&
+            _submittedImageDraft is { } submitted &&
+            submitted.Id == input.Id)
+        {
+            _submittedImageDraft = null;
+            ConfirmDraftConsumption(submitted.Revision);
+        }
+
+        if (item.Kind == SessionHistoryKind.User)
+        {
+            var user = NewHistoryMessage(item, MessageRole.User, recordIndex);
+            if (item.ImageInput is { } imageInput) UpdateImageObservationHint(user, imageInput);
+            ApplyHistoryFallbackTitle(item, recordIndex);
+            InsertTopLevel(user, isPrepend);
+            return;
+        }
+
+        if (item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Final)
+        {
+            var message = NewHistoryMessage(item, MessageRole.Assistant, recordIndex);
+            var stream  = consumeStream ? _stream : null;
+            if (stream is not null) message.PreserveReasoningExpansion(stream);
+            if (item.Kind == SessionHistoryKind.Process)
+            {
+                message.MarkInProcessGroup();
+                var group = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+                ReplaceStream(group, message, stream);
+                return;
+            }
+
+            var finalGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+            ReplaceStream(finalGroup, message.GetProcessReasoningProjection(), stream);
+            message.TurnCopyTextSource = () => GetTurnCopyText(message);
+            InsertTopLevel(message, isPrepend);
+            return;
+        }
+
+        if (item.Kind != SessionHistoryKind.Tool) return;
+        var key = $"{item.RunId}:{item.InvocationId ?? item.CallId}";
+        if (_tools.TryGetValue(key, out var existing))
+        {
+            // 展示位置取最早调用事实，结算只接受较晚事实：二者互不覆盖。
+            var moved   = existing.MoveToEarliest(item.Sequence, recordIndex);
+            var settled = ExistingLaterFact(item, recordIndex, existing);
+            if (!moved && !settled) return;
+
+            if (settled) existing.Settle(NewToolActivity(item, key), recordIndex);
+            if (moved)
+            {
+                _timelineNeedsSort = true;
+                if (_processGroups.TryGetValue(item.RunId ?? item.TurnId, out var owner))
+                    owner.AlignStart(item.Sequence, recordIndex);
+                MarkGroupForSort(existing);
+            }
+
+            return;
+        }
+
+        var activity = NewToolActivity(item, key);
+        var tool     = new ToolActivityItemViewModel(activity);
+        tool.SetLogPosition(item.Sequence, recordIndex);
+        _tools.Add(key, tool);
+        tool.MarkInProcessGroup();
+        var processGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+        BeginGroupBatch(processGroup);
+        processGroup.Items.Add(tool);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断候选工具事实是否晚于已有结算结果；仅较晚事实可以刷新结算状态与结果。
+    ///     </para>
+    ///     <para>
+    ///         Decides whether a candidate tool fact is later than the settled result; only a later fact may refresh
+    ///         the settlement state and result.
+    ///     </para>
+    /// </summary>
+    private static bool ExistingLaterFact(SessionHistoryItem item, int recordIndex,
+                                          ToolActivityItemViewModel existing) =>
+        ToolActivityItemViewModel.IsLaterFact(item.Sequence, recordIndex, existing.SettledSequence,
+                                              existing.SettledRecordIndex);
+
+    /// <summary>
+    ///     <para>
+    ///         该工具条目所在的组因展示位置前移而可能乱序，登记为需要批末重排。
+    ///     </para>
+    ///     <para>
+    ///         The group containing this tool item may be out of order because the display position moved earlier;
+    ///         flags it for the batch-tail reorder.
+    ///     </para>
+    /// </summary>
+    private void MarkGroupForSort(ToolActivityItemViewModel tool)
+    {
+        foreach (var group in _processGroups.Values)
+            if (group.Items.Contains(tool))
+            {
+                BeginGroupBatch(group);
+                group.MarkItemsOutOfOrder();
+                return;
+            }
+    }
+
+    /// <summary>
+    ///     <para>在本次批处理内只对每个过程组进入一次批量模式，结束由批次收尾统一完成。</para>
+    ///     <para>
+    ///         Enters batch mode once per process group within the current batch; the batch tail completes it.
+    ///     </para>
+    /// </summary>
+    private void BeginGroupBatch(ProcessGroupItemViewModel group)
+    {
+        // 只有历史批次才挂起逐项刷新；实时路径保持逐条增量语义。
+        if (!_historyBatchOpen || _historyTouchedGroups.Contains(group)) return;
+
+        group.BeginBatch();
+        _historyTouchedGroups.Add(group);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在原位置用正式历史条目替换临时流，避免移除再添加造成中间重分段；没有流时直接追加。
+    ///     </para>
+    ///     <para>
+    ///         Replaces the temporary stream in place with its recorded history item, avoiding intermediate
+    ///         regrouping; appends directly when no stream is active.
+    ///     </para>
+    /// </summary>
+    private void ReplaceStream(ProcessGroupItemViewModel group, MessageItemViewModel? historyItem,
+                               MessageItemViewModel? stream)
+    {
+        if (stream is not null)
+        {
+            _stream = null;
+            var owner = FindStreamOwner(stream, out var index);
+            if (owner is not null)
+            {
+                if (ReferenceEquals(owner, group) && historyItem is not null)
                 {
-                    existing.Items[index] = historyItem;
+                    BeginGroupBatch(owner);
+                    owner.Items[index] = historyItem;
                     return;
                 }
 
-                existing.Items.RemoveAt(index);
-                break;
+                BeginGroupBatch(owner);
+                owner.Items.RemoveAt(index);
+                if (owner.Items.Count == 0 && !ReferenceEquals(owner, group) && !owner.IsExpanded)
+                    RemoveEmptyGroup(owner);
             }
+        }
 
-        if (historyItem is not null) group.Items.Add(historyItem);
+        if (historyItem is null) return;
+
+        BeginGroupBatch(group);
+        group.AlignStart(historyItem.Seq, historyItem.RecordIndex);
+        group.Items.Add(historyItem);
     }
+
+    private ProcessGroupItemViewModel? FindStreamOwner(MessageItemViewModel stream, out int index)
+    {
+        foreach (var existing in _processGroups.Values)
+        {
+            index = existing.Items.IndexOf(stream);
+            if (index >= 0) return existing;
+        }
+
+        index = -1;
+        return null;
+    }
+
+    private void RemoveEmptyGroup(ProcessGroupItemViewModel group)
+    {
+        if (_processGroups.TryGetValue(group.RunId, out var mapped) && ReferenceEquals(mapped, group))
+            _processGroups.Remove(group.RunId);
+        Items.Remove(group);
+    }
+
+    /// <summary>
+    ///     <para>把组外消息放入时间线，历史路径不消费实时流，也不改变活动 Run。</para>
+    ///     <para>
+    ///         Places a top-level message in the timeline; the history path never consumes the live stream or
+    ///         changes the active run.
+    ///     </para>
+    /// </summary>
+    private void InsertTopLevel(ConversationItemViewModel item, bool isPrepend)
+    {
+        Items.Add(item);
+        // 批内不在逐条记录排序：登记本次插入可能改变顶层顺序，由批次收尾统一整理一次。
+        if (isPrepend) _timelineNeedsSort = true;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         只用首个有可见首行的用户消息确定回退标题；较晚消息不覆盖它，宿主或事件给定的标题也不被改写。
+    ///     </para>
+    ///     <para>
+    ///         Uses only the first user message with a visible first line to derive a fallback title; later messages
+    ///         never overwrite it, and host- or event-provided titles are never rewritten.
+    ///     </para>
+    /// </summary>
+    private void ApplyHistoryFallbackTitle(SessionHistoryItem item, int recordIndex)
+    {
+        if (string.IsNullOrWhiteSpace(item.Text)) return;
+        if (!_titleFromFallback && Title != "新对话") return;
+        if (_titleSourcePosition is { } known &&
+            !ConversationItemViewModel.IsEarlierLogPosition(item.Sequence, recordIndex, known.Sequence,
+                                                             known.RecordIndex))
+            return;
+
+        var preview = SessionTitlePreview.FirstLine(item.Text);
+        if (preview.Length == 0) return;
+
+        _titleSourcePosition = (item.Sequence, recordIndex);
+        _titleFromFallback   = true;
+        Title                = preview;
+    }
+
+    private MessageItemViewModel NewHistoryMessage(SessionHistoryItem item, MessageRole role, int recordIndex)
+    {
+        var message = new MessageItemViewModel(new ConversationMessage(item.Sequence, item.Id, role,
+                                                                       item.Text ?? string.Empty,
+                                                                       DateTimeOffset.Now,
+                                                                       Reasoning : item.Reasoning))
+        {
+            ImageInput = item.ImageInput,
+            ReadImage = item.ImageInput is not null && StoreDirectory is { } directory
+                ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
+                : null,
+            ImageDraft = item.ImageInput is null ? null : ImageDraft,
+            ReportImageError = ShowError
+        };
+        message.SetLogPosition(item.Sequence, recordIndex);
+        return message;
+    }
+
+    private ToolActivity NewToolActivity(SessionHistoryItem item, string key)
+    {
+        var succeeded = item.Succeeded == true && item.State != "UnknownResult";
+        var status = item.State switch
+        {
+            "UnknownResult" => ToolActivityStatus.Unknown,
+            "KnownNotStarted" => item.Approval?.Contains("den", StringComparison.OrdinalIgnoreCase) == true
+                ? ToolActivityStatus.Denied
+                : ToolActivityStatus.NotStarted,
+            _ => succeeded ? ToolActivityStatus.Succeeded : ToolActivityStatus.Failed
+        };
+        return new ToolActivity(item.Sequence, key, item.ToolName ?? "tool", item.ArgumentsJson, status,
+                                item.Text ?? item.Stdout,
+                                item.NotStartedReason ??
+                                item.PreparationError ?? (succeeded ? null : item.State),
+                                DateTimeOffset.Now)
+        {
+            McpSourceTitle = item is { McpServerId: { } server, McpOriginalToolName: { } toolName }
+                ? ToolCallText.FormatMcpSourceTitle(server, toolName, _factory.Redact)
+                : item.Capability == ToolCapabilities.McpCall
+                    ? ToolCallText.GetMcpSourceTitle(item.Summary, _factory.Redact)
+                    : null
+        };
+    }
+
+    /// <summary>
+    ///     <para>按日志书序稳定排列时间线顶层项：过程组按组起点，消息按其日志位置。</para>
+    ///     <para>
+    ///         Stably orders timeline top-level entries by log order: groups by their earliest item, messages by
+    ///         their own log position.
+    ///     </para>
+    /// </summary>
+    internal void SortTimeline()
+    {
+        var ordered = Items.Select((item, position) => (Item: item, Key: TimelineSortKey(item), Position: position))
+                           .OrderBy(entry => entry.Key)
+                           .ThenBy(entry => entry.Position)
+                           .Select(entry => entry.Item)
+                           .ToList();
+        ConversationProjection.Synchronize(Items, ordered);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         顶层项的排序键：过程组直接用维护的组起点（不再扫描组内条目），消息取自身日志位置。
+    ///     </para>
+    ///     <para>
+    ///         The timeline sort key: a process group reads its maintained run start (no scan of its items), while a
+    ///         message uses its own log position.
+    ///     </para>
+    /// </summary>
+    private static long TimelineSortKey(ConversationItemViewModel item) =>
+        item is ProcessGroupItemViewModel group
+            ? group.StartKey
+            : ConversationItemViewModel.LogOrderKey(item.Seq, item.RecordIndex);
 
     /// <summary>
     ///     <para>
@@ -1293,12 +1608,21 @@ public sealed partial class SessionViewModel : ObservableObject
         _stream = null;
     }
 
-    private ProcessGroupItemViewModel EnsureProcessGroup(string runId, long sequence)
+    private ProcessGroupItemViewModel EnsureProcessGroup(string runId, long sequence, int recordIndex)
     {
-        if (_processGroups.TryGetValue(runId, out var existing)) return existing;
+        if (_processGroups.TryGetValue(runId, out var existing))
+        {
+            var previousKey = existing.StartKey;
+            if (sequence >= 0) existing.AlignStart(sequence, recordIndex);
+            if (existing.StartKey != previousKey) _timelineNeedsSort = true;
+            return existing;
+        }
+
         var group = new ProcessGroupItemViewModel(sequence, runId, _runLabels.GetValueOrDefault(runId),
                                                   IsRunning && runId == _activeRunId);
+        group.AlignStart(sequence, recordIndex);
         _processGroups.Add(runId, group);
+        if (Items.Count > 0 && TimelineSortKey(Items[^1]) > group.StartKey) _timelineNeedsSort = true;
         Items.Add(group);
         return group;
     }
