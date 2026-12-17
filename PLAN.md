@@ -6,7 +6,7 @@
 
 ## 当前活动计划
 
-- [Desktop 无缝会话时间线与按需历史渲染计划](Docs/desktop-conversation-rendering-and-paging-plan.md) 已开展 M1、M2，当前处理 M2 历史批量投影与实时流式分离。M3、M4 尚未实施。
+- [Desktop 无缝会话时间线与按需历史渲染计划](Docs/desktop-conversation-rendering-and-paging-plan.md) 已开展 M1、M2、M3。M3 有界扫描、轻量目录与续聊解耦已在本地实施并记录验证结果（Core 3854 通过／1 既有失败，Desktop 602 通过，win-x64 NativeAOT 发布与 `--offline-smoke` 退出 0），待 review 后提交。M4 尚未实施。
 
 - [多模态输入支持计划](Docs/multimodal-input-plan.md#native-image-progress)的三个图片阶段均已在本地提交。[辅助视觉模型](Docs/multimodal-input-plan.md#vision-model)完成 8 轮审查，[MCP 图片理解](Docs/multimodal-input-plan.md#vision-mcp)完成 5 轮审查。各阶段记录保留原生图片遗留项、受限环境回归失败及真实环境未验范围。
 
@@ -32,6 +32,14 @@
 后续可用同一实施任务对比静态提示、运行中提醒和可选的阶段切换。重点观察模型反复确认同一结论后，新增实验是否仍会改变实现决策。若已有足够证据，可尝试保留已确认事实与真实阻塞，压缩调查上下文，引导模型先完成一个可独立验证的修改。
 
 评估时记录首次有效修改耗时、最终交付质量、必要验证是否完成，以及正常调查被误打断的频率。只读诊断任务不以源码修改衡量进展。暂不据此恢复全模型默认预算上限，也不按耗时或调用次数强制切换阶段。
+
+### 跨平台进程输出编码统一（低优先级，未排期）
+
+2026-12-17，Windows Desktop 通过 `host/direct` 运行 `dotnet test` 时，stdout 中的中文测试状态出现乱码。现有 Windows PowerShell UTF-8 握手未覆盖这条路径。现象与按 GBK 解码 UTF-8 一致，尚未取得原始字节确认。
+
+- 在进程执行层统一处理 Direct 和各类 Shell 的输出，供宿主与沙箱复用。分别捕获 stdout、stderr 原始字节并有界流式解码，保留跨块字符，不按程序名维护白名单。
+- 候选顺序为显式编码、BOM、严格 UTF-8、平台回退。Windows 保留现有控制台握手并评估本地代码页回退。macOS 和 Linux 优先 UTF-8，尊重已有 Locale，不强制覆盖 `LC_ALL`。
+- 先用原始字节复核 Windows 案例，再分平台验证 Direct 与 Shell、跨块字符及会话回放。明确混合编码、误判和已输出文本无法回退时的处理方式。子进程内部读错文件的问题另行处理。
 
 ### Windows PowerShell 5.1 默认读取无 BOM UTF-8 文件乱码（第一阶段引导已完成）
 

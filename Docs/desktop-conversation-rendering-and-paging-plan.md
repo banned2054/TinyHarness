@@ -73,6 +73,14 @@
 
 ### 3.3 M3：有界扫描、轻量目录与续聊解耦
 
+**2026-12-17 本地实施与验证**：Core 新增 [SessionHistoryCatalog](../TinyHarness.Core/Services/Persistence/SessionHistoryCatalog.cs)，`SessionLogScanner` 增加起始偏移／序号续扫与批次字节区间＋SHA-256 摘要回调。首次打开在一次可靠前缀扫描中同时经严格 `ProjectionBuilder.BuildMetadata` 产出轻量元数据并建立目录：纯文本 1 次扫描，图片对账与兼容恢复在同一前缀内最多 3 次；滚动、展开、复制与追加核对只定位批次或续扫后缀，不计入完整扫描。目录记录文件身份、捕获长度、`UpperSequence`、警告、批次偏移／长度／摘要、序号与批内位置及 Turn／Run／消息／工具关联键，不跨回调持有 `JsonDocument` 元素。正常追加按稳定历史 ID 合并；截断、同长度替换、错误偏移、摘要或身份不匹配时废弃目录并有界重建；墓碑优先、路径校验、`SessionPlacementOverlay` 归属叠加、半行警告与严格恢复逐字段一致。按需读取核对文件身份、批次身份、偏移非负且不溢出并落在可靠范围内；页读取保持正序、游标、200 项与 8 MiB UTF-8 投影预算，单项超限明确报错。运行时继续从严格快照执行 `SessionResume.Restore`，`OfflineSmoke.cs` 未改。
+
+Desktop 把元数据就绪（共享任务）、首屏与视口详情读取分离，移除发送、迁移确认、切换模型、切换权限四处 `while (HasMoreHistory)` 循环；切换会话取消旧视口请求，提交前核对选择代次，正常取消与切换后的迟到失败都不进入提示，取消后可重试；首屏共享读取不因切换中断，后台 Runtime 独立运行。`GetTurnCopyTextAsync` 从目录按需补读本轮过程组之前尚未挂载的说明段并合并未落盘的内存回复，按稳定 ID 去重、纯思考与工具不参与，同批多条记录按批内位置保持日志书序，`Seq <= reply.Seq` 截止，超过 8 MiB 明确报错，取消返回 null；视图仅在完整成功时写剪贴板，失败经会话提示通道展示。
+
+已验证：[SessionHistoryCatalogTests](../TinyHarness.Tests/SessionHistoryCatalogTests.cs) 10 项通过（与旧读取逐字段对照元数据／图片补充／警告、纯文本 1 次与图片 ≤ 3 次扫描、追加／同长度替换／截断／错误偏移／损坏尾行／墓碑／归属叠加／预算临界）；[DesktopHistoryLifecycleTests](../TinyHarness.Desktop.Tests/DesktopHistoryLifecycleTests.cs) 4 项通过（阻塞详情读取时四条操作路径进入运行时流程、切换视口不中断后台运行、A → B → A 迟到页按代次丢弃并可在取消后重试、未落盘回复与多条 final 的复制截止、超限失败经提示通道报告且取消不产生文本）。`TinyHarness.Tests` 3854 通过／18 跳过／1 失败（`SessionResumeTests.CommitAndResume_PreserveProtocolFieldsAndCompactionStateForTheNextRequest(True)`，本轮 diff 未触及摘要扣留路径，推断为既有失败）；`TinyHarness.Desktop.Tests` 602 通过／4 跳过。win-x64 Release NativeAOT 发布退出 0、完整日志 0 警告；原生产物 `--offline-smoke` 退出 0（进程独立 TEMP/TMP，fixture 已清理，产物与日志保留在 `C:\Code\Temp\tinyharness-m3-aot`）。
+
+未验证：真实 GUI 点击复制写入系统剪贴板与真实窗口切换；A → B → A 本轮在 ViewModel 级以 `IsSelected` 切换覆盖，未在 `MainWindowViewModel` 级重放；M3 正序分页下“回复已挂载而同 Run 更早正文未挂载”的情形实际不可达，目录补读分支只由去重与合并用例覆盖。观察到在 ViewModel 级先经迁移确认路径（`OpenRuntimeAsync(true)`）打开运行时再发送时运行未在 20 s 内完成；该路径在界面上只对旧会话可用，本轮未深究。
+
 #### 读取与元数据
 
 - Desktop 首次打开复用 `SessionLogScanner` 的可靠前缀校验。普通纯文本日志一次正向扫描同时建立元数据和目录。图片对账与兼容恢复允许在同一前缀内追加至多两次扫描，保留先确定图片来源、再关联早期 Turn、Run 和补充输入的语义。每个有效快照最多三次全前缀扫描，滚动、展开、复制只定位所需批次。冷启动仍为 O(S)，尾部优先指先呈现最新内容。
@@ -101,6 +109,8 @@
 
 #### 滚动稳定性
 
+- **切换窗口后阅读位置跳动与追底中断（2026-12-17 反馈，M4 待解决）**。展开长执行过程及内部工具结果后，滚动到中段，切到其他应用再切回同一会话，已完成会话也会跳到别处。运行中原本跟随最新内容时，切回后可能跳到中段并停止追底。先在不触发分页的场景复现，再叠加双向窗口验证。
+- 记录窗口失活与激活前后的焦点目标、`BringIntoView` 请求、`Offset`、`Extent`、`Viewport` 和追底状态，核实焦点恢复或布局变化是否触发滚动。当前 `BottomFollowScrollViewer` 根据纵向偏移变化重新判定追底，触发源尚未确认。窗口切换引起的被动滚动不得改变用户阅读意图，保留折叠按钮的键盘操作。
 - 先验证 Avalonia 12.2.0 的 `IScrollAnchorProvider` 和 `ScrollViewer.RegisterAnchorCandidate`。框架与手动补偿只选一个负责同一次变化。手动模式在提交前记录稳定可见消息身份和视口相对 Y，布局后按同一消息的 Y 差修正当前 Offset，保留水平位置。锚点失效时回退到仍可见的相邻项，禁止直接按总 Extent 增量补偿并发变化。
 - `BottomFollowScrollViewer` 区分用户滚动、追底、布局钳制和锚点修正。拖动滑块及惯性滚动时继续预取，尽量延迟改变 Extent，接近窗口边界时优先使用已准备的缓冲。提交前重取锚点，用户改变意图或切换会话时取消过期补偿和排队追底。内部思考滚动与主时间线独立。
 
@@ -128,6 +138,8 @@
 | 图片补充、超长工具输出、超过窗口预算及接近日志上限 | 完整扫描次数、累计读取字节、缓存峰值、切换会话后保留量及降级行为 |
 
 ### 4.2 分阶段通过条件
+
+- **M4 真机窗口切换回归**。展开长过程组和工具结果，让获得焦点的折叠按钮滚出视口，反复切换应用并返回。已完成会话停在中段时，同一可见锚点的相对 Y 误差应 ≤ 1 DIP。运行中分别验证后台无新增和持续流式增长，原先追底时切回后应保持真实底部并继续跟随，主动上滚暂停后应保持阅读位置，手动回到底部后恢复跟随。
 
 - **M1 Headless**：实际挂载并完成布局，统计构造次数和挂载数量。折叠组与分段内部列表、未展开工具详情及思考正文控件构造数为零，用户、系统、纯思考消息不创建 Markdown Renderer 或 Builder。覆盖首片段、空白后首个正文、绑定重入、折叠期间生成、反复展开后继续生成及历史替换，正文逐字一致。验证图片内联、右键再引用、复制和自动展开收起。
 - **M2**：折叠历史及实时组不重建分段，展开时一次构建，已展开组每批至多一次整体重建。验证跨批同 Run、工具逆序结算、分段状态保留、旧历史与新流并发、草稿不被误消费。对照累计遍历量排查批处理内部的二次增长。
