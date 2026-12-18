@@ -1,0 +1,1269 @@
+using System.Text;
+using TinyHarness.Core.Exceptions;
+using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Services.Persistence;
+
+namespace TinyHarness.Desktop.ViewModels;
+
+/// <summary>
+///     <para>视图上报的时间线视口快照：视口高度、偏移、内容总高，以及可见顶层项的排序键区间。</para>
+///     <para>
+///         The timeline viewport snapshot reported by the view: viewport height, offset, extent, and the sort-key range
+///         of the visible top-level items.
+///     </para>
+/// </summary>
+public sealed record TimelineViewport(
+    double ViewportHeight,
+    double OffsetY,
+    double ExtentHeight,
+    long?  FirstVisibleKey,
+    long?  LastVisibleKey);
+
+/// <summary>
+///     <para>历史展示各层预算：完整时间线阈值、窗口记录与顶层项上限、常驻正文、单组条目与正文上限。</para>
+///     <para>
+///         Per-layer history display budgets: the full-timeline threshold, window record and top-level caps, resident
+///         body bytes, and the per-group item and body caps.
+///     </para>
+/// </summary>
+internal sealed record HistoryBudget(
+    int  FullTimelineRecords,
+    int  WindowRecords,
+    int  WindowTopLevelItems,
+    long WindowBodyBytes,
+    int  GroupItems,
+    long GroupBodyBytes)
+{
+    internal static readonly HistoryBudget Default = new(2_400, 2_400, 600, 32L * 1024 * 1024, 400, 4L * 1024 * 1024);
+}
+
+/// <summary>
+///     <para>
+///         会话历史的展示窗口：首屏从目录尾部呈现最新内容，预算内自动补齐完整轻量时间线；超出预算时维护
+///         已挂载窗口的首尾位置、两端标记与远离视口一端的淘汰，同会话只保留一个在途读取，历史警告与运行
+///         状态分别维护。
+///     </para>
+///     <para>
+///         The display window of session history: the first screen shows the latest content from the catalog tail and
+///         fills the complete lightweight timeline within budget; above budget it maintains the mounted window's ends,
+///         the end flags, and eviction of the end away from the viewport, keeps one in-flight read per session, and
+///         maintains history notices apart from run status.
+///     </para>
+/// </remarks>
+/// <remarks>
+///     <para>
+///         窗口首尾表示当前已挂载的范围；目录中位于首尾之外的记录通过相邻窗口读取挂载，因此被淘汰的内容仍可
+///         按需读回。每条方向的高水位记录本次窗口重建以来该端到达过的最远目录位置，用于判定无进展并停止
+///         自动循环。
+///     </para>
+///     <para>
+///         The window ends describe the currently mounted range; catalog records outside them mount through adjacent
+///         window reads, so evicted content reads back on demand. Each direction's high-water mark records the farthest
+///         catalog position reached since the window was rebuilt, which is how no-progress is detected to stop the
+///         automatic loop.
+///     </para>
+/// </remarks>
+public sealed partial class SessionViewModel
+{
+    private const int    MaxPageItems             = SessionHistoryReader.MaxPageItems;
+    private const int    MaxPageBytes             = SessionHistoryReader.MaxPageBytes;
+    private const double MinimumPrefetchDistance  = 1200;
+    private const int    ShrunkPrefetchPageItems  = 50;
+    private const double PrefetchShrinkRatio      = 0.75;
+    private const int    MaxCachedHistorySessions = 3;
+
+    // 跨会话预算：未选中但仍保留目录与窗口的会话，按最近未选中顺序排队；超出上限时释放最久未选中者。
+    // Cross-session budget: unselected sessions that still keep a catalog and window, queued by deselection order; the
+    // least recently deselected one is released above the cap.
+    private static readonly List<SessionViewModel> ResidentHistorySessions = [];
+    private static readonly object                 ResidentHistoryGate     = new();
+
+    private HistoryBudget                              _budget = HistoryBudget.Default;
+    private (long Sequence, int RecordIndex)?          _windowFirst;
+    private (long Sequence, int RecordIndex)?          _windowLast;
+    private bool                                       _hasEarlierHistory;
+    private bool                                       _hasLaterHistory;
+    private bool                                       _windowed;
+    private bool                                       _earlierStalled;
+    private bool                                       _laterStalled;
+    private bool                                       _historyReadFailed;
+    private long                                       _residentBodyBytes;
+    private int                                        _catalogVersion;
+    private string                                     _historyNotice        = string.Empty;
+    private string                                     _historyLimitNotice   = string.Empty;
+    private string                                     _historyFailureNotice = string.Empty;
+    private Task?                                      _viewportPump;
+    private Task?                                      _pumpDriver;
+    private TimelineViewport?                          _viewport;
+    private HistoryWindowDirection?                    _prefetchDirection;
+    private readonly HashSet<(long Sequence, int Index)>         _overflowPositions   = [];
+    private readonly Dictionary<ConversationItemViewModel, long> _residentItemBytes   = [];
+    private readonly Dictionary<ProcessGroupItemViewModel, HashSet<string>> _groupHistoryIds = [];
+    private readonly Dictionary<ToolActivityItemViewModel, HashSet<string>> _toolHistoryIds = [];
+    private SessionHistoryCatalog? _factCatalog;
+    private long _factCatalogVersion = -1;
+    private HashSet<string> _catalogFactIds = new(StringComparer.Ordinal);
+    private readonly HashSet<ConversationItemViewModel>          _windowMountedItems  = [];
+    private readonly Dictionary<string, bool>                    _expandedRuns        = new(StringComparer.Ordinal);
+    private bool                                                 _mountingWindow;
+
+    /// <summary>
+    ///     <para>目录起点之前是否仍有未挂载的历史；由窗口提交与淘汰后刷新。</para>
+    ///     <para>Whether unmounted history remains before the window start; refreshed after window commits and eviction.</para>
+    /// </summary>
+    public bool HasEarlierHistory
+    {
+        get => _hasEarlierHistory;
+        private set => SetProperty(ref _hasEarlierHistory, value);
+    }
+
+    /// <summary>
+    ///     <para>窗口终点之后是否仍有未挂载的历史（被淘汰的新内容或尚未读取的追加）。</para>
+    ///     <para>Whether unmounted history remains after the window end (evicted newer content or unread appends).</para>
+    /// </summary>
+    public bool HasLaterHistory
+    {
+        get => _hasLaterHistory;
+        private set => SetProperty(ref _hasLaterHistory, value);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         历史读取警告：目录截断、单项超限或读取失败；与运行状态分开维护，正常分批不产生提示。
+    ///     </para>
+    ///     <para>
+    ///         History read notices: catalog truncation, oversized items, or read failures; maintained apart from run
+    ///         status, and normal paging never produces one.
+    ///     </para>
+    /// </summary>
+    public string HistoryNotice
+    {
+        get => _historyNotice;
+        private set
+        {
+            if (SetProperty(ref _historyNotice, value)) OnPropertyChanged(nameof(HasHistoryNotice));
+        }
+    }
+
+    public bool HasHistoryNotice => HistoryNotice.Length > 0;
+
+    /// <summary>
+    ///     <para>视口上报命令：视图在布局与滚动后传入 <see cref="TimelineViewport" />，驱动自动补齐与预取。</para>
+    ///     <para>The viewport report command: the view passes a <see cref="TimelineViewport" /> after layout and scrolling to drive auto-fill and prefetch.</para>
+    /// </summary>
+    public RelayCommand<TimelineViewport?> ViewportChangedCommand { get; private set; } = null!;
+
+    /// <summary>
+    ///     <para>测试注入点：缩小各层预算以强制启用有界窗口；生产不设置。</para>
+    ///     <para>Test seam shrinking the per-layer budgets to force the bounded window; production leaves it unset.</para>
+    /// </summary>
+    internal HistoryBudget? TestHistoryBudget
+    {
+        get => _budget;
+        set
+        {
+            _budget = value ?? HistoryBudget.Default;
+            if (_catalog is not null) _windowed = _catalog.EntryCount > _budget.FullTimelineRecords;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         测试注入点：改写单次窗口读取的投影字节预算，用于以小样例验证单项超限报告；生产不设置则使用 8 MiB。
+    ///     </para>
+    ///     <para>
+    ///         Test seam overriding one window read's projection byte budget to verify oversized-item reports on small
+    ///         samples; production leaves it unset and uses 8 MiB.
+    ///     </para>
+    /// </summary>
+    internal int? TestWindowPageBytes { get; set; }
+
+    /// <summary>
+    ///     <para>当前已挂载的历史记录数（顶层项加组内条目），供预算测试核对。</para>
+    ///     <para>The number of currently mounted history records (top-level items plus group items), for budget tests.</para>
+    /// </summary>
+    internal int ResidentRecordCount => MountedRecordCount();
+
+    internal long ResidentBodyBytes => _residentBodyBytes;
+
+    /// <summary>
+    ///     <para>当前窗口是否处于有界模式。</para>
+    ///     <para>Whether the window currently runs in bounded mode.</para>
+    /// </summary>
+    internal bool IsWindowedHistory => _windowed;
+
+    /// <summary>
+    ///     <para>是否仍持有历史目录；跨会话预算释放缓存后为 false。</para>
+    ///     <para>Whether the history catalog is still held; false after the cross-session budget releases the cache.</para>
+    /// </summary>
+    internal bool HasHistoryCatalog => _catalog is not null;
+
+    /// <summary>
+    ///     <para>当前窗口覆盖的首尾位置；测试用于核对覆盖推进与淘汰边界。</para>
+    ///     <para>The covered ends of the current window; tests use them to check coverage advance and eviction bounds.</para>
+    /// </summary>
+    internal ((long Sequence, int RecordIndex)? First, (long Sequence, int RecordIndex)? Last) WindowCoverage =>
+        (_windowFirst, _windowLast);
+
+    /// <summary>
+    ///     <para>最近一次补齐任务；测试用它等待自动补齐、预取与淘汰结束。</para>
+    ///     <para>The most recent fill task; tests await it to wait for automatic fill, prefetch, and eviction to settle.</para>
+    /// </summary>
+    internal Task HistoryPumpCompletion => _pumpDriver ?? Task.CompletedTask;
+
+    /// <summary>
+    ///     <para>跨会话预算下当前仍保留历史的未选中会话数。</para>
+    ///     <para>The number of unselected sessions still keeping history under the cross-session budget.</para>
+    /// </summary>
+    internal static int ResidentHistorySessionCount
+    {
+        get
+        {
+            lock (ResidentHistoryGate) return ResidentHistorySessions.Count;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         测试接缝：在当前需求上运行补齐泵并返回其任务，与视图上报触发的自动补齐等价；生产不调用。
+    ///     </para>
+    ///     <para>
+    ///         Test seam running the fill pump for the current demand and returning its task, equivalent to what a
+    ///         viewport report drives; never called in production.
+    ///     </para>
+    /// </summary>
+    internal Task PumpHistoryAsync() => _pumpDriver = PumpViewportAsync();
+
+    /// <summary>
+    ///     <para>记录视图上报的视口快照，并在几何变化时清除无进展标记，按当前需求启动或加入预取。</para>
+    ///     <para>
+    ///         Records the viewport snapshot reported by the view, clears no-progress flags when the geometry moved, and
+    ///         starts or joins prefetching for the current demand.
+    ///     </para>
+    /// </summary>
+    /// <param name="viewport">
+    ///     <para>视口几何与可见键区间。</para>
+    ///     <para>The viewport geometry and visible key range.</para>
+    /// </param>
+    internal void UpdateViewport(TimelineViewport viewport)
+    {
+        if (_viewport != viewport)
+        {
+            if (_viewport is { } previous)
+            {
+                // 锚点键反映阅读方向；同一项内滚动时，仅在布局尺寸不变时使用偏移。
+                var movement = previous.FirstVisibleKey is { } oldKey && viewport.FirstVisibleKey is { } newKey
+                    ? newKey.CompareTo(oldKey) : 0;
+                if (movement == 0 && previous.ExtentHeight == viewport.ExtentHeight &&
+                    previous.ViewportHeight == viewport.ViewportHeight)
+                    movement = viewport.OffsetY.CompareTo(previous.OffsetY);
+                if (movement != 0)
+                    _prefetchDirection = movement < 0 ? HistoryWindowDirection.Earlier : HistoryWindowDirection.Later;
+            }
+            _viewport = viewport;
+            // 视口变化是新信息：之前判为无进展或失败的方向重新允许自动请求。
+            // A viewport change is new information: directions previously stalled or failed may be requested again.
+            _earlierStalled = false;
+            _laterStalled   = false;
+            _historyReadFailed = false;
+        }
+
+        _pumpDriver = PumpViewportAsync();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         共享首屏加载：建立目录后先呈现最新内容；条目数在完整时间线阈值内时后台补齐到起点，否则启用
+    ///         有界窗口等待视口上报。首屏提交不因选择代次变化而丢弃，与 M3 的共享首屏语义一致。
+    ///     </para>
+    ///     <para>
+    ///         The shared first-screen load: after the catalog is built it shows the latest content first; within the
+    ///         full-timeline threshold it fills to the start in the background, otherwise it enables the bounded window and
+    ///         waits for viewport reports. The first-screen commit is never dropped by a selection change, matching M3.
+    ///     </para>
+    /// </summary>
+    private async Task LoadFirstHistoryAsync()
+    {
+        if (Id is null || StoreDirectory is null) return;
+        await EnsureMetadataLoadedAsync();
+        if (_catalog is not { } catalog) return;
+        var generation = _historyGeneration;
+        // 目录条目数决定首屏策略：预算内一次补齐完整时间线，超预算只呈现尾部并启用双向窗口。
+        // The catalog entry count decides the first-screen strategy: within budget the complete timeline is filled at
+        // once; above budget only the tail is shown and the bidirectional window is enabled.
+        _windowed = catalog.EntryCount > _budget.FullTimelineRecords;
+        _catalogVersion = catalog.CatalogVersion;
+        // 窗口模式首屏只读取窗口预算内的尾部条目，避免先超量加载再整体淘汰。
+        // In windowed mode the first screen reads only a tail within the window budget, avoiding an oversized load
+        // followed by wholesale eviction.
+        var firstItems = _windowed ? Math.Clamp(_budget.WindowRecords, 1, MaxPageItems) : MaxPageItems;
+        await ReadAndCommitWindowAsync(HistoryWindowDirection.Tail, firstItems, CancellationToken.None,
+                                       requireSelected: false);
+        _historyLoaded = true;
+        NotifyWindowEnds();
+        if (generation != _historyGeneration) return;
+        _pumpDriver = PumpViewportAsync();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按当前需求补齐历史：加入同一在途读取，并在其结束后重新评估，直到没有需求、无进展或失败。
+    ///     </para>
+    ///     <para>
+    ///         Fills history for the current demand: joins the single in-flight read and re-evaluates after it ends,
+    ///         until there is no demand, no progress, or a failure.
+    ///     </para>
+    /// </summary>
+    private async Task PumpViewportAsync()
+    {
+        var generation = _historyGeneration;
+        while (true)
+        {
+            var task = _viewportPump ??= RunViewportPumpAsync();
+            try
+            {
+                await task;
+            }
+            finally
+            {
+                // 只清除本次观察到的任务：期间可能已被新泵替换。
+                // Only clears the task this call observed: a new pump may already have replaced it.
+                if (ReferenceEquals(_viewportPump, task)) _viewportPump = null;
+            }
+
+            // 期间切换过会话则不再自动续泵：切回后由视口上报或显式加载重新评估。
+            // Never continue automatically after a session switch in between: a viewport report or an explicit load
+            // re-evaluates after switching back.
+            if (generation != _historyGeneration || _viewportPump is not null || CurrentDemand() is null) return;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         预取泵：每轮按最新视口与两端标记选择一个方向读取并提交一页；取消与切换代次不进入提示，
+    ///         读取失败只写入历史警告并停止自动循环，直到视口或目录变化。
+    ///     </para>
+    ///     <para>
+    ///         The prefetch pump: each round picks one direction from the latest viewport and end flags, then reads and
+    ///         commits one page; cancellation and selection generations never surface, while read failures only write
+    ///         the history notice and stop the automatic loop until the viewport or catalog changes.
+    ///     </para>
+    /// </summary>
+    private async Task RunViewportPumpAsync()
+    {
+        var cancellation = _viewportCancellation ??= new CancellationTokenSource();
+        var token        = cancellation.Token;
+        var generation   = _historyGeneration;
+        try
+        {
+            while (generation == _historyGeneration && CurrentDemand() is { } demand)
+                if (!await ReadAndCommitWindowAsync(demand.Direction, demand.MaxItems, token)) return;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // 正常取消（切换会话）：清空在途状态，允许后续重试，不进入提示。
+            // A normal cancellation (session switch): clear the in-flight state, allow retries, and raise no notice.
+        }
+        catch (SessionStoreException) when (generation != _historyGeneration)
+        {
+            // 切换后的迟到失败按迟到结果丢弃。
+            // A late failure after a switch counts as a late result and is discarded.
+        }
+        catch (Exception exception)
+        {
+            // 读取失败：历史警告独立于运行状态，不把会话标为「操作失败」，并停止自动循环直到视口或目录变化。
+            // A read failure: the history notice stays apart from run status, the session is not marked as failed, and
+            // the automatic loop stops until the viewport or catalog changes.
+            _historyReadFailed    = true;
+            _historyFailureNotice = exception.Message;
+            RefreshHistoryNotice();
+        }
+        finally
+        {
+            if (ReferenceEquals(_viewportCancellation, cancellation))
+            {
+                _viewportCancellation = null;
+                cancellation.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         计算当前需求：完整时间线模式持续补齐到起点；窗口模式在首屏不满或接近任一端时预取，重叠区域
+    ///         保持阅读方向，无进展或失败的方向不再自动请求。
+    ///     </para>
+    ///     <para>
+    ///         Computes the current demand: full-timeline mode keeps filling to the start; window mode prefetches when the
+    ///         first screen is insufficient or either end is near, retaining the reading direction in overlapping
+    ///         prefetch regions. A stalled or failed direction is never requested automatically again.
+    ///     </para>
+    /// </summary>
+    private (HistoryWindowDirection Direction, int MaxItems)? CurrentDemand()
+    {
+        if (_catalog is null || !_historyLoaded || _historyReadFailed) return null;
+        var pageSize = _residentBodyBytes > _budget.WindowBodyBytes * PrefetchShrinkRatio
+            ? ShrunkPrefetchPageItems
+            : MaxPageItems;
+        pageSize = Math.Min(pageSize, Math.Clamp(_budget.WindowRecords, 1, MaxPageItems));
+        var earlier = _hasEarlierHistory && !_earlierStalled;
+        var later   = _hasLaterHistory && !_laterStalled;
+        if (!_windowed)
+        {
+            // 完整时间线：预算内补齐到起点，不依赖视口。
+            // Full timeline: fill to the start within budget without relying on the viewport.
+            if (earlier) return (HistoryWindowDirection.Earlier, pageSize);
+            return later ? (HistoryWindowDirection.Later, pageSize) : null;
+        }
+
+        // 窗口模式等待视图上报视口后再决定方向与距离。
+        // Window mode waits for the view's viewport report before deciding direction and distance.
+        if (_viewport is not { } viewport) return null;
+        var threshold = Math.Max(2 * viewport.ViewportHeight, MinimumPrefetchDistance);
+        var toTop     = Math.Max(0, viewport.OffsetY);
+        var toBottom  = Math.Max(0, viewport.ExtentHeight - viewport.ViewportHeight - viewport.OffsetY);
+        var uncovered = viewport.ExtentHeight < viewport.ViewportHeight;
+        var nearEarlier = uncovered || toTop <= threshold;
+        var nearLater   = toBottom <= threshold;
+        if (nearEarlier && nearLater)
+        {
+            // 双端预取区重叠时固定方向，避免淘汰对端后又立即将其读回。
+            _prefetchDirection ??= earlier && (!later || toTop <= toBottom)
+                ? HistoryWindowDirection.Earlier
+                : HistoryWindowDirection.Later;
+            if (_prefetchDirection == HistoryWindowDirection.Earlier)
+                return earlier ? (HistoryWindowDirection.Earlier, pageSize) : null;
+            return later ? (HistoryWindowDirection.Later, pageSize) : null;
+        }
+
+        if (nearEarlier && earlier)
+        {
+            _prefetchDirection = HistoryWindowDirection.Earlier;
+            return (HistoryWindowDirection.Earlier, pageSize);
+        }
+        if (!nearLater || !later) return null;
+        _prefetchDirection = HistoryWindowDirection.Later;
+        return (HistoryWindowDirection.Later, pageSize);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         读取并提交一个窗口：首屏之外先核对追加，使淘汰的新内容与实时落盘记录进入目录；提交前核对选择
+    ///         代次，切换后的迟到页丢弃。该方向未把高水位推得更远时判定无进展并停止自动循环。
+    ///     </para>
+    ///     <para>
+    ///         Reads and commits one window: outside the first screen it reconciles appends first so evicted newer content
+    ///         and recorded live items enter the catalog; the selection generation is checked before commit and late pages
+    ///         after a switch are discarded. A direction that fails to push its high-water mark further counts as no
+    ///         progress and stops the automatic loop.
+    ///     </para>
+    /// </summary>
+    /// <returns>
+    ///     <para>是否取得进展且未被代次丢弃。</para>
+    ///     <para>Whether progress was made and the generation still matched.</para>
+    /// </returns>
+    private async Task<bool> ReadAndCommitWindowAsync(HistoryWindowDirection direction, int maxItems,
+                                                      CancellationToken token, bool requireSelected = true)
+    {
+        var catalog    = _catalog!;
+        var generation = _historyGeneration;
+        var traceSelection = TraceSelection;
+        var traceSelectionStart = TraceSelectionStart;
+        if (direction != HistoryWindowDirection.Tail)
+        {
+            var freshStart = HistoryTrace.Start();
+            await catalog.EnsureFreshAsync(token);
+            if (HistoryTrace.Enabled)
+                HistoryTrace.Record(new TraceEvent(TraceKind.Fresh, Session: TraceSession, Selection: traceSelection,
+                                                   Direction: (int)direction, DurationMs: HistoryTrace.Elapsed(freshStart)));
+            if (catalog.CatalogVersion != _catalogVersion)
+            {
+                _catalogVersion = catalog.CatalogVersion;
+                // 目录追加或重建后，窗口之外可能出现新的可读记录。
+                // After an append or rebuild, readable records may exist beyond the window.
+                _earlierStalled = false;
+                _laterStalled   = false;
+                RefreshEndFlags();
+            }
+        }
+
+        var anchor = direction switch
+        {
+            HistoryWindowDirection.Earlier => _windowFirst,
+            HistoryWindowDirection.Later   => _windowLast,
+            _                              => null
+        };
+        var traceStart = HistoryTrace.Start();
+        var window = await catalog.ReadWindowAsync(
+                                                       new HistoryWindowRequest(direction, anchor, maxItems,
+                                                                                TestWindowPageBytes ?? MaxPageBytes),
+                                                       token);
+        if (HistoryTrace.Enabled)
+            HistoryTrace.Record(new TraceEvent(TraceKind.Page, Session: TraceSession, Selection: traceSelection,
+                                               Direction: (int)direction, DurationMs: HistoryTrace.Elapsed(traceStart),
+                                               Bytes: window.BytesRead, Count: window.Items.Count, HasLater: window.HasLater));
+        if (requireSelected && generation != _historyGeneration) return false;
+        if (_historyFailureNotice.Length > 0)
+        {
+            _historyFailureNotice = string.Empty;
+            RefreshHistoryNotice();
+        }
+        // 无进展的窗口不提交：提交会把对端内容淘汰后再判为无效，白白损失已挂载内容。
+        // A window with no progress is never committed: committing would evict the other end before it is judged
+        // useless and lose mounted content for nothing.
+        if (!WouldAdvance(window, direction))
+        {
+            Stall(direction);
+            return false;
+        }
+
+        var projectionStart = HistoryTrace.Start();
+        var allocated = HistoryTrace.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
+        CommitWindow(window, direction);
+        if (HistoryTrace.Enabled)
+        {
+            HistoryTrace.Record(new TraceEvent(TraceKind.Projection, Session: TraceSession, Selection: traceSelection,
+                                               Direction: (int)direction, DurationMs: HistoryTrace.Elapsed(projectionStart),
+                                               Count: window.Items.Count, AllocatedBytes: GC.GetAllocatedBytesForCurrentThread() - allocated,
+                                               Gc0: GC.CollectionCount(0), Gc1: GC.CollectionCount(1), Gc2: GC.CollectionCount(2),
+                                               HasLater: HasLaterHistory, ProcessAllocatedBytes: GC.GetTotalAllocatedBytes(false),
+                                               HeapBytes: GC.GetTotalMemory(false)));
+            if (direction == HistoryWindowDirection.Tail)
+            {
+                TraceFirstPageReady = true;
+                HistoryTrace.Record(new TraceEvent(TraceKind.FirstPage, Session: TraceSession, Selection: traceSelection,
+                                                   DurationMs: HistoryTrace.Elapsed(traceSelectionStart), Count: window.Items.Count));
+            }
+        }
+        // 内容未覆盖视口时已向一端补齐：暂停自动请求另一端，避免两端互相淘汰而空转。
+        // Content does not cover the viewport and one end was filled: the automatic request for the other end is
+        // paused so the two ends never evict each other in a loop.
+        if (UncoveredViewport())
+        {
+            if (direction == HistoryWindowDirection.Earlier) _laterStalled = true;
+            else _earlierStalled = true;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断一个窗口是否会把指定一端的覆盖位置推得更远；首屏总是推进，其余方向以边界是否严格前移为准。
+    ///     </para>
+    ///     <para>
+    ///         Decides whether a window would push the covered position of the given end further; the first screen
+    ///         always advances, other directions count only when the bound strictly moves.
+    ///     </para>
+    /// </summary>
+    private bool WouldAdvance(HistoryWindow window, HistoryWindowDirection direction)
+    {
+        switch (direction)
+        {
+            case HistoryWindowDirection.Tail:
+                return true;
+            case HistoryWindowDirection.Earlier:
+                return EarliestPosition(window) is { } earliest &&
+                       (_windowFirst is not { } first || IsEarlier(earliest, first));
+            default:
+                var latest = LatestPosition(window);
+                return latest is { } bound && (_windowLast is not { } last || IsEarlier(last, bound));
+        }
+    }
+
+    private void Stall(HistoryWindowDirection direction)
+    {
+        if (direction == HistoryWindowDirection.Earlier) _earlierStalled = true;
+        else _laterStalled = true;
+    }
+
+    /// <summary>
+    ///     <para>当前上报的视口是否未被内容覆盖（内容总高小于视口高度）。</para>
+    ///     <para>Whether the reported viewport is not covered by content (extent height below viewport height).</para>
+    /// </summary>
+    private bool UncoveredViewport() =>
+        _viewport is { } viewport && viewport.ExtentHeight < viewport.ViewportHeight;
+
+    private static bool IsEarlier((long Sequence, int RecordIndex) left, (long Sequence, int RecordIndex) right) =>
+        ConversationItemViewModel.CompareLogPosition(left.Sequence, left.RecordIndex, right.Sequence,
+                                                     right.RecordIndex) < 0;
+
+    /// <summary>
+    ///     <para>
+    ///         提交一个窗口：按 M2 批次归并条目并使用目录给出的真实批内位置，推进对应一端的覆盖位置与标记，
+    ///         淘汰远离视口的一端回到预算内，并维护历史警告与读取警告。
+    ///     </para>
+    ///     <para>
+    ///         Commits one window: merges items as one M2 batch with the catalog's true in-batch positions, advances the
+    ///         covered position and flag at that end, evicts the end away from the viewport back within budget, and
+    ///         maintains history notices and read warnings.
+    ///     </para>
+    /// </summary>
+    private void CommitWindow(HistoryWindow window, HistoryWindowDirection direction)
+    {
+        switch (direction)
+        {
+            case HistoryWindowDirection.Tail:
+                _windowFirst       = EarliestPosition(window) ?? _windowFirst;
+                _windowLast        = LatestPosition(window)  ?? _windowLast;
+                _hasEarlierHistory = window.HasEarlier;
+                _hasLaterHistory   = window.HasLater;
+                break;
+            case HistoryWindowDirection.Earlier:
+                _windowFirst       = EarliestPosition(window) ?? _windowFirst;
+                _hasEarlierHistory = window.HasEarlier;
+                break;
+            default:
+                _windowLast      = LatestPosition(window) ?? _windowLast;
+                _hasLaterHistory = window.HasLater;
+                break;
+        }
+
+        ApplyHistoryWindow(window.Items, window.RecordIndexes, direction == HistoryWindowDirection.Earlier);
+        ConstrainCompletedGroups(Items.OfType<ProcessGroupItemViewModel>());
+        foreach (var overflow in window.Overflow) _overflowPositions.Add((overflow.Sequence, overflow.RecordIndex));
+        TrimWindowToBudget(direction);
+        PublishHistoryNotices();
+        var warning = _catalog?.Warning ?? window.Warning;
+        if (!string.IsNullOrEmpty(_runError) || !string.IsNullOrEmpty(warning))
+            Notice = string.Join('\n', new[] { _runError, warning }.Where(value => !string.IsNullOrEmpty(value)));
+        NotifyWindowEnds();
+    }
+
+    private static (long Sequence, int RecordIndex)? EarliestPosition(HistoryWindow window)
+    {
+        if (window.Items.Count > 0) return (window.Items[0].Sequence, window.RecordIndexes[0]);
+        (long Sequence, int RecordIndex)? earliest = null;
+        foreach (var overflow in window.Overflow)
+            if (earliest is null ||
+                ConversationItemViewModel.CompareLogPosition(overflow.Sequence, overflow.RecordIndex,
+                                                             earliest.Value.Sequence, earliest.Value.RecordIndex) < 0)
+                earliest = (overflow.Sequence, overflow.RecordIndex);
+        return earliest;
+    }
+
+    private static (long Sequence, int RecordIndex)? LatestPosition(HistoryWindow window)
+    {
+        if (window.Items.Count > 0) return (window.Items[^1].Sequence, window.RecordIndexes[^1]);
+        (long Sequence, int RecordIndex)? latest = null;
+        foreach (var overflow in window.Overflow)
+            if (latest is null ||
+                ConversationItemViewModel.CompareLogPosition(overflow.Sequence, overflow.RecordIndex,
+                                                             latest.Value.Sequence, latest.Value.RecordIndex) > 0)
+                latest = (overflow.Sequence, overflow.RecordIndex);
+        return latest;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         把窗口条目作为一次 M2 批次归并，并标记这些条目由窗口读取挂载，供覆盖边界与淘汰核对。
+    ///     </para>
+    ///     <para>
+    ///         Merges the window items as one M2 batch and marks them as mounted by window reads, for covered-bound and
+    ///         eviction checks.
+    ///     </para>
+    /// </summary>
+    private void ApplyHistoryWindow(IReadOnlyList<SessionHistoryItem> items, IReadOnlyList<int> recordIndexes,
+                                    bool isPrepend)
+    {
+        if (items.Count == 0) return;
+        _historyBatchOpen = true;
+        _mountingWindow   = true;
+        if (isPrepend) _timelineNeedsSort = true;
+        try
+        {
+            for (var index = 0; index < items.Count; index++)
+                ApplyHistory(items[index], isPrepend, recordIndexes[index]);
+        }
+        finally
+        {
+            _mountingWindow   = false;
+            _historyBatchOpen = false;
+            CompleteHistoryBatch();
+        }
+    }
+
+    private void NotifyWindowEnds()
+    {
+        OnPropertyChanged(nameof(HasEarlierHistory));
+        OnPropertyChanged(nameof(HasLaterHistory));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         把目录截断说明与单项超限位置并入历史限制说明；读取失败单独一类，两者都不进入运行状态。
+    ///     </para>
+    ///     <para>
+    ///         Folds the catalog truncation notice and oversized positions into the history limit notice; read failures
+    ///         are their own class, and neither touches run status.
+    ///     </para>
+    /// </summary>
+    private void PublishHistoryNotices()
+    {
+        var parts = new List<string>();
+        if (_catalog?.TruncationNotice is { } truncation) parts.Add(truncation);
+        if (_overflowPositions.Count > 0)
+            parts.Add($"{_overflowPositions.Count} 条记录超过 {TestWindowPageBytes ?? MaxPageBytes:N0} 字节单项上限，未展示。");
+        _historyLimitNotice = string.Join('\n', parts);
+        RefreshHistoryNotice();
+    }
+
+    /// <summary>
+    ///     <para>合并限制说明与读取失败两类历史警告；正常分批两者皆为空，不产生提示。</para>
+    ///     <para>Merges the limit notice and the read-failure notice; normal paging leaves both empty and raises no notice.</para>
+    /// </summary>
+    private void RefreshHistoryNotice()
+    {
+        var notice = string.Join('\n', new[] { _historyLimitNotice, _historyFailureNotice }.Where(line => line.Length > 0));
+        HistoryNotice = notice.Length == 0 ? string.Empty : _factory.Redact(notice);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         超预算时启用有界窗口并淘汰远离视口一端的整条顶层项；刚向某一端补齐时先淘汰另一端，避免把刚
+    ///         挂载的阅读范围立即丢弃而空转。该端最外项属于可见区间、活动 Run 组或流式消息时改从另一端淘汰，
+    ///         两端都不可淘汰时停止并允许暂时超出预算。
+    ///     </para>
+    ///     <para>
+    ///         Above budget the bounded window is enabled and whole top-level items at the end away from the viewport are
+    ///         evicted; right after filling one end the other end goes first, so freshly mounted reading content is not
+    ///         discarded immediately. When the chosen end's outermost item belongs to the visible range, the active run's
+    ///         group, or the streaming message the other end is used, and when neither end is evictable the loop stops
+    ///         and the window may stay above budget.
+    ///     </para>
+    /// </summary>
+    /// <param name="direction">
+    ///     <para>刚提交的窗口方向；首屏与尾部读取按视口距离决定。</para>
+    ///     <para>The window direction just committed; the first screen and tail reads decide by viewport distance.</para>
+    /// </param>
+    private void TrimWindowToBudget(HistoryWindowDirection direction)
+    {
+        if (!OverWindowBudget()) return;
+        _windowed = true;
+        var laterFirst = direction switch
+        {
+            HistoryWindowDirection.Earlier => true,
+            HistoryWindowDirection.Later   => false,
+            _                              => EvictLaterFirst()
+        };
+        // 只从选定的远端淘汰；该端最外项受保护时停止并允许暂时超出预算，不改淘汰另一端而把刚补齐的内容丢掉。
+        // Only the chosen far end is trimmed; when its outermost item is protected trimming stops and the window may
+        // stay above budget, instead of evicting the other end and discarding what was just filled.
+        EvictFromEnd(laterFirst);
+
+        // 覆盖位置随剩余挂载项更新：被淘汰块落在新边界之外，相邻读取随后能把它读回。
+        // Covered positions follow the remaining mounted items: the evicted block lies beyond the new bounds and
+        // adjacent reads bring it back.
+        if (!ReconcileCatalogCoverage(laterFirst))
+        {
+            if (ExtremeWindowPosition(latest: false) is { } first) _windowFirst = first;
+            if (ExtremeWindowPosition(latest: true) is { } last) _windowLast = last;
+        }
+        RefreshEndFlags();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         选择优先淘汰的一端：视口已知时淘汰距离更远的一端，视口未知时先淘汰更早一端以保留最新内容。
+    ///     </para>
+    ///     <para>
+    ///         Chooses the end to evict first: the farther end when the viewport is known, and the earlier end when it is
+    ///         unknown so the latest content stays.
+    ///     </para>
+    /// </summary>
+    private bool EvictLaterFirst()
+    {
+        if (_viewport is not { } viewport) return false;
+        var toTop    = Math.Max(0, viewport.OffsetY);
+        var toBottom = Math.Max(0, viewport.ExtentHeight - viewport.ViewportHeight - viewport.OffsetY);
+        return toTop < toBottom;
+    }
+
+    private bool OverWindowBudget() =>
+        MountedRecordCount() > _budget.WindowRecords ||
+        Items.Count > _budget.WindowTopLevelItems ||
+        _residentBodyBytes > _budget.WindowBodyBytes;
+
+    private int MountedRecordCount()
+    {
+        var count = Items.Count;
+        foreach (var group in Items.OfType<ProcessGroupItemViewModel>()) count += group.Items.Count;
+        return count;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         从指定一端逐项淘汰，直到回到预算或该端最外项受保护；返回是否淘汰了至少一项。
+    ///     </para>
+    ///     <para>
+    ///         Evicts item by item from the given end until back within budget or the outermost item there is protected;
+    ///         returns whether at least one item was evicted.
+    ///     </para>
+    /// </summary>
+    private bool EvictFromEnd(bool laterEnd)
+    {
+        var evicted = 0;
+        while (OverWindowBudget() && EvictOutermost(laterEnd)) evicted++;
+        return evicted > 0;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         尝试淘汰指定一端最外侧的顶层项并返回是否淘汰；最外项受保护时该端不可淘汰。
+    ///     </para>
+    ///     <para>
+    ///         Tries to evict the outermost top-level item at the given end and reports whether one was evicted; an end
+    ///         whose outermost item is protected is not evictable.
+    ///     </para>
+    /// </summary>
+    private bool EvictOutermost(bool laterEnd)
+    {
+        if (OutermostTopLevel(laterEnd) is not { } candidate) return false;
+        if (IsProtectedFromEviction(candidate)) return false;
+        EvictTopLevel(candidate);
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         指定一端最外侧的顶层项：更晚一端不越过活动 Run 组或流式消息所在组。
+    ///     </para>
+    ///     <para>
+    ///         The outermost top-level item at the given end; the later end never crosses the active run's group or the
+    ///         group holding the streaming message.
+    ///     </para>
+    /// </summary>
+    private ConversationItemViewModel? OutermostTopLevel(bool laterEnd)
+    {
+        if (!laterEnd) return Items.Count > 0 ? Items[0] : null;
+        var limit = ProtectedTailStart();
+        return limit > 0 ? Items[limit - 1] : null;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         仍由窗口读取挂载的条目中最边缘的位置：更早一端取最小，更晚一端取活动 Run 组之前的最大；实时
+    ///         路径挂载的条目不参与，避免把读取范围之外的位置误判为已覆盖。
+    ///     </para>
+    ///     <para>
+    ///         The outermost position among items still mounted by window reads: the minimum for the earlier end, the
+    ///         maximum before the active run's group for the later end; live-mounted items never take part, so positions
+    ///         outside the read range are never mistaken as covered.
+    ///     </para>
+    /// </summary>
+    private (long Sequence, int RecordIndex)? ExtremeWindowPosition(bool latest)
+    {
+        (long Sequence, int RecordIndex)? found = null;
+        var foundKey      = latest ? long.MinValue : long.MaxValue;
+        var protectedTail = ProtectedTailStart();
+        for (var index = 0; index < protectedTail; index++)
+        {
+            var top = Items[index];
+            if (top is ProcessGroupItemViewModel group)
+                foreach (var child in group.Items)
+                    Consider(child);
+            else
+                Consider(top);
+        }
+
+        return found;
+
+        void Consider(ConversationItemViewModel item)
+        {
+            if (item.Seq < 0 || !_windowMountedItems.Contains(item)) return;
+            var key = ConversationItemViewModel.LogOrderKey(item.Seq, item.RecordIndex);
+            if (latest ? key <= foundKey : key >= foundKey) return;
+            foundKey = key;
+            found    = (item.Seq, item.RecordIndex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         受保护的顶层项：可见键区间内的顶层项、活动 Run 的过程组、承载流式消息的过程组。
+    ///     </para>
+    ///     <para>Protected top-level items: entries within the visible key range, the active run's group, and the group holding the streaming message.</para>
+    /// </summary>
+    private bool IsProtectedFromEviction(ConversationItemViewModel item)
+    {
+        if (item is ProcessGroupItemViewModel group &&
+            (group.RunId == _activeRunId || (_stream is not null && group.Items.Contains(_stream))))
+            return true;
+        // 实时条目只有在目录确认存在后才能释放，否则淘汰可能丢失尚未可靠落盘的内容。
+        if (item is ProcessGroupItemViewModel candidate && _groupHistoryIds.TryGetValue(candidate, out var ids))
+        {
+            if (!FactsAreCataloged(ids)) return true;
+        }
+        else if (item is MessageItemViewModel message && !_windowMountedItems.Contains(message) &&
+                 !FactsAreCataloged([message.Id])) return true;
+        if (_viewport is not { FirstVisibleKey: { } first, LastVisibleKey: { } last }) return false;
+        var key = TimelineKey(item);
+        return key >= first && key <= last;
+    }
+
+    /// <summary>
+    ///     <para>活动 Run 组或流式消息所在组在顶层中的起点索引；其后的条目视为最新内容，淘汰新内容时不越过。</para>
+    ///     <para>The top-level index where the active run's group or the streaming message's group starts; anything after it counts as the latest content and bounds newer-content eviction.</para>
+    /// </summary>
+    private int ProtectedTailStart()
+    {
+        for (var index = Items.Count - 1; index >= 0; index--)
+            if (Items[index] is ProcessGroupItemViewModel group &&
+                (group.RunId == _activeRunId || (_stream is not null && group.Items.Contains(_stream))))
+                return index;
+        return Items.Count;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         淘汰一条顶层项：组连同子项一起移除，展开选择按 Run 记忆；历史条目从去重集合与工具索引移除，
+    ///         使之后重新读取时能重建条目。
+    ///     </para>
+    ///     <para>
+    ///         Evicts one top-level item: a group leaves with all children and its expansion is remembered per run;
+    ///         history items leave the deduplication set and tool index so a later read can rebuild them.
+    ///     </para>
+    /// </summary>
+    private void EvictTopLevel(ConversationItemViewModel item)
+    {
+        switch (item)
+        {
+            case ProcessGroupItemViewModel group:
+                _expandedRuns[group.RunId] = group.IsExpanded;
+                foreach (var child in group.Items) ForgetMountedItem(child);
+                if (_groupHistoryIds.Remove(group, out var ids))
+                    foreach (var id in ids) _historyIds.Remove(id);
+                if (_processGroups.TryGetValue(group.RunId, out var mapped) && ReferenceEquals(mapped, group))
+                    _processGroups.Remove(group.RunId);
+                break;
+            case MessageItemViewModel message:
+                ForgetMountedItem(message);
+                break;
+        }
+
+        Items.Remove(item);
+    }
+
+    private void ForgetMountedItem(ConversationItemViewModel item)
+    {
+        if (_residentItemBytes.Remove(item, out var bytes)) _residentBodyBytes -= bytes;
+        _windowMountedItems.Remove(item);
+        switch (item)
+        {
+            case MessageItemViewModel message:
+                _historyIds.Remove(message.Id);
+                break;
+            case ToolActivityItemViewModel tool:
+                _tools.Remove(tool.CallId);
+                _toolHistoryIds.Remove(tool);
+                break;
+        }
+    }
+
+    /// <summary>
+    ///     <para>按当前目录快照重算两端标记：目录追加或重建后，窗口之外可能已有可读取的记录。</para>
+    ///     <para>Recomputes both end flags from the current catalog snapshot: after an append or rebuild, readable records may exist beyond the window.</para>
+    /// </summary>
+    private void RefreshEndFlags()
+    {
+        if (_catalog is not { } catalog || _windowFirst is not { } first || _windowLast is not { } last) return;
+        (_hasEarlierHistory, _hasLaterHistory) =
+            catalog.DescribeRange(first.Sequence, first.RecordIndex, last.Sequence, last.RecordIndex);
+        NotifyWindowEnds();
+    }
+
+    /// <summary>
+    ///     <para>顶层项的时间线排序键：过程组取组起点，其余条目取自身日志位置。</para>
+    ///     <para>The timeline sort key of a top-level item: a group uses its start, any other item its own log position.</para>
+    /// </summary>
+    internal static long TimelineKey(ConversationItemViewModel item) =>
+        item is ProcessGroupItemViewModel group
+            ? group.StartKey
+            : ConversationItemViewModel.LogOrderKey(item.Seq, item.RecordIndex);
+
+    /// <summary>
+    ///     <para>登记一条刚挂载的历史条目的常驻正文与去重身份。</para>
+    ///     <para>Registers a freshly mounted history item's resident body and identity.</para>
+    /// </summary>
+    private long RegisterMountedItem(ConversationItemViewModel item, SessionHistoryItem history)
+    {
+        var bytes = ResidentBytes(history);
+        _residentItemBytes[item] = bytes;
+        _residentBodyBytes += bytes;
+        // 只有窗口读取挂载的条目参与覆盖边界计算；实时路径挂载的条目位置可能在读取范围之外。
+        // Only items mounted by window reads take part in covered-bound computation; live-mounted items may sit
+        // outside the read range.
+        if (_mountingWindow) _windowMountedItems.Add(item);
+        return bytes;
+    }
+
+    /// <summary>
+    ///     <para>登记一条挂载进过程组的条目：正文同时计入会话窗口与该组的上限。</para>
+    ///     <para>Registers an item mounted into a process group: its body counts towards both the session window and that group's caps.</para>
+    /// </summary>
+    private void MountGroupItem(ProcessGroupItemViewModel group, ConversationItemViewModel item,
+                                SessionHistoryItem history) =>
+        group.NoteMountedBody(RegisterMountedItem(item, history));
+
+    private void RememberGroupFact(ProcessGroupItemViewModel group, string id)
+    {
+        if (!_groupHistoryIds.TryGetValue(group, out var ids))
+            _groupHistoryIds[group] = ids = new HashSet<string>(StringComparer.Ordinal);
+        ids.Add(id);
+    }
+
+    private void RememberToolFact(ToolActivityItemViewModel tool, string id)
+    {
+        if (!_toolHistoryIds.TryGetValue(tool, out var ids))
+            _toolHistoryIds[tool] = ids = new HashSet<string>(StringComparer.Ordinal);
+        ids.Add(id);
+    }
+
+    private void UpdateToolBytes(ProcessGroupItemViewModel group, ToolActivityItemViewModel tool,
+                                 SessionHistoryItem history)
+    {
+        var previous = _residentItemBytes.GetValueOrDefault(tool);
+        var retained = Bytes(tool.ArgumentsText) + Bytes(tool.ResultText) + Bytes(tool.ErrorReason);
+        var current = Math.Max(previous, Math.Max(ResidentBytes(history), retained));
+        _residentItemBytes[tool] = current;
+        _residentBodyBytes += current - previous;
+        group.NoteMountedBody(current - previous);
+    }
+
+    private bool FactsAreCataloged(IEnumerable<string> ids)
+    {
+        if (_catalog is not { } catalog) return false;
+        var snapshot = catalog.SnapshotEntries();
+        if (!ReferenceEquals(_factCatalog, catalog) || _factCatalogVersion != snapshot.Version)
+        {
+            _catalogFactIds = snapshot.Entries.Select(entry => entry.Id).ToHashSet(StringComparer.Ordinal);
+            _factCatalog = catalog;
+            _factCatalogVersion = snapshot.Version;
+        }
+        return ids.All(_catalogFactIds.Contains);
+    }
+
+    // 只把相邻且仍有归属的目录事实算作覆盖，实时尾部与正在阅读的旧窗口之间可能存在空洞。
+    private bool ReconcileCatalogCoverage(bool preferEarlier)
+    {
+        if (_catalog is not { } catalog) return false;
+        var entries = catalog.SnapshotEntries().Entries;
+        var ranges = new List<((long Sequence, int RecordIndex) First, (long Sequence, int RecordIndex) Last)>();
+        (long Sequence, int RecordIndex)? start = null, end = null;
+        foreach (var entry in entries)
+        {
+            var position = (entry.DisplaySequence, entry.DisplayRecordIndex);
+            if (_historyIds.Contains(entry.Id) || _overflowPositions.Contains(position))
+            {
+                start ??= position;
+                end = position;
+            }
+            else if (start is { } first && end is { } last)
+            {
+                ranges.Add((first, last));
+                start = end = null;
+            }
+        }
+        if (start is { } tailFirst && end is { } tailLast) ranges.Add((tailFirst, tailLast));
+        if (ranges.Count == 0) return false;
+
+        if (_windowFirst is { } oldFirst && _windowLast is { } oldLast)
+        {
+            ranges.RemoveAll(range => IsEarlier(range.Last, oldFirst) || IsEarlier(oldLast, range.First));
+            if (ranges.Count == 0) return false;
+        }
+        var selected = preferEarlier ? ranges[0] : ranges[^1];
+        _windowFirst = selected.First;
+        _windowLast = selected.Last;
+        return true;
+    }
+
+    private async Task SettleHistoryBudgetAsync()
+    {
+        try
+        {
+            var catalog = _catalog;
+            if (catalog is null && Id is { } sessionId && StoreDirectory is { } directory)
+            {
+                var generation = _historyGeneration;
+                var loaded = await SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None);
+                if (generation != _historyGeneration) return;
+                catalog = _catalog ?? loaded;
+                _catalog = catalog;
+            }
+            if (catalog is null) return;
+            await catalog.EnsureFreshAsync(CancellationToken.None);
+            if (!ReferenceEquals(_catalog, catalog)) return;
+            _catalogVersion = catalog.CatalogVersion;
+            if (ReconcileCatalogCoverage(preferEarlier: false) && _historyLoad is null)
+                _historyLoaded = true;
+            ConstrainCompletedGroups(Items.OfType<ProcessGroupItemViewModel>());
+            TrimWindowToBudget(HistoryWindowDirection.Tail);
+            RefreshEndFlags();
+        }
+        catch (Exception exception)
+        {
+            _historyReadFailed = true;
+            _historyFailureNotice = exception.Message;
+            RefreshHistoryNotice();
+        }
+    }
+
+    private void ConstrainCompletedGroups(IEnumerable<ProcessGroupItemViewModel> groups)
+    {
+        foreach (var group in groups)
+        {
+            if (group.RunId == _activeRunId) continue;
+            if (!_groupHistoryIds.TryGetValue(group, out var ids) || !FactsAreCataloged(ids)) continue;
+            while (group.Items.Count > 0 &&
+                   (group.Items.Count > _budget.GroupItems || group.ResidentBodyBytes > _budget.GroupBodyBytes))
+            {
+                var child = group.Items[^1];
+                if (child is MessageItemViewModel message) group.NoteTruncatedItem(message.Id);
+                else if (child is ToolActivityItemViewModel tool && _toolHistoryIds.TryGetValue(tool, out var toolIds))
+                    foreach (var id in toolIds) group.NoteTruncatedItem(id);
+                var bytes = _residentItemBytes.GetValueOrDefault(child);
+                group.Items.RemoveAt(group.Items.Count - 1);
+                ForgetMountedItem(child);
+                group.NoteMountedBody(-bytes);
+            }
+            foreach (var id in ids) _historyIds.Add(id);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断过程组是否还能挂载一条历史记录：活动 Run 组豁免，其余组受条目数与正文字节上限约束，超出部分
+    ///         计数并由组头标注，不伪装完整结果。
+    ///     </para>
+    ///     <para>
+    ///         Decides whether a process group can still mount one history record: the active run's group is exempt, other
+    ///         groups are bound by the item and body caps, and the excess is counted and labeled in the header instead of
+    ///         pretending completeness.
+    ///     </para>
+    /// </summary>
+    private bool GroupAcceptsHistoryItem(ProcessGroupItemViewModel group, SessionHistoryItem history)
+    {
+        if (group.RunId == _activeRunId) return true;
+        var bytes = ResidentBytes(history);
+        if (group.Items.Count < _budget.GroupItems && group.ResidentBodyBytes + bytes <= _budget.GroupBodyBytes)
+            return true;
+        group.NoteTruncatedItem(history.Id);
+        return false;
+    }
+
+    /// <summary>
+    ///     <para>估算一条历史记录在视图模型中保留的展示字符串 UTF-8 字节数。</para>
+    ///     <para>Estimates the UTF-8 bytes of the display strings one history record keeps in view models.</para>
+    /// </summary>
+    private static long ResidentBytes(SessionHistoryItem item) =>
+        Bytes(item.Text) + Bytes(item.Reasoning) + Bytes(item.ArgumentsJson) + Bytes(item.Summary) +
+        Bytes(item.Stdout) + Bytes(item.Stderr) + Bytes(item.PreparationError) + Bytes(item.NotStartedReason) +
+        Bytes(item.State) + Bytes(item.OutputWarning);
+
+    private static long Bytes(string? text) => text is null ? 0 : Encoding.UTF8.GetByteCount(text);
+
+    /// <summary>
+    ///     <para>
+    ///         取消旧视口的预取请求、清空排队状态并前进选择代次；迟到结果按代次丢弃，无进展与失败标记随新
+    ///         代次重置，窗口保留已挂载内容并在切回后重新评估。
+    ///     </para>
+    ///     <para>
+    ///         Cancels the old viewport's prefetch requests, clears queued state, and advances the selection generation on
+    ///         a session switch; late results are discarded by generation, and stall or failure flags reset with the new
+    ///         generation, while the window keeps its mounted content and re-evaluates after switching back.
+    ///     </para>
+    /// </summary>
+    internal void CancelViewportLoads()
+    {
+        _historyGeneration++;
+        var cancellation = _viewportCancellation;
+        _viewportCancellation = null;
+        _viewportPump         = null;
+        _pumpDriver           = null;
+        _viewport             = null;
+        _prefetchDirection    = null;
+        _earlierStalled       = false;
+        _laterStalled         = false;
+        _historyReadFailed    = false;
+        // 在途读取持有同一实例并自行释放；此处只触发取消，不释放以避免与读取竞争。
+        // The in-flight read owns the same instance and disposes it; only trigger cancellation here to avoid racing it.
+        cancellation?.Cancel();
+    }
+
+    /// <summary>
+    ///     <para>选中会话时退出跨会话驻留队列：选中会话不受未选中缓存上限约束。</para>
+    ///     <para>Leaves the cross-session residency queue on selection: selected sessions are not bound by the unselected cache cap.</para>
+    /// </summary>
+    private void LeaveResidentHistory()
+    {
+        lock (ResidentHistoryGate) ResidentHistorySessions.Remove(this);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         取消选中时进入跨会话驻留队列末尾；超过上限时释放最久未选中会话的目录与全部非实时历史。
+    ///     </para>
+    ///     <para>
+    ///         Enters the end of the cross-session residency queue on deselection; above the cap the least recently
+    ///         deselected session releases its catalog and all non-live history.
+    ///     </para>
+    /// </summary>
+    private void JoinResidentHistory()
+    {
+        SessionViewModel? released;
+        lock (ResidentHistoryGate)
+        {
+            ResidentHistorySessions.Remove(this);
+            ResidentHistorySessions.Add(this);
+            released = null;
+            while (ResidentHistorySessions.Count > MaxCachedHistorySessions)
+            {
+                var oldest = ResidentHistorySessions[0];
+                ResidentHistorySessions.RemoveAt(0);
+                released ??= oldest;
+            }
+        }
+
+        released?.ReleaseHistoryCache();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         释放本会话的历史缓存：淘汰全部历史挂载条目（活动 Run 组、流式消息与其后内容保留），丢弃目录并
+    ///         重置窗口状态；再次选中时按首屏路径重建。仍挂载的活动 Run 子项保持登记，不从去重集合移除。
+    ///     </para>
+    ///     <para>
+    ///         Releases this session's history cache: evicts every history-mounted item (keeping the active run's group,
+    ///         the streaming message, and anything after it), drops the catalog, and resets the window state; the next
+    ///         selection rebuilds through the first-screen path. Still-mounted children of the active run stay registered
+    ///         and are never removed from the deduplication set.
+    ///     </para>
+    /// </summary>
+    private void ReleaseHistoryCache()
+    {
+        _catalog           = null;
+        _factCatalog       = null;
+        _catalogFactIds.Clear();
+        _factCatalogVersion = -1;
+        _historyLoaded     = false;
+        _windowed          = false;
+        _windowFirst       = null;
+        _windowLast        = null;
+        _catalogVersion    = 0;
+        _hasEarlierHistory = false;
+        _hasLaterHistory   = false;
+        _overflowPositions.Clear();
+        _expandedRuns.Clear();
+        _historyLimitNotice   = string.Empty;
+        _historyFailureNotice = string.Empty;
+        // 清空共享加载任务：再次选中时按首屏路径重新建立元数据与目录。
+        // Clears the shared load tasks: the next selection rebuilds metadata and the catalog through the first-screen path.
+        _historyLoad  = null;
+        _metadataLoad = null;
+        var protectedTail = ProtectedTailStart();
+        for (var index = protectedTail - 1; index >= 0; index--) EvictTopLevel(Items[index]);
+        RefreshHistoryNotice();
+        NotifyWindowEnds();
+    }
+}
