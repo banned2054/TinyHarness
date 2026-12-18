@@ -6,7 +6,7 @@
 
 ## 当前活动计划
 
-- [Desktop 无缝会话时间线与按需历史渲染计划](Docs/desktop-conversation-rendering-and-paging-plan.md) 已开展 M1、M2、M3。M3 有界扫描、轻量目录与续聊解耦已在本地实施并记录验证结果（Core 3854 通过／1 既有失败，Desktop 602 通过，win-x64 NativeAOT 发布与 `--offline-smoke` 退出 0），待 review 后提交。M4 尚未实施。
+- [Desktop 无缝会话时间线与按需历史渲染计划](Docs/desktop-conversation-rendering-and-paging-plan.md) 已开展 M1、M2、M3、M4。M4 无按钮时间线、双向有界窗口与资源预算已在本地实施并记录验证结果（Core 3864 通过／1 既有失败，Desktop 640 通过／4 跳过，win-x64 NativeAOT 发布无 trim/AOT 警告、`--offline-smoke` 退出 0），待 review 后提交。M5／M6 按计划第 3.5、3.6 节待实测评估。真实 Windows 窗口切换与触控板惯性回归仍待真机验收。
 
 - [多模态输入支持计划](Docs/multimodal-input-plan.md#native-image-progress)的三个图片阶段均已在本地提交。[辅助视觉模型](Docs/multimodal-input-plan.md#vision-model)完成 8 轮审查，[MCP 图片理解](Docs/multimodal-input-plan.md#vision-mcp)完成 5 轮审查。各阶段记录保留原生图片遗留项、受限环境回归失败及真实环境未验范围。
 

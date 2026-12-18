@@ -62,6 +62,7 @@
 
 - 使用仓库选择的 .NET SDK；修改构建行为前检查 `global.json`、`Directory.Build.props`、`Directory.Build.targets`、`Directory.Packages.props` 和 `NuGet.config` 是否存在。
 - 当前目标框架是 .NET 11（项目目标为 `net11.0`），NativeAOT 是必须持续满足的产品约束。除非任务明确需要，不得修改 `TargetFramework`、`LangVersion`、`Nullable`、trimming、NativeAOT 或公开 API 兼容性设置。
+- 本地构建或发布 `Debug` 版本的 NativeAOT 产物时，统一使用 `Debug` + `-p:Optimize=true` + NativeAOT（例如 `dotnet publish ... -c Debug -p:Optimize=true -r win-x64 --self-contained true`），保证调试版运行性能与 `Release` 一致。
 - 保持 nullable reference types 和 implicit usings 启用。
 - 所有可能阻塞的 I/O 使用 async API，并从调用边界传递 `CancellationToken`。
 - 不吞异常；在协议、工具、运行时和 CLI 边界转换为包含上下文的错误。
