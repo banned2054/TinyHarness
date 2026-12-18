@@ -18,7 +18,9 @@ public sealed partial class SessionViewModel
     public AsyncCommand CancelWorkspaceRepairCommand { get; private set; } = null!;
     public bool HasWorkspaceProblem => _workspaceRepair?.Problem is not null;
     public bool HasWorkspaceDiagnosticMessage => !HasWorkspaceProblem && !string.IsNullOrEmpty(WorkspaceRepairMessage);
-    public bool CanShowWorkspaceDiagnose => _runtime?.WorkspaceRepair?.CanDiagnose == true;
+    public bool CanShowWorkspaceDiagnose =>
+        _runtime?.WorkspaceRepair?.CanDiagnose == true &&
+        (HasWorkspaceProblem || HasWorkspaceDiagnosticMessage || IsWorkspaceRepairBusy);
     public bool CanDiagnoseWorkspace =>
         !IsRunning && !IsWorkspaceRepairBusy && _workspaceRepair?.NeedsElevation != true && CanShowWorkspaceDiagnose;
     public bool CanRepairWorkspace => !IsRunning && _workspaceRepair?.CanRepair == true;
