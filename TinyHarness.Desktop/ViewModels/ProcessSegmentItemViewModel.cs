@@ -24,6 +24,9 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     private bool _isExpanded;
     private bool _hasInterrupted;
     private bool _hasReasoning;
+    private bool _hasRunningTool;
+    private bool _autoExpandedForRunning;
+    private bool _userToggled;
     private string _summaryText = string.Empty;
     private ToolActivityItemViewModel? _firstTool;
 
@@ -33,14 +36,19 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     private int _summaryBatchDepth;
 
     /// <summary>
-    ///     <para>根据时间线顺序创建过程段，并默认收起。</para>
-    ///     <para>Creates a process segment in timeline order and collapses it by default.</para>
+    ///     <para>根据时间线顺序创建过程段，并默认收起；段内已有运行中工具时自动展开，让“运行中…”无需点击即可见。</para>
+    ///     <para>Creates a process segment in timeline order and collapses it by default; a segment already holding a running tool expands so the running row is visible without a click.</para>
     /// </summary>
     public ProcessSegmentItemViewModel(IReadOnlyList<ConversationItemViewModel> items) : base(
         items.Count > 0 ? items[0].Seq : -1)
     {
         Items         = new ConversationCollection(items);
-        ToggleCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
+        ToggleCommand = new RelayCommand(() =>
+        {
+            _userToggled            = true;
+            _autoExpandedForRunning = false;
+            IsExpanded              = !IsExpanded;
+        });
         RefreshSummary();
     }
 
@@ -49,6 +57,95 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     ///     <para>Contains the original segment items in timeline order.</para>
     /// </summary>
     public ObservableCollection<ConversationItemViewModel> Items { get; }
+
+    /// <summary>
+    ///     <para>段内是否仍有运行中的工具；折叠态段头据此体现运行态。</para>
+    ///     <para>Whether the segment still holds a running tool; a collapsed header reflects the running state from it.</para>
+    /// </summary>
+    public bool HasRunningTool => _hasRunningTool;
+
+    /// <summary>
+    ///     <para>用户是否手动切换过本段的展开状态；此后运行态不再自动展开或收起。</para>
+    ///     <para>Whether the user toggled this segment's expansion; running state never expands or collapses it automatically afterwards.</para>
+    /// </summary>
+    internal bool UserToggled => _userToggled;
+
+    /// <summary>
+    ///     <para>此前是否因运行中工具自动展开；分段重建时据此在工具结束后按既有规则收起。</para>
+    ///     <para>Whether this segment was auto-expanded for a running tool; a rebuild collapses it again once the tool finished.</para>
+    /// </summary>
+    internal bool AutoExpandedForRunning => _autoExpandedForRunning;
+
+    /// <summary>
+    ///     <para>
+    ///         按段内工具的运行态刷新展开：出现运行中工具且用户未手动切换时自动展开；此前因运行中自动展开、
+    ///         工具已结束且用户未手动切换时按既有规则收起。
+    ///     </para>
+    ///     <para>
+    ///         Refreshes expansion from the tools' running state: a running tool expands the segment unless the user
+    ///         toggled it; an earlier auto-expansion collapses again once the tool finished and the user never toggled.
+    ///     </para>
+    /// </summary>
+    internal void RefreshRunningState()
+    {
+        var running = false;
+        foreach (var item in Items)
+            if (item is ToolActivityItemViewModel { IsRunning: true })
+            {
+                running = true;
+                break;
+            }
+
+        if (running == _hasRunningTool) return;
+        _hasRunningTool = running;
+        _summaryRevision++;
+        OnPropertyChanged(nameof(HasRunningTool));
+        // 段头摘要同步体现运行态，折叠时也能看出仍在执行。
+        // The header summary reflects the running state at once, so a collapsed row still shows execution.
+        PublishSummary();
+        if (_userToggled) return;
+        if (running)
+        {
+            _autoExpandedForRunning = true;
+            IsExpanded              = true;
+        }
+        else if (_autoExpandedForRunning)
+        {
+            _autoExpandedForRunning = false;
+            IsExpanded              = false;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         分段重建后沿用替换前的展开选择：运行中工具仍自动展开，此前因运行中自动展开而工具已结束的段收起，
+    ///         其余按用户或既有状态恢复。
+    ///     </para>
+    ///     <para>
+    ///         Restores the expansion choice from before a segment rebuild: running tools still expand, a segment that
+    ///         was auto-expanded for a now-finished tool collapses, and everything else follows the user or prior state.
+    ///     </para>
+    /// </summary>
+    internal void RestoreExpansion(bool expanded, bool userToggled, bool autoExpanded)
+    {
+        _userToggled            = userToggled;
+        _autoExpandedForRunning = autoExpanded;
+        if (!_userToggled && _hasRunningTool)
+        {
+            _autoExpandedForRunning = true;
+            IsExpanded              = true;
+            return;
+        }
+
+        if (!_userToggled && _autoExpandedForRunning && !_hasRunningTool)
+        {
+            _autoExpandedForRunning = false;
+            IsExpanded              = false;
+            return;
+        }
+
+        IsExpanded = expanded;
+    }
 
     /// <summary>
     ///     <para>段内条目的展开状态。</para>
@@ -153,6 +250,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         Items.Add(item);
         SummaryTraversalCount++;
         Accumulate(item);
+        RefreshRunningState();
         PublishSummary();
     }
 
@@ -199,6 +297,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         _publishedSummaryRevision = -1;
         SummaryTraversalCount    += Items.Count;
         foreach (var item in Items) Accumulate(item);
+        RefreshRunningState();
         PublishSummary();
     }
 
@@ -242,9 +341,12 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         if (_summaryBatchDepth > 0 || _summaryRevision == _publishedSummaryRevision) return;
 
         _publishedSummaryRevision = _summaryRevision;
-        var labels = new List<string>(_toolTitles.Count + 2);
+        var labels = new List<string>(_toolTitles.Count + 3);
         if (_hasReasoning) labels.Add("已思考");
         labels.AddRange(_toolTitles);
+        // 折叠态段头也体现运行态：运行中工具无需展开即可看出仍在执行。
+        // A collapsed header also reflects the running state so a running tool is visible without expanding.
+        if (_hasRunningTool) labels.Add("运行中");
         if (_hasInterrupted) labels.Add("已中断");
 
         SummaryText           =  labels.Count == 0 ? "执行过程" : string.Join(" · ", labels);

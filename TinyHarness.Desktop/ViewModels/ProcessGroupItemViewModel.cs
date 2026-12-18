@@ -228,6 +228,27 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     }
 
     /// <summary>
+    ///     <para>
+    ///         标记该组承载的运行处于活动态：组头显示运行中，用户未手动收起时保持展开，让运行中的工具条目直接可见。
+    ///     </para>
+    ///     <para>
+    ///         Marks the group's run as active: the header shows running and the group stays expanded unless the user
+    ///         collapsed it, so running tool rows are visible directly.
+    ///     </para>
+    /// </summary>
+    internal void MarkRunning()
+    {
+        if (!_isRunning)
+        {
+            _isRunning = true;
+            OnPropertyChanged(nameof(IsRunning));
+        }
+
+        if (!_userToggled) IsExpanded = true;
+        OnPropertyChanged(nameof(Summary));
+    }
+
+    /// <summary>
     ///     <para>把组起点对齐到更早的有效日志位置；未知占位（负序号）由首个真实记录替换。</para>
     ///     <para>
     ///         Aligns the run start to an earlier valid log position; an unknown placeholder (negative sequence) is
@@ -445,14 +466,27 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         }
 
         if (sender is ToolActivityItemViewModel tool &&
-            args.PropertyName == nameof(ToolActivityItemViewModel.Name) &&
-            _isExpanded                               && !_segmentsStale)
+            args.PropertyName is nameof(ToolActivityItemViewModel.Name) or
+                                 nameof(ToolActivityItemViewModel.IsRunning))
+        {
+            // 折叠期间不维护分段，标脏待下次展开时刷新；展开态不改变分段边界，直接原地更新所属分段。
+            if (!_isExpanded)
+            {
+                _segmentsStale = true;
+                return;
+            }
+
+            if (_segmentsStale) return;
             foreach (var segment in SegmentedItems.OfType<ProcessSegmentItemViewModel>())
                 if (segment.Items.Contains(tool))
                 {
-                    segment.RefreshSummary();
-                    break;
+                    if (args.PropertyName == nameof(ToolActivityItemViewModel.Name))
+                        segment.RefreshSummary();
+                    else
+                        segment.RefreshRunningState();
+                    return;
                 }
+        }
     }
 
     /// <summary>
@@ -570,10 +604,11 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         SegmentBuildCount++;
         SegmentTraversalCount += Items.Count;
         var previous = new Dictionary<(Type ItemType, long Seq, string? Id),
-            (ProcessSegmentItemViewModel Segment, bool Expanded)>();
+            (ProcessSegmentItemViewModel Segment, bool Expanded, bool UserToggled, bool AutoExpanded)>();
         foreach (var segment in SegmentedItems.OfType<ProcessSegmentItemViewModel>())
         foreach (var item in segment.Items)
-            previous[SegmentIdentity(item)] = (segment, segment.IsExpanded);
+            previous[SegmentIdentity(item)] =
+                (segment, segment.IsExpanded, segment.UserToggled, segment.AutoExpandedForRunning);
 
         if (change is
             {
@@ -619,19 +654,25 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         {
             if (items is null || items.Count == 0) return;
 
-            ProcessSegmentItemViewModel? segment  = null;
-            var                          expanded = false;
+            ProcessSegmentItemViewModel? segment     = null;
+            var                          expanded     = false;
+            var                          userToggled  = false;
+            var                          autoExpanded = false;
             foreach (var item in items)
             {
                 if (!previous.TryGetValue(SegmentIdentity(item), out var state)) continue;
 
-                expanded |= state.Expanded;
+                expanded     |= state.Expanded;
+                userToggled  |= state.UserToggled;
+                autoExpanded |= state.AutoExpanded;
                 if (segment is null && reused.Add(state.Segment)) segment = state.Segment;
             }
 
             if (segment is null) segment = new ProcessSegmentItemViewModel(items);
             else segment.UpdateItems(items);
-            segment.IsExpanded = expanded;
+            // 运行中工具的可见性不依赖替换前的收起选择；用户的显式切换始终优先。
+            // Running tools stay visible regardless of the earlier collapsed choice; an explicit user toggle always wins.
+            segment.RestoreExpansion(expanded, userToggled, autoExpanded);
             desired.Add(segment);
         }
     }

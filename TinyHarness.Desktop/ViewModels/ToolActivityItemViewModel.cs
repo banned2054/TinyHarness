@@ -62,7 +62,28 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
     /// </summary>
     internal int SettledRecordIndex => _settledPosition.RecordIndex;
 
-    public string CallId { get; }
+    /// <summary>
+    ///     <para>
+    ///         条目的关联键：运行中占位按 Run 与模型 CallId 登记，正式历史到达后迁移为 Run 与 InvocationId 的键；
+    ///         窗口淘汰与去重都按该键查找。
+    ///     </para>
+    ///     <para>
+    ///         The item's correlation key: a running placeholder is keyed by run and model call id and migrates to the
+    ///         run and invocation-id key once recorded history arrives; eviction and deduplication look it up by this key.
+    ///     </para>
+    /// </summary>
+    public string CallId { get; private set; }
+
+    /// <summary>
+    ///     <para>把运行中占位绑定到正式历史键，之后窗口淘汰、事实登记与去重都按正式键进行。</para>
+    ///     <para>Binds the running placeholder to its recorded history key so eviction, fact registration and deduplication use the formal key afterwards.</para>
+    /// </summary>
+    internal void BindToHistory(string key)
+    {
+        if (CallId == key) return;
+        CallId = key;
+        OnPropertyChanged(nameof(CallId));
+    }
 
     public string Name { get; private set; }
 
