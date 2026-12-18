@@ -121,6 +121,7 @@ public sealed partial class DesktopLiveFeedbackTests
         {
             var group   = new ProcessGroupItemViewModel(1, "run", "model", true);
             var running = Running("run", "call-1", "read_file");
+            group.Items.Add(Message(2, string.Empty, "thinking"));
             group.Items.Add(running);
             window.Content = new ProcessGroupView { DataContext = group };
             Layout(window);
@@ -132,8 +133,40 @@ public sealed partial class DesktopLiveFeedbackTests
             running.Settle(new ToolActivity(-1, running.CallId, "read_file", "{}", ToolActivityStatus.Succeeded, "ok", null,
                                             DateTimeOffset.UnixEpoch));
             Layout(window);
-            Assert.That(Count<ToolActivityView>(window), Is.Zero, "落定后自动展开的段收起并卸载子树。");
+            Assert.That(Count<ToolActivityView>(window), Is.Zero, "落定后自动展开的多条段收起并卸载子树。");
+            Assert.That(Texts(window), Does.Contain("已思考 · 读取文件").And.Not.Contain("运行中…"));
+        });
+
+    [Test]
+    public Task SingleRunningToolRendersDirectlyAfterSettleAndMergesCollapsedWhenSecondItemArrives() =>
+        Run(window =>
+        {
+            var group   = new ProcessGroupItemViewModel(1, "run", "model", true);
+            var running = Running("run", "call-1", "read_file");
+            group.Items.Add(running);
+            window.Content = new ProcessGroupView { DataContext = group };
+            Layout(window);
+
+            var segment = group.SegmentedItems.OfType<ProcessSegmentItemViewModel>().Single();
+            Assert.That(segment.IsSingleItem, Is.True);
+            Assert.That(Count<ToolActivityView>(window), Is.EqualTo(1));
+            Assert.That(Texts(window), Does.Contain("运行中…"));
+
+            running.Settle(new ToolActivity(-1, running.CallId, "read_file", "{}", ToolActivityStatus.Succeeded, "ok", null,
+                                            DateTimeOffset.UnixEpoch));
+            Layout(window);
+            Assert.That(segment.IsSingleItem, Is.True);
+            Assert.That(Count<ToolActivityView>(window), Is.EqualTo(1), "仅一条工具落定后保持单行直出，不再套外层折叠。");
             Assert.That(Texts(window), Does.Contain("读取文件").And.Not.Contain("运行中…"));
+
+            group.Items.Add(new ToolActivityItemViewModel(new ToolActivity(3, "call-2", "search_text", "{}",
+                                                                           ToolActivityStatus.Succeeded, "ok", null,
+                                                                           DateTimeOffset.UnixEpoch)));
+            Layout(window);
+            Assert.That(segment.HasMultipleItems, Is.True);
+            Assert.That(segment.IsExpanded, Is.False);
+            Assert.That(Count<ToolActivityView>(window), Is.Zero, "追加第二条已落定工具后合并并收起。");
+            Assert.That(Texts(window), Does.Contain("读取文件 · 搜索文本"));
         });
 
     [Test]

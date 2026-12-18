@@ -5,45 +5,67 @@
              xmlns:tooling="using:TinyHarness.Desktop.Presentation.Views.Tooling"
              x:Class="TinyHarness.Desktop.Presentation.Views.Conversation.ProcessSegmentView"
              x:DataType="vm:ProcessSegmentItemViewModel">
-    <StackPanel>
-        <Button Classes="reason-row" Classes.expanded="{Binding IsExpanded}"
-                Focusable="True" Command="{Binding ToggleCommand}"
-                AutomationProperties.Name="{Binding SummaryText}">
-            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="6">
-                <Panel Classes="row-leading" Width="16" Height="16" VerticalAlignment="Center">
-                    <Path Classes="row-icon" Data="{Binding LeadingIconStroke}"
-                          Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
-                    <Path Classes="row-icon" Data="{Binding LeadingIconFill}"
-                          Fill="{Binding $parent[Button].Foreground}" />
-                    <Path Classes="row-chev row-chev-hover" Data="{StaticResource Icon.RowChevronDown}"
-                          Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
-                    <Path Classes="row-chev row-chev-open" Data="{StaticResource Icon.RowChevronUp}"
-                          Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
-                </Panel>
-                <TextBlock Grid.Column="1" Text="{Binding SummaryText}" Classes="tool-summary" />
-            </Grid>
-        </Button>
-        <!-- 折叠时不实例化段内条目模板；ExpandedContent 仅在展开后给出条目，收起即卸载子树。 -->
-        <ContentControl Content="{Binding ExpandedContent}">
+    <Panel>
+        <!-- 仅含一条过程项时省去外层折叠头与缩进，直接展示该条目自身。 -->
+        <ContentControl Content="{Binding SingleItem}">
+            <ContentControl.DataTemplates>
+                <DataTemplate DataType="vm:ToolActivityItemViewModel"
+                              x:DataType="vm:ToolActivityItemViewModel">
+                    <tooling:ToolActivityView />
+                </DataTemplate>
+                <DataTemplate DataType="vm:MessageItemViewModel"
+                              x:DataType="vm:MessageItemViewModel">
+                    <conversation:MessageView />
+                </DataTemplate>
+            </ContentControl.DataTemplates>
+        </ContentControl>
+        <!-- 两条及以上过程项合并为可折叠过程段；折叠时不实例化段内条目模板。 -->
+        <ContentControl Content="{Binding GroupedContent}">
             <ContentControl.ContentTemplate>
                 <DataTemplate x:DataType="vm:ProcessSegmentItemViewModel">
-                    <Border Margin="7,4,0,8" Padding="14,0,0,0" BorderThickness="1,0,0,0"
-                            BorderBrush="{DynamicResource SubtleBorderBrush}">
-                        <ItemsControl ItemsSource="{Binding Items}">
-                            <ItemsControl.DataTemplates>
-                                <DataTemplate DataType="vm:ToolActivityItemViewModel"
-                                              x:DataType="vm:ToolActivityItemViewModel">
-                                    <tooling:ToolActivityView />
+                    <StackPanel>
+                        <Button Classes="reason-row" Classes.expanded="{Binding IsExpanded}"
+                                Focusable="True" Command="{Binding ToggleCommand}"
+                                AutomationProperties.Name="{Binding SummaryText}">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="6">
+                                <Panel Classes="row-leading" Width="16" Height="16" VerticalAlignment="Center">
+                                    <Path Classes="row-icon" Data="{Binding LeadingIconStroke}"
+                                          Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+                                    <Path Classes="row-icon" Data="{Binding LeadingIconFill}"
+                                          Fill="{Binding $parent[Button].Foreground}" />
+                                    <Path Classes="row-chev row-chev-hover" Data="{StaticResource Icon.RowChevronDown}"
+                                          Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+                                    <Path Classes="row-chev row-chev-open" Data="{StaticResource Icon.RowChevronUp}"
+                                          Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+                                </Panel>
+                                <TextBlock Grid.Column="1" Text="{Binding SummaryText}" Classes="tool-summary" />
+                            </Grid>
+                        </Button>
+                        <!-- 折叠时不实例化段内条目模板；ExpandedContent 仅在展开后给出条目，收起即卸载子树。 -->
+                        <ContentControl Content="{Binding ExpandedContent}">
+                            <ContentControl.ContentTemplate>
+                                <DataTemplate x:DataType="vm:ProcessSegmentItemViewModel">
+                                    <Border Margin="7,4,0,8" Padding="14,0,0,0" BorderThickness="1,0,0,0"
+                                            BorderBrush="{DynamicResource SubtleBorderBrush}">
+                                        <ItemsControl ItemsSource="{Binding Items}">
+                                            <ItemsControl.DataTemplates>
+                                                <DataTemplate DataType="vm:ToolActivityItemViewModel"
+                                                              x:DataType="vm:ToolActivityItemViewModel">
+                                                    <tooling:ToolActivityView />
+                                                </DataTemplate>
+                                                <DataTemplate DataType="vm:MessageItemViewModel"
+                                                              x:DataType="vm:MessageItemViewModel">
+                                                    <conversation:MessageView />
+                                                </DataTemplate>
+                                            </ItemsControl.DataTemplates>
+                                        </ItemsControl>
+                                    </Border>
                                 </DataTemplate>
-                                <DataTemplate DataType="vm:MessageItemViewModel"
-                                              x:DataType="vm:MessageItemViewModel">
-                                    <conversation:MessageView />
-                                </DataTemplate>
-                            </ItemsControl.DataTemplates>
-                        </ItemsControl>
-                    </Border>
+                            </ContentControl.ContentTemplate>
+                        </ContentControl>
+                    </StackPanel>
                 </DataTemplate>
             </ContentControl.ContentTemplate>
         </ContentControl>
-    </StackPanel>
+    </Panel>
 </UserControl>

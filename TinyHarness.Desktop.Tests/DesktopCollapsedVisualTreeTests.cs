@@ -35,6 +35,7 @@ public sealed class DesktopCollapsedVisualTreeTests
             var group = new ProcessGroupItemViewModel(1, "run", "model", false);
             group.Items.Add(Message(2, "checking files"));
             group.Items.Add(Tool(3, "read_file"));
+            group.Items.Add(Tool(4, "search_text"));
             window.Content = new ProcessGroupView { DataContext = group };
             Layout(window);
 
@@ -87,6 +88,48 @@ public sealed class DesktopCollapsedVisualTreeTests
             Layout(window);
             Assert.That(Count<ToolActivityView>(window), Is.Zero, "分段再次折叠后卸载内部条目。");
             Assert.That(Count<MessageView>(window), Is.Zero);
+        });
+
+    [Test]
+    public Task SingleItemSegmentRendersDirectlyWithoutOuterHeaderAndMergesCollapsedOnSecondItem() =>
+        Run(window =>
+        {
+            var group = new ProcessGroupItemViewModel(1, "run", "model", true);
+            group.Items.Add(Message(2, "checking files", "first thought"));
+            group.Items.Add(Tool(3, "read_file"));
+            window.Content = new ProcessGroupView { DataContext = group };
+            Layout(window);
+
+            Assert.That(Count<ProcessSegmentView>(window), Is.EqualTo(2));
+            Assert.That(Count<MessageView>(window), Is.EqualTo(2), "单条思考段直接展示思考行，正文边界独立展示。");
+            Assert.That(Count<ToolActivityView>(window), Is.EqualTo(1), "单条工具段直接展示工具行。");
+            Assert.That(Count<BottomFollowScrollViewer>(window), Is.Zero, "单条思考默认保持折叠，不预创建正文滚动区。");
+            var texts = Texts(window);
+            Assert.That(texts, Does.Contain("思考"));
+            Assert.That(texts, Does.Not.Contain("已思考"), "单条思考不得再套一层外层“已思考”折叠头。");
+            Assert.That(texts, Does.Not.Contain("参数").And.Not.Contain("结果"), "单条工具默认不实例化详情区。");
+
+            // 同段追加第二条工具：由单条直出转为合并折叠段，并卸载原直出的工具视图。
+            group.Items.Add(Tool(4, "search_text"));
+            Layout(window);
+
+            var segments = group.SegmentedItems.OfType<ProcessSegmentItemViewModel>().ToArray();
+            Assert.That(segments[0].IsSingleItem, Is.True);
+            Assert.That(segments[1].IsSingleItem, Is.False);
+            Assert.That(segments[1].HasMultipleItems, Is.True);
+            Assert.That(segments[1].IsExpanded, Is.False);
+            Assert.That(Count<ToolActivityView>(window), Is.Zero, "合并为多条段后默认收起，不再保留直出的工具视图。");
+            Assert.That(Texts(window), Does.Contain("读取文件 · 搜索文本"));
+
+            segments[1].ToggleCommand.Execute(null);
+            Layout(window);
+            Assert.That(Count<ToolActivityView>(window), Is.EqualTo(2), "展开合并段后挂载两条工具视图。");
+
+            group.ToggleCommand.Execute(null);
+            Layout(window);
+            Assert.That(Count<ProcessSegmentView>(window), Is.Zero, "收起过程组后卸载全部单条与多条分段。");
+            Assert.That(Count<MessageView>(window), Is.Zero);
+            Assert.That(Count<ToolActivityView>(window), Is.Zero);
         });
 
     [Test]

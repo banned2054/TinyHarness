@@ -22,12 +22,14 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     private readonly List<string> _toolTitles = [];
     private readonly HashSet<string> _toolTitleSet = new(StringComparer.Ordinal);
     private bool _isExpanded;
+    private bool _isGrouped;
     private bool _hasInterrupted;
     private bool _hasReasoning;
     private bool _hasRunningTool;
     private bool _autoExpandedForRunning;
     private bool _userToggled;
     private string _summaryText = string.Empty;
+    private ConversationItemViewModel? _singleItem;
     private ToolActivityItemViewModel? _firstTool;
 
     // 摘要状态签名：标题集合或状态位变化才递增，用于跳过内容未变的重复拼接。
@@ -42,7 +44,9 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     public ProcessSegmentItemViewModel(IReadOnlyList<ConversationItemViewModel> items) : base(
         items.Count > 0 ? items[0].Seq : -1)
     {
-        Items         = new ConversationCollection(items);
+        Items       = new ConversationCollection(items);
+        _singleItem = Items.Count == 1 ? Items[0] : null;
+        _isGrouped  = Items.Count > 1;
         ToggleCommand = new RelayCommand(() =>
         {
             _userToggled            = true;
@@ -156,18 +160,43 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         get => _isExpanded;
         set
         {
-            if (SetProperty(ref _isExpanded, value)) OnPropertyChanged(nameof(ExpandedContent));
+            if (!SetProperty(ref _isExpanded, value)) return;
+            if (_isGrouped) OnPropertyChanged(nameof(ExpandedContent));
         }
     }
 
     /// <summary>
-    ///     <para>展开时返回自身，供视图按需实例化段内条目模板；折叠时为 null。</para>
+    ///     <para>段内是否仅含一条过程项；此时视图省去外层折叠头并直接展示该条目。</para>
+    ///     <para>Whether the segment holds only one process item, rendered directly without an outer disclosure header.</para>
+    /// </summary>
+    public bool IsSingleItem => _singleItem is not null;
+
+    /// <summary>
+    ///     <para>仅含一条过程项时返回该条目，供视图直接渲染；多条或空段返回 null。</para>
+    ///     <para>Returns the sole process item for direct rendering when count is one; null otherwise.</para>
+    /// </summary>
+    public ConversationItemViewModel? SingleItem => _singleItem;
+
+    /// <summary>
+    ///     <para>段内是否包含两条及以上过程项，需要合并为可折叠过程段。</para>
+    ///     <para>Whether the segment holds two or more items and should render as a collapsible group.</para>
+    /// </summary>
+    public bool HasMultipleItems => _isGrouped;
+
+    /// <summary>
+    ///     <para>包含两条及以上过程项时返回自身，供视图挂载外层折叠头；单条或空段返回 null。</para>
+    ///     <para>Returns the segment itself when two or more items are grouped so the view mounts the header; null otherwise.</para>
+    /// </summary>
+    public ProcessSegmentItemViewModel? GroupedContent => _isGrouped ? this : null;
+
+    /// <summary>
+    ///     <para>多条过程段处于展开态时返回自身，供视图按需实例化段内条目模板；折叠或单条直出时为 null。</para>
     ///     <para>
-    ///         Returns the item itself while expanded so the view instantiates the item list template on demand;
-    ///         null while collapsed.
+    ///         Returns the segment itself while a multi-item segment is expanded so the view instantiates the item
+    ///         list template on demand; null when collapsed or rendered as a single item.
     ///     </para>
     /// </summary>
-    public ProcessSegmentItemViewModel? ExpandedContent => IsExpanded ? this : null;
+    public ProcessSegmentItemViewModel? ExpandedContent => _isGrouped && _isExpanded ? this : null;
 
     /// <summary>
     ///     <para>切换过程段的展开状态。</para>
@@ -234,6 +263,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     {
         SummaryTraversalCount += ConversationProjection.Synchronize(Items, items);
         RefreshSummary();
+        RefreshPresentation();
     }
 
     /// <summary>
@@ -252,6 +282,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         Accumulate(item);
         RefreshRunningState();
         PublishSummary();
+        RefreshPresentation();
     }
 
     /// <summary>
@@ -353,5 +384,41 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         SummaryTraversalCount += labels.Count;
         OnPropertyChanged(nameof(LeadingIconStroke));
         OnPropertyChanged(nameof(LeadingIconFill));
+    }
+
+    /// <summary>
+    ///     <para>同步单条直出与多条合并折叠两种展示态，切换时先卸载旧分支再挂载新分支。</para>
+    ///     <para>Synchronizes single-item direct display and multi-item grouped display, unloading the old branch before mounting the new one.</para>
+    /// </summary>
+    private void RefreshPresentation()
+    {
+        var singleItem = Items.Count == 1 ? Items[0] : null;
+        var isGrouped  = Items.Count > 1;
+        if (ReferenceEquals(singleItem, _singleItem) && isGrouped == _isGrouped) return;
+
+        var wasExpandedContent = _isGrouped && _isExpanded;
+        if (!isGrouped && _isGrouped)
+        {
+            _isGrouped = false;
+            OnPropertyChanged(nameof(HasMultipleItems));
+            OnPropertyChanged(nameof(GroupedContent));
+            if (wasExpandedContent) OnPropertyChanged(nameof(ExpandedContent));
+        }
+
+        if (!ReferenceEquals(singleItem, _singleItem))
+        {
+            var wasSingle = _singleItem is not null;
+            _singleItem = singleItem;
+            if (wasSingle != (_singleItem is not null)) OnPropertyChanged(nameof(IsSingleItem));
+            OnPropertyChanged(nameof(SingleItem));
+        }
+
+        if (isGrouped && !_isGrouped)
+        {
+            _isGrouped = true;
+            OnPropertyChanged(nameof(HasMultipleItems));
+            OnPropertyChanged(nameof(GroupedContent));
+            if (_isExpanded) OnPropertyChanged(nameof(ExpandedContent));
+        }
     }
 }

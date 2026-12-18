@@ -440,6 +440,66 @@ public sealed class DesktopProcessGroupTests
         Assert.That(changes, Is.EqualTo(new[] { NotifyCollectionChangedAction.Replace }));
     }
 
+    [Test]
+    public void SingleItemSegmentTransitionsBetweenDirectAndGroupedPresentation()
+    {
+        var group  = new ProcessGroupItemViewModel(1, "run", "model", true);
+        var stream = MessageItemViewModel.CreateStreaming();
+        stream.AppendReasoning("thinking");
+        group.Items.Add(stream);
+
+        var segment = (ProcessSegmentItemViewModel)group.SegmentedItems.Single();
+        Assert.That(segment.IsSingleItem, Is.True);
+        Assert.That(segment.SingleItem, Is.SameAs(stream));
+        Assert.That(segment.HasMultipleItems, Is.False);
+        Assert.That(segment.GroupedContent, Is.Null);
+        Assert.That(segment.ExpandedContent, Is.Null);
+
+        var changedProperties = new List<string?>();
+        segment.PropertyChanged += (_, args) => changedProperties.Add(args.PropertyName);
+
+        // 1 -> 1 替换（流式条目出现正文后转为 reasoning 投影副本）：SingleItem 应指向新投影实例。
+        stream.AppendText("intermediate body");
+        var projection = stream.GetProcessReasoningProjection();
+        Assert.That(segment.IsSingleItem, Is.True);
+        Assert.That(segment.SingleItem, Is.SameAs(projection));
+        Assert.That(segment.GroupedContent, Is.Null);
+        Assert.That(changedProperties, Does.Contain(nameof(ProcessSegmentItemViewModel.SingleItem)));
+
+        // 新建另一段验证 1 -> 2 合并收起与 2 -> 1 退回直出。
+        var firstTool = Tool(2, "read_file");
+        group.Items.Add(firstTool);
+        var tail = (ProcessSegmentItemViewModel)group.SegmentedItems[^1];
+        Assert.That(tail.IsSingleItem, Is.True);
+        Assert.That(tail.SingleItem, Is.SameAs(firstTool));
+        Assert.That(tail.GroupedContent, Is.Null);
+
+        var secondTool = Tool(3, "search_text");
+        group.Items.Add(secondTool);
+        Assert.That(tail.IsSingleItem, Is.False);
+        Assert.That(tail.SingleItem, Is.Null);
+        Assert.That(tail.HasMultipleItems, Is.True);
+        Assert.That(tail.GroupedContent, Is.SameAs(tail));
+        Assert.That(tail.IsExpanded, Is.False);
+        Assert.That(tail.ExpandedContent, Is.Null);
+
+        tail.ToggleCommand.Execute(null);
+        Assert.That(tail.ExpandedContent, Is.SameAs(tail));
+
+        // 2 -> 1：正文拆开两项后，各自退回单条直出且不再提供 GroupedContent/ExpandedContent。
+        group.Items.Insert(group.Items.Count - 1, Message(4, "split body"));
+        var segments = group.SegmentedItems.OfType<ProcessSegmentItemViewModel>().ToArray();
+        Assert.That(segments, Has.Length.EqualTo(3));
+        Assert.That(segments[1].IsSingleItem, Is.True);
+        Assert.That(segments[1].SingleItem, Is.SameAs(firstTool));
+        Assert.That(segments[1].GroupedContent, Is.Null);
+        Assert.That(segments[1].ExpandedContent, Is.Null);
+        Assert.That(segments[2].IsSingleItem, Is.True);
+        Assert.That(segments[2].SingleItem, Is.SameAs(secondTool));
+        Assert.That(segments[2].GroupedContent, Is.Null);
+        Assert.That(segments[2].ExpandedContent, Is.Null);
+    }
+
     private static MessageItemViewModel Message(long seq, string content, string? reasoning = null) =>
         new(new ConversationMessage(seq, $"message-{seq}", MessageRole.Assistant, content,
                                     DateTimeOffset.UnixEpoch, Reasoning : reasoning));
