@@ -50,6 +50,60 @@ internal sealed record SessionCatalogEntry(
 }
 
 /// <summary>
+///     <para>窗口读取方向：从可靠末尾起、锚点之前或锚点之后。</para>
+///     <para>The window read direction: from the reliable tail, before an anchor, or after an anchor.</para>
+/// </summary>
+internal enum HistoryWindowDirection
+{
+    Tail,
+    Earlier,
+    Later
+}
+
+/// <summary>
+///     <para>有界窗口请求：按方向从尾部或锚点一侧读取，受条目数与 UTF-8 投影字节预算限制。</para>
+///     <para>
+///         A bounded window request: reads from the tail or one side of an anchor within item and UTF-8 projection
+///         byte budgets.
+///     </para>
+/// </summary>
+internal sealed record HistoryWindowRequest(
+    HistoryWindowDirection           Direction,
+    (long Sequence, int RecordIndex)? Anchor,
+    int                              MaxItems,
+    int                              MaxBytes);
+
+/// <summary>
+///     <para>一条超过单项预算、未进入窗口的目录记录的位置与大小。</para>
+///     <para>
+///         The position and size of one catalog record that exceeded the single-item budget and stayed out of the
+///         window.
+///     </para>
+/// </summary>
+internal sealed record HistoryWindowOverflow(string Id, long Sequence, int RecordIndex, int Size);
+
+/// <summary>
+///     <para>
+///         有界窗口结果：条目按正序排列并附带目录中的真实批内位置，两端标记是否仍有未覆盖的目录条目，
+///         超限记录单独报告而不静默跳过。
+///     </para>
+///     <para>
+///         A bounded window result: items in forward order with their true in-batch positions from the catalog, flags
+///         for uncovered catalog entries at either end, and oversized records reported separately instead of being
+///         skipped silently.
+///     </para>
+/// </summary>
+internal sealed record HistoryWindow(
+    IReadOnlyList<SessionHistoryItem>    Items,
+    IReadOnlyList<int>                   RecordIndexes,
+    bool                                 HasEarlier,
+    bool                                 HasLater,
+    long                                 UpperSequence,
+    long                                 BytesRead,
+    string?                              Warning,
+    IReadOnlyList<HistoryWindowOverflow> Overflow);
+
+/// <summary>
 ///     <para>
 ///         有界会话历史目录：一次可靠前缀扫描建立元数据与目录，后续滚动与整轮复制按批次定位读取，
 ///         截断、替换或不匹配时废弃并按有界扫描重建。
@@ -62,6 +116,19 @@ internal sealed record SessionCatalogEntry(
 /// </summary>
 internal sealed class SessionHistoryCatalog
 {
+    /// <summary>
+    ///     <para>
+    ///         单个会话目录保留的条目硬上限（投影后的 history 记录与投影输入）：超过时丢弃最旧四分之一并裁剪
+    ///         不再被引用的批次，最新部分保持可浏览，<see cref="TruncationNotice" /> 明示不可展示范围。
+    ///     </para>
+    ///     <para>
+    ///         The hard cap of entries one session catalog retains (projected history records and inputs): above it the
+    ///         oldest quarter is dropped and unreferenced batches are pruned, the latest part stays browsable, and
+    ///         <see cref="TruncationNotice" /> states the range that cannot be shown.
+    ///     </para>
+    /// </summary>
+    internal const int MaxCatalogEntries = 50_000;
+
     private readonly string _directory;
     private readonly string _path;
     private readonly string _sessionId;
@@ -84,10 +151,30 @@ internal sealed class SessionHistoryCatalog
     private long    _version;
     private int     _batchReadCount;
     private long    _batchReadBytes;
+    private long    _truncatedEntries;
+    private string? _truncationNotice;
 
     internal int FullScanCount => Volatile.Read(ref _fullScanCount);
     internal int CatalogVersion => (int)Interlocked.Read(ref _version);
     internal int BatchReadCount => Volatile.Read(ref _batchReadCount);
+
+    /// <summary>
+    ///     <para>当前目录保留的条目数；供页面在首屏前判断是否启用有界窗口。</para>
+    ///     <para>The number of entries the catalog currently retains; lets the page decide on a bounded window before the first screen.</para>
+    /// </summary>
+    internal int EntryCount => _entries.Count;
+
+    /// <summary>
+    ///     <para>
+    ///         目录因硬上限丢弃最旧条目时的说明；为空表示目录完整。它与日志半行等读取警告分开维护，
+    ///         不触发追加核对时的整体重建。
+    ///     </para>
+    ///     <para>
+    ///         The notice set when the hard cap dropped the oldest entries; null means the catalog is complete. It is kept
+    ///         apart from read warnings such as partial tail lines and never triggers a wholesale rebuild on append checks.
+    ///     </para>
+    /// </summary>
+    internal string? TruncationNotice => _truncationNotice;
 
     private SessionHistoryCatalog(string directory, string path, string sessionId)
     {
@@ -337,6 +424,205 @@ internal sealed class SessionHistoryCatalog
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         读取一个有界窗口：尾部从最新条目向前聚集，更早／更晚从锚点一侧开始；条目数或 UTF-8 投影预算先到者
+    ///         截止，单项超过预算只记录位置与大小而不抛出，结果始终按正序返回并标明两端是否仍有未覆盖条目。
+    ///     </para>
+    ///     <para>
+    ///         Reads one bounded window: the tail gathers backwards from the newest entry while earlier/later start from
+    ///         one side of the anchor; the item count or UTF-8 projection budget seals the window first, an item above the
+    ///         budget is recorded by position and size instead of thrown, and the result is always in forward order with
+    ///         flags for uncovered entries at either end.
+    ///     </para>
+    /// </summary>
+    /// <param name="request">
+    ///     <para>方向、锚点与预算；只有更早／更晚窗口需要锚点，锚点不要求对应某条记录。</para>
+    ///     <para>The direction, anchor, and budgets; only earlier/later windows need an anchor, which need not match a record.</para>
+    /// </param>
+    /// <param name="cancellationToken">
+    ///     <para>取消读取。</para>
+    ///     <para>Cancels the read.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>正序条目及其真实批内位置、两端覆盖标记、可靠前缀、读取量、警告与超限记录。</para>
+    ///     <para>Forward-ordered items with their true in-batch positions, coverage flags, the reliable prefix, read volume, warnings, and oversized records.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>条目数或字节预算不在 1 至单页上限之间时抛出。</para>
+    ///     <para>Thrown when the item or byte budget is outside 1 through the single-page ceiling.</para>
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    ///     <para>尾部窗口带锚点，或更早／更晚窗口缺少有效锚点时抛出。</para>
+    ///     <para>Thrown when a tail window carries an anchor or an earlier/later window lacks a valid anchor.</para>
+    /// </exception>
+    /// <exception cref="SessionStoreException">
+    ///     <para>会话已删除、目录快照无效或文件在读取期间被替换时抛出。</para>
+    ///     <para>Thrown when the session was deleted, the catalog snapshot is invalid, or the file changed during the read.</para>
+    /// </exception>
+    internal async Task<HistoryWindow> ReadWindowAsync(HistoryWindowRequest request, CancellationToken cancellationToken)
+    {
+        if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
+            throw new ArgumentOutOfRangeException(nameof(request),
+                                                  $"Window item budget must be between 1 and {SessionHistoryReader.MaxPageItems}.");
+        if (request.MaxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+            throw new ArgumentOutOfRangeException(nameof(request),
+                                                  $"Window byte budget must be between 1 and {SessionHistoryReader.MaxPageBytes}.");
+        if (request.Direction == HistoryWindowDirection.Tail
+                ? request.Anchor is not null
+                : request.Anchor is not { Sequence: >= 1, RecordIndex: >= 0 })
+            throw new ArgumentException("Only earlier/later windows take an anchor, and it must be a valid position.",
+                                        nameof(request));
+        if (TestPageGate is not null) await TestPageGate(cancellationToken).ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var initialBytes = _batchReadBytes;
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
+                    if (!TryVerifyFileSnapshot()) await RebuildAsync(cancellationToken).ConfigureAwait(false);
+                    var entries = _entries;
+                    var cache   = new Dictionary<long, SessionLogRecord[]>();
+
+                    // 聚集方向：尾部与更早从高端向前，更晚从低端向后；锚点是开区间边界，不含锚点位置本身。
+                    // Gathering direction: tail and earlier walk backwards from the high end, later forwards from the low end;
+                    // the anchor is an exclusive bound and never includes the anchor position itself.
+                    var backwards = request.Direction != HistoryWindowDirection.Later;
+                    var start     = backwards ? entries.Count - 1 : 0;
+                    if (request.Anchor is { } anchor)
+                        start = backwards
+                            ? LowerBound(entries, anchor.Sequence, anchor.RecordIndex) - 1
+                            : UpperBound(entries, anchor.Sequence, anchor.RecordIndex);
+
+                    var items       = new List<SessionHistoryItem>(request.MaxItems);
+                    var recordIndex = new List<int>(request.MaxItems);
+                    var overflow    = new List<HistoryWindowOverflow>();
+                    var bytes       = 0;
+                    var step        = backwards ? -1 : 1;
+                    int index;
+                    for (index = start; index >= 0 && index < entries.Count; index += step)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var entry = entries[index];
+                        SessionHistoryItem? item;
+                        try
+                        {
+                            item = await ReadEntryCoreAsync(entry, cache, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (SessionStoreException exception)
+                        {
+                            throw new CatalogSnapshotInvalidException(exception);
+                        }
+
+                        if (item is null) continue;
+                        item = item.WithImageInputDisplayId();
+                        var size = ItemSize(item);
+                        if (size > request.MaxBytes)
+                        {
+                            // 单项超过窗口预算：记录位置与大小后跳过，由页面明示，不静默丢弃也不中断其余条目。
+                            // An item above the window budget: record its position and size, then skip; the page surfaces it
+                            // instead of dropping it silently or aborting the remaining entries.
+                            overflow.Add(new HistoryWindowOverflow(entry.Id, entry.DisplaySequence,
+                                                                  entry.DisplayRecordIndex, size));
+                            continue;
+                        }
+
+                        if (items.Count == request.MaxItems || size > request.MaxBytes - bytes) break;
+                        items.Add(item);
+                        recordIndex.Add(entry.DisplayRecordIndex);
+                        bytes += size;
+                    }
+
+                    var hasEarlier = backwards ? index >= 0 : start > 0;
+                    var hasLater   = backwards ? start < entries.Count - 1 : index < entries.Count;
+                    if (backwards)
+                    {
+                        items.Reverse();
+                        recordIndex.Reverse();
+                    }
+
+                    await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
+                    if (!TryVerifyFileSnapshot())
+                        throw new CatalogSnapshotInvalidException(
+                            new SessionStoreException("Session log changed during window reading."));
+                    return new HistoryWindow(items, recordIndex, hasEarlier, hasLater, _reliableUpperSequence,
+                                              _batchReadBytes - initialBytes, _warning, overflow);
+                }
+                catch (CatalogSnapshotInvalidException) when (attempt == 0)
+                {
+                    await RebuildAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (CatalogSnapshotInvalidException exception)
+                {
+                    throw exception.StoreException;
+                }
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断已覆盖的两个展示位置之外是否仍有未覆盖的目录条目；只读当前目录快照，不加门，供页面在
+    ///         淘汰后刷新两端标记。
+    ///     </para>
+    ///     <para>
+    ///         Reports whether uncovered catalog entries remain beyond two covered display positions; reads the current
+    ///         snapshot without the gate so the page can refresh both end flags after eviction.
+    ///     </para>
+    /// </summary>
+    internal (bool HasEarlier, bool HasLater) DescribeRange(long firstSequence, int firstRecordIndex,
+                                                            long lastSequence, int lastRecordIndex)
+    {
+        var entries = _entries;
+        return (LowerBound(entries, firstSequence, firstRecordIndex) > 0,
+                UpperBound(entries, lastSequence, lastRecordIndex) < entries.Count);
+    }
+
+    /// <summary>
+    ///     <para>按展示位置二分定位：返回首个不早于该位置的条目索引。</para>
+    ///     <para>Binary-searches by display position: returns the index of the first entry not before the position.</para>
+    /// </summary>
+    private static int LowerBound(IReadOnlyList<SessionCatalogEntry> entries, long sequence, int recordIndex)
+    {
+        int low = 0, high = entries.Count;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (Compare(entries[middle].DisplaySequence, entries[middle].DisplayRecordIndex, sequence, recordIndex) < 0)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+
+        return low;
+    }
+
+    /// <summary>
+    ///     <para>按展示位置二分定位：返回首个晚于该位置的条目索引。</para>
+    ///     <para>Binary-searches by display position: returns the index of the first entry after the position.</para>
+    /// </summary>
+    private static int UpperBound(IReadOnlyList<SessionCatalogEntry> entries, long sequence, int recordIndex)
+    {
+        int low = 0, high = entries.Count;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (Compare(entries[middle].DisplaySequence, entries[middle].DisplayRecordIndex, sequence, recordIndex) <= 0)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+
+        return low;
     }
 
     /// <summary>
@@ -593,7 +879,10 @@ internal sealed class SessionHistoryCatalog
 
         var projection = new SessionStoreReader.ProjectionBuilder(_sessionId, _path);
         var userHistory = new SessionUserHistoryProjection();
-        var catalog = new CatalogBuilder(_sessionId);
+        var maxEntries  = TestMaxCatalogEntries ?? MaxCatalogEntries;
+        var catalog     = new CatalogBuilder(_sessionId, maxEntries);
+        IReadOnlyList<SessionCatalogEntry>? recoveredEntries = null;
+        var                               recoveredDropped  = 0;
         var identity = FileIdentityOf(_path);
         var lastWrite = new FileInfo(_path).LastWriteTimeUtc.Ticks;
         var version = Interlocked.Increment(ref _version);
@@ -629,7 +918,7 @@ internal sealed class SessionHistoryCatalog
 
             if (userHistory.RequiresRecovery)
             {
-                var recovered = new CatalogBuilder(_sessionId);
+                var recovered = new CatalogBuilder(_sessionId, maxEntries);
                 var recoveredScan = await SessionLogScanner.ScanAsync(
                                               _path, _sessionId, scan.CapturedLength, scan.LastSequence, false,
                                               (batch, token) =>
@@ -641,8 +930,10 @@ internal sealed class SessionHistoryCatalog
                 _batchReadBytes += recoveredScan.BytesRead;
                 if (recoveredScan.LastSequence != scan.LastSequence)
                     throw new SessionStoreException($"Session log '{_path}' changed during user history recovery.");
-                entries = recovered.Entries;
-                batches = recovered.Batches;
+                entries           = recovered.Entries;
+                batches           = recovered.Batches;
+                recoveredEntries  = entries;
+                recoveredDropped  = recovered.DroppedEntries;
                 Interlocked.Increment(ref _fullScanCount);
             }
         }
@@ -652,21 +943,58 @@ internal sealed class SessionHistoryCatalog
         _logAssignmentState = metadata.ProjectAssignmentState;
         var placements = await SessionPlacementOverlay.LoadAsync(_directory, cancellationToken).ConfigureAwait(false);
         metadata = SessionPlacementOverlay.Apply(metadata, placements);
+        var dropped = catalog.DroppedEntries;
+        if (ReferenceEquals(entries, recoveredEntries)) dropped = recoveredDropped;
         _metadata             = metadata;
         _entries              = entries;
-        _batches              = batches;
+        _batches              = dropped > 0 ? PruneBatches(batches, entries) : batches;
         _fileIdentity         = identity;
         _capturedLength       = scan.CapturedLength;
         _lastWriteTicks       = lastWrite;
         _upperSequence        = scan.LastSequence;
         _reliableUpperSequence = scan.LastSequence;
         _warning              = scan.Warning;
+        _truncatedEntries     = dropped;
+        _truncationNotice     = DescribeTruncation(entries.Count, dropped);
+    }
+
+    /// <summary>
+    ///     <para>生成目录截断说明；未丢弃条目时为空。</para>
+    ///     <para>Builds the catalog truncation notice; null when nothing was dropped.</para>
+    /// </summary>
+    private static string? DescribeTruncation(int retained, long dropped) =>
+        dropped <= 0
+            ? null
+            : $"History catalog keeps only the latest {retained:N0} of {retained + dropped:N0} records; " +
+              $"{dropped:N0} earlier records cannot be browsed.";
+
+    /// <summary>
+    ///     <para>只保留仍被目录条目引用（来源、绑定历史或图片事实）的批次，释放截断后不再需要的字节区间。</para>
+    ///     <para>Keeps only batches still referenced by catalog entries (source, bound history, or image facts), releasing spans no longer needed after truncation.</para>
+    /// </summary>
+    private static IReadOnlyDictionary<long, SessionCatalogBatch> PruneBatches(
+        IReadOnlyDictionary<long, SessionCatalogBatch> batches, IReadOnlyList<SessionCatalogEntry> entries)
+    {
+        var referenced = new HashSet<long>();
+        foreach (var entry in entries)
+        {
+            referenced.Add(entry.SourceSequence);
+            if (entry.HistorySequence is { } history) referenced.Add(history);
+            if (entry.FactSequence is { } fact) referenced.Add(fact);
+        }
+
+        var pruned = new Dictionary<long, SessionCatalogBatch>();
+        foreach (var pair in batches)
+            if (referenced.Contains(pair.Key)) pruned[pair.Key] = pair.Value;
+        return pruned;
     }
 
     private async Task<(long LastSequence, string? Warning)?> ScanSuffixAsync(
         long capturedLength, CancellationToken cancellationToken)
     {
-        var builder = new CatalogBuilder(_sessionId);
+        // 后缀本身不裁剪：上限作用于合并后的完整目录，避免只按后缀内部顺序丢弃。
+        // The suffix is never trimmed on its own: the cap applies to the merged catalog so records are never dropped by suffix-internal order.
+        var builder = new CatalogBuilder(_sessionId, int.MaxValue);
         try
         {
             var scan = await SessionLogScanner.ScanAsync(
@@ -698,14 +1026,35 @@ internal sealed class SessionHistoryCatalog
             else byId.TryAdd(entry.Id, entry);
         }
 
-        _entries = byId.Values.OrderBy(entry => entry.DisplaySequence)
-                          .ThenBy(entry => entry.DisplayRecordIndex)
-                          .ThenBy(entry => entry.Sequence)
-                          .ThenBy(entry => entry.RecordIndex)
-                          .ToArray();
+        var merged = byId.Values.OrderBy(entry => entry.DisplaySequence)
+                                .ThenBy(entry => entry.DisplayRecordIndex)
+                                .ThenBy(entry => entry.Sequence)
+                                .ThenBy(entry => entry.RecordIndex)
+                                .ToList();
         var batches = new Dictionary<long, SessionCatalogBatch>(_batches);
         foreach (var batch in appendedBatches) batches[batch.Key] = batch.Value;
-        _batches = batches;
+        var dropped = TrimToCap(merged, TestMaxCatalogEntries ?? MaxCatalogEntries);
+        _truncatedEntries += dropped;
+        _truncationNotice  = DescribeTruncation(merged.Count, _truncatedEntries);
+        _entries = merged;
+        _batches = dropped > 0 ? PruneBatches(batches, merged) : batches;
+    }
+
+    /// <summary>
+    ///     <para>超过硬上限时一次丢弃最旧四分之一并返回丢弃数，避免每条记录都搬移列表。</para>
+    ///     <para>Drops the oldest quarter at once above the hard cap and returns the count, avoiding a list shift per record.</para>
+    /// </summary>
+    private static int TrimToCap(List<SessionCatalogEntry> entries, int cap)
+    {
+        var dropped = 0;
+        while (entries.Count > cap)
+        {
+            var quarter = Math.Max(1, entries.Count / 4);
+            entries.RemoveRange(0, quarter);
+            dropped += quarter;
+        }
+
+        return dropped;
     }
 
     private void ValidateCursor(SessionHistoryCursor cursor)
@@ -772,6 +1121,30 @@ internal sealed class SessionHistoryCatalog
     internal Func<CancellationToken, Task>? TestAfterPageItem { get; set; }
     internal int? TestPageByteLimit { get; set; }
 
+    /// <summary>
+    ///     <para>测试注入点：改写目录条目硬上限，用于以小样本验证截断说明与批次裁剪；生产不设置。</para>
+    ///     <para>Test seam overriding the catalog entry cap to verify the truncation notice and batch pruning on small samples; production leaves it unset.</para>
+    /// </summary>
+    internal int? TestMaxCatalogEntries { get; set; }
+
+    /// <summary>
+    ///     <para>测试注入点：以指定条目上限立即整体重建目录，用于验证截断说明与批次裁剪；生产不调用。</para>
+    ///     <para>Test seam rebuilding the whole catalog at once under a given entry cap to verify truncation and pruning; never called in production.</para>
+    /// </summary>
+    internal async Task TestRebuildWithEntryCapAsync(int maxEntries, CancellationToken cancellationToken)
+    {
+        TestMaxCatalogEntries = maxEntries;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await RebuildAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private sealed class CatalogSnapshotInvalidException(SessionStoreException storeException) : Exception
     {
         internal SessionStoreException StoreException { get; } = storeException;
@@ -792,16 +1165,23 @@ internal sealed class SessionHistoryCatalog
                    { [sequence] = new SessionCatalogBatch(sequence, offset, length, string.Empty) };
     }
 
-    private sealed class CatalogBuilder(string sessionId)
+    private sealed class CatalogBuilder(string sessionId, int maxEntries)
     {
         private readonly List<SessionCatalogEntry> _entries = [];
         private readonly Dictionary<long, SessionCatalogBatch> _batches = [];
         private long _pendingOffset;
         private int  _pendingLength;
         private string _pendingDigest = string.Empty;
+        private int  _dropped;
 
         internal IReadOnlyList<SessionCatalogEntry> Entries => _entries;
         internal IReadOnlyDictionary<long, SessionCatalogBatch> Batches => _batches;
+
+        /// <summary>
+        ///     <para>建目录期间因硬上限丢弃的条目数。</para>
+        ///     <para>The number of entries dropped by the hard cap while building.</para>
+        /// </summary>
+        internal int DroppedEntries => _dropped;
         internal void OnBatchSpan(long offset, int length, string digest)
         {
             _pendingOffset = offset;
@@ -852,6 +1232,10 @@ internal sealed class SessionHistoryCatalog
                                                      item.ToolName, false, batch.Sequence, index, null, null, null,
                                                      null, false, false, item.ImageInput?.Id));
             }
+
+            // 每个批次结束后检查一次上限：单批条目有限，不需要逐条搬移。
+            // The cap is checked once per batch: one batch holds a bounded number of entries, so no per-record shift is needed.
+            _dropped += TrimToCap(_entries, maxEntries);
         }
     }
 }

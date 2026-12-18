@@ -694,6 +694,231 @@ public sealed class SessionHistoryCatalogTests
                     Throws.TypeOf<SessionStoreException>());
     }
 
+    /// <summary>
+    ///     <para>
+    ///         M4 窗口读取：尾部、更早与更晚窗口在条目数预算下首尾相接，连续读取覆盖全部记录且不重不漏，
+    ///         顺序与正序分页一致，两端标记随覆盖范围变化。
+    ///     </para>
+    ///     <para>
+    ///         M4 window reads: tail, earlier, and later windows join end to end under the item budget, consecutive reads
+    ///         cover every record exactly once in the same order as forward paging, and the end flags follow the coverage.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_WindowReadsJoinEndToEndAndCoverEveryRecordOnce()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        using var writer    = await CreateWriterAsync(dir.Root, sessionId);
+        // 三个批次各 10 条，使窗口边界跨越批次。
+        // Three batches of ten records each so window boundaries cross batches.
+        for (var batch = 0; batch < 3; batch++)
+            await AppendHistoryAsync(writer, sessionId, Enumerable.Range(0, 10)
+                                                                 .Select(index => HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process,
+                                                                                              $"note {batch}-{index}"))
+                                                                 .ToArray());
+        var token   = TestContext.CurrentContext.CancellationToken;
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        var legacy = (await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId, 100, null, token)).Items;
+        Assert.That(legacy, Has.Count.EqualTo(30));
+        Assert.That(catalog!.EntryCount, Is.EqualTo(30));
+
+        var seen = new List<SessionHistoryItem>();
+        var tail = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 10, 8 * 1024 * 1024), token);
+        Assert.That(tail.Items.Select(item => item.Text), Is.EqualTo(legacy.TakeLast(10).Select(item => item.Text)),
+                    "尾部窗口按正序返回最新十条。");
+        Assert.That(tail.HasLater, Is.False);
+        Assert.That(tail.HasEarlier, Is.True);
+        seen.AddRange(tail.Items);
+
+        var anchor = PositionOf(catalog, tail.Items[0].Id);
+        for (var round = 0; round < 2; round++)
+        {
+            var earlier = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Earlier, anchor, 10,
+                                                                                 8 * 1024 * 1024), token);
+            Assert.That(earlier.HasLater, Is.True);
+            Assert.That(earlier.Items, Has.Count.EqualTo(10));
+            // 更早窗口整体放在已见条目之前，保持最终序列为正序。
+            // Each earlier window goes before everything seen so far, keeping the final sequence in forward order.
+            seen.InsertRange(0, earlier.Items);
+            anchor = PositionOf(catalog, earlier.Items[0].Id);
+        }
+
+        Assert.That(seen.Select(item => item.Text), Is.EqualTo(legacy.Select(item => item.Text)), "连续窗口不重不漏且保持正序。");
+        var exhausted = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Earlier, anchor, 10,
+                                                                               8 * 1024 * 1024), token);
+        Assert.That(exhausted.Items, Is.Empty);
+        Assert.That(exhausted.HasEarlier, Is.False, "到达起点后不再报告更早历史。");
+        Assert.That(exhausted.HasLater, Is.True);
+        Assert.That(catalog.DescribeRange(anchor.Sequence, anchor.RecordIndex, anchor.Sequence, anchor.RecordIndex),
+                    Is.EqualTo((false, true)));
+
+        var later = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Later, anchor, 100,
+                                                                           8 * 1024 * 1024), token);
+        Assert.That(later.Items.Select(item => item.Text), Is.EqualTo(legacy.Skip(1).Select(item => item.Text)),
+                    "更晚窗口从起点之后读回其余全部记录，锚点本身不含。");
+        Assert.That(later.HasLater, Is.False);
+        Assert.That(later.HasEarlier, Is.True);
+        Assert.That(catalog.FullScanCount, Is.EqualTo(1), "窗口读取不增加完整扫描次数。");
+        return;
+
+        static (long Sequence, int RecordIndex) PositionOf(SessionHistoryCatalog catalog, string id)
+        {
+            var entry = catalog.SnapshotEntries().Entries.Single(item => item.Id == id);
+            return (entry.DisplaySequence, entry.DisplayRecordIndex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         窗口字节预算截止页面而不丢记录；单项超过预算时以 Overflow 报告位置与大小并继续读取其余条目，
+    ///         正序分页对同一条记录仍明确报错。
+    ///     </para>
+    ///     <para>
+    ///         The window byte budget seals a page without losing records; an item above the budget is reported by
+    ///         position and size while the remaining entries still load, and forward paging still fails explicitly on it.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_WindowByteBudgetSealsAndReportsOversizedItems()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        using var writer    = await CreateWriterAsync(dir.Root, sessionId);
+        // 一批四条：预算取最新两条投影尺寸之和加少量余量，恰好容纳最新两条并在更早条目处截止；第二条为超限条目。
+        // Four records in one batch: the budget is the projected size of the latest two plus a small margin, holding exactly
+        // the latest two and sealing before the earlier entry; the second record is oversized.
+        var longer = "small-1" + new string('y', 300);
+        await AppendHistoryAsync(writer, sessionId,
+                                 [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, longer),
+                                  HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, new string('x', 4000)),
+                                  HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, "small-2"),
+                                  HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Final, "small-3")]);
+        var token   = TestContext.CurrentContext.CancellationToken;
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        var legacy = (await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId, 200, null, token)).Items;
+        var sizes  = legacy.Select(item => Serialize([item]).Length / 2).ToArray();
+        var budget = sizes[2] + sizes[3] + 8;
+        Assert.That(sizes[1], Is.GreaterThan(budget), "前置：超限条目确实超过窗口预算。");
+
+        var tail = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, budget), token);
+        Assert.That(tail.Items.Select(item => item.Text), Is.EqualTo(new[] { "small-2", "small-3" }),
+                    "字节预算在更早条目处截止，超限条目不进入窗口。");
+        Assert.That(tail.HasEarlier, Is.True);
+        Assert.That(tail.Overflow, Has.Count.EqualTo(1), "单项超过预算只报告，不中断其余条目。");
+        Assert.That(tail.Overflow[0].Sequence, Is.EqualTo(tail.Items[0].Sequence));
+        Assert.That(tail.Overflow[0].RecordIndex, Is.EqualTo(1));
+        Assert.That(tail.Overflow[0].Size, Is.EqualTo(sizes[1]));
+
+        var anchor = PositionOf(catalog!, tail.Items[0].Id);
+        var earlier = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Earlier, anchor, 200, budget), token);
+        Assert.That(earlier.Items.Select(item => item.Text), Is.EqualTo(new[] { longer }));
+        Assert.That(earlier.Overflow.Select(item => (item.Sequence, item.RecordIndex, item.Size)),
+                    Is.EqualTo(new[] { (tail.Overflow[0].Sequence, 1, sizes[1]) }),
+                    "超限条目位于锚点之前，更早窗口再次报告它的位置与大小。");
+        Assert.That(earlier.HasEarlier, Is.False);
+
+        catalog.TestPageByteLimit = budget;
+        // 正序分页从超限条目开始一页时仍明确报错；它位于页首才会抛出，位于页中只按预算截页。
+        // Forward paging still fails explicitly when the oversized entry starts the page; mid-page it only seals the page.
+        var cursor = new SessionHistoryCursor(sessionId, catalog.ReliableUpperSequence, legacy[0].Sequence, 0, null);
+        Assert.That(async () => await catalog.ReadPageAsync(200, cursor, token), Throws.TypeOf<SessionStoreException>(),
+                    "正序分页对单项超限保持明确报错。");
+        return;
+
+        static (long Sequence, int RecordIndex) PositionOf(SessionHistoryCatalog catalog, string id)
+        {
+            var entry = catalog.SnapshotEntries().Entries.Single(item => item.Id == id);
+            return (entry.DisplaySequence, entry.DisplayRecordIndex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>窗口请求校验预算范围与锚点：尾部不得带锚点，更早／更晚必须带有效锚点。</para>
+    ///     <para>Window requests validate budgets and anchors: the tail takes no anchor, earlier/later require a valid one.</para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_WindowRequestValidatesBudgetsAndAnchors()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        using var writer    = await CreateWriterAsync(dir.Root, sessionId);
+        await AppendHistoryAsync(writer, sessionId, [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, "note")]);
+        var token   = TestContext.CurrentContext.CancellationToken;
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        var maxBytes = SessionHistoryReader.MaxPageBytes;
+
+        Assert.That(() => catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 0, maxBytes), token),
+                    Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, 0), token),
+                    Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, (1, 0), 200, maxBytes), token),
+                    Throws.ArgumentException);
+        Assert.That(() => catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Later, null, 200, maxBytes), token),
+                    Throws.ArgumentException);
+        Assert.That(() => catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Earlier, (0, 0), 200, maxBytes), token),
+                    Throws.ArgumentException);
+        await Assert.ThatAsync(async () => await catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, maxBytes), token),
+                               Is.Not.Null);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         目录条目超过硬上限时丢弃最旧部分并保留最新：截断说明明示范围，未被引用的批次被裁剪，
+    ///         追加合并后上限仍然成立，窗口读取与分页都从保留的起点开始。
+    ///     </para>
+    ///     <para>
+    ///         Above the entry hard cap the catalog drops the oldest part and keeps the latest: the truncation notice states
+    ///         the range, unreferenced batches are pruned, the cap still holds after append merges, and window reads and
+    ///         paging both start from the retained head.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_EntryCapDropsOldestAndPrunesBatches()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        using var writer    = await CreateWriterAsync(dir.Root, sessionId);
+        for (var index = 0; index < 40; index++)
+            await AppendHistoryAsync(writer, sessionId,
+                                     [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, $"note {index}")]);
+        var token   = TestContext.CurrentContext.CancellationToken;
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        await catalog!.TestRebuildWithEntryCapAsync(8, token);
+        Assert.That(catalog.EntryCount, Is.EqualTo(8), "每批一条时按四分之一裁剪，四十条后保留八条。");
+        Assert.That(catalog.TruncationNotice, Is.Not.Null.And.Contain("32"), "说明中指出丢弃的更早记录数。");
+        var entries = catalog.SnapshotEntries().Entries;
+        Assert.That(entries.Select(entry => entry.Id), Is.Unique);
+        var retainedIds = new HashSet<string>(entries.Select(entry => entry.Id));
+        var legacy = (await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId, 200, null, token)).Items;
+        Assert.That(retainedIds.SetEquals(legacy.TakeLast(8).Select(item => item.Id)), "保留的是最新八条。");
+
+        var tail = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200,
+                                                                          SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(tail.Items.Select(item => item.Text), Is.EqualTo(legacy.TakeLast(8).Select(item => item.Text)));
+        Assert.That(tail.HasEarlier, Is.False, "被丢弃的更早记录不在目录中，不再报告为可加载。");
+        var page = await catalog.ReadPageAsync(200, null, token);
+        Assert.That(page.Items, Has.Count.EqualTo(8));
+        Assert.That(page.NextCursor, Is.Null);
+
+        for (var index = 40; index < 44; index++)
+            await AppendHistoryAsync(writer, sessionId,
+                                     [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, $"note {index}")]);
+        await catalog.EnsureFreshAsync(token);
+        Assert.That(catalog.EntryCount, Is.LessThanOrEqualTo(8), "追加合并后上限仍然成立。");
+        Assert.That(catalog.TruncationNotice, Is.Not.Null.And.Contain($"{44 - catalog.EntryCount}"),
+                    "说明累计重建与合并丢弃的记录数。");
+        var merged = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200,
+                                                                            SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(merged.Items.Select(item => item.Text),
+                    Is.EqualTo(Enumerable.Range(44 - catalog.EntryCount, catalog.EntryCount).Select(index => $"note {index}")),
+                    "合并后仍保留最新记录。");
+    }
+
     private static async Task<SessionStoreWriter> CreateWriterAsync(string directory, string sessionId)
     {
         var session = new ChatSession(sessionId, directory,
