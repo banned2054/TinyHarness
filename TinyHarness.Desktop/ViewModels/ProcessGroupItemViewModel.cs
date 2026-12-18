@@ -73,6 +73,76 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     public bool         IsRunning     => _isRunning;
     public string       Summary       => IsRunning ? "执行过程 · 运行中" : $"执行过程 · {Items.Count} 项";
 
+    private readonly HashSet<string> _truncatedIds = new(StringComparer.Ordinal);
+    private long                     _residentBodyBytes;
+
+    /// <summary>
+    ///     <para>
+    ///         因单组展示上限未挂载的历史条目数；组头据此标注可展示范围，不伪装完整结果。活动 Run 组不受上限约束。
+    ///     </para>
+    ///     <para>
+    ///         The number of history items not mounted because of the per-group display cap; the header labels the
+    ///         displayable range from it instead of pretending completeness. The active run's group is exempt.
+    ///     </para>
+    /// </summary>
+    public int TruncatedItemCount => _truncatedIds.Count;
+
+    /// <summary>
+    ///     <para>单组截断标注；未截断时为空。</para>
+    ///     <para>The per-group truncation label; empty when nothing was truncated.</para>
+    /// </summary>
+    public string TruncationNote => TruncatedItemCount > 0 ? $"另有 {TruncatedItemCount} 项未展示（单组展示上限）" : string.Empty;
+
+    /// <summary>
+    ///     <para>是否有因单组上限未展示的条目；组头标注据此显示。</para>
+    ///     <para>Whether any item stayed unmounted by the per-group cap; the header label follows it.</para>
+    /// </summary>
+    public bool HasTruncatedItems => TruncatedItemCount > 0;
+
+    /// <summary>
+    ///     <para>组内已挂载条目的常驻正文 UTF-8 字节数，供单组正文上限核对。</para>
+    ///     <para>The resident body UTF-8 bytes of the group's mounted items, for the per-group body cap.</para>
+    /// </summary>
+    internal long ResidentBodyBytes => _residentBodyBytes;
+
+    /// <summary>
+    ///     <para>登记一条刚挂载条目的正文字节数。</para>
+    ///     <para>Registers the body bytes of a freshly mounted item.</para>
+    /// </summary>
+    internal void NoteMountedBody(long bytes) => _residentBodyBytes += bytes;
+
+    /// <summary>
+    ///     <para>
+    ///         记录一条因单组上限未挂载的条目；同一稳定身份只计一次，重复读取同一范围不重复累加标注。
+    ///     </para>
+    ///     <para>
+    ///         Records one item left unmounted by the per-group cap; each stable identity counts once so re-reading the
+    ///         same range never inflates the label.
+    ///     </para>
+    /// </summary>
+    internal void NoteTruncatedItem(string id)
+    {
+        if (!_truncatedIds.Add(id)) return;
+        OnPropertyChanged(nameof(TruncatedItemCount));
+        OnPropertyChanged(nameof(TruncationNote));
+        OnPropertyChanged(nameof(HasTruncatedItems));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         恢复用户此前对该 Run 的展开选择：窗口淘汰后重新挂载时沿用，且视为用户显式选择，运行结束不自动收起。
+    ///     </para>
+    ///     <para>
+    ///         Restores the user's earlier expansion choice for this run: it applies when the window remounts the group, and
+    ///         counts as an explicit choice so completion never collapses it automatically.
+    ///     </para>
+    /// </summary>
+    internal void RestoreExpansion(bool expanded)
+    {
+        _userToggled = true;
+        IsExpanded   = expanded;
+    }
+
     /// <summary>
     ///     <para>分段是否尚未反映当前条目；折叠态与批内保持待刷新。</para>
     ///     <para>Whether segments still fail to reflect the current items; pending while collapsed and inside batches.</para>

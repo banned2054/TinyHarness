@@ -14,6 +14,13 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     internal ComposerImageDraft? ImageDraft { get; init; }
     internal Action<Exception>? ReportImageError { get; init; }
 
+    /// <summary>
+    ///     <para>历史条目所属的 Turn 与 Run；供窗口淘汰后整轮复制在时间线缺少过程组时仍能按 Run 回溯目录。</para>
+    ///     <para>The history item's turn and run; after window eviction, turn copy can still walk the catalog by run when the timeline lacks the process group.</para>
+    /// </summary>
+    internal string? TurnId { get; init; }
+    internal string? RunId { get; init; }
+
     private string _imageObservationHint = string.Empty;
 
     public string ImageObservationHint

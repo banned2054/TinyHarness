@@ -25,6 +25,9 @@
                     <TextBlock Grid.Column="1" Text="{Binding Summary}" FontSize="13" />
                 </Grid>
             </Button>
+            <!-- 单组展示上限截断时明确标注未展示数量，不伪装完整结果。 -->
+            <TextBlock Text="{Binding TruncationNote}" Classes="caption" Margin="32,2,0,2" TextWrapping="Wrap"
+                       IsVisible="{Binding HasTruncatedItems}" />
             <!-- 折叠时不实例化内容模板；ExpandedContent 仅在展开后给出条目，收起即卸载子树。 -->
             <ContentControl Content="{Binding ExpandedContent}">
                 <ContentControl.ContentTemplate>

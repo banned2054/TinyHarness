@@ -48,6 +48,7 @@ internal static class Program
         SandboxDiagnosticLog.Initialize();
         ModelRequestDiagnosticLog.Initialize();
         DesktopLifecycleDiagnostics.Initialize();
+        HistoryTrace.Initialize();
         try
         {
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
@@ -58,6 +59,10 @@ internal static class Program
         {
             DesktopLifecycleDiagnostics.Record("desktop-loop-faulted", exception);
             throw;
+        }
+        finally
+        {
+            HistoryTrace.Shutdown();
         }
     }
 

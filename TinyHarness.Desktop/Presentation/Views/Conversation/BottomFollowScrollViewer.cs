@@ -6,6 +6,8 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using System.Windows.Input;
+using TinyHarness.Desktop.ViewModels;
 
 namespace TinyHarness.Desktop.Presentation.Views.Conversation;
 
@@ -34,6 +36,45 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private       Control?             _readingAnchor;
     private       double               _anchorContentY;
     private       bool                 _adjustingAnchor;
+    private       DispatcherTimer?     _traceQuietTimer;
+    private       SessionViewModel?    _traceLayoutSession;
+    private       long                 _traceLayoutSelection;
+    private       double               _reportedViewportHeight = double.NaN;
+    private       double               _reportedOffsetY        = double.NaN;
+    private       double               _reportedExtentHeight   = double.NaN;
+
+    /// <summary>
+    ///     <para>
+    ///         视口变化命令：布局稳定后以 <see cref="TimelineViewport" /> 为参数调用，携带视口几何与可见顶层项的
+    ///         排序键区间，驱动页面首屏补齐、双向预取与远离视口一端的淘汰。
+    ///     </para>
+    ///     <para>
+    ///         The viewport-changed command: invoked with a <see cref="TimelineViewport" /> once layout settles, carrying
+    ///         the viewport geometry and the sort-key range of visible top-level items to drive first-screen fill,
+    ///         bidirectional prefetch, and eviction of the end away from the viewport.
+    ///     </para>
+    /// </summary>
+    public static readonly StyledProperty<ICommand?> ViewportChangedCommandProperty =
+        AvaloniaProperty.Register<BottomFollowScrollViewer, ICommand?>(nameof(ViewportChangedCommand));
+
+    /// <summary>
+    ///     <para>当前窗口之后是否仍有历史；存在时窗口底部不能开启追底。</para>
+    ///     <para>Whether history exists after the current window; its bottom cannot enable following while true.</para>
+    /// </summary>
+    public static readonly StyledProperty<bool> HasLaterHistoryProperty =
+        AvaloniaProperty.Register<BottomFollowScrollViewer, bool>(nameof(HasLaterHistory));
+
+    public bool HasLaterHistory
+    {
+        get => GetValue(HasLaterHistoryProperty);
+        set => SetValue(HasLaterHistoryProperty, value);
+    }
+
+    public ICommand? ViewportChangedCommand
+    {
+        get => GetValue(ViewportChangedCommandProperty);
+        set => SetValue(ViewportChangedCommandProperty, value);
+    }
 
     public BottomFollowScrollViewer()
     {
@@ -63,8 +104,19 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
+        if (HistoryTrace.Enabled && change.Property == OffsetProperty) TraceViewport(0, 0);
+        if (change.Property == HasLaterHistoryProperty && HasLaterHistory)
+        {
+            SetFollowing(false);
+            CaptureAnchor();
+        }
         // 只有内容或视口尺寸变化才驱动追底；偏移本身不携带来源，不能用来推断用户意图。
-        if (change.Property == ExtentProperty || change.Property == ViewportProperty) QueueFollow();
+        if (change.Property == ExtentProperty || change.Property == ViewportProperty)
+        {
+            // 时间线补页需要在本轮布局完成前更新位置，避免上报和绘制暂时落在旧偏移。
+            if (ViewportChangedCommand is not null) FollowBottom();
+            QueueFollow();
+        }
     }
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
@@ -97,6 +149,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     {
         var before = Offset.Y;
         base.OnKeyDown(e);
+        if (HistoryTrace.Enabled) TraceViewport(4, 0);
         if (!e.Handled) return;
         if (Offset.Y != before)
         {
@@ -113,9 +166,12 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         base.OnDataContextChanged(e);
         // 切换会话沿用独立初始化：中止旧会话排队的追底，回到默认跟随状态。
         CancelPendingFollow();
+        _traceQuietTimer?.Stop();
+        _traceLayoutSession = null;
         _isFollowing = true;
         _readingAnchor = null;
         _wheelStartY = Offset.Y;
+        ResetReportedViewport();
         QueueFollow();
     }
 
@@ -135,9 +191,28 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         CancelPendingFollow();
+        _traceQuietTimer?.Stop();
+        _traceLayoutSession = null;
         _readingAnchor = null;
+        ResetReportedViewport();
         if (_verticalScrollBar is not null) _verticalScrollBar.Scroll -= OnVerticalScrollBarScroll;
         base.OnDetachedFromVisualTree(e);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         清空已上报的视口基准：重新挂载或切换会话后，下一帧布局必须重新上报，即使几何与之前相同。
+    ///     </para>
+    ///     <para>
+    ///         Clears the reported viewport baseline: after reattachment or a session switch the next layout pass must
+    ///         report again even when the geometry matches the previous one.
+    ///     </para>
+    /// </summary>
+    private void ResetReportedViewport()
+    {
+        _reportedViewportHeight = double.NaN;
+        _reportedOffsetY        = double.NaN;
+        _reportedExtentHeight   = double.NaN;
     }
 
     private void OnPointerWheelStarting(object? sender, PointerWheelEventArgs e) => _wheelStartY = Offset.Y;
@@ -155,6 +230,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     /// </summary>
     private void OnPointerWheelCompleted(object? sender, PointerWheelEventArgs e)
     {
+        if (HistoryTrace.Enabled) TraceViewport(1, 0);
         if (Offset.Y != _wheelStartY)
         {
             SetFollowing(IsAtBottom());
@@ -168,6 +244,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     {
         if (!ReferenceEquals(_currentGesture, e)) return;
         _currentGesture = null;
+        if (HistoryTrace.Enabled) TraceViewport(2, 0);
         if (Offset.Y != _gestureStartY)
         {
             SetFollowing(IsAtBottom());
@@ -191,6 +268,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     /// </summary>
     private void OnVerticalScrollBarScroll(object? sender, ScrollEventArgs e)
     {
+        if (HistoryTrace.Enabled) TraceViewport(3, 0);
         SetFollowing(Math.Max(0, Extent.Height - Viewport.Height) - e.NewValue <= BottomTolerance);
         CaptureAnchor();
     }
@@ -199,6 +277,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
 
     private void SetFollowing(bool following)
     {
+        following &= !HasLaterHistory;
         if (_isFollowing == following) return;
         _isFollowing = following;
         if (following) _readingAnchor = null;
@@ -224,11 +303,23 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         _pendingFollow = Dispatcher.UIThread.InvokeAsync(() =>
         {
             _pendingFollow = null;
-            if (!_isFollowing) return;
-            var target = Math.Max(0, Extent.Height - Viewport.Height);
-            if (Math.Abs(Offset.Y - target) <= OffsetEpsilon) return;
-            SetCurrentValue(OffsetProperty, new Vector(Offset.X, target));
+            FollowBottom();
         }, DispatcherPriority.Loaded);
+    }
+
+    private void FollowBottom()
+    {
+        if (!_isFollowing) return;
+        if (HasLaterHistory)
+        {
+            SetFollowing(false);
+            CaptureAnchor();
+            return;
+        }
+        var target = Math.Max(0, Extent.Height - Viewport.Height);
+        if (Math.Abs(Offset.Y - target) <= OffsetEpsilon) return;
+        SetCurrentValue(OffsetProperty, new Vector(Offset.X, target));
+        if (HistoryTrace.Enabled) TraceViewport(5, 0);
     }
 
     /// <summary>
@@ -281,7 +372,30 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
 
     /// <summary>
     ///     <para>
-    ///         布局完成后比较锚点的内容位置变化并补偿偏移，使手动阅读时视口内可见内容保持稳定；
+    ///         布局完成后先按阅读锚点补偿偏移，再向页面上报视口快照；补偿在追底或正在调整时跳过，上报只在
+    ///         几何变化时执行。
+    ///     </para>
+    ///     <para>
+    ///         After layout, compensates the offset by the reading anchor first and then reports the viewport snapshot
+    ///         to the page; compensation is skipped while following or adjusting, and reporting only runs when the
+    ///         geometry changed.
+    ///     </para>
+    /// </summary>
+    private void OnLayoutUpdated(object? sender, EventArgs e)
+    {
+        var traceStart = HistoryTrace.Start();
+        if (!_isFollowing && !_adjustingAnchor) CompensateAnchor();
+        ReportViewport();
+        if (HistoryTrace.Enabled)
+        {
+            TraceViewport(7, HistoryTrace.Elapsed(traceStart));
+            TraceLayoutState();
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         比较锚点的内容位置变化并补偿偏移，使手动阅读时视口内可见内容保持稳定；
     ///         已由框架自动锚定时让框架负责，避免重复补偿。
     ///     </para>
     ///     <para>
@@ -289,9 +403,8 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     ///         stays stable while reading manually; defers to framework anchoring to avoid compensating twice.
     ///     </para>
     /// </summary>
-    private void OnLayoutUpdated(object? sender, EventArgs e)
+    private void CompensateAnchor()
     {
-        if (_isFollowing || _adjustingAnchor) return;
         if (Content is not Visual root) return;
         // 框架自身锚定（如 VirtualizingPanel）时由框架负责，仅刷新基准避免之后使用过期坐标。
         if (CurrentAnchor is not null)
@@ -318,10 +431,99 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         try
         {
             SetCurrentValue(OffsetProperty, new Vector(Offset.X, target));
+            if (HistoryTrace.Enabled) TraceViewport(6, 0);
         }
         finally
         {
             _adjustingAnchor = false;
         }
+    }
+
+    /// <summary>
+    ///     <para>记录首个内容布局及 200 毫秒无布局更新后的采样，不将其视为实际绘制完成。</para>
+    ///     <para>Records the first content layout and a sample after 200 ms without layout updates, not actual paint completion.</para>
+    /// </summary>
+    private void TraceLayoutState()
+    {
+        if (DataContext is not SessionViewModel { TraceFirstPageReady: true } session) return;
+        if (!ReferenceEquals(_traceLayoutSession, session) || _traceLayoutSelection != session.TraceSelection)
+        {
+            _traceLayoutSession = session;
+            _traceLayoutSelection = session.TraceSelection;
+            TraceViewport(9, HistoryTrace.Elapsed(session.TraceSelectionStart));
+        }
+        if (_traceQuietTimer is null)
+        {
+            _traceQuietTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            _traceQuietTimer.Tick += (_, _) =>
+            {
+                _traceQuietTimer.Stop();
+                if (HistoryTrace.Enabled && DataContext is SessionViewModel current &&
+                    ReferenceEquals(current, _traceLayoutSession) && current.TraceSelection == _traceLayoutSelection)
+                    TraceViewport(8, HistoryTrace.Elapsed(current.TraceSelectionStart));
+            };
+        }
+        _traceQuietTimer.Stop();
+        _traceQuietTimer.Start();
+    }
+
+    /// <summary>
+    ///     <para>采样滚动几何与匿名选择编号，不读取控件正文或历史标识。</para>
+    ///     <para>Samples scroll geometry and anonymous selection numbers without reading control text or history identifiers.</para>
+    /// </summary>
+    private void TraceViewport(int source, double duration)
+    {
+        if (DataContext is not SessionViewModel session) return;
+        var point = _readingAnchor?.TranslatePoint(default, this);
+        var kind = source switch { 7 => TraceKind.Layout, 8 => TraceKind.StableLayout, 9 => TraceKind.FirstLayout, _ => TraceKind.Scroll };
+        HistoryTrace.Record(new TraceEvent(kind,
+                                           Session: session.TraceSession, Selection: session.TraceSelection,
+                                           DurationMs: duration, Offset: Offset.Y, Extent: Extent.Height,
+                                           Viewport: Viewport.Height, AnchorY: point?.Y ?? 0, AnchorValid: point.HasValue,
+                                           Following: _isFollowing, HasLater: HasLaterHistory, Source: source));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         向页面上报视口快照：几何与上次上报相比变化超过半 DIP 时才重新计算，可见键区间取所有与视口相交的
+    ///         会话条目容器的排序键最小与最大值；嵌套条目按自身位置参与，结果只会不小于可见顶层项的区间。
+    ///     </para>
+    ///     <para>
+    ///         Reports the viewport snapshot to the page: the keys are recomputed only when the geometry moved more than
+    ///         half a DIP since the last report; the visible key range is the minimum and maximum sort key over every
+    ///         conversation-item container intersecting the viewport; nested items take part by their own positions, so
+    ///         the result never shrinks below the visible top-level range.
+    ///     </para>
+    /// </summary>
+    private void ReportViewport()
+    {
+        var viewportHeight = Viewport.Height;
+        var offsetY        = Offset.Y;
+        var extentHeight   = Extent.Height;
+        if (Math.Abs(viewportHeight - _reportedViewportHeight) <= 0.5 &&
+            Math.Abs(offsetY - _reportedOffsetY) <= 0.5 &&
+            Math.Abs(extentHeight - _reportedExtentHeight) <= 0.5)
+            return;
+        if (ViewportChangedCommand is null) return;
+
+        _reportedViewportHeight = viewportHeight;
+        _reportedOffsetY        = offsetY;
+        _reportedExtentHeight   = extentHeight;
+        long? firstKey = null, lastKey = null;
+        if (Content is Visual root)
+            foreach (var descendant in root.GetVisualDescendants())
+            {
+                if (descendant is not Control { DataContext: ConversationItemViewModel item } control ||
+                    control.TranslatePoint(default, this) is not { } position)
+                    continue;
+                var top    = position.Y;
+                var bottom = top + control.Bounds.Height;
+                if (bottom <= 0.5 || top >= Math.Max(0, viewportHeight - 0.5)) continue;
+                var key = SessionViewModel.TimelineKey(item);
+                if (firstKey is null || key < firstKey) firstKey = key;
+                if (lastKey is null || key > lastKey) lastKey = key;
+            }
+
+        if (ViewportChangedCommand.CanExecute(null)) ViewportChangedCommand.Execute(new TimelineViewport(viewportHeight, offsetY, extentHeight, firstKey, lastKey));
     }
 }

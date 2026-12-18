@@ -78,8 +78,6 @@ public sealed partial class SessionViewModel : ObservableObject
     private          Task?                                         _metadataConfigTask;
     private          int                                           _historyGeneration;
     private          CancellationTokenSource?                      _viewportCancellation;
-    private          Task?                                         _viewportLoad;
-    private          SessionHistoryCursor?                         _historyCursor;
     private          Task?                                         _historyLoad;
     private          Task?                                         _metadataLoad;
     private          bool                                          _historyLoaded;
@@ -151,7 +149,10 @@ public sealed partial class SessionViewModel : ObservableObject
         _title = cachedTitle.Length == 0 ? "新对话" : cachedTitle;
         SendCommand            = new AsyncCommand(SendAsync, ShowError) { Enabled = () => ImageDraft.CanSend };
         ImageDraft.Changed += OnImageDraftChanged;
-        LoadHistoryCommand     = new AsyncCommand(LoadHistoryAsync, ShowError);
+        ViewportChangedCommand = new RelayCommand<TimelineViewport?>(viewport =>
+        {
+            if (viewport is not null) UpdateViewport(viewport);
+        });
         CancelCommand          = new RelayCommand(CancelRun);
         PauseCommand = new RelayCommand(() =>
         {
@@ -188,6 +189,11 @@ public sealed partial class SessionViewModel : ObservableObject
         InitializeWorkspaceRepair();
     }
 
+    internal long TraceSession { get; private set; }
+    internal long TraceSelection { get; private set; }
+    internal long TraceSelectionStart { get; private set; }
+    internal bool TraceFirstPageReady { get; private set; }
+
     public string? Id { get; private set; }
 
     public bool IsSelected
@@ -196,8 +202,28 @@ public sealed partial class SessionViewModel : ObservableObject
         set
         {
             if (!SetProperty(ref _selected, value)) return;
-            if (value) HasUnreadCompletion = false;
-            else CancelViewportLoads();
+            if (value)
+            {
+                if (HistoryTrace.Enabled)
+                {
+                    if (TraceSession == 0) TraceSession = HistoryTrace.NewSession();
+                    TraceSelection++;
+                    TraceSelectionStart = HistoryTrace.Start();
+                    TraceFirstPageReady = _historyLoaded;
+                    HistoryTrace.Record(new TraceEvent(TraceKind.Selection, TraceSelectionStart, TraceSession, TraceSelection,
+                                                       Count: _historyLoaded ? 1 : 0,
+                                                       Gc0: GC.CollectionCount(0), Gc1: GC.CollectionCount(1),
+                                                       Gc2: GC.CollectionCount(2), ProcessAllocatedBytes: GC.GetTotalAllocatedBytes(false),
+                                                       HeapBytes: GC.GetTotalMemory(false)));
+                }
+                HasUnreadCompletion = false;
+                LeaveResidentHistory();
+            }
+            else
+            {
+                CancelViewportLoads();
+                JoinResidentHistory();
+            }
         }
     }
 
@@ -309,7 +335,6 @@ public sealed partial class SessionViewModel : ObservableObject
     public Task                                            Completion => _completion ?? Task.CompletedTask;
     public IReadOnlyList<ModelChoice>                      ModelOptions { get; init; } = [];
     public AsyncCommand                                    SendCommand { get; }
-    public AsyncCommand                                    LoadHistoryCommand { get; }
     public RelayCommand                                    CancelCommand { get; }
     public RelayCommand                                    PauseCommand { get; }
     public RelayCommand                                    ResumeCommand { get; }
@@ -480,7 +505,6 @@ public sealed partial class SessionViewModel : ObservableObject
 
     public string ComposerSendHint => IsRunning ? "Enter 发送补充 · Shift+Enter 换行" : "Enter 发送 · Shift+Enter 换行";
 
-    public bool HasMoreHistory    => _historyCursor is not null;
     public bool InspectionPending => _runtime?.Host.InspectionPending == true;
 
     public bool PermissionMigrationPending => _runtime?.Host.Session.PermissionMigrationPending == true ||
@@ -752,38 +776,33 @@ public sealed partial class SessionViewModel : ObservableObject
     }
 
     /// <summary>
-    ///     <para>只读加载一个有界历史页；不创建宿主或取得 writer 锁。</para>
-    ///     <para>Reads one bounded history page without creating a host or acquiring a writer lock.</para>
+    ///     <para>
+    ///         确保首屏就绪并按当前需求补齐历史：首屏失败直接抛出以允许重试；之后的预取由同一在途读取合并，
+    ///         取消与切换代次不进入提示，读取失败只写入历史警告。
+    ///     </para>
+    ///     <para>
+    ///         Ensures the first screen and fills history for the current demand: a first-screen failure throws so a
+    ///         retry is possible; later prefetch joins the single in-flight read, cancellation and selection generations
+    ///         never surface, and read failures only write the history notice.
+    ///     </para>
     /// </summary>
     public async Task LoadHistoryAsync()
     {
-        if (Id is null || StoreDirectory is null || (_historyLoaded && _historyCursor is null)) return;
-        if (!_historyLoaded)
-        {
-            await EnsureHistoryLoadedAsync();
-            return;
-        }
-
-        var task = _viewportLoad ??= LoadViewportPageAsync();
-        try
-        {
-            await task;
-        }
-        finally
-        {
-            // 只清除本次观察到的任务：切换期间可能已被新任务替换。
-            // Only clears the task this call observed: a switch may already have replaced it.
-            if (ReferenceEquals(_viewportLoad, task)) _viewportLoad = null;
-        }
+        if (Id is null || StoreDirectory is null) return;
+        if (!_historyLoaded) await EnsureHistoryLoadedAsync();
+        var task = _pumpDriver = PumpViewportAsync();
+        await task;
     }
 
     /// <summary>
     ///     <para>
-    ///         确保元数据就绪并加载首屏：共享任务只运行一次，后续调用方等待同一任务；后台运行时独立于此读取。
+    ///         确保元数据就绪并加载首屏：共享任务只运行一次，后续调用方等待同一任务；首屏从目录尾部呈现最新
+    ///         内容并在预算内后台补齐，后台运行时独立于此读取。
     ///     </para>
     ///     <para>
     ///         Ensures metadata readiness and the first screen: the shared task runs once and later callers await the
-    ///         same task; a background runtime runs independently of this read.
+    ///         same task; the first screen shows the latest content from the catalog tail and fills in the background
+    ///         within budget, while a background runtime runs independently of this read.
     ///     </para>
     /// </summary>
     public async Task EnsureHistoryLoadedAsync()
@@ -800,36 +819,6 @@ public sealed partial class SessionViewModel : ObservableObject
         }
     }
 
-    /// <summary>
-    ///     <para>取消旧视口的分页请求并前进选择代次；迟到结果按代次丢弃。</para>
-    ///     <para>Cancels the old viewport's paging requests and advances the selection generation; late results are discarded.</para>
-    /// </summary>
-    internal void CancelViewportLoads()
-    {
-        _historyGeneration++;
-        var cancellation = _viewportCancellation;
-        _viewportCancellation = null;
-        _viewportLoad         = null;
-        // 在途读取持有同一实例并自行释放；此处只触发取消，不释放以避免与读取竞争。
-        // The in-flight read owns the same instance and disposes it; only trigger cancellation here to avoid racing it.
-        cancellation?.Cancel();
-    }
-
-    /// <summary>
-    ///     <para>共享首屏加载：从轻量目录建立元数据与首屏，不构造完整 <c>PersistedSession</c>。</para>
-    ///     <para>
-    ///         The shared first-screen load: builds metadata and the first page from the lightweight catalog without
-    ///         constructing a full <c>PersistedSession</c>.
-    ///     </para>
-    /// </summary>
-    private async Task LoadFirstHistoryAsync()
-    {
-        if (Id is null || StoreDirectory is null) return;
-        await EnsureMetadataLoadedAsync();
-        if (_catalog is { } catalog)
-            await ReadCatalogPageAsync(catalog, null, CancellationToken.None, requireSelected: false);
-    }
-
     internal async Task EnsureMetadataLoadedAsync()
     {
         var task = _metadataLoad ??= LoadMetadataAsync();
@@ -844,70 +833,15 @@ public sealed partial class SessionViewModel : ObservableObject
     private async Task LoadMetadataAsync()
     {
         if (Id is null || StoreDirectory is null) return;
+        var traceStart = HistoryTrace.Start();
+        var traceSelection = TraceSelection;
         var catalog = await SessionHistoryCatalog.LoadAsync(StoreDirectory, Id, CancellationToken.None);
+        if (HistoryTrace.Enabled)
+            HistoryTrace.Record(new TraceEvent(TraceKind.Catalog, Session: TraceSession, Selection: traceSelection,
+                                               DurationMs: HistoryTrace.Elapsed(traceStart), Count: catalog?.EntryCount ?? 0));
         if (catalog is null) throw new SessionStoreException($"Session log for '{Id}' does not exist.");
         _catalog = catalog;
         ApplyCatalogMetadata(catalog.Metadata);
-    }
-    /// <summary>
-    ///     <para>视口后续页：先核对追加，再读取一页；取消与切换代次不进入错误提示。</para>
-    ///     <para>
-    ///         A viewport continuation page: reconciles appends first, then reads one page; cancellation and a stale
-    ///         selection generation never surface as errors.
-    ///     </para>
-    /// </summary>
-    private async Task LoadViewportPageAsync()
-    {
-        if (_catalog is null || _historyCursor is null) return;
-        var cancellation = _viewportCancellation ??= new CancellationTokenSource();
-        var token        = cancellation.Token;
-        var generation   = _historyGeneration;
-        try
-        {
-            var catalog = _catalog;
-            var cursor = _historyCursor;
-            await catalog.EnsureFreshAsync(token);
-            await ReadCatalogPageAsync(catalog, cursor with { UpperSequence = catalog.ReliableUpperSequence }, token,
-                                       requireSelected: true);
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            // 正常取消（切换会话或视口重置）：清空在途状态，允许后续重试，不进入错误提示。
-            // A normal cancellation (session switch or viewport reset): clear in-flight state, allow retries, no error notice.
-        }
-        catch (SessionStoreException) when (generation != _historyGeneration)
-        {
-            // 切换后的迟到失败按迟到结果丢弃，不打扰当前选中会话。
-            // A late failure after a switch counts as a late result and never disturbs the currently selected session.
-        }
-        finally
-        {
-            if (ReferenceEquals(_viewportCancellation, cancellation)) _viewportCancellation = null;
-            cancellation.Dispose();
-        }
-    }
-
-    /// <summary>
-    ///     <para>读取一页目录历史并按 M2 批次边界归并；提交前核对选择代次，过时页直接丢弃。</para>
-    ///     <para>
-    ///         Reads one catalog history page and merges it at the M2 batch boundary; the selection generation is
-    ///         checked before commit, and stale pages are discarded.
-    ///     </para>
-    /// </summary>
-    private async Task ReadCatalogPageAsync(
-        SessionHistoryCatalog catalog, SessionHistoryCursor? cursor, CancellationToken token, bool requireSelected)
-    {
-        var generation = _historyGeneration;
-        var page = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, cursor, token);
-        if (requireSelected && generation != _historyGeneration) return;
-        // 正序向后分页：后续页是追加，不是向前补入，不需要按逆序 prepend 重排。
-        ApplyHistoryBatch(page.Items);
-        _historyCursor = page.NextCursor;
-        _historyLoaded = true;
-        var warning = catalog.Warning ?? page.Warning;
-        if (!string.IsNullOrEmpty(_runError) || !string.IsNullOrEmpty(warning))
-            Notice = string.Join('\n', new[] { _runError, warning }.Where(value => !string.IsNullOrEmpty(value)));
-        OnPropertyChanged(nameof(HasMoreHistory));
     }
 
     /// <summary>
@@ -1230,6 +1164,7 @@ public sealed partial class SessionViewModel : ObservableObject
             _submittedImageDraft = null;
             IsRunning    = false;
             NotifyModelSelection();
+            await SettleHistoryBudgetAsync();
         }
     }
 
@@ -1409,14 +1344,16 @@ public sealed partial class SessionViewModel : ObservableObject
     /// <summary>
     ///     <para>
     ///         按日志原始顺序（批次序号与批内位置）归并一条历史记录，供测试和单条补全使用；历史路径从不消费实时流。
+    ///         目录读取可显式给出真实批内位置，尾部或更早窗口从批次中间开始时仍保持日志书序。
     ///     </para>
     ///     <para>
     ///         Merges one history record in original log order (batch sequence and record position) for tests and
-    ///         single-item backfill; the history path never consumes the live stream.
+    ///         single-item backfill; the history path never consumes the live stream. Catalog reads may pass the true
+    ///         in-batch position so tail or earlier windows that start mid-batch still keep log order.
     ///     </para>
     /// </summary>
-    internal void ApplyHistory(SessionHistoryItem item, bool isPrepend = false) =>
-        ApplyHistoryCore(item, isPrepend, false);
+    internal void ApplyHistory(SessionHistoryItem item, bool isPrepend = false, int? recordIndex = null) =>
+        ApplyHistoryCore(item, isPrepend, false, recordIndex);
 
     /// <summary>
     ///     <para>实时历史事件：只有匹配当前活动 Run 的条目才允许消费临时流，其他来源按历史归并处理。</para>
@@ -1429,15 +1366,28 @@ public sealed partial class SessionViewModel : ObservableObject
     {
         var targetRunId = item.RunId ?? eventRunId ?? item.TurnId;
         ApplyHistoryCore(item, false, _activeRunId is not null && targetRunId == _activeRunId);
+        if (_processGroups.TryGetValue(targetRunId, out var group)) ConstrainCompletedGroups([group]);
+        TrimWindowToBudget(HistoryWindowDirection.Tail);
     }
 
-    private void ApplyHistoryCore(SessionHistoryItem item, bool isPrepend, bool consumeStream)
+    private void ApplyHistoryCore(SessionHistoryItem item, bool isPrepend, bool consumeStream, int? recordIndex = null)
     {
         if (!_historyIds.Add(item.Id)) return;
-        var recordIndex = NextRecordIndex(item.Sequence);
+        if (recordIndex is { } explicitIndex)
+        {
+            // 显式位置来自目录：同步批内游标，使后续同批的实时记录延续正确位置。
+            // An explicit position comes from the catalog: sync the in-batch cursor so later live records of the same batch continue correctly.
+            _historySequenceCursor = Math.Max(item.Sequence, 0);
+            _historyRecordIndex    = explicitIndex + 1;
+        }
+        else
+        {
+            recordIndex = NextRecordIndex(item.Sequence);
+        }
+
         if (_historyBatchOpen)
         {
-            ApplyHistoryRecord(item, recordIndex, isPrepend, consumeStream);
+            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream);
             return;
         }
 
@@ -1445,7 +1395,7 @@ public sealed partial class SessionViewModel : ObservableObject
         _historyBatchOpen = true;
         try
         {
-            ApplyHistoryRecord(item, recordIndex, isPrepend, consumeStream);
+            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream);
         }
         finally
         {
@@ -1490,6 +1440,7 @@ public sealed partial class SessionViewModel : ObservableObject
         {
             var user = NewHistoryMessage(item, MessageRole.User, recordIndex);
             if (item.ImageInput is { } imageInput) UpdateImageObservationHint(user, imageInput);
+            RegisterMountedItem(user, item);
             ApplyHistoryFallbackTitle(item, recordIndex);
             InsertTopLevel(user, isPrepend);
             return;
@@ -1504,11 +1455,17 @@ public sealed partial class SessionViewModel : ObservableObject
             {
                 message.MarkInProcessGroup();
                 var group = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+                RememberGroupFact(group, item.Id);
+                // 单组上限只约束挂载：组起点已按本条对齐，未挂载的说明由组头标注。
+                // The per-group cap only bounds mounting: the group start is already aligned to this record and the header labels what stayed out.
+                if (!GroupAcceptsHistoryItem(group, item)) return;
+                MountGroupItem(group, message, item);
                 ReplaceStream(group, message, stream);
                 return;
             }
 
             var finalGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+            RegisterMountedItem(message, item);
             ReplaceStream(finalGroup, message.GetProcessReasoningProjection(), stream);
             message.TurnCopyTextSource  = () => GetTurnCopyText(message);
             message.TurnCopyTextProvider = GetTurnCopyTextAsync;
@@ -1521,12 +1478,19 @@ public sealed partial class SessionViewModel : ObservableObject
         var key = $"{item.RunId}:{item.InvocationId ?? item.CallId}";
         if (_tools.TryGetValue(key, out var existing))
         {
+            RememberToolFact(existing, item.Id);
+            if (_processGroups.TryGetValue(item.RunId ?? item.TurnId, out var factOwner))
+                RememberGroupFact(factOwner, item.Id);
             // 展示位置取最早调用事实，结算只接受较晚事实：二者互不覆盖。
             var moved   = existing.MoveToEarliest(item.Sequence, recordIndex);
             var settled = ExistingLaterFact(item, recordIndex, existing);
             if (!moved && !settled) return;
 
-            if (settled) existing.Settle(NewToolActivity(item, key), recordIndex);
+            if (settled)
+            {
+                existing.Settle(NewToolActivity(item, key), recordIndex);
+                if (factOwner is not null) UpdateToolBytes(factOwner, existing, item);
+            }
             if (moved)
             {
                 _timelineNeedsSort = true;
@@ -1538,12 +1502,16 @@ public sealed partial class SessionViewModel : ObservableObject
             return;
         }
 
+        var processGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+        RememberGroupFact(processGroup, item.Id);
+        if (!GroupAcceptsHistoryItem(processGroup, item)) return;
         var activity = NewToolActivity(item, key);
         var tool     = new ToolActivityItemViewModel(activity);
+        RememberToolFact(tool, item.Id);
         tool.SetLogPosition(item.Sequence, recordIndex);
         _tools.Add(key, tool);
         tool.MarkInProcessGroup();
-        var processGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+        MountGroupItem(processGroup, tool, item);
         BeginGroupBatch(processGroup);
         processGroup.Items.Add(tool);
     }
@@ -1703,6 +1671,8 @@ public sealed partial class SessionViewModel : ObservableObject
                                                                        DateTimeOffset.Now,
                                                                        Reasoning : item.Reasoning))
         {
+            TurnId    = item.TurnId,
+            RunId     = item.RunId,
             ImageInput = item.ImageInput,
             ReadImage = item.ImageInput is not null && StoreDirectory is { } directory
                 ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
@@ -1753,7 +1723,47 @@ public sealed partial class SessionViewModel : ObservableObject
                            .ThenBy(entry => entry.Position)
                            .Select(entry => entry.Item)
                            .ToList();
+        // 窗口前插或补齐只新增条目：增量插入保留既有容器，阅读锚点、展开态和订阅都不被重建。
+        // Window prepends and fills only add entries: incremental insertion keeps existing containers, so reading
+        // anchors, expansion state, and subscriptions are never rebuilt.
+        if (InsertOnly(ordered)) return;
+
         ConversationProjection.Synchronize(Items, ordered);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         目标顺序只由在既有序列中插入新条目组成时逐项插入并返回 true；需要重排、替换或移除时返回 false，
+    ///         由调用方走整表同步。
+    ///     </para>
+    ///     <para>
+    ///         Inserts new entries one by one and returns true when the target order is a pure insertion into the
+    ///         existing sequence; returns false when reordering, replacement, or removal is needed so the caller syncs
+    ///         the whole list.
+    ///     </para>
+    /// </summary>
+    private bool InsertOnly(IReadOnlyList<ConversationItemViewModel> ordered)
+    {
+        var existing = Items.ToArray();
+        var known = new HashSet<ConversationItemViewModel>(existing);
+        var inserts = new List<(int Index, ConversationItemViewModel Item)>();
+        var cursor = 0;
+        for (var index = 0; index < ordered.Count; index++)
+        {
+            var item = ordered[index];
+            if (cursor < existing.Length && ReferenceEquals(existing[cursor], item))
+            {
+                cursor++;
+                continue;
+            }
+
+            if (known.Contains(item)) return false;
+            inserts.Add((index, item));
+        }
+
+        if (cursor != existing.Length) return false;
+        foreach (var (index, item) in inserts) Items.Insert(index, item);
+        return true;
     }
 
     /// <summary>
@@ -1883,10 +1893,14 @@ public sealed partial class SessionViewModel : ObservableObject
         }
 
         // 目录只补充时间线尚未挂载、且位于本轮过程组之前的更早记录；已挂载条目按稳定历史 ID 去重。
+        // 窗口淘汰可能移走本轮过程组：此时按回复自身的 Run 与序号回溯目录，沿用同一截止规则。
         // The catalog only supplements earlier records before this turn's process group that the timeline has not
-        // mounted yet; mounted items are deduplicated by their stable history IDs.
+        // mounted yet. Window eviction may have removed the group: then the reply's own run and sequence bound the
+        // walk with the same cutoff.
         var catalogSegments = new List<(long Seq, int RecordIndex, string Text)>();
-        if (turnGroup is { Seq: >= 0 } owner && _catalog is { } catalog)
+        var ownerRunId = turnGroup?.RunId ?? reply.RunId ?? reply.TurnId;
+        var ownerSeq   = turnGroup is { Seq: >= 0 } ? turnGroup.Seq : reply.Seq;
+        if (ownerRunId is not null && ownerSeq >= 0 && _catalog is { } catalog)
         {
             // 按需读取期间的取消同样保留原剪贴板：目录门与扫描都会观察同一令牌。
             // Cancellation during on-demand reads also keeps the clipboard: the catalog gate and scans observe the same token.
@@ -1896,9 +1910,9 @@ public sealed partial class SessionViewModel : ObservableObject
                 foreach (var entry in entries)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (entry.RunId != owner.RunId || entry.IsProjectedInput || mounted.Contains(entry.Id) ||
+                    if (entry.RunId != ownerRunId || entry.IsProjectedInput || mounted.Contains(entry.Id) ||
                         entry.Kind is not (SessionHistoryKind.Process or SessionHistoryKind.Final) ||
-                        entry.DisplaySequence >= owner.Seq) continue;
+                        entry.DisplaySequence >= ownerSeq) continue;
                     var item = await catalog.ReadEntryItemAsync(entry, version, cancellationToken);
                     if (item is null) return null;
                     if (!mounted.Add(item.Id)) continue;
@@ -1945,6 +1959,9 @@ public sealed partial class SessionViewModel : ObservableObject
         var group = new ProcessGroupItemViewModel(sequence, runId, _runLabels.GetValueOrDefault(runId),
                                                   IsRunning && runId == _activeRunId);
         group.AlignStart(sequence, recordIndex);
+        // 窗口淘汰前记住的展开选择在重新挂载时沿用。
+        // The expansion choice remembered before window eviction applies again when the group remounts.
+        if (_expandedRuns.TryGetValue(runId, out var expanded) && expanded) group.RestoreExpansion(true);
         _processGroups.Add(runId, group);
         if (Items.Count > 0 && TimelineSortKey(Items[^1]) > group.StartKey) _timelineNeedsSort = true;
         Items.Add(group);
