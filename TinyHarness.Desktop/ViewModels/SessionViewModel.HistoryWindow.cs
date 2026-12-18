@@ -955,6 +955,7 @@ public sealed partial class SessionViewModel
                 break;
             case ToolActivityItemViewModel tool:
                 _tools.Remove(tool.CallId);
+                _runningTools.Remove(tool.CallId);
                 _toolHistoryIds.Remove(tool);
                 break;
         }

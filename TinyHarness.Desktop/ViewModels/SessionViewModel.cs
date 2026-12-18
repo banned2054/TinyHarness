@@ -52,6 +52,9 @@ public sealed partial class SessionViewModel : ObservableObject
     private readonly Dictionary<string, string>                    _runLabels     = new(StringComparer.Ordinal);
     private readonly StreamingEventBatcher                         _streamingEvents;
     private readonly Dictionary<string, ToolActivityItemViewModel> _tools = new(StringComparer.Ordinal);
+    // 运行中占位按 Run 与模型 CallId 登记；正式历史到达后迁移到 _tools 的正式键。
+    // Running placeholders are keyed by run and model call id; they migrate to the formal _tools key once history arrives.
+    private readonly Dictionary<string, ToolActivityItemViewModel> _runningTools = new(StringComparer.Ordinal);
     private readonly List<string>                                  _mcpDiagnostics = new();
     private          string?                                       _activeRunId;
     private          DesktopApproval?                              _approval;
@@ -1159,6 +1162,10 @@ public sealed partial class SessionViewModel : ObservableObject
             _streamingEvents.ResetAfterCompletion();
             if (!IsSelected) HasUnreadCompletion = true;
             StopStream();
+            // 未收到结果记录的运行中工具按终态收敛，不永久停留在“运行中…”；随后才收起过程组。
+            // Running tools that never received a result record converge to a terminal state instead of staying
+            // "running" forever; only then does the process group collapse.
+            SettleAbandonedRunningTools();
             if (_activeRunId is { } runId && _processGroups.TryGetValue(runId, out var group)) group.Complete();
             _activeRunId = null;
             _submittedImageDraft = null;
@@ -1233,20 +1240,17 @@ public sealed partial class SessionViewModel : ObservableObject
                 EnsureStream(update.RunId).AppendReasoning(update.Text);
                 break;
             case "state" when update.RunId is { } runId :
-                _activeRunId = runId;
-                var submittedRevision = _submittedDraftRevision;
-                _submittedDraftRevision = null;
-                if (submittedRevision is { } submitted) ConfirmDraftConsumption(submitted);
-                if (!_runLabels.ContainsKey(runId) && _runtime?.Host.Session.ModelSelection is { } selection)
-                {
-                    _runLabels[runId] = SelectionLabel(selection);
-                    NotifyModelSelection();
-                }
-
-                Status = update.Text ?? "运行中";
-                OnPropertyChanged(nameof(ImageSendHint));
+                ApplyRunState(runId, update.Text);
                 break;
-            case "state" : Status = update.Text ?? "运行中"; break;
+            // 工具开始执行即上屏“运行中…”条目；它是边界事件，到达前流式正文已由批处理器冲刷上屏。
+            // A started tool shows its running row at once; it is a boundary event, so the batcher has already
+            // flushed the streamed text before it arrives.
+            case "tool-started" when update.ToolStart is { } start :
+                if (update.RunId is { } toolRunId) ApplyRunState(toolRunId, update.Text ?? "工具执行中");
+                else Status = update.Text ?? "工具执行中";
+                ShowRunningTool(update.RunId, start);
+                break;
+            case "state" or "tool-started" : Status = update.Text ?? "运行中"; break;
             case "error" :
                 _runError = update.Text ?? "运行失败";
                 Notice    = _runError;
@@ -1269,6 +1273,98 @@ public sealed partial class SessionViewModel : ObservableObject
                 }
                 break;
         }
+    }
+
+    /// <summary>
+    ///     <para>登记带 Run 的运行状态：同步活动 Run、运行标签与底栏状态，并消费已确认的草稿版本。</para>
+    ///     <para>Applies a run-bound state: synchronizes the active run, run label and bottom status, and consumes the confirmed draft revision.</para>
+    /// </summary>
+    private void ApplyRunState(string runId, string? text)
+    {
+        _activeRunId = runId;
+        var submittedRevision = _submittedDraftRevision;
+        _submittedDraftRevision = null;
+        if (submittedRevision is { } submitted) ConfirmDraftConsumption(submitted);
+        if (!_runLabels.ContainsKey(runId) && _runtime?.Host.Session.ModelSelection is { } selection)
+        {
+            _runLabels[runId] = SelectionLabel(selection);
+            NotifyModelSelection();
+        }
+
+        Status = text ?? "运行中";
+        OnPropertyChanged(nameof(ImageSendHint));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         工具开始执行时在所属过程组尾部追加“运行中…”条目：组保持运行态，条目以负序号占位并按 Run 与
+    ///         模型 CallId 登记，正式历史到达后原地落定。
+    ///     </para>
+    ///     <para>
+    ///         Appends a running row at the tail of the owning process group when a tool starts: the group stays in
+    ///         the running state, the row holds a negative placeholder sequence and is keyed by run and model call id,
+    ///         and it settles in place once the recorded history arrives.
+    ///     </para>
+    /// </summary>
+    private void ShowRunningTool(string? runId, DesktopToolStart start)
+    {
+        var ownerRunId = runId ?? _activeRunId ?? "unidentified-run";
+        var key        = $"{ownerRunId}:{start.CallId}";
+        if (_runningTools.ContainsKey(key)) return;
+        var group = EnsureProcessGroup(ownerRunId, -1, 0);
+        group.MarkRunning();
+        var activity = new ToolActivity(-1, key, start.ToolName, start.ArgumentsJson, ToolActivityStatus.Running, null,
+                                        null, DateTimeOffset.Now)
+        {
+            McpSourceTitle = McpSourceTitle(start.McpServerId, start.McpOriginalToolName, start.Capability, start.Summary)
+        };
+        var tool = new ToolActivityItemViewModel(activity);
+        tool.MarkInProcessGroup();
+        _runningTools.Add(key, tool);
+        group.Items.Add(tool);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         把同一 Run、同一模型 CallId 的运行中占位绑定到正式历史键并原地落定：登记真实位置、事实与正文字节，
+    ///         不新增第二条工具行；没有匹配占位时返回 false。
+    ///     </para>
+    ///     <para>
+    ///         Binds the running placeholder of the same run and model call id to the formal history key and settles it
+    ///         in place: records the real position, facts and body bytes without adding a second tool row; returns false
+    ///         when no placeholder matches.
+    ///     </para>
+    /// </summary>
+    private bool BindRunningTool(SessionHistoryItem item, string key, int recordIndex, ProcessGroupItemViewModel group)
+    {
+        if (!_runningTools.Remove($"{group.RunId}:{item.CallId}", out var running)) return false;
+        running.BindToHistory(key);
+        _tools.Add(key, running);
+        RememberToolFact(running, item.Id);
+        RememberGroupFact(group, item.Id);
+        BeginGroupBatch(group);
+        running.SetLogPosition(item.Sequence, recordIndex);
+        running.Settle(NewToolActivity(item, key), recordIndex);
+        UpdateToolBytes(group, running, item);
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         运行收尾时把仍未收到结果记录的运行中占位收敛为“结果未知”，说明未收到记录的原因，并清空占位索引。
+    ///     </para>
+    ///     <para>
+    ///         At run end, converges running placeholders that never received a result record to "unknown", states why
+    ///         no record arrived, and clears the placeholder index.
+    ///     </para>
+    /// </summary>
+    private void SettleAbandonedRunningTools()
+    {
+        if (_runningTools.Count == 0) return;
+        foreach (var tool in _runningTools.Values)
+            tool.Settle(new ToolActivity(-1, tool.CallId, tool.Name, tool.ArgumentsText, ToolActivityStatus.Unknown, null,
+                                         "运行已结束，未收到此调用的结果记录。", DateTimeOffset.Now));
+        _runningTools.Clear();
     }
 
     /// <summary>
@@ -1365,12 +1461,13 @@ public sealed partial class SessionViewModel : ObservableObject
     private void ApplyLiveHistory(SessionHistoryItem item, string? eventRunId)
     {
         var targetRunId = item.RunId ?? eventRunId ?? item.TurnId;
-        ApplyHistoryCore(item, false, _activeRunId is not null && targetRunId == _activeRunId);
+        ApplyHistoryCore(item, false, _activeRunId is not null && targetRunId == _activeRunId, live: true);
         if (_processGroups.TryGetValue(targetRunId, out var group)) ConstrainCompletedGroups([group]);
         TrimWindowToBudget(HistoryWindowDirection.Tail);
     }
 
-    private void ApplyHistoryCore(SessionHistoryItem item, bool isPrepend, bool consumeStream, int? recordIndex = null)
+    private void ApplyHistoryCore(SessionHistoryItem item, bool isPrepend, bool consumeStream, int? recordIndex = null,
+                                  bool live = false)
     {
         if (!_historyIds.Add(item.Id)) return;
         if (recordIndex is { } explicitIndex)
@@ -1387,7 +1484,7 @@ public sealed partial class SessionViewModel : ObservableObject
 
         if (_historyBatchOpen)
         {
-            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream);
+            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream, live);
             return;
         }
 
@@ -1395,7 +1492,7 @@ public sealed partial class SessionViewModel : ObservableObject
         _historyBatchOpen = true;
         try
         {
-            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream);
+            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream, live);
         }
         finally
         {
@@ -1424,7 +1521,8 @@ public sealed partial class SessionViewModel : ObservableObject
         return _historyRecordIndex++;
     }
 
-    private void ApplyHistoryRecord(SessionHistoryItem item, int recordIndex, bool isPrepend, bool consumeStream)
+    private void ApplyHistoryRecord(SessionHistoryItem item, int recordIndex, bool isPrepend, bool consumeStream,
+                                    bool live)
     {
         // 只有匹配当前活动请求的实时事件才可消费待确认的图片草稿；历史重放不得清空或消费当前草稿。
         if (consumeStream &&
@@ -1503,6 +1601,11 @@ public sealed partial class SessionViewModel : ObservableObject
         }
 
         var processGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+        // 同一 Run、同一 CallId 的运行中占位只在实时路径原地落定，不产生第二条工具行；
+        // 历史重放（live == false）不得消费实时临时状态。
+        // A running placeholder of the same run and call id settles here in place on the live path only without a
+        // second tool row; history replay (live == false) must not consume live temporary state.
+        if (live && BindRunningTool(item, key, recordIndex, processGroup)) return;
         RememberGroupFact(processGroup, item.Id);
         if (!GroupAcceptsHistoryItem(processGroup, item)) return;
         var activity = NewToolActivity(item, key);
@@ -1701,13 +1804,27 @@ public sealed partial class SessionViewModel : ObservableObject
                                 item.PreparationError ?? (succeeded ? null : item.State),
                                 DateTimeOffset.Now)
         {
-            McpSourceTitle = item is { McpServerId: { } server, McpOriginalToolName: { } toolName }
-                ? ToolCallText.FormatMcpSourceTitle(server, toolName, _factory.Redact)
-                : item.Capability == ToolCapabilities.McpCall
-                    ? ToolCallText.GetMcpSourceTitle(item.Summary, _factory.Redact)
-                    : null
+            McpSourceTitle = McpSourceTitle(item.McpServerId, item.McpOriginalToolName, item.Capability, item.Summary)
         };
     }
+
+    /// <summary>
+    ///     <para>
+    ///         工具卡的 MCP 来源标题：优先用显式登记的服务与工具名，否则仅对 MCP 调用能力按准备摘要解析；
+    ///         其余调用为 null。展示文本一律经诊断脱敏。
+    ///     </para>
+    ///     <para>
+    ///         The tool card's MCP source title: explicit server and tool names win, otherwise only the MCP call
+    ///         capability parses the preparation summary; other calls yield null. Display text always passes the
+    ///         diagnostic redaction.
+    ///     </para>
+    /// </summary>
+    private string? McpSourceTitle(string? server, string? toolName, string? capability, string? summary) =>
+        server is not null && toolName is not null
+            ? ToolCallText.FormatMcpSourceTitle(server, toolName, _factory.Redact)
+            : capability == ToolCapabilities.McpCall
+                ? ToolCallText.GetMcpSourceTitle(summary, _factory.Redact)
+                : null;
 
     /// <summary>
     ///     <para>按日志书序稳定排列时间线顶层项：过程组按组起点，消息按其日志位置。</para>

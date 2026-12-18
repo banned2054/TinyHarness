@@ -11,6 +11,7 @@ using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Context;
@@ -38,10 +39,31 @@ public sealed record DesktopEvent(
     string?                      RunId,
     string?                      Text            = null,
     SessionHistoryItem?          History         = null,
-    DesktopWorkspaceRepairState? WorkspaceRepair = null)
+    DesktopWorkspaceRepairState? WorkspaceRepair = null,
+    DesktopToolStart?            ToolStart       = null)
 {
     internal ImageObservationUpdate? ImageObservation { get; init; }
 }
+
+/// <summary>
+///     <para>
+///         已授权工具调用开始执行时的只读展示投影：只含展示所需的名称、参数、摘要与脱敏后的 MCP 来源，
+///         不含能力凭据、执行计划或 endpoint；它不代表已落盘，正式状态以随后的历史条目为准。
+///     </para>
+///     <para>
+///         A read-only display projection of an authorized call that started executing: only the display name,
+///         arguments, summary and redacted MCP source, never capability credentials, execution plans or endpoints.
+///         It is not a recorded fact; the history item that follows decides the final state.
+///     </para>
+/// </summary>
+public sealed record DesktopToolStart(
+    string CallId,
+    string ToolName,
+    string? ArgumentsJson,
+    string? Summary,
+    string? Capability,
+    string? McpServerId,
+    string? McpOriginalToolName);
 
 /// <summary>
 ///     <para>一次打开请求；新会话采用用户选择，恢复已有会话模式但不继承临时批准。</para>
@@ -921,12 +943,41 @@ internal sealed class DesktopEventSink(
                 new DesktopEvent("state", @event.RunId, state),
             HostEventKind.ModelRequestStarted => new DesktopEvent("state", @event.RunId, "等待模型响应"),
             HostEventKind.ModelRequestWaiting => new DesktopEvent("state", @event.RunId, "等待模型响应"),
-            HostEventKind.ToolStarted         => new DesktopEvent("state", @event.RunId, "工具执行中"),
+            // 工具开始执行：透传只读展示投影，让桌面在落盘前就能显示“运行中”条目；底栏状态语义不变。
+            // A call started executing: pass a read-only display projection so the desktop shows a running row before
+            // the record lands; the bottom status wording is unchanged.
+            HostEventKind.ToolStarted when @event.Payload is ToolPreparation preparation =>
+                new DesktopEvent("tool-started", @event.RunId, "工具执行中", ToolStart: ProjectToolStart(preparation)),
+            HostEventKind.ToolStarted => new DesktopEvent("state", @event.RunId, "工具执行中"),
             HostEventKind.RunError when @event.Payload is string error => new DesktopEvent("error", @event.RunId,
                 _diagnostics.Redact(error)),
             HostEventKind.RunFinished => new DesktopEvent("state", @event.RunId, "正在保存"),
             _                         => null
         };
         if (display is not null) await publish(display).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         把开始执行的计划投影为桌面展示字段：参数与摘要经诊断脱敏，MCP 来源只保留脱敏后的服务与工具名，
+    ///         endpoint、执行计划与授权约束一律不进入展示通道。
+    ///     </para>
+    ///     <para>
+    ///         Projects a started plan into desktop display fields: arguments and summary pass the diagnostic redaction,
+    ///         the MCP source keeps only the redacted server and tool names, and endpoints, execution plans and grant
+    ///         constraints never enter the display channel.
+    ///     </para>
+    /// </summary>
+    private DesktopToolStart ProjectToolStart(ToolPreparation preparation)
+    {
+        var target = preparation.ExternalCallTarget;
+        return new DesktopToolStart(
+            preparation.CallId,
+            preparation.ToolName,
+            _diagnostics.Redact(preparation.Arguments.ToJsonString()),
+            _diagnostics.Redact(preparation.Summary),
+            preparation.Capability,
+            target is null ? null : _diagnostics.Redact(target.ServerId),
+            target is null ? null : _diagnostics.Redact(target.OriginalToolName));
     }
 }
