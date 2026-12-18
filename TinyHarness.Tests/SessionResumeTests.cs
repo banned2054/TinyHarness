@@ -589,7 +589,8 @@ public class SessionResumeTests
         const string opaque = " \n{ \"encrypted_content\" : \"sk-test-secret-value\", \"number\" : 424242 }\n ";
         const string itemId = "item_sk-test-secret-value_424242";
         var          systemPrompt = SystemPrompt + " " + secret + " " + numericSecret;
-        var          state = new CompactionState { Summary = "goal " + secret + " " + numericSecret };
+        // 验证 canonical 原话保留原文、非敏感压缩状态无损恢复与诊断错误脱敏；派生压缩摘要的密钥扣留由独立用例验证。
+        var          state = new CompactionState { Summary = "goal preserve-compaction-summary" };
         ChatMessage[] messages =
         [
             ChatMessage.System(systemPrompt),
@@ -715,6 +716,97 @@ public class SessionResumeTests
         {
             TestAssert.ContainsAll(m => m.Role == ChatRole.User && m.Content == messages[1].Content, sent);
         }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CommitAndResume_WithholdsKnownSecretInCompactionSummaryWhilePreservingCanonicalMessages(
+        bool longSummary)
+    {
+        using var    ws = new TestTempDir();
+        using var    dir = new TestTempDir();
+        const string secret = "sk-test-secret-value";
+        const string numericSecret = "424242";
+        var          systemPrompt = SystemPrompt + " " + secret + " " + numericSecret;
+        var originalSummary = longSummary
+            ? "goal " + new string('a', 64) + " " + secret + " " + numericSecret
+            : "goal " + secret + " " + numericSecret;
+        var expectedSummary = longSummary ? ConversationContext.WithheldCompactionSummary : "…";
+        Assert.That(TokenEstimator.EstimateText(originalSummary) >=
+                    TokenEstimator.EstimateText(ConversationContext.WithheldCompactionSummary),
+                    Is.EqualTo(longSummary));
+
+        ChatMessage[] messages =
+        [
+            ChatMessage.System(systemPrompt),
+            ChatMessage.User("old " + secret + " " + numericSecret),
+            ChatMessage.Assistant("old answer " + secret),
+            ChatMessage.User("current " + secret + " " + numericSecret),
+            ChatMessage.Assistant("done " + secret)
+        ];
+        var contextOptions = new ContextOptions { ContextWindowTokens = 100_000, ReservedOutputTokens = 1_000 };
+        var context        = new ConversationContext(contextOptions);
+        var state          = new CompactionState { Summary = originalSummary };
+        context.Restore(messages, state, true, 1, 3);
+
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), ws.Root, Identity);
+        var turn    = new SessionTurn(Guid.NewGuid().ToString("N"), messages[3].Content);
+        var run     = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+        run.Finish(new AgentResult
+        {
+            Status       = AgentStatus.Completed,
+            FinalMessage = messages[^1].Content
+        });
+        var secrets = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["MY_API_KEY"]     = secret,
+            ["NUMERIC_SECRET"] = numericSecret
+        };
+        using (var writer = new SessionStoreWriter(dir.Root, session.Id, secrets))
+        {
+            await writer.CommitAsync(session, context, CancellationToken.None);
+        }
+
+        using var reopened =
+            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, secrets, CancellationToken.None);
+        var snapshot     = reopened.LoadedSnapshot!;
+        var conversation = snapshot.Conversation!;
+        Assert.That(conversation.HasState, Is.True);
+        Assert.That(conversation.State, Is.Not.Null);
+        Assert.That(conversation.State!.Summary, Is.EqualTo(expectedSummary));
+        Assert.That(conversation.State.Summary, Does.Not.Contain(secret));
+        Assert.That(conversation.State.Summary, Does.Not.Contain(numericSecret));
+        Assert.That(conversation.Messages.Select(m => m.Content), Is.EqualTo(messages.Select(m => m.Content)));
+
+        var restored = SessionResume.Restore(snapshot, ws.Root, Identity, systemPrompt, contextOptions);
+        Assert.That(restored.Context.Position, Is.EqualTo(context.Position));
+        Assert.That(restored.Context.State.Summary, Is.EqualTo(expectedSummary));
+        Assert.That(restored.Context.State.Summary, Does.Not.Contain(secret));
+        Assert.That(restored.Context.State.Summary, Does.Not.Contain(numericSecret));
+
+        var client = new FakeChatClient();
+        client.Enqueue(FakeChatClient.Text("continued"));
+        using var host = new ChatSessionHost(restored.Session, restored.Context, Options(), client,
+                                             new ToolRegistry([]), systemPrompt, sessionWriter : reopened,
+                                             knownSecrets : secrets);
+        var continued = await host.SubmitTurnAsync("continue", CancellationToken.None);
+        Assert.That(continued.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(host.PersistenceWarning, Is.Null);
+
+        var sent = client.RequestLog.Single().Messages;
+        Assert.That(sent[0].Content, Is.EqualTo(systemPrompt));
+        var handoffMessage = sent.Single(m => m.Role == ChatRole.User &&
+                                              m.Content.StartsWith("Handoff summary of earlier conversation",
+                                                                   StringComparison.Ordinal));
+        Assert.That(handoffMessage.Content, Does.EndWith(expectedSummary));
+        Assert.That(handoffMessage.Content, Does.Not.Contain(secret));
+        Assert.That(handoffMessage.Content, Does.Not.Contain(numericSecret));
+        TestAssert.DoesNotContainAny(m => m.Content == messages[1].Content, sent);
+        TestAssert.ContainsAll(m => m.Role == ChatRole.User      && m.Content == messages[3].Content, sent);
+        TestAssert.ContainsAll(m => m.Role == ChatRole.Assistant && m.Content == messages[4].Content, sent);
+        TestAssert.ContainsAll(m => m.Role == ChatRole.User      && m.Content == "continue", sent);
     }
 
     private static async Task<string[]> ReadLinesSharedAsync(string path)
