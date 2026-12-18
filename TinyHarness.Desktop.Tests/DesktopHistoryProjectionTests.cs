@@ -23,7 +23,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void EmptyLiveGroupCompletesBatchAndAcceptsLaterItems()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyLiveEvent(new DesktopEvent("state", "run", "运行中"));
         page.ApplyLiveEvent(new DesktopEvent("text", "run", "answer"));
         var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
@@ -40,7 +40,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void PrependOrdersNewGroupsAndMovedSingleTool()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch([ToolItem("b", 100, "b")]);
         page.ApplyHistoryBatch([ToolItem("a", 10, "a")], true);
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().Select(group => group.RunId),
@@ -54,7 +54,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void EarlierGroupIsOrderedEvenWithoutPrependHint()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch([ToolItem("later", 100, "later")]);
         page.ApplyHistoryBatch([ToolItem("earlier", 10, "earlier")]);
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().Select(group => group.RunId),
@@ -78,7 +78,7 @@ public sealed class DesktopHistoryProjectionTests
     [TestCase(2000)]
     public void FirstExpansionOfIndependentBodies(int count)
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch(Enumerable.Range(1, count)
             .Select(index => MessageItem($"p{index}", index, "run", SessionHistoryKind.Process, $"body {index}"))
             .ToArray());
@@ -115,7 +115,7 @@ public sealed class DesktopHistoryProjectionTests
     [TestCase(2000)]
     public void LargeReverseBackfillUsesBoundedSynchronization(int count)
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch(Enumerable.Range(count + 1, count)
             .Select(i => MessageItem($"p{i}", i, "run", SessionHistoryKind.Process, $"body {i}")).ToArray());
         var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
@@ -145,7 +145,7 @@ public sealed class DesktopHistoryProjectionTests
         foreach (var count in new[] { 1000, 2000 })
         {
             var  history = BuildSingleRunHistory(count);
-            var  page    = new SessionViewModel(null!, null!, Path.GetTempPath());
+            var  page    = BenchmarkPage();
             var  watch   = Stopwatch.StartNew();
             foreach (var item in history) page.ApplyHistory(item);
             watch.Stop();
@@ -174,7 +174,7 @@ public sealed class DesktopHistoryProjectionTests
     {
         foreach (var count in new[] { 1000, 2000 })
         {
-            var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+            var page = BenchmarkPage();
             page.ApplyHistoryBatch([ToolItem("seed", 1, "run")]);
             var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
             group.ToggleCommand.Execute(null);
@@ -210,7 +210,7 @@ public sealed class DesktopHistoryProjectionTests
         foreach (var count in new[] { 1000, 2000 })
         {
             var  history = BuildSingleRunHistory(count);
-            var  page    = new SessionViewModel(null!, null!, Path.GetTempPath());
+            var  page    = BenchmarkPage();
             var  watch   = Stopwatch.StartNew();
             page.ApplyHistoryBatch(history);
             watch.Stop();
@@ -223,7 +223,7 @@ public sealed class DesktopHistoryProjectionTests
             Assert.That(group.SegmentBuildCount, Is.Zero, "折叠态批量投影不重建分段。");
 
             // 正序分页（每页 200 项）追加：不得触发逆序 prepend 排序或逐条重建。
-            var paged = new SessionViewModel(null!, null!, Path.GetTempPath());
+            var paged = BenchmarkPage();
             var pageWatch = Stopwatch.StartNew();
             for (var offset = 0; offset < count; offset += 200)
                 paged.ApplyHistoryBatch(history.Skip(offset).Take(200).ToArray());
@@ -236,7 +236,7 @@ public sealed class DesktopHistoryProjectionTests
                 $"items={pagedGroup.Items.Count} segmentBuilds={pagedGroup.SegmentBuildCount}");
 
             // 展开态尾部 AppendItem：摘要遍历量须与追加条目数同阶，不随段内原有条目放大。
-            var expanded = new SessionViewModel(null!, null!, Path.GetTempPath());
+            var expanded = BenchmarkPage();
             expanded.ApplyHistoryBatch(BuildSingleRunHistory(50));
             var expandedGroup = expanded.Items.OfType<ProcessGroupItemViewModel>().Single();
             expandedGroup.ToggleCommand.Execute(null);
@@ -265,7 +265,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void CollapsedHistoryBatchDefersSegmentsUntilFirstExpansion()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch(BuildSingleRunHistory(500));
 
         var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
@@ -289,7 +289,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void ExpandedGroupTailAppendUpdatesOnlyLastSegment()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch(BuildSingleRunHistory(50));
         var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
         group.ToggleCommand.Execute(null);
@@ -316,7 +316,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void CrossBatchEarlierBackfillReordersGroupItemsAndSegments()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch([
             ToolItem("t3", 3, "run"),
             MessageItem("p4", 4, "run", SessionHistoryKind.Process, "later note"),
@@ -356,7 +356,7 @@ public sealed class DesktopHistoryProjectionTests
     public void ToolDisplayPositionAndSettlementRemainSeparate()
     {
         // 先调用后结算：展示位置保持最早调用，结算更新为新结算。
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch([ToolFact("call", 2, "run", "KnownNotStarted", "early", false)]);
         var tool = page.Items.OfType<ProcessGroupItemViewModel>().Single()
                        .Items.OfType<ToolActivityItemViewModel>().Single();
@@ -369,7 +369,7 @@ public sealed class DesktopHistoryProjectionTests
         Assert.That(tool.ResultText, Is.EqualTo("settled"));
 
         // 先结算后补入较早调用：保留较晚结算，展示位置与过程组起点前移到更早调用。
-        var reverse = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var reverse = BenchmarkPage();
         reverse.ApplyHistoryBatch([ToolFact("call", 4, "run", "ConfirmedResult", "settled", true)]);
         var reversedTool = reverse.Items.OfType<ProcessGroupItemViewModel>().Single()
                                  .Items.OfType<ToolActivityItemViewModel>().Single();
@@ -396,7 +396,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void HistoryReplayDoesNotConsumeSubmittedImageDraft()
     {
-        var page    = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page    = BenchmarkPage();
         page.Draft  = "draft text";
         var input   = new UserImageInput(Guid.NewGuid(), [], []);
         var draft   = page.Draft;
@@ -424,7 +424,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void CrossBatchSameRunMergesIntoExistingGroupAndPreservesOrder()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch([
             ToolItem("a", 1, "run"),
             ToolItem("b", 1, "run"),
@@ -443,7 +443,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void EarlierToolFactDoesNotOverwriteLaterSettlement()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch([ToolFact("tool-late", 5, "run", "ConfirmedResult", "final result", true)]);
 
         var tool = page.Items.OfType<ProcessGroupItemViewModel>().Single()
@@ -475,7 +475,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void SegmentChoicesAndGroupUserToggleSurviveHistoryRebuild()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyHistoryBatch([
             ToolItem("t1", 1, "run"),
             MessageItem("p1", 2, "run", SessionHistoryKind.Process, "note"),
@@ -503,7 +503,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void HistoryReplayDoesNotConsumeDraftOrRewriteTitleFromLaterMessages()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.Draft = "typed draft";
         var draft   = page.Draft;
         var titleAt = page.Title;
@@ -532,7 +532,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void LiveHistoryConsumesStreamOnlyForActiveRun()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         var state = new DesktopEvent("state", "run-2", "运行中");
         page.ApplyLiveEvent(state);
         page.ApplyLiveEvent(new DesktopEvent("reasoning", "run-2", "thinking "));
@@ -573,7 +573,7 @@ public sealed class DesktopHistoryProjectionTests
     [Test]
     public void HistoryReplayDoesNotChangeActiveRun()
     {
-        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        var page = BenchmarkPage();
         page.ApplyLiveEvent(new DesktopEvent("state", "run-2", "运行中"));
         page.ApplyLiveEvent(new DesktopEvent("text", "run-2", "streaming text"));
 
@@ -584,6 +584,24 @@ public sealed class DesktopHistoryProjectionTests
         var active = page.Items.OfType<ProcessGroupItemViewModel>().Single(group => group.RunId == "run-2");
         Assert.That(active.Items.OfType<MessageItemViewModel>().Single().IsStreaming, Is.True,
                     "历史重放不改活动 Run，也不消费实时流。");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         投影基准页面：本文件测量 M2 的归并与分段复杂度，显式解除 M4 的单组展示上限，使 1,000／2,000 条
+    ///         单 Run 样本完整挂载；展示预算由 DesktopHistoryWindowTests 单独验证。
+    ///     </para>
+    ///     <para>
+    ///         A projection benchmark page: this file measures M2 merge and segmentation complexity, so it explicitly
+    ///         lifts the M4 per-group display cap to mount the 1,000/2,000-item single-run samples completely; display
+    ///         budgets are verified separately by DesktopHistoryWindowTests.
+    ///     </para>
+    /// </summary>
+    private static SessionViewModel BenchmarkPage()
+    {
+        var page = new SessionViewModel(null!, null!, Path.GetTempPath());
+        page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = int.MaxValue, GroupBodyBytes = long.MaxValue };
+        return page;
     }
 
     private static List<SessionHistoryItem> BuildSingleRunHistory(int count)

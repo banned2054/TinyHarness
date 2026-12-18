@@ -234,12 +234,9 @@ public sealed class DesktopProjectionTests
                                               action();
                                               return ValueTask.CompletedTask;
                                           });
-        var pages = 0;
-        do
-        {
-            await browse.LoadHistoryAsync();
-            pages++;
-        } while (browse.HasMoreHistory);
+        // M4：一次调用按当前需求补齐完整轻量时间线，不再手动翻页。
+        // M4: one call fills the complete lightweight timeline for the current demand; no manual paging.
+        await browse.LoadHistoryAsync();
 
         Assert.That(browse.Items.OfType<ProcessGroupItemViewModel>().Count(), Is.EqualTo(2));
         Assert.That(browse.Items.OfType<ProcessGroupItemViewModel>().Count(group => group.HasRunModelLabel),
@@ -261,7 +258,9 @@ public sealed class DesktopProjectionTests
             Assert.That(savedProcess, Is.EqualTo(liveProcess));
         }
 
-        if (toolRounds > 100) Assert.That(pages, Is.GreaterThan(1));
+        if (toolRounds > 100)
+            Assert.That(browse.HasEarlierHistory || browse.HasLaterHistory, Is.False,
+                        "超过一页的工具记录也一次补齐，两端都没有未加载历史。");
     }
 
     [TestCase(0, false, false)]

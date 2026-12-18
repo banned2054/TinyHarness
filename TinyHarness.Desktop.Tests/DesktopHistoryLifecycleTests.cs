@@ -102,7 +102,7 @@ public sealed class DesktopHistoryLifecycleTests
         await page.LoadHistoryAsync().WaitAsync(Limit);
         Assert.That(calls, Is.EqualTo(2));
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().Single().Items, Has.Count.EqualTo(3));
-        Assert.That(page.HasMoreHistory, Is.False);
+        Assert.That(page.HasEarlierHistory || page.HasLaterHistory, Is.False, "首屏失败后重试得到完整时间线。");
     }
 
     [TestCase("permission")]
@@ -208,24 +208,31 @@ public sealed class DesktopHistoryLifecycleTests
                                                 fixture.Config);
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, factory, fixture, id);
-        await page.LoadHistoryAsync();
-        Assert.That(page.HasMoreHistory, Is.True, "前置：首屏之后仍有未加载历史。");
-        var seedGroup = page.Items.OfType<ProcessGroupItemViewModel>().Single();
-        var seedNotes  = seedGroup.Items.Count;
-        Assert.That(seedNotes + page.Items.OfType<MessageItemViewModel>().Count(), Is.EqualTo(200),
-                    "前置：首屏只挂载 200 条（种子用户消息与回复计入页内）。");
-
-        await fixture.AppendHistoryAsync(id, [Process(id, "late-note", "late", seed.TurnId, seed.RunId)]);
+        await page.EnsureMetadataLoadedAsync();
         var release = Signal();
         var blocked = Signal();
+        var calls   = 0;
+        // 第 1 次读取是共享首屏；首屏后的后台补齐在第 2 次读取阻塞，模拟视口详情读取被阻塞。
+        // The first read is the shared first screen; the background fill after it blocks at the second read, standing
+        // in for a blocked viewport detail read.
         page.CatalogForTests!.TestPageGate = async _ =>
         {
+            if (++calls != 2) return;
             blocked.TrySetResult();
             await release.Task;
         };
-
-        var viewport = page.LoadHistoryAsync();
+        await page.EnsureHistoryLoadedAsync();
         await blocked.Task.WaitAsync(Limit);
+        Assert.That(page.HasEarlierHistory, Is.True, "前置：首屏之后仍有未加载历史。");
+        var seedGroup = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+        var seedNotes  = seedGroup.Items.Count;
+        Assert.That(seedNotes + page.Items.OfType<MessageItemViewModel>().Count(), Is.EqualTo(200),
+                    "前置：首屏只挂载最新的 200 条（种子用户消息与回复计入页内）。");
+
+        await fixture.AppendHistoryAsync(id, [Process(id, "late-note", "late", seed.TurnId, seed.RunId)]);
+        // 加入同一在途读取：后续路径都不得等待它。
+        // Join the same in-flight read: none of the later paths may wait for it.
+        var viewport = page.LoadHistoryAsync();
         Assert.That(viewport.IsCompleted, Is.False, "前置：详情页读取被阻塞。");
         Assert.That(page.CanConfigure, Is.True, "前置：运行时尚未打开。");
 
@@ -272,19 +279,20 @@ public sealed class DesktopHistoryLifecycleTests
         await viewport.WaitAsync(Limit);
         Assert.That(seedGroup.Items, Has.Count.EqualTo(seedNotes),
                     "被切换取消的详情页即使迟到返回也不并入时间线。");
-        Assert.That(page.HasMoreHistory, Is.True);
+        Assert.That(page.HasEarlierHistory, Is.True);
         Assert.That(page.Notice, Is.Empty, "正常取消不进入错误提示。");
 
-        // 取消后重试：新一次加载把剩余 5 条说明与迟到的 1 条按需并入同一过程组。
-        // Retry after cancellation: a fresh load merges the remaining 5 notes and the late 1 into the same group.
+        // 切回后重新加载：把更早的 5 条说明与迟到的 1 条按需并入同一过程组，不重不漏。
+        // Loading again after switching back merges the 5 earlier notes and the late 1 into the same group.
         await page.LoadHistoryAsync().WaitAsync(Limit);
         var notes = seedGroup.Items.OfType<MessageItemViewModel>()
                          .Where(item => item.Content.StartsWith("note ", StringComparison.Ordinal) || item.Content == "late")
                          .ToArray();
-        Assert.That(notes, Has.Length.EqualTo(206), "释放后 205 条说明与迟到的 1 条按需并入，不重不漏。");
+        Assert.That(notes, Has.Length.EqualTo(206), $"释放后 205 条说明与迟到的 1 条按需并入，不重不漏。 historyNotice='{page.HistoryNotice}' notice='{page.Notice}' earlier={page.HasEarlierHistory} later={page.HasLaterHistory} reads={page.CatalogForTests!.BatchReadCount} items={page.Items.Count} groups={page.Items.OfType<ProcessGroupItemViewModel>().Count()} groupSizes={string.Join(",", page.Items.OfType<ProcessGroupItemViewModel>().Select(g => g.Items.Count))} messages={string.Join("|", page.Items.OfType<MessageItemViewModel>().Select(m => m.Content))} firstNote={notes.FirstOrDefault()?.Content} lastNote={notes.LastOrDefault()?.Content} catalogEntries={page.CatalogForTests!.SnapshotEntries().Entries.Count}");
         Assert.That(notes.Select(item => item.Id).Distinct().Count(), Is.EqualTo(206), "按稳定历史 ID 去重。");
-        Assert.That(page.HasMoreHistory, Is.False);
-        Assert.That(page.CatalogForTests!.FullScanCount, Is.EqualTo(1), "全程只有首屏一次完整扫描，追加核对与重试只扫描后缀。");
+        Assert.That(page.HasEarlierHistory, Is.False);
+        Assert.That(page.Notice, Is.Empty);
+        Assert.That(page.CatalogForTests!.FullScanCount, Is.EqualTo(1), "全程只有首屏一次完整扫描，追加核对与补齐只扫描后缀。");
     }
 
     /// <summary>
@@ -305,46 +313,55 @@ public sealed class DesktopHistoryLifecycleTests
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
                                                               new Credentials(), fixture.Config), fixture, id);
-        await page.LoadHistoryAsync();
-        Assert.That(page.HasMoreHistory, Is.True);
+        await page.EnsureMetadataLoadedAsync();
+        var release = Signal();
+        var blocked = Signal();
+        var calls   = 0;
+        // 第 1 次读取是共享首屏；首屏后的后台补齐在第 2 次读取阻塞，第 3 次起放行以便重试。
+        // The first read is the shared first screen; the background fill after it blocks at the second read, and reads
+        // from the third on pass so the retry can succeed.
+        page.CatalogForTests!.TestPageGate = async _ =>
+        {
+            if (++calls != 2) return;
+            blocked.TrySetResult();
+            await release.Task;
+        };
+        await page.EnsureHistoryLoadedAsync();
+        await blocked.Task.WaitAsync(Limit);
+        Assert.That(page.HasEarlierHistory, Is.True);
         var noticeBefore = page.Notice;
         Assert.That(page.Notice, Is.Empty, "前置：首屏加载没有错误提示。");
         var firstPage = page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.Count +
                         page.Items.OfType<MessageItemViewModel>().Count();
         Assert.That(firstPage, Is.EqualTo(200));
 
-        var release = Signal();
-        var blocked = Signal();
-        page.CatalogForTests!.TestPageGate = async _ =>
-        {
-            blocked.TrySetResult();
-            await release.Task;
-        };
-
         page.IsSelected = true;
+        // 加入同一在途读取，等待它结束即等待后台补齐结束。
+        // Joining the same in-flight read, so awaiting it waits for the background fill to finish.
         var late = page.LoadHistoryAsync();
-        await blocked.Task.WaitAsync(Limit);
+        Assert.That(late.IsCompleted, Is.False, "前置：补齐读取被阻塞。");
 
-        // A → B → A：切换触发取消并推进选择代次，但阻塞中的页读取仍会迟到返回。
-        // A → B → A: switching triggers cancellation and advances the generation, but the blocked page read still returns late.
+        // A → B：切换触发取消并推进选择代次，但阻塞中的页读取仍会迟到返回；停留在 B 时它必须被丢弃。
+        // A → B: switching triggers cancellation and advances the generation, but the blocked page read still returns
+        // late; while staying on B it must be discarded.
         page.IsSelected = false;
-        page.IsSelected = true;
         release.TrySetResult();
         await late.WaitAsync(Limit);
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.Count +
                     page.Items.OfType<MessageItemViewModel>().Count(),
                     Is.EqualTo(firstPage), "迟到页必须按选择代次丢弃。");
-        Assert.That(page.HasMoreHistory, Is.True);
+        Assert.That(page.HasEarlierHistory, Is.True);
         Assert.That(page.Notice, Is.EqualTo(noticeBefore), "正常取消不得进入错误提示。");
         Assert.That(page.Status, Is.Not.EqualTo("操作失败"));
 
-        // 取消后重试：新一次加载得到完整页。
-        // Retry after cancellation: a fresh load yields the full page.
+        // 切回 A 并重新加载：得到完整时间线，不重不漏。
+        // Switching back to A and loading again yields the complete timeline without duplicates or gaps.
+        page.IsSelected = true;
         await page.LoadHistoryAsync().WaitAsync(Limit);
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.Count +
                     page.Items.OfType<MessageItemViewModel>().Count(),
                     Is.EqualTo(207), "种子 2 条加 205 条说明全部挂载，不重不漏。");
-        Assert.That(page.HasMoreHistory, Is.False);
+        Assert.That(page.HasEarlierHistory, Is.False);
         Assert.That(page.Notice, Is.EqualTo(noticeBefore), "重试成功后仍无错误提示。");
     }
 
