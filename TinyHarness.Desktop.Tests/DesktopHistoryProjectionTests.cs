@@ -386,26 +386,21 @@ public sealed class DesktopHistoryProjectionTests
 
     /// <summary>
     ///     <para>
-    ///         历史快照与历史补全回放同图片输入身份时不得消费待确认的图片草稿，也不得触发草稿清空。
+    ///         历史快照与历史补全回放同图片输入身份时不得确认或丢弃待确认的图片发送状态，也不得触发草稿清空。
     ///     </para>
     ///     <para>
-    ///         Replaying history with the same image input identity must neither consume the pending image draft nor
-    ///         clear the draft text.
+    ///         Replaying history with the same image input identity must neither confirm or discard the pending image
+    ///         submission state nor clear the current draft text.
     ///     </para>
     /// </summary>
     [Test]
     public void HistoryReplayDoesNotConsumeSubmittedImageDraft()
     {
-        var page    = BenchmarkPage();
-        page.Draft  = "draft text";
-        var input   = new UserImageInput(Guid.NewGuid(), [], []);
-        var draft   = page.Draft;
-        var pageType = typeof(SessionViewModel);
-        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var revisionField = pageType.GetField("_draftRevision", flags)!;
-        var revision      = (long)revisionField.GetValue(page)!;
-        var submittedField = pageType.GetField("_submittedImageDraft", flags)!;
-        submittedField.SetValue(page, ((Guid Id, long Revision)?)((input.Id, revision)));
+        var page  = BenchmarkPage();
+        var input = new UserImageInput(Guid.NewGuid(), [], []);
+        page.BeginPendingSendForTests("[图1]", input);
+        page.Draft = "draft text";
+        var draft  = page.Draft;
 
         page.ApplyHistory(new SessionHistoryItem
         {
@@ -413,7 +408,9 @@ public sealed class DesktopHistoryProjectionTests
             Kind = SessionHistoryKind.User, Text = "[图1]", ImageInput = input
         });
 
-        Assert.That(submittedField.GetValue(page), Is.Not.Null, "历史重放不得清空待确认的图片草稿。");
+        Assert.That(page.HasPendingDraftRestore, Is.True, "历史重放不得确认或丢弃待确认的图片发送状态。");
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Count(item => item.IsPendingConfirmation),
+                    Is.EqualTo(1), "历史重放不得替换或移除待确认占位。");
         Assert.That(page.Draft, Is.EqualTo(draft), "历史重放不得触发草稿消费。");
     }
 

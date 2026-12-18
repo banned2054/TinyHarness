@@ -58,14 +58,29 @@ internal sealed class ComposerImageDraft
 
     internal void PasteText(Selection selection, string text) => Replace(selection.Start, selection.End, text, [], selection);
 
-    internal void Reset(string text)
+    internal void Reset(string text) => ReplaceAll(Empty with { Text = text }, 0);
+
+    /// <summary>
+    ///     <para>捕获当前草稿文本、图片引用映射与编号计数器，供发送失败或未落盘取消时无损回填。</para>
+    ///     <para>Captures the current draft text, image reference map and numbering counter for lossless restoration on unpersisted failure or cancellation.</para>
+    /// </summary>
+    internal Snapshot CaptureSnapshot() => new(_state.Text, _state.References, _nextNumber);
+
+    /// <summary>
+    ///     <para>从快照无损恢复草稿内容与图片引用状态，清空选区及撤销栈并分配新的输入身份。</para>
+    ///     <para>Restores draft text and image references from a snapshot, clearing selections and undo stacks while assigning a fresh input id.</para>
+    /// </summary>
+    internal void RestoreSnapshot(Snapshot snapshot) =>
+        ReplaceAll(new State(snapshot.Text, snapshot.References), snapshot.NextNumber);
+
+    private void ReplaceAll(State next, int nextNumber)
     {
         ClearSelections();
         _undo.Clear();
         _redo.Clear();
         _generation++;
-        _nextNumber = 0;
-        Update(Empty with { Text = text });
+        _nextNumber = nextNumber;
+        Update(next);
     }
 
     internal void Replace(int start, int end, string text) => Replace(start, end, text, []);
@@ -326,6 +341,12 @@ internal sealed class ComposerImageDraft
                    ?.PasteTurn?.TrySetResult();
 
     private sealed record State(string Text, ImmutableSortedDictionary<int, DraftImage> References);
+
+    /// <summary>
+    ///     <para>草稿的无损快照，保存文本、图片引用映射与下一图片编号。</para>
+    ///     <para>A lossless draft snapshot holding text, image reference mappings and the next image number.</para>
+    /// </summary>
+    internal sealed record Snapshot(string Text, ImmutableSortedDictionary<int, DraftImage> References, int NextNumber);
 
     internal sealed record ClipboardSlice(string Text, IReadOnlyList<KeyValuePair<int, DraftImage>> References, int Generation);
 

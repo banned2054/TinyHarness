@@ -14,6 +14,9 @@
                            IsVisible="False" />
             </Panel>
         </Border>
+        <!-- 待确认提示：正式历史到达前说明此气泡尚未保存（发送中或补充已排队），占位被替换后随之消失。 -->
+        <TextBlock Text="{Binding PendingHint}" Classes="caption" TextWrapping="Wrap"
+                   IsVisible="{Binding HasPendingHint}" />
         <TextBlock Text="{Binding ImageObservationHint}" Classes="caption" TextWrapping="Wrap"
                    IsVisible="{Binding HasImageObservationHint}" />
         <StackPanel Classes="user-message-meta" Orientation="Horizontal" Spacing="4">

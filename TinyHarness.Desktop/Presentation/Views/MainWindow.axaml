@@ -55,6 +55,11 @@
                                     <TextBlock Text="{Binding HistoryNotice}" IsVisible="{Binding HasHistoryNotice}"
                                                TextWrapping="Wrap" Classes="caption" Margin="0,0,0,4" />
                                     <ItemsControl ItemsSource="{Binding Items}" />
+                                    <!-- 发送后到首个流式内容、工具活动、审批等待或运行结束之间的等待提示：
+                                         只反映等待态，不伪造已保存消息；待确认气泡自身已提示“正在发送…”时隐藏，
+                                         由真实历史替换占位后改显示“正在等待响应…”。 -->
+                                    <TextBlock Text="{Binding WaitingText}" Classes="caption" Margin="0,4,0,0"
+                                               IsVisible="{Binding ShowWaitingText}" />
                                     <ItemsControl ItemsSource="{Binding WorkItems}" />
                                 </StackPanel>
                             </conversation:BottomFollowScrollViewer>

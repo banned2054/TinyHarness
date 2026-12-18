@@ -781,13 +781,21 @@ public sealed partial class SessionViewModel
 
     private bool OverWindowBudget() =>
         MountedRecordCount() > _budget.WindowRecords ||
-        Items.Count > _budget.WindowTopLevelItems ||
+        Items.Count - _pendingUserMessages.Count > _budget.WindowTopLevelItems ||
         _residentBodyBytes > _budget.WindowBodyBytes;
 
     private int MountedRecordCount()
     {
-        var count = Items.Count;
-        foreach (var group in Items.OfType<ProcessGroupItemViewModel>()) count += group.Items.Count;
+        var count = 0;
+        foreach (var item in Items)
+        {
+            // 待确认的用户占位尚未落盘：它不代表已挂载的日志记录，不计入历史淘汰预算。
+            // An unconfirmed user placeholder is not recorded yet: it is not a mounted log record and stays out of
+            // the history eviction budget.
+            if (item is MessageItemViewModel { IsPendingConfirmation: true }) continue;
+            count += item is ProcessGroupItemViewModel group ? 1 + group.Items.Count : 1;
+        }
+
         return count;
     }
 
@@ -902,16 +910,32 @@ public sealed partial class SessionViewModel
     }
 
     /// <summary>
-    ///     <para>活动 Run 组或流式消息所在组在顶层中的起点索引；其后的条目视为最新内容，淘汰新内容时不越过。</para>
-    ///     <para>The top-level index where the active run's group or the streaming message's group starts; anything after it counts as the latest content and bounds newer-content eviction.</para>
+    ///     <para>
+    ///         受保护顶层项在时间线中的最早起点索引：活动 Run 组、流式消息所在组与待确认用户占位都算最新内容，
+    ///         其后的条目不属于它们。没有任何受保护项时返回 <see cref="Items" /> 的数量（即整个时间线都可淘汰）。
+    ///     </para>
+    ///     <para>
+    ///         The earliest top-level index of protected items: the active run's group, the group holding the streaming
+    ///         message and either unconfirmed user placeholder all count as latest content, and nothing before their
+    ///         first index is protected by this bound. Returns the item count when there is no such item (the whole
+    ///         timeline is evictable).
+    ///     </para>
     /// </summary>
     private int ProtectedTailStart()
     {
+        var start = Items.Count;
         for (var index = Items.Count - 1; index >= 0; index--)
-            if (Items[index] is ProcessGroupItemViewModel group &&
-                (group.RunId == _activeRunId || (_stream is not null && group.Items.Contains(_stream))))
-                return index;
-        return Items.Count;
+            if (IsProtectedLatest(Items[index]))
+                start = index;
+
+        return start;
+
+        bool IsProtectedLatest(ConversationItemViewModel item)
+        {
+            if (item is MessageItemViewModel { IsPendingConfirmation: true }) return true;
+            return item is ProcessGroupItemViewModel group &&
+                   (group.RunId == _activeRunId || (_stream is not null && group.Items.Contains(_stream)));
+        }
     }
 
     /// <summary>

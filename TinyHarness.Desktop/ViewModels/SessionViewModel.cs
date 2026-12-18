@@ -44,6 +44,24 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private const int MaxTurnCopyBytes = SessionHistoryReader.MaxPageBytes;
 
+    /// <summary>
+    ///     <para>待确认用户气泡在首发阶段的提示；正式历史替换占位后随之消失。</para>
+    ///     <para>The hint on an unconfirmed first-send bubble; it disappears once recorded history replaces the placeholder.</para>
+    /// </summary>
+    private const string SendingHint = "正在发送…";
+
+    /// <summary>
+    ///     <para>时间线尾部等待提示的固定文字；待确认气泡仍显示“正在发送…”时不重复出现。</para>
+    ///     <para>The fixed text of the timeline-tail waiting hint; it stays hidden while an unconfirmed bubble already reads "sending".</para>
+    /// </summary>
+    private const string WaitingHint = "正在等待响应…";
+
+    /// <summary>
+    ///     <para>运行中补充的待确认气泡提示；补充生效并落盘后由真实历史替换。</para>
+    ///     <para>The hint on a queued amendment bubble; the recorded history replaces it once the amendment applies.</para>
+    /// </summary>
+    private const string AmendmentQueuedHint = "补充已排队，等待生效";
+
     private readonly Func<Action, ValueTask>                       _dispatch;
     private readonly DesktopSessionFactory                         _factory;
     private readonly HashSet<string>                               _historyIds = new(StringComparer.Ordinal);
@@ -55,15 +73,21 @@ public sealed partial class SessionViewModel : ObservableObject
     // 运行中占位按 Run 与模型 CallId 登记；正式历史到达后迁移到 _tools 的正式键。
     // Running placeholders are keyed by run and model call id; they migrate to the formal _tools key once history arrives.
     private readonly Dictionary<string, ToolActivityItemViewModel> _runningTools = new(StringComparer.Ordinal);
+    // 待确认的用户消息占位按发送顺序排列；各自被对应的实时用户历史原地替换，失败或运行结束时移除。
+    // Unconfirmed user placeholders in send order; each is replaced in place by its live user history and removed on failure or run end.
+    private readonly List<MessageItemViewModel>                   _pendingUserMessages = [];
+    // 首发的待确认占位：仍在时间线时气泡自身提示“正在发送…”，尾部等待提示隐藏，被替换或移除后改为“正在等待响应…”。
+    // The first-send placeholder: while it is still in the timeline the bubble itself reads "sending" and the tail hint is hidden, then "waiting for a response".
+    private          MessageItemViewModel?                       _pendingSendPlaceholder;
     private readonly List<string>                                  _mcpDiagnostics = new();
     private          string?                                       _activeRunId;
+    private          bool                                          _awaitingResponse;
     private          DesktopApproval?                              _approval;
     private          bool                                          _archiveMutationPending;
     private          bool                                          _deleteMutationPending;
     private          string?                                       _cancellationError;
     private          bool                                          _changing;
     private          Task?                                         _completion;
-    private          bool                                          _consumeDraftWhenPasteSettles;
     internal ComposerImageDraft ImageDraft { get; } = new();
     private          long                                          _draftRevision;
     private          bool                                          _historyBatchOpen;
@@ -103,8 +127,7 @@ public sealed partial class SessionViewModel : ObservableObject
     private          string                                        _status = string.Empty;
     private          string?                                       _storedPermissionLabel;
     private          MessageItemViewModel?                         _stream;
-    private          long?                                         _submittedDraftRevision;
-    private          (Guid Id, long Revision)?                     _submittedImageDraft;
+    private          PendingDraftRestore?                          _pendingDraftRestore;
     private          string                                        _title;
     private          string                                        _workspaceRoot;
 
@@ -456,28 +479,60 @@ public sealed partial class SessionViewModel : ObservableObject
         if (contentChanged)
         {
             _draftRevision++;
-            _consumeDraftWhenPasteSettles = false;
             OnPropertyChanged(nameof(Draft));
-        }
-        else if (_consumeDraftWhenPasteSettles && !ImageDraft.HasPendingPaste)
-        {
-            ConfirmDraftConsumption(_draftRevision);
-            return;
         }
         SendCommand.RefreshCanExecute();
         OnPropertyChanged(nameof(ImageSendHint));
     }
 
+    internal bool HasPendingDraftRestore => _pendingDraftRestore is not null;
+
     /// <summary>
-    ///     <para>消费已确认的草稿版本，等待进行中的粘贴完成以保留原选区。</para>
-    ///     <para>Consumes the confirmed draft revision after in-flight pastes settle, keeping their selection valid.</para>
+    ///     <para>测试辅助：登记一条待确认的首发用户占位与回填快照，不经过真实宿主发送。</para>
+    ///     <para>Test helper: registers an unconfirmed first-send placeholder and restore snapshot without opening a host.</para>
     /// </summary>
-    private void ConfirmDraftConsumption(long revision)
+    internal void BeginPendingSendForTests(string text, UserImageInput? imageInput)
     {
-        if (_draftRevision != revision) return;
-        _consumeDraftWhenPasteSettles = ImageDraft.HasPendingPaste;
-        if (!_consumeDraftWhenPasteSettles) Draft = string.Empty;
+        var snapshot = ImageDraft.CaptureSnapshot();
+        var placeholder = MessageItemViewModel.CreatePendingUser(text, imageInput, ImageDraft, ShowError, SendingHint);
+        _pendingUserMessages.Add(placeholder);
+        _pendingSendPlaceholder = placeholder;
+        _pendingDraftRestore    = new PendingDraftRestore(placeholder, snapshot, _draftRevision);
+        Items.Add(placeholder);
     }
+
+    /// <summary>
+    ///     <para>待确认用户消息已由实时历史落盘确认时丢弃回填快照，避免后续模型失败误回填已发送内容。</para>
+    ///     <para>Discards the restore snapshot once live history confirms the user message, preventing later model failures from refilling sent content.</para>
+    /// </summary>
+    private void ConfirmPendingDraft(MessageItemViewModel pending)
+    {
+        if (_pendingDraftRestore is { } restore && ReferenceEquals(restore.Placeholder, pending))
+            _pendingDraftRestore = null;
+    }
+
+    /// <summary>
+    ///     <para>待确认占位因失败或取消被移除且草稿仍处于发送清空态时，无损回填原草稿快照。</para>
+    ///     <para>Losslessly restores the original draft snapshot when an unconfirmed placeholder is discarded on failure or cancellation and the composer is still unedited.</para>
+    /// </summary>
+    private void RestorePendingDraft(MessageItemViewModel pending)
+    {
+        if (_pendingDraftRestore is not { } restore || !ReferenceEquals(restore.Placeholder, pending)) return;
+        _pendingDraftRestore = null;
+        RestoreDraftSnapshotIfUnedited(restore.Snapshot, restore.ClearedRevision);
+    }
+
+    /// <summary>
+    ///     <para>仅当发送清空后用户尚未输入、粘贴或添加图片时回填快照，绝不覆盖新输入。</para>
+    ///     <para>Restores the snapshot only while the composer remains untouched and empty after sending, never overwriting new user input.</para>
+    /// </summary>
+    private void RestoreDraftSnapshotIfUnedited(ComposerImageDraft.Snapshot snapshot, long clearedRevision)
+    {
+        if (_draftRevision == clearedRevision && !HasDraft) ImageDraft.RestoreSnapshot(snapshot);
+    }
+
+    private sealed record PendingDraftRestore(
+        MessageItemViewModel Placeholder, ComposerImageDraft.Snapshot Snapshot, long ClearedRevision);
 
     public bool CanConfigure       => _runtime is null && !_opening && !_changing && !_deleteMutationPending;
     public bool CanChooseWorkspace => Id is null       && CanConfigure;
@@ -507,6 +562,45 @@ public sealed partial class SessionViewModel : ObservableObject
     }
 
     public string ComposerSendHint => IsRunning ? "Enter 发送补充 · Shift+Enter 换行" : "Enter 发送 · Shift+Enter 换行";
+
+    /// <summary>
+    ///     <para>
+    ///         发送后尚无任何可见响应：从本地校验通过起，到首个流式内容、工具活动、审批等待或运行结束为止，
+    ///         时间线尾部显示等待提示；它只表达等待态，不代表消息已保存。
+    ///     </para>
+    ///     <para>
+    ///         No visible response yet after sending: from passing local validation until the first streamed content,
+    ///         tool activity, approval wait or run end, the timeline tail shows a waiting hint; it only expresses the
+    ///         wait and never implies the message was saved.
+    ///     </para>
+    /// </summary>
+    public bool IsAwaitingResponse
+    {
+        get => _awaitingResponse;
+        private set
+        {
+            if (!SetProperty(ref _awaitingResponse, value)) return;
+            OnPropertyChanged(nameof(ShowWaitingText));
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         是否显示时间线尾部的等待提示：等待态且待确认气泡不再自行显示“正在发送…”时才显示，
+    ///         避免同一提示在界面上紧邻出现两行。
+    ///     </para>
+    ///     <para>
+    ///         Whether the timeline-tail waiting hint shows: only while awaiting and once no unconfirmed bubble already
+    ///         reads "sending", so the same wording never stacks twice on screen.
+    ///     </para>
+    /// </summary>
+    public bool ShowWaitingText => IsAwaitingResponse && _pendingSendPlaceholder is null;
+
+    /// <summary>
+    ///     <para>等待提示文字：待确认气泡仍显示“正在发送…”时尾部提示隐藏，因此这里固定为“正在等待响应…”。</para>
+    ///     <para>The waiting hint text: the unconfirmed bubble already reads "sending", so the tail hint is hidden then and this is always "waiting for a response".</para>
+    /// </summary>
+    public string WaitingText => WaitingHint;
 
     public bool InspectionPending => _runtime?.Host.InspectionPending == true;
 
@@ -1002,10 +1096,10 @@ public sealed partial class SessionViewModel : ObservableObject
                             lastActivityUtc);
 
     /// <summary>
-    ///     <para>捕获本页草稿和版本后发送；运行中输入走 Core 补充入口，完成只消费原始草稿。</para>
+    ///     <para>校验后立即清空草稿并插入待确认气泡；运行中输入走 Core 补充入口，未落盘失败时仅在未改写草稿前提下无损回填。</para>
     ///     <para>
-    ///         Captures this page's draft and revision before sending; active input uses Core amendments and consumes only
-    ///         that draft.
+    ///         Clears the draft and shows an unconfirmed bubble right after validation; active input uses Core
+    ///         amendments, and unpersisted failures restore the snapshot only while the composer stays unedited.
     ///     </para>
     /// </summary>
     public async Task SendAsync()
@@ -1016,22 +1110,37 @@ public sealed partial class SessionViewModel : ObservableObject
         var images = ImageDraft.Freeze();
         var text = Draft;
         if (string.IsNullOrWhiteSpace(text)) return;
-        var revision = _draftRevision;
         CloseComposerMenus();
         if (IsRunning)
         {
             if (_runtime is null) throw new InvalidOperationException("会话正在打开，请稍后发送补充。");
-            if (images is null)
-                await _runtime.Host.QueueAmendmentAsync(text, CancellationToken.None);
-            else
+            if (images is not null)
             {
                 var availability = _runtime.Host.GetImageInputAvailability(isAmendment: true);
                 if (!availability.IsAvailable)
                     throw new InvalidOperationException(_factory.Redact(availability.Message));
-                await _runtime.Host.QueueAmendmentAsync(images, CancellationToken.None);
             }
+
+            // 补充立即以“已排队”气泡上屏并清空草稿；排队失败则移除气泡并在未输入新内容时回填，成功后由实时用户历史原地替换。
+            // The amendment shows as a queued bubble and clears the draft at once; a failed enqueue removes it and
+            // restores the draft if unedited, while a successful one is replaced in place by the live user history.
+            var amendmentSnapshot = ImageDraft.CaptureSnapshot();
+            Draft = string.Empty;
+            var amendmentClearedRevision = _draftRevision;
+            var amendment = ShowPendingUserMessage(text, images, AmendmentQueuedHint);
+            try
+            {
+                if (images is null) await _runtime.Host.QueueAmendmentAsync(text, CancellationToken.None);
+                else await _runtime.Host.QueueAmendmentAsync(images, CancellationToken.None);
+            }
+            catch
+            {
+                DiscardPendingUserMessage(amendment);
+                RestoreDraftSnapshotIfUnedited(amendmentSnapshot, amendmentClearedRevision);
+                throw;
+            }
+
             RecordActivity();
-            ConfirmDraftConsumption(revision);
             Status = "补充已保存，等待安全边界生效";
             return;
         }
@@ -1046,7 +1155,19 @@ public sealed partial class SessionViewModel : ObservableObject
 
         _cancellationError = null;
         RecordActivity();
-        IsRunning = true;
+        // 前置校验已通过：先捕获快照并立即清空草稿，同时上屏待确认气泡与等待态，不等待打开宿主、校验配置或首个历史落盘。
+        // Local validation passed: snapshot and clear the draft immediately while showing the unconfirmed bubble and
+        // waiting state before the host opens, configuration is validated or the first history record lands.
+        var snapshot = ImageDraft.CaptureSnapshot();
+        Draft = string.Empty;
+        var clearedRevision = _draftRevision;
+        var sending = ShowPendingUserMessage(text, images, SendingHint);
+        _pendingSendPlaceholder = sending;
+        _pendingDraftRestore    = new PendingDraftRestore(sending, snapshot, clearedRevision);
+        OnPropertyChanged(nameof(ShowWaitingText));
+        IsRunning          = true;
+        IsAwaitingResponse = true;
+        Status             = _runtime is null ? "正在打开会话…" : "正在发送…";
         try
         {
             if (_runtime is null)
@@ -1059,6 +1180,9 @@ public sealed partial class SessionViewModel : ObservableObject
                 if (IsSavedSelectionMissing)
                 {
                     IsRunning = false;
+                    DiscardPendingUserMessage(sending);
+                    RestorePendingDraft(sending);
+                    IsAwaitingResponse = false;
                     ShowError(new InvalidOperationException("会话原模型已不在配置中，请重新选择模型后再发送。"));
                     return;
                 }
@@ -1067,10 +1191,8 @@ public sealed partial class SessionViewModel : ObservableObject
                 await OpenRuntimeAsync(false);
             }
 
-            // 恢复目标失效时宿主未绑定：拒绝发送，保留草稿等待显式选择。
-            _submittedDraftRevision = images is null ? revision : null;
-            _submittedImageDraft = images is null ? null : (images.Input.Id, revision);
-            _runError               = null;
+            Status = "正在发送…";
+            _runError = null;
             // 外部 MCP 诊断只保留最近一次发送的运行：新运行开始时清空，旧运行被跳过的原因不再提示。
             _mcpDiagnostics.Clear();
             _imageObservationNotice = null;
@@ -1080,6 +1202,12 @@ public sealed partial class SessionViewModel : ObservableObject
         catch
         {
             IsRunning = false;
+            // 打开、校验、取消或提交失败：移除未确认的气泡与等待提示，并在触发 FirstSendFailed 前按未编辑条件回填草稿。
+            // Opening, validation, cancellation or submission failed: remove the unconfirmed bubble and waiting hint,
+            // and restore the draft if unedited before raising FirstSendFailed.
+            DiscardPendingUserMessage(sending);
+            RestorePendingDraft(sending);
+            IsAwaitingResponse = false;
             // 尚无真实 ID：页面仍是草稿并保留文字与预选；通知主窗口回收空白槽或登记恢复入口。
             if (!_established) FirstSendFailed?.Invoke(this);
             throw;
@@ -1140,9 +1268,6 @@ public sealed partial class SessionViewModel : ObservableObject
                 await _streamingEvents.FlushAsync();
             }
 
-            if (_submittedImageDraft is { } submitted &&
-                _runtime?.Host.Session.Turns.LastOrDefault()?.ImageInput?.Input.Id == submitted.Id)
-                ConfirmDraftConsumption(submitted.Revision);
             _runError = run.Result?.Error is { } error ? _factory.Redact(error) : null;
             DesktopLifecycleDiagnostics.Record("turn-completed-" + run.Result?.Status);
             RecordActivity();
@@ -1168,7 +1293,13 @@ public sealed partial class SessionViewModel : ObservableObject
             SettleAbandonedRunningTools();
             if (_activeRunId is { } runId && _processGroups.TryGetValue(runId, out var group)) group.Complete();
             _activeRunId = null;
-            _submittedImageDraft = null;
+            var unconfirmedSend = _pendingSendPlaceholder;
+            // 运行已结束而仍未被实时用户历史确认的占位不会被补写：移除占位与等待提示，不伪造已保存消息。
+            // Placeholders still unconfirmed by live user history when the run ends will not be written later:
+            // remove them and the waiting hint instead of faking saved messages.
+            DiscardPendingUserMessages();
+            if (unconfirmedSend is not null) RestorePendingDraft(unconfirmedSend);
+            IsAwaitingResponse = false;
             IsRunning    = false;
             NotifyModelSelection();
             await SettleHistoryBudgetAsync();
@@ -1220,7 +1351,13 @@ public sealed partial class SessionViewModel : ObservableObject
             OnPropertyChanged(nameof(IsImageObservationApproval));
             OnPropertyChanged(nameof(ApprovalImages));
             OnPropertyChanged(nameof(ApprovalText));
-            if (approval is not null) Status = "等待审批";
+            // 等待审批已由审批卡表达，时间线尾部不再叠加“等待响应”提示。
+            // The approval card already expresses the wait, so the timeline tail stops showing its waiting hint.
+            if (approval is not null)
+            {
+                Status = "等待审批";
+                IsAwaitingResponse = false;
+            }
         }).ConfigureAwait(false);
     }
 
@@ -1235,9 +1372,11 @@ public sealed partial class SessionViewModel : ObservableObject
                 break;
             case "text" when !string.IsNullOrEmpty(update.Text) :
                 EnsureStream(update.RunId).AppendText(update.Text);
+                IsAwaitingResponse = false;
                 break;
             case "reasoning" when !string.IsNullOrEmpty(update.Text) :
                 EnsureStream(update.RunId).AppendReasoning(update.Text);
+                IsAwaitingResponse = false;
                 break;
             case "state" when update.RunId is { } runId :
                 ApplyRunState(runId, update.Text);
@@ -1248,6 +1387,7 @@ public sealed partial class SessionViewModel : ObservableObject
             case "tool-started" when update.ToolStart is { } start :
                 if (update.RunId is { } toolRunId) ApplyRunState(toolRunId, update.Text ?? "工具执行中");
                 else Status = update.Text ?? "工具执行中";
+                IsAwaitingResponse = false;
                 ShowRunningTool(update.RunId, start);
                 break;
             case "state" or "tool-started" : Status = update.Text ?? "运行中"; break;
@@ -1276,15 +1416,12 @@ public sealed partial class SessionViewModel : ObservableObject
     }
 
     /// <summary>
-    ///     <para>登记带 Run 的运行状态：同步活动 Run、运行标签与底栏状态，并消费已确认的草稿版本。</para>
-    ///     <para>Applies a run-bound state: synchronizes the active run, run label and bottom status, and consumes the confirmed draft revision.</para>
+    ///     <para>登记带 Run 的运行状态：同步活动 Run、运行标签与底栏状态。</para>
+    ///     <para>Applies a run-bound state: synchronizes the active run, run label and bottom status.</para>
     /// </summary>
     private void ApplyRunState(string runId, string? text)
     {
         _activeRunId = runId;
-        var submittedRevision = _submittedDraftRevision;
-        _submittedDraftRevision = null;
-        if (submittedRevision is { } submitted) ConfirmDraftConsumption(submitted);
         if (!_runLabels.ContainsKey(runId) && _runtime?.Host.Session.ModelSelection is { } selection)
         {
             _runLabels[runId] = SelectionLabel(selection);
@@ -1524,15 +1661,11 @@ public sealed partial class SessionViewModel : ObservableObject
     private void ApplyHistoryRecord(SessionHistoryItem item, int recordIndex, bool isPrepend, bool consumeStream,
                                     bool live)
     {
-        // 只有匹配当前活动请求的实时事件才可消费待确认的图片草稿；历史重放不得清空或消费当前草稿。
-        if (consumeStream &&
-            item.ImageInput is { } input &&
-            _submittedImageDraft is { } submitted &&
-            submitted.Id == input.Id)
-        {
-            _submittedImageDraft = null;
-            ConfirmDraftConsumption(submitted.Revision);
-        }
+        // 首个正文或工具实时历史即视为已有响应：时间线尾部不再显示等待提示；指令提交等非内容记录不算响应。
+        // The first live body or tool history counts as a response and drops the timeline-tail waiting hint; non-content
+        // records such as instruction commits do not.
+        if (live && item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Final or SessionHistoryKind.Tool)
+            IsAwaitingResponse = false;
 
         if (item.Kind == SessionHistoryKind.User)
         {
@@ -1540,7 +1673,10 @@ public sealed partial class SessionViewModel : ObservableObject
             if (item.ImageInput is { } imageInput) UpdateImageObservationHint(user, imageInput);
             RegisterMountedItem(user, item);
             ApplyHistoryFallbackTitle(item, recordIndex);
-            InsertTopLevel(user, isPrepend);
+            // 实时用户事实原地替换对应的待确认气泡；历史重放与窗口前插按普通条目挂载，不触碰占位。
+            // A live user fact replaces its unconfirmed bubble in place; history replay and window prepends mount as
+            // ordinary items and never touch placeholders.
+            if (!(live && !isPrepend && TryConfirmPendingUserMessage(user, item))) InsertTopLevel(user, isPrepend);
             return;
         }
 
@@ -1739,6 +1875,83 @@ public sealed partial class SessionViewModel : ObservableObject
         Items.Add(item);
         // 批内不在逐条记录排序：登记本次插入可能改变顶层顺序，由批次收尾统一整理一次。
         if (isPrepend) _timelineNeedsSort = true;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         立即在时间线末尾插入待确认的用户气泡：含图草稿同样展示文字与图片引用，但不提供读取尚未写入
+    ///         存储的预览。占位不进入历史去重、窗口挂载集合或淘汰预算，负序号使其始终排在历史之后。
+    ///     </para>
+    ///     <para>
+    ///         Inserts an unconfirmed user bubble at the timeline tail at once: an image draft shows its text and image
+    ///         references too, without a preview that would read files not yet stored. The placeholder enters neither
+    ///         history deduplication, the window-mounted set nor the eviction budget, and its negative sequence keeps
+    ///         it after all history.
+    ///     </para>
+    /// </summary>
+    private MessageItemViewModel ShowPendingUserMessage(string text, PreparedUserImageInput? images, string hint)
+    {
+        var pending = MessageItemViewModel.CreatePendingUser(images is { } prepared ? prepared.Input.ValidateAndGetText() : text,
+                                                             images?.Input, ImageDraft, ShowError, hint);
+        _pendingUserMessages.Add(pending);
+        Items.Add(pending);
+        OnPropertyChanged(nameof(ShowWaitingText));
+        return pending;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         用正式用户历史原地替换匹配的待确认气泡：按图片输入身份或正文匹配最早的占位，在原位置替换容器，
+    ///         不产生两条相同用户消息；占位已不在时间线时返回 false，由调用方按普通条目挂载。
+    ///     </para>
+    ///     <para>
+    ///         Replaces the matching unconfirmed bubble in place with the recorded user history: the earliest
+    ///         placeholder is matched by image input identity or body text and its container is swapped at the same
+    ///         position, so no duplicate user message appears; returns false when the placeholder already left the
+    ///         timeline so the caller mounts an ordinary item.
+    ///     </para>
+    /// </summary>
+    private bool TryConfirmPendingUserMessage(MessageItemViewModel user, SessionHistoryItem item)
+    {
+        var index = _pendingUserMessages.FindIndex(pending => item.ImageInput is { } input
+                                                 ? pending.ImageInput?.Id == input.Id
+                                                 : pending.ImageInput is null && pending.Content == item.Text);
+        if (index < 0) return false;
+        var pendingItem = _pendingUserMessages[index];
+        _pendingUserMessages.RemoveAt(index);
+        if (ReferenceEquals(_pendingSendPlaceholder, pendingItem)) _pendingSendPlaceholder = null;
+        ConfirmPendingDraft(pendingItem);
+        OnPropertyChanged(nameof(ShowWaitingText));
+        var position = Items.IndexOf(pendingItem);
+        if (position < 0) return false;
+        Items[position] = user;
+        if (position > 0 && TimelineSortKey(Items[position - 1]) > TimelineSortKey(user)) _timelineNeedsSort = true;
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>移除一条未确认的占位气泡：发送、打开、校验或排队失败时调用，不伪造已保存消息。</para>
+    ///     <para>Removes one unconfirmed placeholder bubble: called when sending, opening, validation or queueing fails, never faking a saved message.</para>
+    /// </summary>
+    private void DiscardPendingUserMessage(MessageItemViewModel pending)
+    {
+        if (!_pendingUserMessages.Remove(pending)) return;
+        if (ReferenceEquals(_pendingSendPlaceholder, pending)) _pendingSendPlaceholder = null;
+        OnPropertyChanged(nameof(ShowWaitingText));
+        Items.Remove(pending);
+    }
+
+    /// <summary>
+    ///     <para>移除全部仍未确认的占位气泡：运行收尾时调用，之后不会再有实时用户历史为它们补写。</para>
+    ///     <para>Removes every still-unconfirmed placeholder bubble: called at run end, after which no live user history will confirm them.</para>
+    /// </summary>
+    private void DiscardPendingUserMessages()
+    {
+        if (_pendingUserMessages.Count == 0) return;
+        foreach (var pending in _pendingUserMessages) Items.Remove(pending);
+        _pendingUserMessages.Clear();
+        _pendingSendPlaceholder = null;
+        OnPropertyChanged(nameof(ShowWaitingText));
     }
 
     /// <summary>

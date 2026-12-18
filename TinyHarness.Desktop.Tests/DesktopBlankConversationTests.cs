@@ -213,12 +213,15 @@ public sealed class DesktopBlankConversationTests
         ComposerImageDraft.Selection? pendingPaste = null;
         page.Established += _ =>
         {
+            // 发送启动时已立即清空草稿；在已清空的输入框里发起粘贴，无论释放与确认顺序如何，粘贴失败后草稿仍保持空。
+            Assert.That(page.Draft, Is.Empty);
+            Assert.That(draft.HasImages, Is.False);
             var selection = draft.TrackPaste(0, draft.Text.Length);
             pendingPaste = selection;
             if (confirmationFirst) return;
-            // 读取失败，只释放锚点。宿主此时还没有开始提交。
+            // 读取失败，只释放锚点。
             draft.ReleaseSelection(selection);
-            Assert.That(page.Draft, Is.EqualTo(sentText));
+            Assert.That(page.Draft, Is.Empty);
         };
 
         await page.SendAsync();
@@ -231,7 +234,7 @@ public sealed class DesktopBlankConversationTests
         if (confirmationFirst)
         {
             Assert.That(draft.HasPendingPaste, Is.True);
-            Assert.That(page.Draft, Is.EqualTo(sentText));
+            Assert.That(page.Draft, Is.Empty);
             Assert.That(page.SendCommand.CanExecute(null), Is.False);
             draft.ReleaseSelection(pendingPaste!);
         }
@@ -253,26 +256,36 @@ public sealed class DesktopBlankConversationTests
         var local = await PrepareImageDraftAsync(page);
         var draft = page.ImageDraft;
         ComposerImageDraft.Selection? pendingPaste = null;
-        page.Established += _ => pendingPaste = draft.TrackPaste(draft.Text.Length, draft.Text.Length);
+        page.Established += _ =>
+        {
+            // 发送启动时原含图草稿已立即清空；随后在新空白输入区发起的粘贴不会被迟到的确认事件清掉。
+            Assert.That(page.Draft, Is.Empty);
+            Assert.That(draft.HasImages, Is.False);
+            pendingPaste = draft.TrackPaste(0, draft.Text.Length);
+        };
 
         await page.SendAsync();
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(pendingPaste?.Valid, Is.True);
         draft.PasteText(pendingPaste!, " continued");
         draft.ReleaseSelection(pendingPaste!);
+        Assert.That(page.Draft, Is.EqualTo(" continued"));
 
         var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         var sent = stored!.Turns.Single().ImageInput!.Input;
         var original = sent.Attachments.Single();
         Assert.That(local.Original, Is.Null);
-        var reused = draft.ReinsertOriginal(original, _ => throw new AssertionException("已准备的本地图应直接复用。"));
-        await draft.PrepareAsync(reused);
-        Assert.That(reused, Is.SameAs(local));
+        var firstReuse = draft.ReinsertOriginal(original, _ => Task.FromResult(local.Prepared!));
+        await draft.PrepareAsync(firstReuse);
+        Assert.That(firstReuse.Original, Is.EqualTo(original));
+        var secondReuse = draft.ReinsertOriginal(original, _ => throw new AssertionException("已引用的历史原图应直接复用。"));
+        await draft.PrepareAsync(secondReuse);
+        Assert.That(secondReuse, Is.SameAs(firstReuse));
         var conflict = original with { Width = original.Width + 1 };
         Assert.Throws<InvalidDataException>(() => draft.ReinsertOriginal(conflict, _ => Task.FromResult(local.Prepared!)));
 
         var next = draft.Freeze()!.Input;
-        Assert.That(page.Draft, Is.EqualTo("[图1] continued[图1]"));
+        Assert.That(page.Draft, Is.EqualTo(" continued[图1][图1]"));
         Assert.That(next.Id, Is.Not.EqualTo(sent.Id));
         Assert.That(next.Attachments.Single(), Is.EqualTo(original));
         Assert.That(next.Parts.Where(part => part.AttachmentId.HasValue).Select(part => part.AttachmentId),

@@ -45,6 +45,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(tool.HasDetails, Is.True, "参数可在展开态查看。");
         Assert.That(group.Items[^1], Is.SameAs(tool), "运行中条目位于流式正文之后的组尾。");
         Assert.That(page.Status, Is.EqualTo("工具执行中"), "底栏保留“工具执行中”状态语义。");
+        Assert.That(page.IsAwaitingResponse, Is.False, "工具活动即视为已有响应。");
         Assert.That(page.ResidentBodyBytes, Is.Zero, "运行中占位尚无历史正文，不提前计入正文字节。");
 
         // 流式正文与工具先后落盘：占位按 InvocationId 迁移到正式键并原地落定，不新增第二条工具行。

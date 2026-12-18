@@ -327,6 +327,58 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         new($"streaming-{Guid.NewGuid():N}", string.Empty);
 
     /// <summary>
+    ///     <para>待确认的用户消息占位是否仍在时间线中：尚未落盘，不进入历史去重与淘汰预算。</para>
+    ///     <para>Whether an unconfirmed user placeholder is still in the timeline: not recorded yet, so it stays out of history deduplication and eviction budgets.</para>
+    /// </summary>
+    internal bool IsPendingConfirmation { get; private set; }
+
+    /// <summary>
+    ///     <para>待确认占位的提示文字（发送中或补充已排队）；正式历史替换占位后随之消失。</para>
+    ///     <para>The placeholder's pending hint (sending or amendment queued); it disappears once recorded history replaces the placeholder.</para>
+    /// </summary>
+    public string? PendingHint
+    {
+        get => _pendingHint;
+        private set
+        {
+            if (!SetProperty(ref _pendingHint, value)) return;
+            OnPropertyChanged(nameof(HasPendingHint));
+        }
+    }
+
+    private string? _pendingHint;
+
+    /// <summary>
+    ///     <para>是否显示待确认提示。</para>
+    ///     <para>Whether the pending hint is shown.</para>
+    /// </summary>
+    public bool HasPendingHint => !string.IsNullOrEmpty(PendingHint);
+
+    /// <summary>
+    ///     <para>
+    ///         创建待确认的用户消息占位：按发送时的文字与图片引用立即上屏，不含可预览的图片读取
+    ///         （文件尚未写入存储）；正式历史到达后由会话原地替换。
+    ///     </para>
+    ///     <para>
+    ///         Creates an unconfirmed user message placeholder: it shows the submitted text and image references at
+    ///         once without a previewable image reader (the files are not stored yet); the session replaces it in
+    ///         place once the recorded history arrives.
+    ///     </para>
+    /// </summary>
+    internal static MessageItemViewModel CreatePendingUser(
+        string text, UserImageInput? imageInput, ComposerImageDraft? draft, Action<Exception> reportImageError,
+        string pendingHint) =>
+        new(new ConversationMessage(-1, $"pending-{Guid.NewGuid():N}", MessageRole.User, text, DateTimeOffset.Now))
+        {
+            IsPendingConfirmation = true,
+            PendingHint           = pendingHint,
+            ImageInput            = imageInput,
+            ImageDraft            = imageInput is null ? null : draft,
+            ReadImage             = null,
+            ReportImageError     = reportImageError
+        };
+
+    /// <summary>
     ///     供过程投影使用的稳定 reasoning-only 条目。正文消息仍保留独立展示，
     ///     原消息隐藏重复 reasoning；缓存副本使段折叠在重建投影时保持身份稳定。
     /// </summary>
