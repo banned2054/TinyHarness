@@ -109,10 +109,14 @@ Desktop 把元数据就绪（共享任务）、首屏与视口详情读取分离
 
 #### 滚动稳定性
 
-- **切换窗口后阅读位置跳动与追底中断（2026-12-17 反馈，M4 待解决）**。展开长执行过程及内部工具结果后，滚动到中段，切到其他应用再切回同一会话，已完成会话也会跳到别处。运行中原本跟随最新内容时，切回后可能跳到中段并停止追底。先在不触发分页的场景复现，再叠加双向窗口验证。
-- 记录窗口失活与激活前后的焦点目标、`BringIntoView` 请求、`Offset`、`Extent`、`Viewport` 和追底状态，核实焦点恢复或布局变化是否触发滚动。当前 `BottomFollowScrollViewer` 根据纵向偏移变化重新判定追底，触发源尚未确认。窗口切换引起的被动滚动不得改变用户阅读意图，保留折叠按钮的键盘操作。
-- 先验证 Avalonia 12.2.0 的 `IScrollAnchorProvider` 和 `ScrollViewer.RegisterAnchorCandidate`。框架与手动补偿只选一个负责同一次变化。手动模式在提交前记录稳定可见消息身份和视口相对 Y，布局后按同一消息的 Y 差修正当前 Offset，保留水平位置。锚点失效时回退到仍可见的相邻项，禁止直接按总 Extent 增量补偿并发变化。
-- `BottomFollowScrollViewer` 区分用户滚动、追底、布局钳制和锚点修正。拖动滑块及惯性滚动时继续预取，尽量延迟改变 Extent，接近窗口边界时优先使用已准备的缓冲。提交前重取锚点，用户改变意图或切换会话时取消过期补偿和排队追底。内部思考滚动与主时间线独立。
+**2026-12-18 提前独立修复（不构成 M4 完成）**：真机反馈的切换窗口跳动与追底中断已在 M4 之外独立定位并修复，未引入历史分页、双向窗口或虚拟化。
+
+- **根因**：(1) Avalonia 的 `ScrollViewer.BringIntoViewOnFocusChange` 默认 `true`，窗口重新激活时 `WindowBase.HandleActivated` 经 `FocusManager.SetFocusScope` 恢复旧焦点，`ScrollViewer.OnGotFocus` 对该控件调用 `BringIntoView()`，`ScrollContentPresenter` 计算最小滚动距离把折叠标题拉回视口——与双向偏移现象一致；(2) 旧 `BottomFollowScrollViewer` 在每次 `Offset` 变化时用 `bottom - current.Y <= 1` 重算追底状态，无法区分用户滚动与框架被动改变，焦点恢复、布局钳制、追底写入都会错误改写追底意图。
+- **焦点恢复**：[MainWindow.axaml](../TinyHarness.Desktop/Presentation/Views/MainWindow.axaml) 与 [MessageView.axaml](../TinyHarness.Desktop/Presentation/Views/Conversation/MessageView.axaml) 的 `BottomFollowScrollViewer` 显式关闭 `BringIntoViewOnFocusChange`。`OnGotFocus` 仅在 `NavigationMethod.Tab / Directional` 时对该焦点控件调用 `BringIntoView()`，因此窗口激活、指针点击、程序设置焦点恢复均不再滚动，键盘 Tab/方向导航与折叠按钮的可访问性保持。
+- **意图与来源分离**：[BottomFollowScrollViewer](../TinyHarness.Desktop/Presentation/Views/Conversation/BottomFollowScrollViewer.cs) 只在 `Extent`/`Viewport` 变化时排队追底；改用输入事件来源（滚轮隧道起点/冒泡终点、`ScrollGesture*` 及惯性、滚动条命令和滑块 `Scroll`、本控件实际处理并移动视口的 `OnKeyDown`）判定主动滚动，`Offset` 被动变化不再改写 `_isFollowing`。在底部继续向下滚或按键仍视为明确返回底部；未移动或被子控件消费的输入不改状态（内部思考滚动区与外层时间线独立）。用户离开底部即取消排队追底。
+- **阅读位置保持**：手动阅读时记录视口顶部附近的内容坐标锚点，布局更新后按内容坐标差补偿偏移（保留水平位置）；`CurrentAnchor` 非空（框架锚定生效）时让框架负责，避免重复补偿。内容不足／锚点失效时回退重采样，未实现双向历史窗口。
+- **验证**：[DesktopBottomFollowTests](../TinyHarness.Desktop.Tests/DesktopBottomFollowTests.cs) 在 Headless 窗口中验证滚动与焦点行为。测试使用 Headless 键盘输入及人工构造的滚轮、滚动条拖动和手势路由事件，焦点恢复通过 FocusManager 模拟，不能代表真实设备的完整输入链路。主 Agent 第一次全量运行 `TinyHarness.Desktop.Tests` 为 630 通过／4 跳过／1 失败，quiet 输出未显示失败用例，期间存在并行构建，失败原因未确认。最终重新编译后定向测试 33／33 通过，同一构建串行全量运行 631 通过／4 跳过／0 失败。
+- **未验证边界**：Headless 未覆盖真实 Windows Alt+Tab 窗口激活、真实触控板惯性时序、真实折叠控件焦点恢复的像素级对照，以及 M4 双向窗口、分段虚拟化；这些保留为 M4 真机验收项。
 
 #### 资源边界
 
