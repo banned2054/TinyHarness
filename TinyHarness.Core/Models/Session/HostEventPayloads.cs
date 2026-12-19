@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using TinyHarness.Core.Models.Tools;
 
 namespace TinyHarness.Core.Models.Session;
@@ -72,6 +73,55 @@ public sealed record ModelRequestProgress(
     public int?  OutputTokens                { get; init; }
     public int?  CachedInputTokens           { get; init; }
     public int?  ReasoningTokens             { get; init; }
+
+    /// <summary>
+    ///     <para>当前实时阶段在本次请求中的起始偏移（毫秒）；仅用于界面展示，不写入持久化审计日志。</para>
+    ///     <para>Offset in milliseconds when the current live phase began within this request; display-only and not persisted to audit logs.</para>
+    /// </summary>
+    [JsonIgnore]
+    public long? PhaseStartedMilliseconds { get; init; }
+
+    /// <summary>
+    ///     <para>协议流已声明的当前工具调用名称（仅在非交错接收工具参数阶段非空）；仅用于界面展示，不写入审计日志。</para>
+    ///     <para>Declared tool function name from the protocol stream (set only while receiving non-interleaved tool arguments); display-only and not persisted to audit logs.</para>
+    /// </summary>
+    [JsonIgnore]
+    public string? ActiveToolName { get; init; }
+
+    /// <summary>
+    ///     <para>当前工具调用在本次请求中的起始偏移（毫秒）；仅在非交错接收工具参数时有值，仅用于界面展示，不写入审计日志。</para>
+    ///     <para>Offset in milliseconds when the current tool call began within this request; set only while receiving non-interleaved tool arguments, display-only and not persisted to audit logs.</para>
+    /// </summary>
+    [JsonIgnore]
+    public long? ActiveToolStartedMilliseconds { get; init; }
+
+    /// <summary>
+    ///     <para>当前工具参数接收阶段已观察到的独立工具调用数量；仅用于界面展示，不写入审计日志。</para>
+    ///     <para>Number of distinct tool calls observed in the current tool-argument phase; display-only and not persisted to audit logs.</para>
+    /// </summary>
+    [JsonIgnore]
+    public int ObservedToolCallCount { get; init; }
+
+    /// <summary>
+    ///     <para>当前工具参数接收阶段是否检测到多个工具调用交错返回参数；仅用于界面展示，不写入审计日志。</para>
+    ///     <para>Whether multiple tool calls have interleaved argument fragments in the current phase; display-only and not persisted to audit logs.</para>
+    /// </summary>
+    [JsonIgnore]
+    public bool HasInterleavedToolCalls { get; init; }
+
+    /// <summary>
+    ///     <para>
+    ///         当前工具参数接收阶段是否超过有界调用身份追踪上限；为 true 时 <see cref="ObservedToolCallCount" /> 仅代表
+    ///         已确认的下界而非精确总数，仅用于界面展示，不写入审计日志。
+    ///     </para>
+    ///     <para>
+    ///         Whether the current tool-argument phase exceeded the bounded call-identity tracking cap; when true,
+    ///         <see cref="ObservedToolCallCount" /> is only a confirmed lower bound rather than an exact count.
+    ///         Display-only and not persisted to audit logs.
+    ///     </para>
+    /// </summary>
+    [JsonIgnore]
+    public bool ToolCallTrackingOverflowed { get; init; }
 }
 
 /// <summary>

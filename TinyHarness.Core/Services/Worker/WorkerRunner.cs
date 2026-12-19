@@ -767,6 +767,13 @@ public sealed class WorkerRunner
                 // billed, so it is excluded from this cost — deltas are the
                 // billing source of truth, matching StreamAccumulator's per-item
                 // dedup — while the item event's payload and id still count.
+                // 纯观测型工具活动事件不携带新增有效载荷，不计入响应字符预算。
+                if (@event.Kind == ChatStreamEventKind.ToolCallActivity)
+                {
+                    yield return @event;
+                    continue;
+                }
+
                 var reasoningDeltaLength = @event.Kind == ChatStreamEventKind.ReasoningItem
                     ? 0
                     : @event.ReasoningDelta?.Length ?? 0;

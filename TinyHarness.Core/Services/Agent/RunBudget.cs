@@ -106,6 +106,9 @@ internal sealed class RunBudget : IDisposable
 
         internal void Append(ChatStreamEvent value)
         {
+            // 纯观测型工具进度事件不携带未计费的新增载荷，不重复计入估算。
+            if (value.Kind == ChatStreamEventKind.ToolCallActivity) return;
+
             // 逐片段向上取整可以高估；opaque 不代表可解码 token，只作有界载荷估算。
             var added = (long)TokenEstimator.EstimateText(value.ContentDelta)
                       + TokenEstimator.EstimateText(value.ToolCallArgumentsDelta)

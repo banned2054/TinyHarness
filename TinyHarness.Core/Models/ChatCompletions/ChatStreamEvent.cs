@@ -66,7 +66,20 @@ public enum ChatStreamEventKind
     ///     <para>助手文本消息落定；ContentDelta 为完整正文，阶段以此事件为准。</para>
     ///     <para>An assistant text message settled; ContentDelta holds its complete text and the phase is authoritative.</para>
     /// </summary>
-    TextMessageCompleted
+    TextMessageCompleted,
+
+    /// <summary>
+    ///     <para>
+    ///         协议流已出现工具调用起始或参数增量；仅用于进度观测（携带可选调用索引、调用 ID 与函数名，
+    ///         不含原始参数片段），不参与参数拼接、校验或预算估算。
+    ///     </para>
+    ///     <para>
+    ///         The protocol stream signaled a tool-call start or argument delta; used for progress observation only
+    ///         (carrying optional call index, call id and function name without raw argument fragments), never
+    ///         argument assembly, validation or budget estimation.
+    ///     </para>
+    /// </summary>
+    ToolCallActivity
 }
 
 /// <summary>

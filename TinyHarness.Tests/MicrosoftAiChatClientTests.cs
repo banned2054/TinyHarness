@@ -206,14 +206,36 @@ public class MicrosoftAiChatClientTests
 
         var events = await CollectAsync(client, Request(ChatMessage.User("read it")));
 
-        // M.E.AI 适配器自行拼装 wire 分片，因此适配层呈现一个完整调用事件加终态事件。
-        Assert.That(events.Count, Is.EqualTo(3));
-        Assert.That(events[0].Kind, Is.EqualTo(ChatStreamEventKind.ResponseStarted));
-        Assert.That(events[1].Kind, Is.EqualTo(ChatStreamEventKind.ToolCallDelta));
-        Assert.That(events[2].Kind, Is.EqualTo(ChatStreamEventKind.End));
-        Assert.That(events[1].ToolCallIndex, Is.EqualTo(0));
-        Assert.That(events[1].ToolCallId, Is.EqualTo("call_1"));
-        Assert.That(events[1].ToolCallFunctionName, Is.EqualTo("read_file"));
+        // 协议流在参数分片到达期间产出纯观测型 ToolCallActivity，随后由 M.E.AI 拼装为一个完整
+        // ToolCallDelta 并以 End 收尾；ToolCallActivity 必须早于完整调用到达且不携带原始参数。
+        Assert.That(events.First().Kind, Is.EqualTo(ChatStreamEventKind.ResponseStarted));
+        Assert.That(events.Last().Kind, Is.EqualTo(ChatStreamEventKind.End));
+        var activities = events.Where(e => e.Kind == ChatStreamEventKind.ToolCallActivity).ToArray();
+        Assert.That(activities, Has.Length.EqualTo(3));
+        TestAssert.All(activities, activity =>
+        {
+            Assert.That(activity.ToolCallFunctionName, Is.EqualTo("read_file"));
+            Assert.That(activity.ToolCallArgumentsDelta, Is.Empty);
+            Assert.That(activity.ToolCallId, Is.EqualTo("call_1"));
+            Assert.That(activity.ToolCallIndex, Is.EqualTo(0));
+        });
+        var toolCallDelta = TestAssert.Single(events.Where(e => e.Kind == ChatStreamEventKind.ToolCallDelta));
+        var lastActivityIndex = events.FindLastIndex(e => e.Kind == ChatStreamEventKind.ToolCallActivity);
+        var toolCallIndex     = events.IndexOf(toolCallDelta);
+        Assert.That(events.FindIndex(e => e.Kind == ChatStreamEventKind.ToolCallActivity), Is.EqualTo(1));
+        Assert.That(lastActivityIndex, Is.LessThan(toolCallIndex));
+        Assert.That(events.Select(e => e.Kind).ToArray(), Is.EqualTo(new[]
+        {
+            ChatStreamEventKind.ResponseStarted,
+            ChatStreamEventKind.ToolCallActivity,
+            ChatStreamEventKind.ToolCallActivity,
+            ChatStreamEventKind.ToolCallActivity,
+            ChatStreamEventKind.ToolCallDelta,
+            ChatStreamEventKind.End
+        }));
+        Assert.That(toolCallDelta.ToolCallIndex, Is.EqualTo(0));
+        Assert.That(toolCallDelta.ToolCallId, Is.EqualTo("call_1"));
+        Assert.That(toolCallDelta.ToolCallFunctionName, Is.EqualTo("read_file"));
 
         // 单个分片已携带完整、合法的参数 JSON。
         var call = TestAssert.Single(Accumulate(events).ToolCalls);

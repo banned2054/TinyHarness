@@ -48,6 +48,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     ///     </para>
     /// </summary>
     private const string ReasoningItemIdKey = "reasoningItemId";
+    private const int    MaxObservedResponseToolCalls = 64;
 
     private readonly ChatApiKind _api;
 
@@ -177,6 +178,9 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
         var responseCalls = _api == ChatApiKind.Responses && mcpValidators.Count > 0
             ? new Dictionary<int, ResponseCallObservation>()
             : null;
+        var responseToolCalls = _api == ChatApiKind.Responses
+            ? new Dictionary<int, (string? CallId, string? Name)>()
+            : null;
         using var imageBodyScope = ModelImageBodyLimitHandler.ForRequest(request.UserContent is { Count: > 0 });
         var messages = ToMicrosoftMessages(request);
         var options  = ToChatOptions(request, mcpTools);
@@ -243,13 +247,35 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
 
             if (update.FinishReason is { } reason) finishReason = reason;
 
+            var hasFunctionCallContent = HasFunctionCallContent(update.Contents);
             if (chatArgumentFragments is not null && update.RawRepresentation is StreamingChatCompletionUpdate chatUpdate)
             {
                 var identityConflict = CollectChatArguments(chatArgumentFragments, chatUpdate, mcpValidators.Count > 0);
                 toolArgumentError ??= identityConflict;
+                if (chatUpdate.ToolCallUpdates.Count > 0 && !hasFunctionCallContent)
+                {
+                    foreach (var fragment in chatUpdate.ToolCallUpdates)
+                    {
+                        chatArgumentFragments.TryGetValue(fragment.Index, out var call);
+                        yield return new ChatStreamEvent
+                        {
+                            Kind                 = ChatStreamEventKind.ToolCallActivity,
+                            ToolCallIndex        = fragment.Index,
+                            ToolCallId           = string.IsNullOrWhiteSpace(call?.CallId) ? null : call.CallId,
+                            ToolCallFunctionName = string.IsNullOrWhiteSpace(call?.Name) ? null : call.Name
+                        };
+                    }
+                }
             }
             if (responseCalls is not null && toolArgumentError is null)
                 toolArgumentError = ObserveResponseCalls(update.RawRepresentation, mcpValidators, responseCalls);
+            if (responseToolCalls is not null)
+            {
+                if (!hasFunctionCallContent &&
+                    ToResponseToolCallActivity(update.RawRepresentation, responseToolCalls) is { } responseToolActivity)
+                    yield return responseToolActivity;
+                RemoveCompletedResponseToolCall(update.RawRepresentation, responseToolCalls);
+            }
 
             if (_api == ChatApiKind.Responses && ToTextMessageBoundary(update.RawRepresentation) is { } boundary)
             {
@@ -511,6 +537,81 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                 (call.Arguments ??= new StringBuilder()).Append(arguments.ToString());
         }
         return identityConflict;
+    }
+
+    private static bool HasFunctionCallContent(IList<AIContent> contents)
+    {
+        foreach (var content in contents)
+            if (content is FunctionCallContent)
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         从 Responses 原始流更新提取工具调用起始与参数增量观测事件；携带输出槽位、可选调用 ID 与已声明的函数名，
+    ///         不暴露原始参数片段。
+    ///     </para>
+    ///     <para>
+    ///         Extracts tool-call start and argument-delta observation events from raw Responses stream updates;
+    ///         carries output index, optional call id and declared function name without exposing raw argument fragments.
+    ///     </para>
+    /// </summary>
+    private static ChatStreamEvent? ToResponseToolCallActivity(
+        object? rawRepresentation, Dictionary<int, (string? CallId, string? Name)> toolCalls)
+    {
+#pragma warning disable OPENAI001
+        switch (rawRepresentation)
+        {
+            case StreamingResponseOutputItemAddedUpdate { Item: FunctionCallResponseItem call } added :
+            {
+                var callId = string.IsNullOrWhiteSpace(call.CallId) ? null : call.CallId;
+                var name   = string.IsNullOrWhiteSpace(call.FunctionName) ? null : call.FunctionName;
+                if (toolCalls.ContainsKey(added.OutputIndex) || toolCalls.Count < MaxObservedResponseToolCalls)
+                    toolCalls[added.OutputIndex] = (callId, name);
+                return new ChatStreamEvent
+                {
+                    Kind                 = ChatStreamEventKind.ToolCallActivity,
+                    ToolCallIndex        = added.OutputIndex,
+                    ToolCallId           = callId,
+                    ToolCallFunctionName = name
+                };
+            }
+            case StreamingResponseFunctionCallArgumentsDeltaUpdate delta :
+            {
+                toolCalls.TryGetValue(delta.OutputIndex, out var info);
+                return new ChatStreamEvent
+                {
+                    Kind                 = ChatStreamEventKind.ToolCallActivity,
+                    ToolCallIndex        = delta.OutputIndex,
+                    ToolCallId           = info.CallId,
+                    ToolCallFunctionName = info.Name
+                };
+            }
+            case StreamingResponseFunctionCallArgumentsDoneUpdate done :
+            {
+                toolCalls.TryGetValue(done.OutputIndex, out var info);
+                return new ChatStreamEvent
+                {
+                    Kind                 = ChatStreamEventKind.ToolCallActivity,
+                    ToolCallIndex        = done.OutputIndex,
+                    ToolCallId           = info.CallId,
+                    ToolCallFunctionName = info.Name
+                };
+            }
+            default :
+                return null;
+        }
+#pragma warning restore OPENAI001
+    }
+
+    private static void RemoveCompletedResponseToolCall(
+        object? rawRepresentation, Dictionary<int, (string? CallId, string? Name)> toolCalls)
+    {
+#pragma warning disable OPENAI001
+        if (rawRepresentation is StreamingResponseOutputItemDoneUpdate done)
+            toolCalls.Remove(done.OutputIndex);
+#pragma warning restore OPENAI001
     }
 
     private static bool IdentityChanged(string? known, string? incoming) =>

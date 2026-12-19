@@ -241,8 +241,17 @@ public class MicrosoftAiChatClientResponsesTests
         Assert.That(reasoning.ProtectedData, Is.EqualTo("opaque"));
         Assert.That(reasoning.ItemId, Is.EqualTo("rs_1"));
 
-        // 两个 function_call 分片被适配器拼装后以完整调用各到达一次，参数 JSON 合法。
-        // 两个 function call 的分片参数由适配器拼装，各完整到达一次，参数 JSON 合法。
+        // 两个 function_call 分片在完整调用到达前产出观测型 ToolCallActivity，随后由适配器拼装并各完整到达一次，参数 JSON 合法。
+        var firstActivityIndex = events.FindIndex(e => e.Kind == ChatStreamEventKind.ToolCallActivity);
+        var firstToolDeltaIndex = events.FindIndex(e => e.Kind == ChatStreamEventKind.ToolCallDelta);
+        Assert.That(firstActivityIndex, Is.GreaterThanOrEqualTo(0));
+        Assert.That(firstActivityIndex, Is.LessThan(firstToolDeltaIndex));
+        TestAssert.All(events.Where(e => e.Kind == ChatStreamEventKind.ToolCallActivity), activity =>
+        {
+            Assert.That(activity.ToolCallFunctionName, Is.EqualTo("read_file"));
+            Assert.That(activity.ToolCallArgumentsDelta, Is.Empty);
+        });
+        Assert.That(events.Count(e => e.Kind == ChatStreamEventKind.ToolCallDelta), Is.EqualTo(2));
         var accumulator = Accumulate(events);
         Assert.That(accumulator.ToolCalls.Count, Is.EqualTo(2));
         for (var i = 0; i < 2; i++)

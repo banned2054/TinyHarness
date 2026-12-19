@@ -938,6 +938,44 @@ public class WorkerRunnerTests
     }
 
     [Test]
+    public async Task ModelResponseBudget_ToolCallActivityEventsAreNotCharged()
+    {
+        using var dir  = new TestTempDir();
+        await File.WriteAllTextAsync(Path.Combine(dir.Root, "a.txt"), "hello");
+        var fake = new FakeChatClient();
+
+        // 模拟 100 个流式工具参数观测事件（每个带 "read_file" 9 字符 = 900 字符）；
+        // 若误计入预算将瞬间撑爆 350 字符限制，正确实现必须忽略纯观测事件并顺利完成工具调用与终答。
+        var turn1 = new List<ChatStreamEvent> { new() { Kind = ChatStreamEventKind.ResponseStarted } };
+        for (var i = 0; i < 100; i++)
+            turn1.Add(new ChatStreamEvent
+            {
+                Kind                 = ChatStreamEventKind.ToolCallActivity,
+                ToolCallFunctionName = "read_file"
+            });
+        turn1.Add(new ChatStreamEvent
+        {
+            Kind                   = ChatStreamEventKind.ToolCallDelta,
+            ToolCallIndex          = 0,
+            ToolCallId             = "call_1",
+            ToolCallFunctionName   = "read_file",
+            ToolCallArgumentsDelta = """{"path":"a.txt"}"""
+        });
+        turn1.Add(new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" });
+        fake.Enqueue(turn1);
+        fake.Enqueue(FakeChatClient.Text(DraftJson("Read ok.", "a.txt")));
+
+        var runner = new WorkerRunner(fake, dir.Root, Options() with { MaxModelResponseCharacters = 350 });
+
+        var result = await runner.RunAsync(new WorkerRequest { TaskPrompt = "Read a.txt." },
+                                           CancellationToken.None);
+
+        Assert.That(result.Status, Is.EqualTo(WorkerResultStatus.Completed));
+        Assert.That(result.Conclusion, Is.EqualTo("Read ok."));
+        Assert.That(result.Statistics.ToolCalls, Is.EqualTo(1));
+    }
+
+    [Test]
     public async Task ResultConclusionOverBudget_IncompleteWithoutConclusion()
     {
         using var dir            = new TestTempDir();
