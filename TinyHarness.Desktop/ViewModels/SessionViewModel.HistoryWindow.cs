@@ -476,15 +476,11 @@ public sealed partial class SessionViewModel
             if (HistoryTrace.Enabled)
                 HistoryTrace.Record(new TraceEvent(TraceKind.Fresh, Session: TraceSession, Selection: traceSelection,
                                                    Direction: (int)direction, DurationMs: HistoryTrace.Elapsed(freshStart)));
-            if (catalog.CatalogVersion != _catalogVersion)
-            {
-                _catalogVersion = catalog.CatalogVersion;
-                // 目录追加或重建后，窗口之外可能出现新的可读记录。
-                // After an append or rebuild, readable records may exist beyond the window.
-                _earlierStalled = false;
-                _laterStalled   = false;
-                RefreshEndFlags();
-            }
+            if (requireSelected && generation != _historyGeneration) return false;
+            if (SyncCatalogVersion(catalog, preferEarlier : direction == HistoryWindowDirection.Earlier) &&
+                ((direction == HistoryWindowDirection.Earlier && !_hasEarlierHistory) ||
+                 (direction == HistoryWindowDirection.Later && !_hasLaterHistory)))
+                return true;
         }
 
         var anchor = direction switch
@@ -520,6 +516,9 @@ public sealed partial class SessionViewModel
         var projectionStart = HistoryTrace.Start();
         var allocated = HistoryTrace.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
         CommitWindow(window, direction);
+        // ReadWindowAsync 内部若因文件变化触发了目录重建，提交后立即同步目录版本与连续覆盖范围，
+        // 避免滞后到下一次请求才感知尾部实时覆盖或真实缺口。
+        SyncCatalogVersion(catalog, preferEarlier : direction == HistoryWindowDirection.Earlier);
         if (HistoryTrace.Enabled)
         {
             HistoryTrace.Record(new TraceEvent(TraceKind.Projection, Session: TraceSession, Selection: traceSelection,
@@ -619,7 +618,8 @@ public sealed partial class SessionViewModel
                 break;
         }
 
-        ApplyHistoryWindow(window.Items, window.RecordIndexes, direction == HistoryWindowDirection.Earlier);
+        ApplyHistoryWindow(window.Items, window.DisplayPositions, window.UpperSequence,
+                           direction == HistoryWindowDirection.Earlier);
         ConstrainCompletedGroups(Items.OfType<ProcessGroupItemViewModel>());
         foreach (var overflow in window.Overflow) _overflowPositions.Add((overflow.Sequence, overflow.RecordIndex));
         TrimWindowToBudget(direction);
@@ -632,7 +632,7 @@ public sealed partial class SessionViewModel
 
     private static (long Sequence, int RecordIndex)? EarliestPosition(HistoryWindow window)
     {
-        if (window.Items.Count > 0) return (window.Items[0].Sequence, window.RecordIndexes[0]);
+        if (window.Items.Count > 0) return window.DisplayPositions[0];
         (long Sequence, int RecordIndex)? earliest = null;
         foreach (var overflow in window.Overflow)
             if (earliest is null ||
@@ -644,7 +644,7 @@ public sealed partial class SessionViewModel
 
     private static (long Sequence, int RecordIndex)? LatestPosition(HistoryWindow window)
     {
-        if (window.Items.Count > 0) return (window.Items[^1].Sequence, window.RecordIndexes[^1]);
+        if (window.Items.Count > 0) return window.DisplayPositions[^1];
         (long Sequence, int RecordIndex)? latest = null;
         foreach (var overflow in window.Overflow)
             if (latest is null ||
@@ -656,15 +656,17 @@ public sealed partial class SessionViewModel
 
     /// <summary>
     ///     <para>
-    ///         把窗口条目作为一次 M2 批次归并，并标记这些条目由窗口读取挂载，供覆盖边界与淘汰核对。
+    ///         把窗口条目作为一次 M2 批次归并，传递目录的完整展示坐标与快照上界，并标记这些条目由窗口读取挂载，
+    ///         供覆盖边界与淘汰核对。
     ///     </para>
     ///     <para>
-    ///         Merges the window items as one M2 batch and marks them as mounted by window reads, for covered-bound and
-    ///         eviction checks.
+    ///         Merges the window items as one M2 batch with the catalog's complete display coordinates and snapshot
+    ///         upper bound, marking them as mounted by window reads for covered-bound and eviction checks.
     ///     </para>
     /// </summary>
-    private void ApplyHistoryWindow(IReadOnlyList<SessionHistoryItem> items, IReadOnlyList<int> recordIndexes,
-                                    bool isPrepend)
+    private void ApplyHistoryWindow(IReadOnlyList<SessionHistoryItem> items,
+                                    IReadOnlyList<(long Sequence, int RecordIndex)> displayPositions,
+                                    long catalogUpperSequence, bool isPrepend)
     {
         if (items.Count == 0) return;
         _historyBatchOpen = true;
@@ -673,7 +675,10 @@ public sealed partial class SessionViewModel
         try
         {
             for (var index = 0; index < items.Count; index++)
-                ApplyHistory(items[index], isPrepend, recordIndexes[index]);
+            {
+                var position = displayPositions[index];
+                ApplyHistory(items[index], isPrepend, position.RecordIndex, position.Sequence, catalogUpperSequence);
+            }
         }
         finally
         {
@@ -959,9 +964,12 @@ public sealed partial class SessionViewModel
                     foreach (var id in ids) _historyIds.Remove(id);
                 if (_processGroups.TryGetValue(group.RunId, out var mapped) && ReferenceEquals(mapped, group))
                     _processGroups.Remove(group.RunId);
+                if (group.RunId != _activeRunId) ClearRunAnchorIfMatches(group.RunId);
                 break;
             case MessageItemViewModel message:
                 ForgetMountedItem(message);
+                if (!IsRunning && message.RunId is { } messageRunId && messageRunId != _activeRunId)
+                    ClearRunAnchorIfMatches(messageRunId);
                 break;
         }
 
@@ -983,6 +991,28 @@ public sealed partial class SessionViewModel
                 _toolHistoryIds.Remove(tool);
                 break;
         }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         目录版本变化时先按最新目录与已挂载的连续历史对账窗口覆盖，再刷新两端标记：已实时挂载且连续覆盖的
+    ///         新正式历史会推进覆盖边界，避免误报 <see cref="HasLaterHistory" /> 并关闭追底；真实缺口仍保留在覆盖之外。
+    ///     </para>
+    ///     <para>
+    ///         When the catalog version advances, reconciles contiguous mounted coverage before refreshing end flags:
+    ///         already-mounted live formal history advances coverage without falsely raising
+    ///         <see cref="HasLaterHistory" /> or disabling bottom-follow, while genuine gaps stay outside coverage.
+    ///     </para>
+    /// </summary>
+    private bool SyncCatalogVersion(SessionHistoryCatalog catalog, bool preferEarlier)
+    {
+        if (catalog.CatalogVersion == _catalogVersion) return false;
+        _catalogVersion = catalog.CatalogVersion;
+        _earlierStalled = false;
+        _laterStalled   = false;
+        ReconcileCatalogCoverage(preferEarlier);
+        RefreshEndFlags();
+        return true;
     }
 
     /// <summary>
@@ -1061,7 +1091,7 @@ public sealed partial class SessionViewModel
         var snapshot = catalog.SnapshotEntries();
         if (!ReferenceEquals(_factCatalog, catalog) || _factCatalogVersion != snapshot.Version)
         {
-            _catalogFactIds = snapshot.Entries.Select(entry => entry.Id).ToHashSet(StringComparer.Ordinal);
+            _catalogFactIds = snapshot.Entries.Select(entry => entry.DisplayId).ToHashSet(StringComparer.Ordinal);
             _factCatalog = catalog;
             _factCatalogVersion = snapshot.Version;
         }
@@ -1075,27 +1105,47 @@ public sealed partial class SessionViewModel
         var entries = catalog.SnapshotEntries().Entries;
         var ranges = new List<((long Sequence, int RecordIndex) First, (long Sequence, int RecordIndex) Last)>();
         (long Sequence, int RecordIndex)? start = null, end = null;
+        var hasVisibleEntry = false;
         foreach (var entry in entries)
         {
             var position = (entry.DisplaySequence, entry.DisplayRecordIndex);
-            if (_historyIds.Contains(entry.Id) || _overflowPositions.Contains(position))
+            if (_historyIds.Contains(entry.DisplayId) || _overflowPositions.Contains(position))
             {
                 start ??= position;
                 end = position;
+                if (entry.Kind != SessionHistoryKind.ProjectInstructions || _overflowPositions.Contains(position))
+                    hasVisibleEntry = true;
             }
             else if (start is { } first && end is { } last)
             {
-                ranges.Add((first, last));
+                if (hasVisibleEntry) ranges.Add((first, last));
                 start = end = null;
+                hasVisibleEntry = false;
             }
         }
-        if (start is { } tailFirst && end is { } tailLast) ranges.Add((tailFirst, tailLast));
+        if (start is { } tailFirst && end is { } tailLast && hasVisibleEntry) ranges.Add((tailFirst, tailLast));
         if (ranges.Count == 0) return false;
 
         if (_windowFirst is { } oldFirst && _windowLast is { } oldLast)
         {
-            ranges.RemoveAll(range => IsEarlier(range.Last, oldFirst) || IsEarlier(oldLast, range.First));
-            if (ranges.Count == 0) return false;
+            var overlapping = ranges.Where(range => !IsEarlier(range.Last, oldFirst) && !IsEarlier(oldLast, range.First))
+                                    .ToList();
+            if (overlapping.Count > 0)
+            {
+                ranges = overlapping;
+            }
+            else
+            {
+                // 以下两种情形允许迁移覆盖区间：
+                // 1) 目录因未绑定输入对账重建而整体迁移坐标，旧覆盖区间在当前目录中已无任何条目；
+                // 2) 页面本就位于真实尾部（!_hasLaterHistory）且处于尾部结算（!preferEarlier），
+                //    小预算实时淘汰已移走旧区间内的全部挂载项，当前仅剩最新尾部在屏。
+                var oldRangeStillInCatalog = entries.Any(entry =>
+                    !IsEarlier((entry.DisplaySequence, entry.DisplayRecordIndex), oldFirst) &&
+                    !IsEarlier(oldLast, (entry.DisplaySequence, entry.DisplayRecordIndex)));
+                var tailWindowEvictedOldRange = !preferEarlier && !_hasLaterHistory;
+                if (oldRangeStillInCatalog && !tailWindowEvictedOldRange) return false;
+            }
         }
         var selected = preferEarlier ? ranges[0] : ranges[^1];
         _windowFirst = selected.First;
@@ -1280,6 +1330,17 @@ public sealed partial class SessionViewModel
         _hasLaterHistory   = false;
         _overflowPositions.Clear();
         _expandedRuns.Clear();
+        // 仅在活动运行仍进行时保留其用户消息锚点，使后台运行中发生跨会话缓存回收后，
+        // 新创建的未落盘过程组仍能稳定落位；空闲时立即释放。
+        if (!IsRunning && _activeRunId is null)
+        {
+            _activeRunAnchor = null;
+            ClearActiveRunTracking();
+        }
+        else if (_activeRunId is { } activeRunId &&
+                 _activeRunAnchor is { } anchor &&
+                 !string.Equals(anchor.RunId, activeRunId, StringComparison.Ordinal))
+            _activeRunAnchor = null;
         _historyLimitNotice   = string.Empty;
         _historyFailureNotice = string.Empty;
         // 清空共享加载任务：再次选中时按首屏路径重新建立元数据与目录。

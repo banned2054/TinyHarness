@@ -65,10 +65,11 @@ public sealed partial class SessionViewModel : ObservableObject
     private readonly Func<Action, ValueTask>                       _dispatch;
     private readonly DesktopSessionFactory                         _factory;
     private readonly HashSet<string>                               _historyIds = new(StringComparer.Ordinal);
-    private (string RunId, long Sequence, int RecordIndex)?        _activeRunAnchor;
     private readonly DesktopSessionManager                         _manager;
     private readonly Dictionary<string, ProcessGroupItemViewModel> _processGroups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string>                    _runLabels     = new(StringComparer.Ordinal);
+    // 单个活动 Run 的用户消息锚点：单会话同一时刻至多一个活动 Run，在过程组落盘或运行结束时释放。
+    private (string RunId, long Sequence, int RecordIndex)?        _activeRunAnchor;
     private readonly StreamingEventBatcher                         _streamingEvents;
     private readonly Dictionary<string, ToolActivityItemViewModel> _tools = new(StringComparer.Ordinal);
     // 运行中占位按 Run 与模型 CallId 登记；正式历史到达后迁移到 _tools 的正式键。
@@ -183,9 +184,18 @@ public sealed partial class SessionViewModel : ObservableObject
         CancelCommand          = new RelayCommand(CancelRun);
         PauseCommand = new RelayCommand(() =>
         {
-            if (_runtime?.Host.RequestPause() == true) Status = "已请求暂停";
+            if (_runtime?.Host.RequestPause() == true)
+            {
+                _pauseRequestedForActiveRun = true;
+                ClearModelRequestProgress();
+                Status = "已请求暂停";
+            }
         });
-        ResumeCommand = new RelayCommand(() => _runtime?.Host.ResumeRun());
+        ResumeCommand = new RelayCommand(() =>
+        {
+            _pauseRequestedForActiveRun = false;
+            _runtime?.Host.ResumeRun();
+        });
         AllowOnceCommand =
             new RelayCommand<string>(id => Respond(id, ApprovalResolution.Granted(GrantScope.SingleOperation)),
                                      id => IsAllowedScope(id, GrantScope.SingleOperation));
@@ -245,9 +255,11 @@ public sealed partial class SessionViewModel : ObservableObject
                 }
                 HasUnreadCompletion = false;
                 LeaveResidentHistory();
+                OnModelRequestSelectionChanged(true);
             }
             else
             {
+                OnModelRequestSelectionChanged(false);
                 CancelViewportLoads();
                 JoinResidentHistory();
             }
@@ -566,13 +578,15 @@ public sealed partial class SessionViewModel : ObservableObject
 
     /// <summary>
     ///     <para>
-    ///         发送后尚无任何可见响应：从本地校验通过起，到首个流式内容、工具活动、审批等待或运行结束为止，
-    ///         时间线尾部显示等待提示；它只表达等待态，不代表消息已保存。
+    ///         发送后尚无任何有效响应：从本地校验通过起，到首个可见流式正文／思考、真实工具调用活动（非摘要
+    ///         请求）、工具启动、审批等待或运行结束为止，时间线尾部显示等待提示；纯协议响应、隐藏思考和上下
+    ///         文压缩摘要不提前结束该等待提示。它只表达等待态，不代表消息已保存。
     ///     </para>
     ///     <para>
-    ///         No visible response yet after sending: from passing local validation until the first streamed content,
-    ///         tool activity, approval wait or run end, the timeline tail shows a waiting hint; it only expresses the
-    ///         wait and never implies the message was saved.
+    ///         No effective response yet after sending: from passing local validation until the first visible streamed
+    ///         text/reasoning, non-summary tool-call activity, tool start, approval wait or run end, the timeline tail
+    ///         shows a waiting hint; pure protocol framing, hidden reasoning and compaction summaries do not end it
+    ///         early. It only expresses the wait and never implies the message was saved.
     ///     </para>
     /// </summary>
     public bool IsAwaitingResponse
@@ -781,6 +795,7 @@ public sealed partial class SessionViewModel : ObservableObject
     internal async Task ReleaseRuntimeForDeletionAsync()
     {
         CancelViewportLoads();
+        ClearModelRequestProgress();
         if (_runtime is not { } runtime) return;
         try
         {
@@ -1154,7 +1169,10 @@ public sealed partial class SessionViewModel : ObservableObject
             return;
         }
 
-        _cancellationError = null;
+        _cancellationError           = null;
+        _cancelRequestedForActiveRun = false;
+        _pauseRequestedForActiveRun  = false;
+        ClearModelRequestProgress();
         RecordActivity();
         // 前置校验已通过：先捕获快照并立即清空草稿，同时上屏待确认气泡与等待态，不等待打开宿主、校验配置或首个历史落盘。
         // Local validation passed: snapshot and clear the draft immediately while showing the unconfirmed bubble and
@@ -1202,7 +1220,10 @@ public sealed partial class SessionViewModel : ObservableObject
         }
         catch
         {
-            IsRunning = false;
+            IsRunning        = false;
+            _activeRunAnchor = null;
+            ClearActiveRunTracking();
+            ClearModelRequestProgress();
             // 打开、校验、取消或提交失败：移除未确认的气泡与等待提示，并在触发 FirstSendFailed 前按未编辑条件回填草稿。
             // Opening, validation, cancellation or submission failed: remove the unconfirmed bubble and waiting hint,
             // and restore the draft if unedited before raising FirstSendFailed.
@@ -1239,7 +1260,12 @@ public sealed partial class SessionViewModel : ObservableObject
 
         try
         {
-            if (_runtime?.Cancel() == true) Status = "取消中，等待清理和保存";
+            if (_runtime?.Cancel() == true)
+            {
+                _cancelRequestedForActiveRun = true;
+                ClearModelRequestProgress();
+                Status = "取消中，等待清理和保存";
+            }
         }
         catch (Exception exception)
         {
@@ -1257,22 +1283,25 @@ public sealed partial class SessionViewModel : ObservableObject
 
     private async Task CompleteRunAsync(Task<SessionRun> execution)
     {
+        SessionRun? completedRun = null;
         try
         {
-            SessionRun run;
             try
             {
-                run = await execution;
+                completedRun = await execution;
+                // 若本轮在 AgentLoop 启动前即结束（尚未收到 RunStarted），在冲刷剩余实时用户历史前
+                // 锁定其 RunId，避免宿主清空 _activeControl 后冲刷中的合法事件被误判为旧 Run。
+                if (_activeRunId is null) BindActiveRun(completedRun.Id);
             }
             finally
             {
                 await _streamingEvents.FlushAsync();
             }
 
-            _runError = run.Result?.Error is { } error ? _factory.Redact(error) : null;
-            DesktopLifecycleDiagnostics.Record("turn-completed-" + run.Result?.Status);
+            _runError = completedRun.Result?.Error is { } error ? _factory.Redact(error) : null;
+            DesktopLifecycleDiagnostics.Record("turn-completed-" + completedRun.Result?.Status);
             RecordActivity();
-            Status = run.Result?.Status.ToString() ?? "运行结束";
+            Status = completedRun.Result?.Status.ToString() ?? "运行结束";
             WorkItems.Clear();
             foreach (var item in _runtime!.Host.Session.WorkItems)
                 WorkItems.Add($"[{item.Status}] {item.DisplayTitle}");
@@ -1281,19 +1310,35 @@ public sealed partial class SessionViewModel : ObservableObject
         catch (Exception exception)
         {
             DesktopLifecycleDiagnostics.Record("turn-completion-failed", exception);
-            ShowError(exception);
+            ClearModelRequestProgress();
+            Notice = _factory.Redact(exception.Message);
+            Status = "操作失败";
         }
         finally
         {
             _streamingEvents.ResetAfterCompletion();
+            _cancelRequestedForActiveRun = false;
+            _pauseRequestedForActiveRun  = false;
+            ClearModelRequestProgress();
             if (!IsSelected) HasUnreadCompletion = true;
             StopStream();
             // 未收到结果记录的运行中工具按终态收敛，不永久停留在“运行中…”；随后才收起过程组。
             // Running tools that never received a result record converge to a terminal state instead of staying
             // "running" forever; only then does the process group collapse.
             SettleAbandonedRunningTools();
-            if (_activeRunId is { } runId && _processGroups.TryGetValue(runId, out var group)) group.Complete();
-            _activeRunId = null;
+            var endedRunId = _activeRunId ?? completedRun?.Id ?? _activeRunAnchor?.RunId;
+            if (endedRunId is not null)
+            {
+                if (_processGroups.TryGetValue(endedRunId, out var group))
+                {
+                    EnsureUnpersistedGroupAnchored(group);
+                    group.Complete();
+                }
+
+                RememberFinishedRun(endedRunId);
+            }
+            _activeRunAnchor = null;
+            ClearActiveRunTracking();
             var unconfirmedSend = _pendingSendPlaceholder;
             // 运行已结束而仍未被实时用户历史确认的占位不会被补写：移除占位与等待提示，不伪造已保存消息。
             // Placeholders still unconfirmed by live user history when the run ends will not be written later:
@@ -1356,6 +1401,7 @@ public sealed partial class SessionViewModel : ObservableObject
             // The approval card already expresses the wait, so the timeline tail stops showing its waiting hint.
             if (approval is not null)
             {
+                ClearModelRequestProgress();
                 Status = "等待审批";
                 IsAwaitingResponse = false;
             }
@@ -1372,12 +1418,21 @@ public sealed partial class SessionViewModel : ObservableObject
                 _titleSourcePosition = null;
                 break;
             case "text" when !string.IsNullOrEmpty(update.Text) :
+                if (IsStaleLiveRun(update.RunId)) break;
+                if (update.RunId is not null && _activeRunId is null) BindActiveRun(update.RunId);
                 EnsureStream(update.RunId).AppendText(update.Text);
+                NoteModelStreamDelta(update.RunId, ModelRequestPhase.ReceivingText);
                 IsAwaitingResponse = false;
                 break;
             case "reasoning" when !string.IsNullOrEmpty(update.Text) :
+                if (IsStaleLiveRun(update.RunId)) break;
+                if (update.RunId is not null && _activeRunId is null) BindActiveRun(update.RunId);
                 EnsureStream(update.RunId).AppendReasoning(update.Text);
+                NoteModelStreamDelta(update.RunId, ModelRequestPhase.ReceivingReasoning);
                 IsAwaitingResponse = false;
+                break;
+            case "model-request" when update.ModelRequest is { } modelRequest :
+                ApplyModelRequestState(update.RunId, modelRequest);
                 break;
             case "state" when update.RunId is { } runId :
                 ApplyRunState(runId, update.Text);
@@ -1386,13 +1441,21 @@ public sealed partial class SessionViewModel : ObservableObject
             // A started tool shows its running row at once; it is a boundary event, so the batcher has already
             // flushed the streamed text before it arrives.
             case "tool-started" when update.ToolStart is { } start :
+                if (IsStaleLiveRun(update.RunId)) break;
+                ClearModelRequestProgress();
                 if (update.RunId is { } toolRunId) ApplyRunState(toolRunId, update.Text ?? "工具执行中");
                 else Status = update.Text ?? "工具执行中";
                 IsAwaitingResponse = false;
                 ShowRunningTool(update.RunId, start);
                 break;
-            case "state" or "tool-started" : Status = update.Text ?? "运行中"; break;
+            case "state" or "tool-started" :
+                if (IsStaleLiveRun(update.RunId)) break;
+                ClearModelRequestProgress();
+                Status = update.Text ?? "运行中";
+                break;
             case "error" :
+                if (IsStaleLiveRun(update.RunId)) break;
+                ClearModelRequestProgress();
                 _runError = update.Text ?? "运行失败";
                 Notice    = _runError;
                 break;
@@ -1407,7 +1470,7 @@ public sealed partial class SessionViewModel : ObservableObject
                 break;
             case "image-observation" when update.ImageObservation is { } observation :
                 ApplyImageObservation(observation);
-                if (!string.IsNullOrWhiteSpace(observation.Message))
+                if (!IsStaleLiveRun(update.RunId) && !string.IsNullOrWhiteSpace(observation.Message))
                 {
                     _imageObservationNotice = observation.Message;
                     UpdateNotices();
@@ -1422,14 +1485,17 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private void ApplyRunState(string runId, string? text)
     {
-        _activeRunId = runId;
+        if (IsStaleLiveRun(runId)) return;
+        if (text is "运行中" or "resumed") _pauseRequestedForActiveRun = false;
+        ClearModelRequestProgress();
+        BindActiveRun(runId);
         if (!_runLabels.ContainsKey(runId) && _runtime?.Host.Session.ModelSelection is { } selection)
         {
             _runLabels[runId] = SelectionLabel(selection);
             NotifyModelSelection();
         }
 
-        Status = text ?? "运行中";
+        if (!_cancelRequestedForActiveRun || text == "正在保存") Status = text ?? "运行中";
         OnPropertyChanged(nameof(ImageSendHint));
     }
 
@@ -1586,8 +1652,10 @@ public sealed partial class SessionViewModel : ObservableObject
     ///         in-batch position so tail or earlier windows that start mid-batch still keep log order.
     ///     </para>
     /// </summary>
-    internal void ApplyHistory(SessionHistoryItem item, bool isPrepend = false, int? recordIndex = null) =>
-        ApplyHistoryCore(item, isPrepend, false, recordIndex);
+    internal void ApplyHistory(SessionHistoryItem item, bool isPrepend = false, int? recordIndex = null,
+                               long? displaySequence = null, long? catalogUpperSequence = null) =>
+        ApplyHistoryCore(item, isPrepend, false, recordIndex, displaySequence : displaySequence,
+                         catalogUpperSequence : catalogUpperSequence);
 
     /// <summary>
     ///     <para>实时历史事件：只有匹配当前活动 Run 的条目才允许消费临时流，其他来源按历史归并处理。</para>
@@ -1598,31 +1666,52 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private void ApplyLiveHistory(SessionHistoryItem item, string? eventRunId)
     {
-        var targetRunId = item.RunId ?? eventRunId ?? item.TurnId;
-        ApplyHistoryCore(item, false, _activeRunId is not null && targetRunId == _activeRunId, live: true);
+        var targetRunId  = item.RunId ?? eventRunId ?? item.TurnId;
+        var isCurrentRun = !IsStaleLiveRun(targetRunId);
+        ApplyHistoryCore(item, false,
+                         _activeRunId is not null && string.Equals(targetRunId, _activeRunId, StringComparison.Ordinal),
+                         live: isCurrentRun);
         if (_processGroups.TryGetValue(targetRunId, out var group)) ConstrainCompletedGroups([group]);
         TrimWindowToBudget(HistoryWindowDirection.Tail);
     }
 
     private void ApplyHistoryCore(SessionHistoryItem item, bool isPrepend, bool consumeStream, int? recordIndex = null,
-                                  bool live = false)
+                                  bool live = false, long? displaySequence = null, long? catalogUpperSequence = null)
     {
-        if (!_historyIds.Add(item.Id)) return;
+        // 只有未绑定正式 history 的临时输入投影才需要与占位、已挂载正式消息及快照上界对账；正式 history 记录
+        // （含含图恢复路径下已绑定正式历史的条目）一律按稳定展示 ID 去重，同 Run 内正文相同的多条合法输入各自保留独立 ID。
+        if (!live && item.IsProjectedInput && IsDuplicateUserInputProjection(item, catalogUpperSequence)) return;
+
+        // 在 _historyIds 去重提前返回之前登记合法实时用户历史身份：即使该条目已先由目录确认挂载，也不能遗漏身份登记。
+        var isFormalUser      = item.Kind == SessionHistoryKind.User && !item.IsProjectedInput;
+        var alreadyReconciled = isFormalUser && IsReconciledActiveRunUserHistory(item);
+        if (live && isFormalUser)
+            RememberReconciledActiveRunUserHistory(item.RunId ?? item.TurnId, item.Id);
+
+        var effectiveSequence = displaySequence ?? item.Sequence;
+        if (!_historyIds.Add(item.Id))
+        {
+            if (!live && displaySequence is { } explicitSequence && recordIndex is { } explicitIdx)
+                SyncMountedCatalogPosition(item, explicitSequence, explicitIdx);
+            return;
+        }
+
         if (recordIndex is { } explicitIndex)
         {
             // 显式位置来自目录：同步批内游标，使后续同批的实时记录延续正确位置。
             // An explicit position comes from the catalog: sync the in-batch cursor so later live records of the same batch continue correctly.
-            _historySequenceCursor = Math.Max(item.Sequence, 0);
+            _historySequenceCursor = Math.Max(effectiveSequence, 0);
             _historyRecordIndex    = explicitIndex + 1;
         }
         else
         {
-            recordIndex = NextRecordIndex(item.Sequence);
+            recordIndex = NextRecordIndex(effectiveSequence);
         }
 
         if (_historyBatchOpen)
         {
-            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream, live);
+            ApplyHistoryRecord(item, effectiveSequence, recordIndex.Value, isPrepend, consumeStream, live,
+                               alreadyReconciled);
             return;
         }
 
@@ -1630,12 +1719,41 @@ public sealed partial class SessionViewModel : ObservableObject
         _historyBatchOpen = true;
         try
         {
-            ApplyHistoryRecord(item, recordIndex.Value, isPrepend, consumeStream, live);
+            ApplyHistoryRecord(item, effectiveSequence, recordIndex.Value, isPrepend, consumeStream, live,
+                               alreadyReconciled);
         }
         finally
         {
             _historyBatchOpen = false;
             CompleteHistoryBatch();
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         将已挂载用户消息的展示坐标对齐到目录提供的完整位置：当实时事件先按正式 <c>history</c> 批次挂载，
+    ///         随后恢复目录按输入来源位置读取同一条目时，统一两者坐标系并触发重排，避免实时项与目录项排序颠倒。
+    ///     </para>
+    ///     <para>
+    ///         Aligns an already-mounted user message's display coordinates to the catalog's complete position: when a
+    ///         live event mounted under the formal <c>history</c> batch before a recovery catalog read the same item at
+    ///         its input-source position, this unifies their coordinate system and marks the timeline for sorting.
+    ///     </para>
+    /// </summary>
+    private void SyncMountedCatalogPosition(SessionHistoryItem item, long displaySequence, int recordIndex)
+    {
+        if (item.Kind != SessionHistoryKind.User) return;
+        foreach (var existing in Items)
+        {
+            if (existing is not MessageItemViewModel message || !string.Equals(message.Id, item.Id, StringComparison.Ordinal))
+                continue;
+            if (_mountingWindow) _windowMountedItems.Add(message);
+            if (message.Seq == displaySequence && message.RecordIndex == recordIndex) return;
+            message.SetLogPosition(displaySequence, recordIndex);
+            RecordRunAnchor(item.RunId ?? item.TurnId, displaySequence, recordIndex, live : false);
+            _timelineNeedsSort = true;
+            if (!_historyBatchOpen) SortTimeline();
+            return;
         }
     }
 
@@ -1659,8 +1777,8 @@ public sealed partial class SessionViewModel : ObservableObject
         return _historyRecordIndex++;
     }
 
-    private void ApplyHistoryRecord(SessionHistoryItem item, int recordIndex, bool isPrepend, bool consumeStream,
-                                    bool live)
+    private void ApplyHistoryRecord(SessionHistoryItem item, long displaySequence, int recordIndex, bool isPrepend,
+                                    bool consumeStream, bool live, bool alreadyReconciled)
     {
         // 首个正文或工具实时历史即视为已有响应：时间线尾部不再显示等待提示；指令提交等非内容记录不算响应。
         // The first live body or tool history counts as a response and drops the timeline-tail waiting hint; non-content
@@ -1670,26 +1788,38 @@ public sealed partial class SessionViewModel : ObservableObject
 
         if (item.Kind == SessionHistoryKind.User)
         {
-            var user = NewHistoryMessage(item, MessageRole.User, recordIndex);
+            var user = NewHistoryMessage(item, MessageRole.User, displaySequence, recordIndex);
             if (item.ImageInput is { } imageInput) UpdateImageObservationHint(user, imageInput);
             RegisterMountedItem(user, item);
-            ApplyHistoryFallbackTitle(item, recordIndex);
-            // 实时用户事实原地替换对应的待确认气泡；历史重放与窗口前插按普通条目挂载，不触碰占位。
-            // A live user fact replaces its unconfirmed bubble in place; history replay and window prepends mount as
-            // ordinary items and never touch placeholders.
-            if (!(live && !isPrepend && TryConfirmPendingUserMessage(user, item))) InsertTopLevel(user, isPrepend);
+            ApplyHistoryFallbackTitle(item, displaySequence, recordIndex);
+            RecordRunAnchor(item.RunId ?? item.TurnId, displaySequence, recordIndex, live);
+            // 仅尚未完成对账的当前活动 Run 正式用户记录允许原地替换待确认占位；
+            // 无论由实时事件还是目录重载完成对账，均立即登记身份，避免再次淘汰重载时误劫持后续同正文待确认占位。
+            var isCurrentActiveFormalUser = !isPrepend &&
+                                            !item.IsProjectedInput &&
+                                            IsRunning &&
+                                            IsCurrentActiveRun(item.RunId);
+            var canConfirmPending = !isPrepend &&
+                                    !item.IsProjectedInput &&
+                                    !alreadyReconciled &&
+                                    (live || isCurrentActiveFormalUser);
+            if (isCurrentActiveFormalUser)
+                RememberReconciledActiveRunUserHistory(item.RunId ?? item.TurnId, item.Id);
+            if (canConfirmPending && TryConfirmPendingUserMessage(user, item))
+                return;
+            InsertTopLevel(user, isPrepend);
             return;
         }
 
         if (item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Final)
         {
-            var message = NewHistoryMessage(item, MessageRole.Assistant, recordIndex);
+            var message = NewHistoryMessage(item, MessageRole.Assistant, displaySequence, recordIndex);
             var stream  = consumeStream ? _stream : null;
             if (stream is not null) message.PreserveReasoningExpansion(stream);
             if (item.Kind == SessionHistoryKind.Process)
             {
                 message.MarkInProcessGroup();
-                var group = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+                var group = EnsureProcessGroup(item.RunId ?? item.TurnId, displaySequence, recordIndex);
                 RememberGroupFact(group, item.Id);
                 // 单组上限只约束挂载：组起点已按本条对齐，未挂载的说明由组头标注。
                 // The per-group cap only bounds mounting: the group start is already aligned to this record and the header labels what stayed out.
@@ -1699,7 +1829,7 @@ public sealed partial class SessionViewModel : ObservableObject
                 return;
             }
 
-            var finalGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+            var finalGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, displaySequence, recordIndex);
             RegisterMountedItem(message, item);
             ReplaceStream(finalGroup, message.GetProcessReasoningProjection(), stream);
             message.TurnCopyTextSource  = () => GetTurnCopyText(message);
@@ -1902,6 +2032,54 @@ public sealed partial class SessionViewModel : ObservableObject
 
     /// <summary>
     ///     <para>
+    ///         仅用于未绑定正式 <c>history</c> 的目录输入投影（<see cref="SessionHistoryItem.IsProjectedInput" />）：
+    ///         判断该投影是否属于已存在的待确认占位，或已被正式用户历史覆盖（活动 Run 内存在不早于来源批次的正式记录，
+    ///         或迟到旧窗口快照的上界严格早于已挂载的正式历史批次）。真实缺少正式历史的条目仍会正常展示；正式
+    ///         <c>history</c> 记录不走本检查，一律按稳定展示 ID 去重。
+    ///     </para>
+    ///     <para>
+    ///         Applies only to unbound catalog input projections (<see cref="SessionHistoryItem.IsProjectedInput" />):
+    ///         checks whether the projection duplicates an active unconfirmed placeholder or has already been superseded
+    ///         by formal user history (either during the active run at or after the source sequence, or when a stale
+    ///         window snapshot's upper bound strictly precedes a mounted formal history sequence). Genuinely missing
+    ///         historical inputs still display, and formal history records deduplicate solely by stable display id.
+    ///     </para>
+    /// </summary>
+    private bool IsDuplicateUserInputProjection(SessionHistoryItem item, long? catalogUpperSequence)
+    {
+        if (item.Kind != SessionHistoryKind.User) return false;
+        var isActiveRun = IsRunning && IsCurrentActiveRun(item.RunId);
+        if (isActiveRun && _pendingUserMessages.Any(pending => MatchesUserHistory(pending, item)))
+            return true;
+        if (!isActiveRun && catalogUpperSequence is null) return false;
+
+        foreach (var existing in Items.OfType<MessageItemViewModel>())
+        {
+            if (!existing.IsUserMessage ||
+                existing.IsPendingConfirmation ||
+                existing.FormalHistorySequence < 0 ||
+                !string.Equals(existing.RunId, item.RunId, StringComparison.Ordinal) ||
+                !string.Equals(existing.TurnId, item.TurnId, StringComparison.Ordinal) ||
+                !MatchesUserHistory(existing, item))
+                continue;
+
+            if (isActiveRun && (item.ImageInput is not null || existing.FormalHistorySequence >= item.Sequence))
+                return true;
+            if (catalogUpperSequence is { } upper &&
+                (item.ImageInput is not null || existing.FormalHistorySequence > upper))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesUserHistory(MessageItemViewModel message, SessionHistoryItem item) =>
+        item.ImageInput is { } input
+            ? message.ImageInput?.Id == input.Id
+            : message.ImageInput is null && message.Content == item.Text;
+
+    /// <summary>
+    ///     <para>
     ///         用正式用户历史原地替换匹配的待确认气泡：按图片输入身份或正文匹配最早的占位，在原位置替换容器，
     ///         不产生两条相同用户消息；占位已不在时间线时返回 false，由调用方按普通条目挂载。
     ///     </para>
@@ -1914,9 +2092,7 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private bool TryConfirmPendingUserMessage(MessageItemViewModel user, SessionHistoryItem item)
     {
-        var index = _pendingUserMessages.FindIndex(pending => item.ImageInput is { } input
-                                                 ? pending.ImageInput?.Id == input.Id
-                                                 : pending.ImageInput is null && pending.Content == item.Text);
+        var index = _pendingUserMessages.FindIndex(pending => MatchesUserHistory(pending, item));
         if (index < 0) return false;
         var pendingItem = _pendingUserMessages[index];
         _pendingUserMessages.RemoveAt(index);
@@ -1964,40 +2140,42 @@ public sealed partial class SessionViewModel : ObservableObject
     ///         never overwrite it, and host- or event-provided titles are never rewritten.
     ///     </para>
     /// </summary>
-    private void ApplyHistoryFallbackTitle(SessionHistoryItem item, int recordIndex)
+    private void ApplyHistoryFallbackTitle(SessionHistoryItem item, long displaySequence, int recordIndex)
     {
         if (string.IsNullOrWhiteSpace(item.Text)) return;
         if (!_titleFromFallback && Title != "新对话") return;
         if (_titleSourcePosition is { } known &&
-            !ConversationItemViewModel.IsEarlierLogPosition(item.Sequence, recordIndex, known.Sequence,
+            !ConversationItemViewModel.IsEarlierLogPosition(displaySequence, recordIndex, known.Sequence,
                                                              known.RecordIndex))
             return;
 
         var preview = SessionTitlePreview.FirstLine(item.Text);
         if (preview.Length == 0) return;
 
-        _titleSourcePosition = (item.Sequence, recordIndex);
+        _titleSourcePosition = (displaySequence, recordIndex);
         _titleFromFallback   = true;
         Title                = preview;
     }
 
-    private MessageItemViewModel NewHistoryMessage(SessionHistoryItem item, MessageRole role, int recordIndex)
+    private MessageItemViewModel NewHistoryMessage(SessionHistoryItem item, MessageRole role, long displaySequence,
+                                                   int recordIndex)
     {
-        var message = new MessageItemViewModel(new ConversationMessage(item.Sequence, item.Id, role,
+        var message = new MessageItemViewModel(new ConversationMessage(displaySequence, item.Id, role,
                                                                        item.Text ?? string.Empty,
                                                                        DateTimeOffset.Now,
                                                                        Reasoning : item.Reasoning))
         {
-            TurnId    = item.TurnId,
-            RunId     = item.RunId,
-            ImageInput = item.ImageInput,
+            TurnId                = item.TurnId,
+            RunId                 = item.RunId,
+            FormalHistorySequence = item.IsProjectedInput ? -1 : item.Sequence,
+            ImageInput            = item.ImageInput,
             ReadImage = item.ImageInput is not null && StoreDirectory is { } directory
                 ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
                 : null,
             ImageDraft = item.ImageInput is null ? null : ImageDraft,
             ReportImageError = ShowError
         };
-        message.SetLogPosition(item.Sequence, recordIndex);
+        message.SetLogPosition(displaySequence, recordIndex);
         return message;
     }
 
@@ -2273,8 +2451,10 @@ public sealed partial class SessionViewModel : ObservableObject
     {
         if (_stream is null) return;
 
-        _stream.MarkInterrupted();
+        var stream = _stream;
+        stream.MarkInterrupted();
         _stream = null;
+        if (FindStreamOwner(stream, out _) is { } owner) EnsureUnpersistedGroupAnchored(owner);
     }
 
     private ProcessGroupItemViewModel EnsureProcessGroup(string runId, long sequence, int recordIndex)
@@ -2282,14 +2462,30 @@ public sealed partial class SessionViewModel : ObservableObject
         if (_processGroups.TryGetValue(runId, out var existing))
         {
             var previousKey = existing.StartKey;
-            if (sequence >= 0) existing.AlignStart(sequence, recordIndex);
+            if (sequence >= 0)
+            {
+                existing.AlignStart(sequence, recordIndex);
+                ClearRunAnchorIfMatches(runId);
+            }
             if (existing.StartKey != previousKey) _timelineNeedsSort = true;
             return existing;
         }
 
         var group = new ProcessGroupItemViewModel(sequence, runId, _runLabels.GetValueOrDefault(runId),
                                                   IsRunning && runId == _activeRunId);
-        group.AlignStart(sequence, recordIndex);
+        if (sequence >= 0)
+        {
+            group.AlignStart(sequence, recordIndex);
+            ClearRunAnchorIfMatches(runId);
+        }
+        else if (TryGetRunAnchor(runId, out var runAnchor))
+        {
+            AnchorUnpersistedGroup(group, runAnchor.Sequence, runAnchor.RecordIndex, fromRun: true);
+        }
+        else if (LatestLocatedPosition() is { } fallbackAnchor)
+        {
+            AnchorUnpersistedGroup(group, fallbackAnchor.Sequence, fallbackAnchor.RecordIndex, fromRun: false);
+        }
         // 窗口淘汰前记住的展开选择在重新挂载时沿用。
         // The expansion choice remembered before window eviction applies again when the group remounts.
         if (_expandedRuns.TryGetValue(runId, out var expanded) && expanded) group.RestoreExpansion(true);
@@ -2297,6 +2493,172 @@ public sealed partial class SessionViewModel : ObservableObject
         if (Items.Count > 0 && TimelineSortKey(Items[^1]) > group.StartKey) _timelineNeedsSort = true;
         Items.Add(group);
         return group;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         登记同 Run 用户消息的真实日志位置作为该 Run 未落盘过程组的显示锚点；若过程组在用户历史到达前已
+    ///         创建且尚未绑定同 Run 锚点，立即同步其显示锚点以保持在所属用户消息之后。
+    ///     </para>
+    ///     <para>
+    ///         Records the true log position of a run's user message as the display anchor for its unpersisted process
+    ///         group; if the group was created before its user history arrived without a run anchor, updates its anchor
+    ///         immediately so it stays after its user message.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         历史路径不为已完成轮次新建锚点，只校正同一个活动 Run 的已有锚点：实时路径仅发布 history 记录，
+    ///         推导的批内位置小于目录跳过 audit 记录后的真实位置，目录重载必须把锚点校正到真实位置；较早记录、
+    ///         其他 Run 的历史前插与已完成轮次都不得新建或改写当前活动锚点。
+    ///     </para>
+    ///     <para>
+    ///         The history path never creates an anchor for finished turns and only corrects an existing anchor of the
+    ///         same active run: the live path publishes history records alone, so its derived in-batch position is below
+    ///         the catalog's real position that skips audit records, and a catalog reload must correct the anchor to it;
+    ///         earlier records, other runs' prepends and finished turns never create or rewrite the active anchor.
+    ///     </para>
+    /// </remarks>
+    private void RecordRunAnchor(string? runId, long sequence, int recordIndex, bool live)
+    {
+        if (runId is null || sequence < 0) return;
+
+        if (_processGroups.TryGetValue(runId, out var existingGroup))
+        {
+            if (existingGroup.Seq >= 0) return;
+
+            // 目录重载可能给出同一批次的真实批内位置（例如跳过前面的 audit 记录后 RecordIndex 更大）；
+            // 同步更新锚点，避免未落盘过程组排到所属用户消息之前。
+            var needsCatalogRecordIndexSync = existingGroup.HasRunAnchor &&
+                                              existingGroup.DisplayAnchor is { } currentAnchor &&
+                                              currentAnchor.Sequence == sequence &&
+                                              recordIndex > currentAnchor.RecordIndex;
+            if (existingGroup.HasRunAnchor && !needsCatalogRecordIndexSync) return;
+
+            AnchorUnpersistedGroup(existingGroup, sequence, recordIndex, fromRun: true);
+            _timelineNeedsSort = true;
+            return;
+        }
+
+        // 历史已完成轮次不会新建锚点；目录重载只把同一活动 Run 的已有锚点校正到更晚的真实位置。
+        // Finished turns never create anchors; a reload only moves the same active run's anchor to a later real position.
+        if (!live)
+        {
+            if (_activeRunAnchor is { } reloaded &&
+                string.Equals(reloaded.RunId, runId, StringComparison.Ordinal) &&
+                ConversationItemViewModel.CompareLogPosition(sequence, recordIndex, reloaded.Sequence, reloaded.RecordIndex) > 0)
+                _activeRunAnchor = (runId, sequence, recordIndex);
+            return;
+        }
+
+        if (_activeRunAnchor is { } known && string.Equals(known.RunId, runId, StringComparison.Ordinal))
+        {
+            if (ConversationItemViewModel.CompareLogPosition(sequence, recordIndex, known.Sequence, known.RecordIndex) > 0)
+                _activeRunAnchor = (runId, sequence, recordIndex);
+        }
+        else
+        {
+            _activeRunAnchor = (runId, sequence, recordIndex);
+        }
+    }
+
+    private bool TryGetRunAnchor(string runId, out (long Sequence, int RecordIndex) position)
+    {
+        if (_activeRunAnchor is { } anchor && string.Equals(anchor.RunId, runId, StringComparison.Ordinal))
+        {
+            position = (anchor.Sequence, anchor.RecordIndex);
+            return true;
+        }
+
+        position = default;
+        return false;
+    }
+
+    private void ClearRunAnchorIfMatches(string? runId)
+    {
+        if (runId is not null &&
+            _activeRunAnchor is { } anchor &&
+            string.Equals(anchor.RunId, runId, StringComparison.Ordinal))
+            _activeRunAnchor = null;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         确保结束或中断时仍无正式日志记录的过程组持有稳定显示锚点，不以负序号默认值落到后续轮次之后。
+    ///     </para>
+    ///     <para>
+    ///         Ensures a process group finishing or interrupting without recorded history holds a stable display anchor
+    ///         instead of falling behind later turns via the unlocated placeholder key.
+    ///     </para>
+    /// </summary>
+    private void EnsureUnpersistedGroupAnchored(ProcessGroupItemViewModel group)
+    {
+        if (group.Seq >= 0 || group.HasDisplayAnchor) return;
+
+        if (TryGetRunAnchor(group.RunId, out var runAnchor))
+        {
+            AnchorUnpersistedGroup(group, runAnchor.Sequence, runAnchor.RecordIndex, fromRun: true);
+            return;
+        }
+
+        if (LatestLocatedPosition(group) is { } preceding)
+        {
+            AnchorUnpersistedGroup(group, preceding.Sequence, preceding.RecordIndex, fromRun: false);
+            return;
+        }
+
+        // 时间线此前尚无任何正式记录：落在首批正式记录之前的预留子位，避免被后续新轮次插到前面。
+        AnchorUnpersistedGroup(group, -1, 0, fromRun: false);
+    }
+
+    private void AnchorUnpersistedGroup(ProcessGroupItemViewModel group, long sequence, int recordIndex, bool fromRun)
+    {
+        var subOrder = NextAnchorSubOrder(sequence, recordIndex, group);
+        group.SetDisplayAnchor(sequence, recordIndex, subOrder, fromRun);
+    }
+
+    private int NextAnchorSubOrder(long sequence, int recordIndex, ProcessGroupItemViewModel? exclude = null)
+    {
+        var maxSubOrder = 0;
+        foreach (var item in Items)
+            if (item is ProcessGroupItemViewModel other &&
+                !ReferenceEquals(other, exclude) &&
+                other.DisplayAnchor is { } anchor &&
+                anchor.Sequence == sequence &&
+                anchor.RecordIndex == recordIndex &&
+                anchor.SubOrder > maxSubOrder)
+                maxSubOrder = anchor.SubOrder;
+        return maxSubOrder + 1;
+    }
+
+    private (long Sequence, int RecordIndex)? LatestLocatedPosition(ProcessGroupItemViewModel? stopBefore = null)
+    {
+        (long Sequence, int RecordIndex)? latest = null;
+        if (stopBefore is null && _windowLast is { } windowLast) Consider(windowLast.Sequence, windowLast.RecordIndex);
+        foreach (var item in Items)
+        {
+            if (stopBefore is not null && ReferenceEquals(item, stopBefore)) break;
+            if (item is ProcessGroupItemViewModel group)
+            {
+                Consider(group.Seq, group.RecordIndex);
+                foreach (var child in group.Items) Consider(child.Seq, child.RecordIndex);
+            }
+            else
+            {
+                Consider(item.Seq, item.RecordIndex);
+            }
+        }
+
+        return latest;
+
+        void Consider(long sequence, int recordIndex)
+        {
+            if (sequence < 0) return;
+            if (latest is null ||
+                ConversationItemViewModel.CompareLogPosition(sequence, recordIndex, latest.Value.Sequence,
+                                                             latest.Value.RecordIndex) > 0)
+                latest = (sequence, recordIndex);
+        }
     }
 
     private void Respond(string? id, ApprovalResolution resolution)
@@ -2426,10 +2788,20 @@ public sealed partial class SessionViewModel : ObservableObject
         OnPropertyChanged(nameof(PermissionMigrationPending));
     }
 
+    /// <summary>
+    ///     <para>
+    ///         展示界面或辅助操作的脱敏错误提示；不清除正在进行的模型请求观测与计时，运行中也不把底栏进度覆盖
+    ///         为“操作失败”。
+    ///     </para>
+    ///     <para>
+    ///         Shows a redacted notice for UI or auxiliary failures without clearing in-flight model-request tracking or
+    ///         overwriting active run status with a generic failure label.
+    ///     </para>
+    /// </summary>
     public void ShowError(Exception exception)
     {
         Notice = _factory.Redact(exception.Message);
-        Status = "操作失败";
+        if (!IsRunning && _activeModelRequest is null) Status = "操作失败";
     }
 }
 

@@ -605,15 +605,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             errors.Add(exception);
         }
 
+        var pages = Sessions.Concat(_failedDrafts).Append(_newConversation)
+                            .OfType<SessionViewModel>().Distinct().ToArray();
         try
         {
             // 宿主结束后仍等页面冲刷尾部，不能让定时 UI 更新越过窗口消息循环的退出。
-            await Task.WhenAll(Sessions.Concat(_failedDrafts).Append(_newConversation)
-                                       .OfType<SessionViewModel>().Distinct().Select(page => page.Completion));
+            await Task.WhenAll(pages.Select(page => page.Completion));
         }
         catch (Exception exception)
         {
             errors.Add(exception);
+        }
+        finally
+        {
+            foreach (var page in pages) page.ClearModelRequestProgress();
         }
 
         // 全部会话释放且页面收尾完成后才交接；内部吞掉并记录异常，不阻断后续汇总抛出或改变退出结果。
