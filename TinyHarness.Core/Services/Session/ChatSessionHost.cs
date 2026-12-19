@@ -1260,9 +1260,9 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             try
             {
-                var snapshot = await LoadForScopesAsync("tool-preflight", preparations, cancellationToken)
+                var result = await LoadForScopesAsync("tool-preflight", preparations, cancellationToken)
                    .ConfigureAwait(false);
-                return CheckSnapshot(snapshot);
+                return CheckSnapshot(result);
             }
             catch (InstructionScopeLimitException ex)
             {
@@ -1281,9 +1281,9 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             try
             {
-                var snapshot = await LoadForScopesAsync("before-dispatch", preparations, cancellationToken)
+                var result = await LoadForScopesAsync("before-dispatch", preparations, cancellationToken)
                    .ConfigureAwait(false);
-                return CheckSnapshot(snapshot);
+                return CheckSnapshot(result);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
             {
@@ -1315,7 +1315,7 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             var level = decision switch
             {
-                "stop-deferral-limit" or "stop-load-failure" or nameof(AgentStatus.Failed) =>
+                "stop-deferral-limit" or "stop-discovery-limit" or "stop-load-failure" or nameof(AgentStatus.Failed) =>
                     ProjectInstructionLogLevel.Error,
                 "narrow-scope" or nameof(AgentStatus.StepLimitReached) or nameof(AgentStatus.BudgetLimitReached) =>
                     ProjectInstructionLogLevel.Warning,
@@ -1334,7 +1334,7 @@ public sealed partial class ChatSessionHost : IDisposable
                                                               host._eventRedactor, level);
         }
 
-        private async Task<ProjectInstructionSnapshot> LoadForScopesAsync(
+        private async Task<InstructionLoadResult> LoadForScopesAsync(
             string phase, IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken)
         {
             var scopes = preparations.SelectMany(preparation => preparation.InstructionScopes)
@@ -1343,12 +1343,12 @@ public sealed partial class ChatSessionHost : IDisposable
                                      .Distinct()
                                      .ToArray();
             var previous = _toolRoundSnapshot ?? host._context.ProjectInstructions;
-            var snapshot = await loader.LoadForToolScopeAsync(previous, scopes, cancellationToken)
-                                       .ConfigureAwait(false);
-            await LogSnapshotAsync(phase, host._context.ProjectInstructions, snapshot, preparations)
+            var result = await loader.LoadForToolScopeAsync(previous, scopes, cancellationToken)
+                                     .ConfigureAwait(false);
+            await LogSnapshotAsync(phase, host._context.ProjectInstructions, result.Snapshot, preparations)
                .ConfigureAwait(false);
-            _toolRoundSnapshot = snapshot;
-            return snapshot;
+            _toolRoundSnapshot = result.Snapshot;
+            return result;
         }
 
         private async Task<ProjectInstructionSnapshot> LoadTrackedSnapshotAsync(
@@ -1434,14 +1434,116 @@ public sealed partial class ChatSessionHost : IDisposable
             previous.Revision             == snapshot.Revision &&
             previous.DiscoveryFingerprint == snapshot.DiscoveryFingerprint;
 
-        private InstructionBoundaryCheck CheckSnapshot(ProjectInstructionSnapshot snapshot)
+        private InstructionBoundaryCheck CheckSnapshot(InstructionLoadResult result)
         {
-            var current = host._context.ProjectInstructions;
-            return current?.Revision == snapshot.Revision
-                ? new InstructionBoundaryCheck(InstructionBoundaryStatus.Unchanged, null, null,
-                                               new InstructionCoverage(host.Session.WorkspaceRoot, snapshot,
-                                                                       host.HasPermissionAuthority))
-                : new InstructionBoundaryCheck(InstructionBoundaryStatus.Updated, null, snapshot.Revision, null);
+            var snapshot = result.Snapshot;
+            var current  = host._context.ProjectInstructions;
+            if (current?.Revision == snapshot.Revision)
+                return new InstructionBoundaryCheck(InstructionBoundaryStatus.Unchanged, null, null,
+                                                    new InstructionCoverage(host.Session.WorkspaceRoot, snapshot,
+                                                                            host.HasPermissionAuthority));
+
+            var (updateKind, addedSources) = ClassifyInstructionUpdate(current, snapshot, result.BudgetEvictedSources);
+            return new InstructionBoundaryCheck(InstructionBoundaryStatus.Updated, null, snapshot.Revision, null,
+                                                updateKind, addedSources);
+        }
+
+        /// <summary>
+        ///     <para>区分首次目录发现及预算重排/淘汰与已有规则被修改、删除或在已探测目录新建的真实磁盘变更。</para>
+        ///     <para>
+        ///         Distinguishes first-time directory discovery and budget reallocation/eviction from real disk changes
+        ///         where an active rule was modified, removed, or created inside an already-probed directory.
+        ///     </para>
+        /// </summary>
+        private static (InstructionUpdateKind Kind, IReadOnlyList<string>? AddedSources) ClassifyInstructionUpdate(
+            ProjectInstructionSnapshot? current,
+            ProjectInstructionSnapshot  snapshot,
+            IReadOnlySet<string>        budgetEvictedSources)
+        {
+            if (current is null) return (InstructionUpdateKind.DiskChanged, null);
+
+            var pathComparer      = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var probed            = new HashSet<string>(current.ProbedDirectories, pathComparer);
+            var nextDocuments     = snapshot.Documents.ToDictionary(document => document.SourcePath, pathComparer);
+            var nextOmissions     = snapshot.Omissions.ToDictionary(omission => omission.SourcePath, pathComparer);
+            var budgetReallocated = budgetEvictedSources.Count > 0;
+
+            foreach (var document in current.Documents)
+            {
+                if (nextDocuments.TryGetValue(document.SourcePath, out var next))
+                {
+                    if (!pathComparer.Equals(document.ScopeDirectory, next.ScopeDirectory) ||
+                        !string.Equals(document.ContentHash, next.ContentHash, StringComparison.OrdinalIgnoreCase))
+                        return (InstructionUpdateKind.DiskChanged, null);
+                    continue;
+                }
+
+                // 总读取预算重排使旧文档转为省略项：仅在字节数未变且修改时间未晚于上次读取时视为非磁盘变更。
+                if (nextOmissions.TryGetValue(document.SourcePath, out var reallocatedOmission) &&
+                    pathComparer.Equals(document.ScopeDirectory, reallocatedOmission.ScopeDirectory) &&
+                    reallocatedOmission.Reason == "total-byte-limit" &&
+                    reallocatedOmission.ByteCount == document.ByteCount &&
+                    reallocatedOmission.LastWriteUtc <= document.LoadedUtc)
+                {
+                    budgetReallocated = true;
+                    continue;
+                }
+
+                if (budgetEvictedSources.Contains(document.SourcePath)) continue;
+
+                return (InstructionUpdateKind.DiskChanged, null);
+            }
+
+            foreach (var omission in current.Omissions)
+            {
+                if (nextOmissions.TryGetValue(omission.SourcePath, out var next))
+                {
+                    if (!pathComparer.Equals(omission.ScopeDirectory, next.ScopeDirectory) ||
+                        omission.Reason != next.Reason                                     ||
+                        omission.ByteCount != next.ByteCount                               ||
+                        omission.LastWriteUtc != next.LastWriteUtc)
+                        return (InstructionUpdateKind.DiskChanged, null);
+                    continue;
+                }
+
+                if (omission.Reason == "total-byte-limit" &&
+                    nextDocuments.TryGetValue(omission.SourcePath, out var restoredDocument) &&
+                    pathComparer.Equals(omission.ScopeDirectory, restoredDocument.ScopeDirectory) &&
+                    restoredDocument.ByteCount == omission.ByteCount)
+                {
+                    budgetReallocated = true;
+                    continue;
+                }
+
+                if (budgetEvictedSources.Contains(omission.SourcePath)) continue;
+
+                return (InstructionUpdateKind.DiskChanged, null);
+            }
+
+            var previousSources = new HashSet<string>(
+                current.Documents.Select(document => document.SourcePath)
+                       .Concat(current.Omissions.Select(omission => omission.SourcePath)),
+                pathComparer);
+            var addedSources = new List<string>();
+
+            foreach (var document in snapshot.Documents)
+            {
+                if (previousSources.Contains(document.SourcePath)) continue;
+                // 目录已探测过而此时出现新规则，说明磁盘上新建了 AGENTS.md，按真实磁盘变更处理。
+                if (probed.Contains(document.ScopeDirectory)) return (InstructionUpdateKind.DiskChanged, null);
+                addedSources.Add(document.SourcePath);
+            }
+
+            foreach (var omission in snapshot.Omissions)
+            {
+                if (previousSources.Contains(omission.SourcePath)) continue;
+                if (probed.Contains(omission.ScopeDirectory)) return (InstructionUpdateKind.DiskChanged, null);
+                addedSources.Add(omission.SourcePath);
+            }
+
+            return addedSources.Count > 0 || budgetReallocated
+                ? (InstructionUpdateKind.ScopeDiscovery, addedSources.ToArray())
+                : (InstructionUpdateKind.DiskChanged, null);
         }
 
         private void StageIfChanged(ProjectInstructionSnapshot snapshot)

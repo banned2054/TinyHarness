@@ -23,11 +23,27 @@ internal enum InstructionBoundaryStatus
     Failed
 }
 
+/// <summary>
+///     <para>区分首次访问新目录发现规则与已有规则或已探测目录上的真实磁盘变更。</para>
+///     <para>
+///         Distinguishes first-time rule discovery in newly visited directories from real disk changes to active rules
+///         or already-probed directories.
+///     </para>
+/// </summary>
+internal enum InstructionUpdateKind
+{
+    None,
+    ScopeDiscovery,
+    DiskChanged
+}
+
 internal readonly record struct InstructionBoundaryCheck(
     InstructionBoundaryStatus Status,
     string?                   Error,
     string?                   NewRevision,
-    InstructionCoverage?      Coverage);
+    InstructionCoverage?      Coverage,
+    InstructionUpdateKind     UpdateKind   = InstructionUpdateKind.None,
+    IReadOnlyList<string>?    AddedSources = null);
 
 /// <summary>
 ///     <para>宿主提供给循环的项目指令边界；所有可靠提交和生效仍由宿主协调。</para>
@@ -82,7 +98,8 @@ internal interface IAgentInstructionBoundary
 /// </remarks>
 public sealed partial class AgentLoop
 {
-    internal const string ContextWindowRejection = "The context still exceeds the model window after compaction";
+    internal const string ContextWindowRejection              = "The context still exceeds the model window after compaction";
+    internal const int    MaxDiscoveryDeferralsSinceExecution = 6;
     private readonly IApprovalProvider? _approver;
 
     /// <summary>
@@ -340,10 +357,11 @@ public sealed partial class AgentLoop
         _budget           = budget;
         cancellationToken = budget.Token;
 
-        var steps                              = 0;
-        var toolExecutions                     = 0;
-        var compactions                        = 0;
-        var instructionDeferralsSinceExecution = 0;
+        var steps                             = 0;
+        var toolExecutions                    = 0;
+        var compactions                       = 0;
+        var diskChangeDeferralsSinceExecution = 0;
+        var discoveryDeferralsSinceExecution  = 0;
 
         try
         {
@@ -489,11 +507,24 @@ public sealed partial class AgentLoop
                              .CheckToolRoundAsync(round.Where(item => item.Preparation is not null)
                                                        .Select(item => item.Preparation!).ToArray(),
                                                   cancellationToken).ConfigureAwait(false);
+                    var isScopeDiscovery = instructionCheck is
+                    {
+                        Status: InstructionBoundaryStatus.Updated,
+                        UpdateKind: InstructionUpdateKind.ScopeDiscovery
+                    };
+                    var preflightDeferrals = isScopeDiscovery
+                        ? discoveryDeferralsSinceExecution
+                        : diskChangeDeferralsSinceExecution;
                     await _instructionBoundary.RecordDecisionAsync("tool-preflight",
                                                                    instructionCheck.Status switch
                                                                    {
+                                                                       InstructionBoundaryStatus.Updated when isScopeDiscovery =>
+                                                                           discoveryDeferralsSinceExecution >=
+                                                                           MaxDiscoveryDeferralsSinceExecution
+                                                                               ? "stop-discovery-limit"
+                                                                               : "retry",
                                                                        InstructionBoundaryStatus.Updated =>
-                                                                           instructionDeferralsSinceExecution >= 1
+                                                                           diskChangeDeferralsSinceExecution >= 1
                                                                                ? "stop-deferral-limit"
                                                                                : "retry",
                                                                        InstructionBoundaryStatus.Failed =>
@@ -501,7 +532,7 @@ public sealed partial class AgentLoop
                                                                        InstructionBoundaryStatus.ScopeTooBroad =>
                                                                            "narrow-scope",
                                                                        _ => "proceed"
-                                                                   }, instructionDeferralsSinceExecution, steps,
+                                                                   }, preflightDeferrals, steps,
                                                                    toolExecutions).ConfigureAwait(false);
                     switch (instructionCheck.Status)
                     {
@@ -534,9 +565,38 @@ public sealed partial class AgentLoop
                         case InstructionBoundaryStatus.Updated :
                         {
                             var records = RecordRound(round);
+                            if (isScopeDiscovery)
+                            {
+                                var loadedSummary = instructionCheck.AddedSources is { Count: > 0 }
+                                    ? $" ({string.Join(", ", instructionCheck.AddedSources)})"
+                                    : string.Empty;
+                                AppendDeferredToolResults(round,
+                                                          $"Not started because new project instructions were loaded{loadedSummary} at revision {instructionCheck.NewRevision}; retry the tool call under the updated instructions.");
+                                if (discoveryDeferralsSinceExecution >= MaxDiscoveryDeferralsSinceExecution)
+                                {
+                                    await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                                    return await FinishAsync(new AgentResult
+                                    {
+                                        Status         = AgentStatus.Failed,
+                                        Error          = "Project instructions kept discovering new scopes without executing any tool.",
+                                        Steps          = steps,
+                                        ToolExecutions = toolExecutions,
+                                        Compactions    = compactions
+                                    }).ConfigureAwait(false);
+                                }
+
+                                await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                                var discoveryEvent = await _instructionBoundary
+                                                          .ApplyToolRoundUpdateAsync(records.Values.ToArray(),
+                                                                                     cancellationToken).ConfigureAwait(false);
+                                await PublishInstructionChangedAsync(discoveryEvent, cancellationToken).ConfigureAwait(false);
+                                discoveryDeferralsSinceExecution++;
+                                continue;
+                            }
+
                             AppendDeferredToolResults(round,
                                                       $"Not started because project instructions changed to revision {instructionCheck.NewRevision}; the tool round will be retried.");
-                            if (instructionDeferralsSinceExecution >= 1)
+                            if (diskChangeDeferralsSinceExecution >= 1)
                             {
                                 await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
                                 return await FinishAsync(new AgentResult
@@ -555,7 +615,7 @@ public sealed partial class AgentLoop
                                                     .ApplyToolRoundUpdateAsync(records.Values.ToArray(),
                                                                                cancellationToken).ConfigureAwait(false);
                             await PublishInstructionChangedAsync(changedEvent, cancellationToken).ConfigureAwait(false);
-                            instructionDeferralsSinceExecution++;
+                            diskChangeDeferralsSinceExecution++;
                             continue;
                         }
                         default :
@@ -638,18 +698,18 @@ public sealed partial class AgentLoop
                                                                approvalChange.Status ==
                                                                InstructionBoundaryStatus.Failed
                                                                    ? "stop-load-failure"
-                                                                   : instructionDeferralsSinceExecution >= 1
+                                                                   : diskChangeDeferralsSinceExecution >= 1
                                                                        ? "stop-deferral-limit"
                                                                        : "retry",
-                                                               instructionDeferralsSinceExecution, steps,
+                                                               diskChangeDeferralsSinceExecution, steps,
                                                                toolExecutions).ConfigureAwait(false);
                     var reason = approvalChange.Status == InstructionBoundaryStatus.Updated
                         ? $"Not started because project instructions changed to revision {approvalChange.NewRevision}; approval is obsolete."
                         : "Not started because project instructions could not be refreshed. " + approvalChange.Error;
                     AppendDeferredToolResults(round, reason);
                     await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
-                    if (approvalChange.Status              == InstructionBoundaryStatus.Failed ||
-                        instructionDeferralsSinceExecution >= 1)
+                    if (approvalChange.Status             == InstructionBoundaryStatus.Failed ||
+                        diskChangeDeferralsSinceExecution >= 1)
                         return await FinishAsync(new AgentResult
                         {
                             Status = AgentStatus.Failed,
@@ -663,10 +723,13 @@ public sealed partial class AgentLoop
                                             .ApplyToolRoundUpdateAsync(roundRecords.Values.ToArray(), cancellationToken)
                                             .ConfigureAwait(false);
                     await PublishInstructionChangedAsync(changedEvent, cancellationToken).ConfigureAwait(false);
-                    instructionDeferralsSinceExecution++;
+                    diskChangeDeferralsSinceExecution++;
                     continue;
                 }
 
+                var roundPreparations = round.Where(candidate => candidate.Preparation is not null)
+                                             .Select(candidate => candidate.Preparation!)
+                                             .ToArray();
                 var dispatchDeferred = false;
                 for (var dispatchIndex = 0; dispatchIndex < authorized.Count && !dispatchDeferred; dispatchIndex++)
                 {
@@ -685,10 +748,8 @@ public sealed partial class AgentLoop
                     {
                         var dispatchCheck =
                             await _instructionBoundary
-                                 .RecheckBeforeDispatchAsync(round.Where(candidate => candidate.Preparation is not null)
-                                                                  .Select(candidate => candidate.Preparation!)
-                                                                  .ToArray(),
-                                                             cancellationToken).ConfigureAwait(false);
+                                 .RecheckBeforeDispatchAsync(roundPreparations, cancellationToken)
+                                 .ConfigureAwait(false);
                         if (dispatchCheck.Status is InstructionBoundaryStatus.Failed
                                                  or InstructionBoundaryStatus.Updated)
                         {
@@ -696,10 +757,10 @@ public sealed partial class AgentLoop
                                                                            dispatchCheck.Status ==
                                                                            InstructionBoundaryStatus.Failed
                                                                                ? "stop-load-failure"
-                                                                               : instructionDeferralsSinceExecution >= 1
+                                                                               : diskChangeDeferralsSinceExecution >= 1
                                                                                    ? "stop-deferral-limit"
                                                                                    : "retry",
-                                                                           instructionDeferralsSinceExecution, steps,
+                                                                           diskChangeDeferralsSinceExecution, steps,
                                                                            toolExecutions).ConfigureAwait(false);
                             var deferred = authorized.SkipWhile(candidate => !ReferenceEquals(candidate, item))
                                                      .ToArray();
@@ -712,7 +773,7 @@ public sealed partial class AgentLoop
 
                             if (dispatchCheck.Status == InstructionBoundaryStatus.Updated)
                             {
-                                if (instructionDeferralsSinceExecution >= 1)
+                                if (diskChangeDeferralsSinceExecution >= 1)
                                 {
                                     await RecordNotStartedCallsAsync(roundRecords, deferredCalls, cancellationToken)
                                        .ConfigureAwait(false);
@@ -737,7 +798,7 @@ public sealed partial class AgentLoop
                                                                     cancellationToken).ConfigureAwait(false);
                                 await PublishInstructionChangedAsync(changedEvent, cancellationToken)
                                    .ConfigureAwait(false);
-                                instructionDeferralsSinceExecution++;
+                                diskChangeDeferralsSinceExecution++;
                                 dispatchDeferred = true;
                                 break;
                             }
@@ -831,18 +892,19 @@ public sealed partial class AgentLoop
                     // 失配时将本轮剩余调用标记为未启动。
                     if (_instructionBoundary is not null && _control?.PersistenceFailure is null)
                         await _instructionBoundary.RecordDecisionAsync("tool-start", "reset-deferrals",
-                                                                       instructionDeferralsSinceExecution, steps,
+                                                                       diskChangeDeferralsSinceExecution +
+                                                                       discoveryDeferralsSinceExecution, steps,
                                                                        toolExecutions).ConfigureAwait(false);
 
                     var dispatchCalls = authorized.Skip(dispatchIndex)
                                                   .Select(candidate => candidate.RoundCall)
                                                   .ToArray();
-                    var dispatchPreparations = dispatchCalls.Select(call => call.Preparation!).ToArray();
+                    // 最终派发复核使用整轮准备范围，避免剩余调用缩窄后漏掉前序调用激活的子目录规则。
                     async Task CheckFinalDispatchAsync(CancellationToken token)
                     {
                         try
                         {
-                            await EnsureFinalDispatchAsync(dispatchPreparations, token).ConfigureAwait(false);
+                            await EnsureFinalDispatchAsync(roundPreparations, token).ConfigureAwait(false);
                         }
                         catch (Exception ex) when (ex is not FinalDispatchBlockedException and not OperationCanceledException)
                         {
@@ -859,7 +921,8 @@ public sealed partial class AgentLoop
 
                     void CountDispatch()
                     {
-                        instructionDeferralsSinceExecution = 0;
+                        diskChangeDeferralsSinceExecution = 0;
+                        discoveryDeferralsSinceExecution  = 0;
                         budget.ToolStarted();
                         toolExecutions++;
                     }
@@ -957,7 +1020,8 @@ public sealed partial class AgentLoop
                                                                            InstructionBoundaryStatus.Failed
                                                                                ? "stop-load-failure"
                                                                                : "stop-stale-plan",
-                                                                           instructionDeferralsSinceExecution, steps,
+                                                                           diskChangeDeferralsSinceExecution +
+                                                                           discoveryDeferralsSinceExecution, steps,
                                                                            toolExecutions).ConfigureAwait(false);
                         await RecordNotStartedCallsAsync(roundRecords, dispatchCalls, cancellationToken)
                            .ConfigureAwait(false);

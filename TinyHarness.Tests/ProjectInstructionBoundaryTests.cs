@@ -339,6 +339,684 @@ public class ProjectInstructionBoundaryTests
         });
     }
 
+    [Test]
+    public async Task MultiToolRoundWithSubdirectoryAndSiblingDirectory_CompletesWithoutFalseFinalDispatchFailure()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
+        workspace.WriteFile("packages/README.md", "package readme");
+        workspace.WriteFile("docs/architecture.md", "architecture doc");
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [], CancellationToken.None);
+        var client  = new FakeChatClient();
+        client.Enqueue(MultiToolRound(
+                                      ("call_1", "list_files", """{"path":"packages"}"""),
+                                      ("call_2", "read_file", """{"path":"packages/README.md"}"""),
+                                      ("call_3", "read_file", """{"path":"docs/architecture.md"}""")));
+        client.Enqueue(MultiToolRound(
+                                      ("retry_1", "list_files", """{"path":"packages"}"""),
+                                      ("retry_2", "read_file", """{"path":"packages/README.md"}"""),
+                                      ("retry_3", "read_file", """{"path":"docs/architecture.md"}""")));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([
+            new ListFilesTool(workspace.Workspace),
+            new ReadFileTool(workspace.Workspace)
+        ]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("inspect packages and docs", CancellationToken.None);
+        }
+
+        var restored = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        TestAssert.NotNull(restored);
+        var messages = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.Messages;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(run.Result.Error, Is.Null);
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(3));
+            Assert.That(client.Requests, Is.EqualTo(3));
+            Assert.That(client.RequestLog[1].Messages.Any(message => message.Content.Contains("PACKAGES_RULE")),
+                        Is.True);
+            Assert.That(run.Result.ToolCalls!.Take(3).Select(call => call.State),
+                        Is.All.EqualTo(ToolCallExecutionState.KnownNotStarted));
+            Assert.That(run.Result.ToolCalls!.Skip(3).Select(call => call.State),
+                        Is.All.EqualTo(ToolCallExecutionState.ConfirmedResult));
+            Assert.DoesNotThrow(() => ChatHistoryInvariants.EnsureCompleteToolGroups(messages));
+        });
+    }
+
+    [Test]
+    public async Task MultiToolRoundWithRealDiskEditAtFinalDispatchCheckpoint_BlocksRemainingTool()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
+        workspace.WriteFile("packages/README.md", "package readme");
+        workspace.WriteFile("docs/architecture.md", "architecture doc");
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [], CancellationToken.None);
+        var client  = new FakeChatClient();
+        client.Enqueue(MultiToolRound(
+                                      ("call_1", "read_file", """{"path":"packages/README.md"}"""),
+                                      ("call_2", "read_file", """{"path":"docs/architecture.md"}""")));
+        client.Enqueue(MultiToolRound(
+                                      ("retry_1", "read_file", """{"path":"packages/README.md"}"""),
+                                      ("retry_2", "read_file", """{"path":"docs/architecture.md"}""")));
+
+        var events = new ToolStartedEventSink(preparation =>
+        {
+            if (preparation.CallId == "retry_2")
+                workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE_UPDATED");
+        });
+        var        tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              events : events,
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("inspect packages and docs", CancellationToken.None);
+        }
+
+        var restored = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        TestAssert.NotNull(restored);
+        var messages = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.Messages;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(run.Result.Error, Does.Contain("after the dispatch checkpoint"));
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(1));
+            Assert.That(client.Requests, Is.EqualTo(2));
+            Assert.That(run.Result.ToolCalls!.Select(call => call.State),
+                        Is.EqualTo([
+                            ToolCallExecutionState.KnownNotStarted,
+                            ToolCallExecutionState.KnownNotStarted,
+                            ToolCallExecutionState.ConfirmedResult,
+                            ToolCallExecutionState.KnownNotStarted
+                        ]));
+            Assert.That(run.Result.ToolCalls![3].NotStartedReason,
+                        Does.Contain("after the dispatch checkpoint"));
+            Assert.DoesNotThrow(() => ChatHistoryInvariants.EnsureCompleteToolGroups(messages));
+        });
+    }
+
+    [Test]
+    public async Task MonorepoWorkflow_RetainsScopedRulesWithoutPingPongOrEmptyDirectoryAccumulation()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
+        workspace.WriteFile("packages/README.md", "package readme");
+        workspace.WriteFile("packages/core/tools/src/pipeline.ts", "export const pipeline = 1;");
+        workspace.WriteFile("docs/AGENTS.md", "DOCS_RULE");
+        workspace.WriteFile("docs/architecture.md", "architecture doc");
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [], CancellationToken.None);
+        var client  = new FakeChatClient();
+        // 1. 首次进入 packages：发现 packages/AGENTS.md（延期一次后执行）
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/README.md"}""", "pkg_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/README.md"}""", "pkg_2"));
+        // 2. 回到根目录列举：不再卸载 packages/AGENTS.md，不延期直接执行
+        client.Enqueue(FakeChatClient.ToolCall("list_files", """{"path":"."}""", "root_1"));
+        // 3. 再次进入 packages 深层子目录：不延期直接执行
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/core/tools/src/pipeline.ts"}""", "pkg_3"));
+        // 4. 首次进入 docs：发现 docs/AGENTS.md（延期一次后执行）
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_2"));
+        // 5. 再次切回 packages：不延期直接执行
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/README.md"}""", "pkg_4"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([
+            new ListFilesTool(workspace.Workspace),
+            new ReadFileTool(workspace.Workspace)
+        ]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model,
+                                              new AgentOptions
+                                              {
+                                                  Model                     = "test-model",
+                                                  MaxAgentSteps             = 20,
+                                                  DefaultToolTimeoutSeconds = 30
+                                              },
+                                              client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("inspect monorepo", CancellationToken.None);
+        }
+
+        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(5));
+            Assert.That(client.Requests, Is.EqualTo(8));
+            // 首次发现提示里明确携带新增规则来源，不误报为破坏性变更。
+            Assert.That(client.RequestLog[1].Messages.Any(message =>
+                                                              message.Role == ChatRole.Tool &&
+                                                              message.Content.Contains("packages/AGENTS.md",
+                                                                                       StringComparison.Ordinal)),
+                        Is.True);
+            Assert.That(client.RequestLog[5].Messages.Any(message =>
+                                                              message.Role == ChatRole.Tool &&
+                                                              message.Content.Contains("docs/AGENTS.md",
+                                                                                       StringComparison.Ordinal)),
+                        Is.True);
+            // 最终规则同时保留 packages 与 docs 各自作用域，且不包含此前探测过的空子目录 packages/core/tools/src。
+            Assert.That(finalSnapshot.Documents.Select(document => document.ScopeDirectory),
+                        Is.EqualTo([".", "docs", "packages"]));
+            Assert.That(finalSnapshot.ProbedDirectories,
+                        Does.Not.Contain("packages/core/tools/src").And.Not.Contain("packages/core"));
+        });
+    }
+
+    [Test]
+    public async Task ConsecutiveScopeDiscoveriesWithoutExecution_SucceedWithinDiscoveryLimit()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
+        workspace.WriteFile("packages/README.md", "package readme");
+        workspace.WriteFile("docs/AGENTS.md", "DOCS_RULE");
+        workspace.WriteFile("docs/architecture.md", "architecture doc");
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [], CancellationToken.None);
+        var client  = new FakeChatClient();
+        // 连续两次未执行工具即切换目录分别发现新规则：属于正常探索，不触发一次延期上限。
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/README.md"}""", "pkg_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_2"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        using var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                             instructionLoader : loader, initialInstructions : initial);
+        var run = await host.SubmitTurnAsync("explore packages then docs", CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(1));
+            Assert.That(client.Requests, Is.EqualTo(4));
+            Assert.That(run.Result.ToolCalls!.Select(call => call.State),
+                        Is.EqualTo([
+                            ToolCallExecutionState.KnownNotStarted,
+                            ToolCallExecutionState.KnownNotStarted,
+                            ToolCallExecutionState.ConfirmedResult
+                        ]));
+        });
+    }
+
+    [Test]
+    public async Task ConsecutiveScopeDiscoveriesExceedingLimitWithoutExecution_StopsGracefully()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        var client = new FakeChatClient();
+        for (var index = 0; index <= AgentLoop.MaxDiscoveryDeferralsSinceExecution; index++)
+        {
+            var dir = $"pkg_{index}";
+            workspace.WriteFile($"{dir}/AGENTS.md", $"RULE_{index}");
+            workspace.WriteFile($"{dir}/file.txt", $"data_{index}");
+            client.Enqueue(FakeChatClient.ToolCall("read_file", $$"""{"path":"{{dir}}/file.txt"}""", $"call_{index}"));
+        }
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [], CancellationToken.None);
+        var tools   = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        using var host = new ChatSessionHost(workspace.Root, Model,
+                                             new AgentOptions
+                                             {
+                                                 Model                     = "test-model",
+                                                 MaxAgentSteps             = 20,
+                                                 DefaultToolTimeoutSeconds = 30
+                                             },
+                                             client, tools, "sys",
+                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                             instructionLoader : loader, initialInstructions : initial);
+        var run = await host.SubmitTurnAsync("keep switching scopes", CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(run.Result.Error, Does.Contain("kept discovering new scopes without executing any tool"));
+            Assert.That(run.Result.ToolExecutions, Is.Zero);
+            Assert.That(client.Requests, Is.EqualTo(AgentLoop.MaxDiscoveryDeferralsSinceExecution + 1));
+        });
+    }
+
+    [Test]
+    public async Task AgentsFileCreatedInAlreadyProbedDirectory_IsTreatedAsDiskChangeAndEnforcesStrictLimit()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        workspace.WriteFile("sub/file.txt", "content");
+
+        var loader = new ProjectInstructionLoader(workspace.Workspace);
+        // 预先将 sub 记入已探测集合（当前无 sub/AGENTS.md）。
+        var initial = await loader.LoadAsync(null, [new InstructionScope("sub/file.txt", InstructionScopeKind.File)],
+                                             CancellationToken.None);
+        var requestCount = 0;
+        var client = new FakeChatClient
+        {
+            CancelMidStream = () =>
+            {
+                requestCount++;
+                if (requestCount == 1) workspace.WriteFile("sub/AGENTS.md", "NEW_ON_DISK_V1");
+                else if (requestCount == 2) workspace.WriteFile("sub/AGENTS.md", "NEW_ON_DISK_V2");
+            }
+        };
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"sub/file.txt"}""", "call_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"sub/file.txt"}""", "call_2"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        using var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                             instructionLoader : loader, initialInstructions : initial);
+        var run = await host.SubmitTurnAsync("read sub", CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(run.Result.Error, Does.Contain("already deferred once"));
+            Assert.That(run.Result.ToolExecutions, Is.Zero);
+            Assert.That(client.Requests, Is.EqualTo(2));
+        });
+    }
+
+    [Test]
+    public async Task DeletedActiveAgentsFile_TriggersDiskChangeDeferralAndStopsTrackingRemovedDirectory()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
+        workspace.WriteFile("packages/README.md", "package readme");
+        workspace.WriteFile("docs/architecture.md", "architecture doc");
+
+        var loader = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [new InstructionScope("packages/README.md", InstructionScopeKind.File)],
+                                             CancellationToken.None);
+        var deleted = false;
+        var client = new FakeChatClient
+        {
+            CancelMidStream = () =>
+            {
+                if (deleted) return;
+                deleted = true;
+                File.Delete(Path.Combine(workspace.Root, "packages", "AGENTS.md"));
+            }
+        };
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "call_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "call_2"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("read docs after packages rule deleted", CancellationToken.None);
+        }
+
+        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(1));
+            Assert.That(client.Requests, Is.EqualTo(3));
+            Assert.That(finalSnapshot.Documents.Select(document => document.ScopeDirectory), Is.EqualTo(["."]));
+            Assert.That(finalSnapshot.ProbedDirectories, Is.EqualTo([".", "docs"]));
+        });
+    }
+
+    [Test]
+    public async Task AccumulatedRulesExceedRenderBudget_CurrentTargetChainRemainsFullyVisible()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        var rootRule     = "ROOT_RULE_MARKER\n"     + new string('r', 5  * 1024);
+        var packagesRule = "PACKAGES_RULE_MARKER\n" + new string('p', 20 * 1024);
+        var docsRule     = "DOCS_RULE_MARKER\n"     + new string('d', 20 * 1024);
+        workspace.WriteFile("AGENTS.md", rootRule);
+        workspace.WriteFile("packages/AGENTS.md", packagesRule);
+        workspace.WriteFile("packages/README.md", "package readme");
+        workspace.WriteFile("docs/AGENTS.md", docsRule);
+        workspace.WriteFile("docs/architecture.md", "architecture doc");
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [], CancellationToken.None);
+        var client  = new FakeChatClient();
+        // 先访问 packages（根 5 KiB + packages 20 KiB = 25 KiB），再访问 docs（根 5 KiB + docs 20 KiB = 25 KiB）。
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/README.md"}""", "pkg_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/README.md"}""", "pkg_2"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_2"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("read packages then docs", CancellationToken.None);
+        }
+
+        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
+        var docsPrompt    = client.RequestLog[3].Messages[1].Content;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(2));
+            Assert.That(client.Requests, Is.EqualTo(5));
+            // 渲染预算下优先保障当前 docs 祖先链（根 + docs 均完整可见），历史 packages 规则被有界淘汰。
+            Assert.That(docsPrompt, Does.Contain("ROOT_RULE_MARKER").And.Contain("DOCS_RULE_MARKER"));
+            Assert.That(docsPrompt, Does.Not.Contain("omitted docs/AGENTS.md").And.Not.Contain("omitted AGENTS.md"));
+            Assert.That(finalSnapshot.Documents.Select(document => document.ScopeDirectory),
+                        Is.EqualTo([".", "docs"]));
+        });
+    }
+
+    [Test]
+    public async Task Accumulated64Rules_Reading65thRuleDirectoryEvictsOldestWithoutScopeTooBroad()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "R");
+        var initialScopes = new List<InstructionScope>();
+        for (var index = 0; index < ProjectInstructionLimits.MaxDocuments - 1; index++)
+        {
+            var dir = $"p{index:D2}";
+            workspace.WriteFile($"{dir}/AGENTS.md", $"R{index:D2}");
+            workspace.WriteFile($"{dir}/f.txt", "ok");
+            initialScopes.Add(new InstructionScope($"{dir}/f.txt", InstructionScopeKind.File));
+        }
+
+        workspace.WriteFile("p63/AGENTS.md", "NEW_65TH_RULE");
+        workspace.WriteFile("p63/f.txt", "target65");
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, initialScopes, CancellationToken.None);
+        Assert.That(initial.Documents.Count, Is.EqualTo(ProjectInstructionLimits.MaxDocuments));
+
+        // 显式为历史规则构造有序的最近使用时间，令 p00 最旧，验证 64 上限淘汰精确移除最旧条目。
+        var baseTime = DateTimeOffset.UtcNow.AddMinutes(-10);
+        var agedDocuments = initial.Documents
+                                   .Select(document => document.ScopeDirectory == "."
+                                               ? document with { LoadedUtc = baseTime }
+                                               : document with
+                                               {
+                                                   LoadedUtc = baseTime.AddSeconds(int.Parse(document.ScopeDirectory[1..]))
+                                               })
+                                   .ToArray();
+        initial = ProjectInstructionRenderer.Create(agedDocuments, initial.ProbedDirectories);
+
+        var client = new FakeChatClient();
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"p63/f.txt"}""", "new_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"p63/f.txt"}""", "new_2"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("read 65th scoped file", CancellationToken.None);
+        }
+
+        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
+        var refreshed     = await loader.LoadAsync(finalSnapshot, [], CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(1));
+            Assert.That(client.Requests, Is.EqualTo(3));
+            Assert.That(finalSnapshot.Documents.Count, Is.EqualTo(ProjectInstructionLimits.MaxDocuments));
+            Assert.That(finalSnapshot.Documents.Any(document => document.ScopeDirectory == "p63"), Is.True);
+            Assert.That(finalSnapshot.Documents.Any(document => document.ScopeDirectory == "p00"), Is.False);
+            Assert.That(finalSnapshot.ProbedDirectories, Does.Not.Contain("p00"));
+            Assert.That(finalSnapshot.Documents.Any(document => document.ScopeDirectory == "p62"), Is.True);
+            Assert.That(refreshed.Revision, Is.EqualTo(finalSnapshot.Revision));
+            Assert.That(client.RequestLog[1].Messages[1].Content, Does.Contain("NEW_65TH_RULE"));
+        });
+    }
+
+    [Test]
+    public async Task NewDiscoveryMovingOldRuleToReadBudgetOmission_IsNotMisclassifiedAsDiskChange()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", new string('r', 1024));
+        workspace.WriteFile("pkg_a/AGENTS.md", new string('a', 1020 * 1024));
+        workspace.WriteFile("pkg_a/f.txt", "a");
+        workspace.WriteFile("docs/AGENTS.md", new string('d', 5 * 1024));
+        workspace.WriteFile("docs/f.txt", "d");
+
+        var loader = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [new InstructionScope("pkg_a/f.txt", InstructionScopeKind.File)],
+                                             CancellationToken.None);
+        Assert.That(initial.Documents.Any(document => document.ScopeDirectory == "pkg_a"), Is.True);
+
+        var requestCount = 0;
+        var client = new FakeChatClient
+        {
+            CancelMidStream = () =>
+            {
+                requestCount++;
+                // 在首次预算重排（请求 1）之后、工具尚未执行前制造一次真实磁盘编辑（请求 2）：
+                // 若请求 1 已被误判为 DiskChanged，请求 2 会直接撞上 once 上限失败；正确归类为 ScopeDiscovery 时磁盘变更额度仍完整。
+                if (requestCount == 2)
+                    workspace.WriteFile("AGENTS.md", "EDITED_" + new string('r', 1017));
+            }
+        };
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/f.txt"}""", "d_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/f.txt"}""", "d_2"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/f.txt"}""", "d_3"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("discover docs under 1 MiB read budget then handle one real edit",
+                                                   CancellationToken.None);
+        }
+
+        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
+        var refreshed     = await loader.LoadAsync(finalSnapshot, [], CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(1));
+            Assert.That(client.Requests, Is.EqualTo(4));
+            Assert.That(finalSnapshot.Documents.Select(document => document.ScopeDirectory),
+                        Is.EqualTo([".", "docs"]));
+            Assert.That(finalSnapshot.Documents[0].Content, Does.StartWith("EDITED_"));
+            Assert.That(finalSnapshot.Omissions.Any(omission =>
+                                                        omission.ScopeDirectory == "pkg_a" &&
+                                                        omission.Reason == "total-byte-limit"),
+                        Is.True);
+            Assert.That(refreshed.Revision, Is.EqualTo(finalSnapshot.Revision));
+        });
+    }
+
+    [Test]
+    public async Task NestedHistoricalRuleEviction_DoesNotReloadEvictedAncestorOnBeforeModelRefresh()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE\n" + new string('r', 5 * 1024));
+        workspace.WriteFile("packages/AGENTS.md", "PACKAGES_ANCESTOR\n" + new string('p', 20 * 1024));
+        workspace.WriteFile("packages/core/AGENTS.md", "CORE_CHILD\n" + new string('c', 2 * 1024));
+        workspace.WriteFile("packages/core/file.ts", "export const x = 1;");
+        workspace.WriteFile("docs/AGENTS.md", "DOCS_RULE\n" + new string('d', 20 * 1024));
+        workspace.WriteFile("docs/architecture.md", "arch");
+
+        var loader  = new ProjectInstructionLoader(workspace.Workspace);
+        var initial = await loader.LoadAsync(null, [], CancellationToken.None);
+        var client  = new FakeChatClient();
+        // 先读取嵌套的 packages/core，使 packages 与 packages/core 均进入历史集合；再读取 docs。
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/core/file.ts"}""", "core_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"packages/core/file.ts"}""", "core_2"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_2"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("read nested core then docs", CancellationToken.None);
+        }
+
+        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
+        var refreshed     = await loader.LoadAsync(finalSnapshot, [], CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(2));
+            Assert.That(client.Requests, Is.EqualTo(5));
+            // packages 因渲染预算被淘汰时，其子目录 packages/core 也不得单独残留进 ProbedDirectories。
+            Assert.That(finalSnapshot.Documents.Select(document => document.ScopeDirectory), Is.EqualTo([".", "docs"]));
+            Assert.That(finalSnapshot.ProbedDirectories, Does.Not.Contain("packages").And.Not.Contain("packages/core"));
+            Assert.That(refreshed.Revision, Is.EqualTo(finalSnapshot.Revision));
+        });
+    }
+
+    [Test]
+    public async Task HistoricalOmissionDoesNotTruncateCurrentTargetBody()
+    {
+        using var workspace = new TestTempDir();
+        using var store     = new TestTempDir();
+        workspace.WriteFile("AGENTS.md", "ROOT_RULE");
+        workspace.WriteFile("big/AGENTS.md", new string('b', ProjectInstructionLimits.MaxDocumentBytes + 128));
+        workspace.WriteFile("big/file.txt", "big");
+        workspace.WriteFile("docs/AGENTS.md", "DOCS_PREFIX\n" + new string('d', 40 * 1024));
+        workspace.WriteFile("docs/architecture.md", "arch");
+
+        var loader = new ProjectInstructionLoader(workspace.Workspace);
+        var docsOnly = await loader.LoadAsync(null, [new InstructionScope("docs/architecture.md", InstructionScopeKind.File)],
+                                              CancellationToken.None);
+        var baselineDocsLength = ProjectInstructionRenderer.MeasureRenderedLengths(docsOnly.Documents, docsOnly.Omissions)["docs/AGENTS.md"];
+
+        var initial = await loader.LoadAsync(null, [new InstructionScope("big/file.txt", InstructionScopeKind.File)],
+                                             CancellationToken.None);
+        Assert.That(initial.Omissions.Any(omission => omission.ScopeDirectory == "big"), Is.True);
+
+        var client = new FakeChatClient();
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_1"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"docs/architecture.md"}""", "docs_2"));
+        client.Enqueue(FakeChatClient.Text("done"));
+
+        var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
+        string     sessionId;
+        SessionRun run;
+        using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
+                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              instructionLoader : loader, initialInstructions : initial))
+        {
+            sessionId = host.Session.Id;
+            run       = await host.SubmitTurnAsync("read docs with historical source-limit omission",
+                                                   CancellationToken.None);
+        }
+
+        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
+        var actualDocsLength = ProjectInstructionRenderer.MeasureRenderedLengths(finalSnapshot.Documents, finalSnapshot.Omissions)["docs/AGENTS.md"];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), $"error={run.Result.Error}");
+            Assert.That(run.Result.ToolExecutions, Is.EqualTo(1));
+            Assert.That(actualDocsLength, Is.EqualTo(baselineDocsLength));
+            Assert.That(finalSnapshot.Omissions, Is.Empty);
+            Assert.That(finalSnapshot.ProbedDirectories, Does.Not.Contain("big"));
+        });
+    }
+
+    private static IReadOnlyList<ChatStreamEvent> MultiToolRound(
+        params (string Id, string Name, string ArgumentsJson)[] calls)
+    {
+        var events = new List<ChatStreamEvent>(calls.Length + 1);
+        for (var index = 0; index < calls.Length; index++)
+            events.Add(new ChatStreamEvent
+            {
+                Kind                   = ChatStreamEventKind.ToolCallDelta,
+                ToolCallIndex          = index,
+                ToolCallId             = calls[index].Id,
+                ToolCallFunctionName   = calls[index].Name,
+                ToolCallArgumentsDelta = calls[index].ArgumentsJson
+            });
+
+        events.Add(new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" });
+        return events;
+    }
+
+    private sealed class ToolStartedEventSink(Action<ToolPreparation> onToolStarted) : IHostEventSink
+    {
+        public ValueTask PublishAsync(HostEvent @event, CancellationToken cancellationToken)
+        {
+            if (@event is { Kind: HostEventKind.ToolStarted, Payload: ToolPreparation preparation })
+                onToolStarted(preparation);
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private static AgentOptions Options() => new()
     {
         Model                     = "test-model",

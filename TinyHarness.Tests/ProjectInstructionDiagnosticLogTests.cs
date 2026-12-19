@@ -137,7 +137,7 @@ public class ProjectInstructionDiagnosticLogTests
     }
 
     [Test]
-    public async Task ScopeSwitchRecordsBothRevisionsAndTheActualStopWithoutLoggingBodiesOrSearchTerms()
+    public async Task RepeatedDiskChangesRecordBothRevisionsAndTheActualStopWithoutLoggingBodiesOrSearchTerms()
     {
         using var logs = new TestTempDir();
         ProjectInstructionDiagnosticLog.LogDirectoryOverrideForTests = logs.Root;
@@ -147,7 +147,15 @@ public class ProjectInstructionDiagnosticLogTests
         workspace.WriteFile("AGENTS.md", "ROOT_RULE_BODY_MUST_NOT_BE_LOGGED");
         workspace.WriteFile(key + "/AGENTS.md", "LOCAL_RULE_BODY_MUST_NOT_BE_LOGGED");
         workspace.WriteFile(key + "/data.txt", "FILE_BODY_MUST_NOT_BE_LOGGED");
-        var client = new FakeChatClient();
+        var edits = 0;
+        var client = new FakeChatClient
+        {
+            CancelMidStream = () =>
+            {
+                edits++;
+                workspace.WriteFile("AGENTS.md", $"ROOT_RULE_BODY_EDIT_{edits}_MUST_NOT_BE_LOGGED");
+            }
+        };
         client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"synthetic-key/data.txt"}""", "local"));
         client.Enqueue(FakeChatClient.ToolCall("search_text",
                                                """{"path":".","pattern":"SEARCH_TERM_MUST_NOT_BE_LOGGED"}""", "root"));
@@ -160,10 +168,9 @@ public class ProjectInstructionDiagnosticLogTests
                           .ToArray();
 #if DEBUG
         Assert.That(checks.Length, Is.EqualTo(2));
-        Assert.That(checks.All(line => line.Contains("scope_set_changed=True|")), Is.True);
-        Assert.That(checks.All(line => line.Contains("shared_content_changed=|")), Is.True);
-        Assert.That(checks[0], Does.Contain("read_file:File:[REDACTED]").And.Contain("sha256="));
+        Assert.That(checks[0], Does.Contain("scope_set_changed=True|").And.Contain("read_file:File:[REDACTED]").And.Contain("sha256="));
         Assert.That(checks[1], Does.Contain("search_text:RecursiveDirectory:.").And.Contain("previous_revision="));
+        Assert.That(checks.All(line => line.Contains("shared_content_changed=AGENTS.md|")), Is.True);
 #else
         Assert.That(checks, Is.Empty);
         Assert.That(string.Join('\n', lines), Does.Not.Contain("level=Debug").And.Not.Contain("sha256="));

@@ -123,7 +123,7 @@ public class InstructionScopeTests
     }
 
     [Test]
-    public async Task SiblingFileReadsReplaceTheModelRulesAndRestoreOnlyTheLastActiveScope()
+    public async Task SiblingFileReadsRetainDiscoveredScopedRulesWithoutRedundantDeferral()
     {
         using var dir = new TestTempDir();
         using var store = new TestTempDir();
@@ -137,6 +137,7 @@ public class InstructionScopeTests
         client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"a/file.txt"}""", "a_new"));
         client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"b/file.txt"}""", "b_old"));
         client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"b/file.txt"}""", "b_new"));
+        client.Enqueue(FakeChatClient.ToolCall("read_file", """{"path":"a/file.txt"}""", "a_again"));
         client.Enqueue(FakeChatClient.Text("done"));
         using var host =
             new ChatSessionHost(dir.Root,
@@ -150,14 +151,16 @@ public class InstructionScopeTests
                                 instructionLoader: new ProjectInstructionLoader(dir.Workspace));
         var run = await host.SubmitTurnAsync("read both files", CancellationToken.None);
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
-        Assert.That(run.Result.ToolExecutions, Is.EqualTo(2));
+        Assert.That(run.Result.ToolExecutions, Is.EqualTo(3));
+        Assert.That(client.Requests, Is.EqualTo(6));
         Assert.That(client.RequestLog[1].Messages[1].Content, Does.Contain("A_LOCAL_RULE"));
         Assert.That(client.RequestLog[3].Messages[1].Content,
-                    Does.Contain("B_LOCAL_RULE").And.Not.Contain("A_LOCAL_RULE"));
+                    Does.Contain("Scope: a").And.Contain("A_LOCAL_RULE")
+                        .And.Contain("Scope: b").And.Contain("B_LOCAL_RULE"));
         var stored = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
         var restored = SessionResume.Restore(stored!, dir.Root, "system");
         Assert.That(restored.Context.ProjectInstructions!.Documents.Select(document => document.ScopeDirectory),
-                    Is.EqualTo([".", "b"]));
+                    Is.EqualTo([".", "a", "b"]));
     }
 
     [Test]

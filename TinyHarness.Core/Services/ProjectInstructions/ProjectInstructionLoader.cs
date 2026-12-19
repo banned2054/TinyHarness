@@ -6,6 +6,18 @@ using TinyHarness.Core.Services.Runtime;
 namespace TinyHarness.Core.Services.ProjectInstructions;
 
 /// <summary>
+///     <para>一次规则加载生成的快照、因预算淘汰的历史来源路径及本次实际从磁盘读取的总字节数。</para>
+///     <para>
+///         The snapshot produced by a rule load, historical source paths evicted by resource budgets, and actual total
+///         bytes read from disk during this load.
+///     </para>
+/// </summary>
+internal sealed record InstructionLoadResult(
+    ProjectInstructionSnapshot Snapshot,
+    IReadOnlySet<string>       BudgetEvictedSources,
+    int                        ActualReadBytes);
+
+/// <summary>
 ///     <para>在固定工作区内有界发现并严格读取项目规则；不执行模型、授权或持久化操作。</para>
 ///     <para>
 ///         Discovers and strictly reads bounded project rules inside a fixed workspace, without model, permission, or
@@ -21,10 +33,10 @@ public sealed class ProjectInstructionLoader(Workspace workspace)
         : StringComparer.Ordinal;
 
     /// <summary>
-    ///     <para>按目标祖先链替换规则集合；无工具范围时刷新当前集合，保留读取预算导致的省略事实。</para>
+    ///     <para>优先加载本轮目标祖先链，并在文档数、探测数与渲染预算内按最近使用顺序保留历史规则；无工具范围时刷新当前集合。</para>
     ///     <para>
-    ///         Replaces rules with target ancestor chains, or refreshes the active set when scopes are empty,
-    ///         retaining omissions caused by read budgets.
+    ///         Loads current target ancestor chains first and retains historical rules by recency within document,
+    ///         discovery, and render budgets; refreshes the active set when scopes are empty.
     ///     </para>
     /// </summary>
     public async Task<ProjectInstructionSnapshot> LoadAsync(ProjectInstructionSnapshot? previous,
@@ -33,7 +45,8 @@ public sealed class ProjectInstructionLoader(Workspace workspace)
     {
         try
         {
-            return await LoadCandidateAsync(previous, scopes, cancellationToken).ConfigureAwait(false);
+            var result = await LoadCandidateAsync(previous, scopes, cancellationToken).ConfigureAwait(false);
+            return result.Snapshot;
         }
         catch (InstructionScopeLimitException ex)
         {
@@ -42,15 +55,18 @@ public sealed class ProjectInstructionLoader(Workspace workspace)
     }
 
     /// <summary>
-    ///     <para>供工具派发边界区分可缩小范围的超限与不可恢复的规则读取失败。</para>
-    ///     <para>Lets the tool dispatch boundary distinguish limits that permit a narrower scope from rule-read failures.</para>
+    ///     <para>供工具派发边界区分可缩小范围的超限、历史预算淘汰与不可恢复的规则读取失败。</para>
+    ///     <para>
+    ///         Lets the tool dispatch boundary distinguish narrowable scope limits, budget evictions of historical
+    ///         rules, and unrecoverable rule-read failures.
+    ///     </para>
     /// </summary>
-    internal Task<ProjectInstructionSnapshot> LoadForToolScopeAsync(
+    internal Task<InstructionLoadResult> LoadForToolScopeAsync(
         ProjectInstructionSnapshot? previous, IReadOnlyList<InstructionScope> scopes,
         CancellationToken cancellationToken) =>
         LoadCandidateAsync(previous, scopes, cancellationToken);
 
-    private async Task<ProjectInstructionSnapshot> LoadCandidateAsync(
+    private async Task<InstructionLoadResult> LoadCandidateAsync(
         ProjectInstructionSnapshot? previous, IReadOnlyList<InstructionScope> scopes,
         CancellationToken cancellationToken)
     {
@@ -62,11 +78,49 @@ public sealed class ProjectInstructionLoader(Workspace workspace)
         if (rootAttributes is null || (rootAttributes.Value & FileAttributes.Directory) == 0)
             throw new
                 InvalidDataException($"Project instruction workspace '{workspace.Root}' does not exist or is not a directory.");
-        var directories = new HashSet<string>(PathComparer);
-        AddChain(workspace.Root, directories);
+
+        var previousDocumentsByPath = previous?.Documents.ToDictionary(document => document.SourcePath, PathComparer);
+        var requiredDirectories     = new HashSet<string>(PathComparer);
+        AddChain(workspace.Root, requiredDirectories);
+
         if (scopes.Count == 0)
+        {
             foreach (var directory in previous?.ProbedDirectories ?? [])
-                AddChain(workspace.ResolveInside(directory, "tracked instruction directory"), directories);
+                AddChain(workspace.ResolveInside(directory, "tracked instruction directory"), requiredDirectories);
+
+            var previousOmissionScopes = previous?.Omissions
+                                                  .Select(omission => omission.ScopeDirectory)
+                                                  .ToHashSet(PathComparer);
+            var previousDocumentLastUsed = previous?.Documents
+                                                    .ToDictionary(document => document.ScopeDirectory,
+                                                                  document => document.LoadedUtc, PathComparer);
+            // 无工具范围刷新时沿用上一快照的文档优先级，避免 1 MiB 读取预算在刷新阶段把当前文档反挤为省略项。
+            var orderedRefreshDirectories = requiredDirectories
+                                           .OrderBy(directory =>
+                                                        previousDocumentLastUsed?.ContainsKey(directory) == true
+                                                            ? 0
+                                                            : previousOmissionScopes?.Contains(directory) == true
+                                                                ? 2
+                                                                : 1)
+                                           .ThenByDescending(directory =>
+                                                                 previousDocumentLastUsed is not null &&
+                                                                 previousDocumentLastUsed.TryGetValue(directory, out var used)
+                                                                     ? used
+                                                                     : DateTimeOffset.MinValue)
+                                           .ThenByDescending(Depth)
+                                           .ThenBy(path => path, StringComparer.Ordinal)
+                                           .ToArray();
+
+            var (refreshDocuments, refreshOmissions, refreshBytes) =
+                await ReadDirectorySetAsync(orderedRefreshDirectories, previousDocumentsByPath,
+                                            preserveUnchangedLoadedUtc : true, cancellationToken)
+                   .ConfigureAwait(false);
+            return new InstructionLoadResult(
+                ProjectInstructionRenderer.CreateWithOmissions(refreshDocuments, requiredDirectories.ToArray(),
+                                                               refreshOmissions),
+                new HashSet<string>(PathComparer), refreshBytes);
+        }
+
         foreach (var scope in scopes)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -76,22 +130,204 @@ public sealed class ProjectInstructionLoader(Workspace workspace)
             if (Path.IsPathRooted(scope.Path) &&
                 !Workspace.IsInside(workspace.Root, Path.GetFullPath(scope.Path)))
                 continue;
-            var target = workspace.ResolveInside(scope.Path, "instruction scope");
-            var directory = scope.Kind == InstructionScopeKind.File ? Path.GetDirectoryName(target)! : target;
+            var target     = workspace.ResolveInside(scope.Path, "instruction scope");
+            var directory  = scope.Kind == InstructionScopeKind.File ? Path.GetDirectoryName(target)! : target;
             var attributes = scope.Kind != InstructionScopeKind.File ? Attributes(target) : null;
             if (attributes is { } targetAttributes && (targetAttributes & FileAttributes.Directory) == 0)
                 directory = Path.GetDirectoryName(target)!;
-            AddChain(directory, directories);
+            AddChain(directory, requiredDirectories);
             EnsureNoLinks(directory, true);
         }
 
-        var documents = new List<ProjectInstructionDocument>();
-        var omissions = new List<ProjectInstructionOmission>();
+        // 第一层：仅当前目标祖先链参与硬上限判定；只有当前操作本身超限时才要求模型缩小范围。
+        var orderedRequiredDirectories = requiredDirectories
+                                        .OrderByDescending(Depth)
+                                        .ThenBy(path => path, StringComparer.Ordinal)
+                                        .ToArray();
+        var (documents, omissions, totalBytes) =
+            await ReadDirectorySetAsync(orderedRequiredDirectories, previousDocumentsByPath,
+                                        preserveUnchangedLoadedUtc : false, cancellationToken)
+               .ConfigureAwait(false);
+        // 区分单次加载的实际磁盘读取字节数与最终快照保留字节数，防止试读被淘汰的历史规则突破 1 MiB 读取预算。
+        var actualReadBytes      = totalBytes;
+        var probedDirectories    = new HashSet<string>(requiredDirectories, PathComparer);
+        var budgetEvictedSources = new HashSet<string>(PathComparer);
+
+        // 第二层：按最近使用顺序尝试保留历史已发现规则，绝不挤占当前目标正文，也不因历史累积触发 ScopeTooBroad。
+        if (previous is not null)
+        {
+            var historicalCandidates = previous.Documents
+                                               .Select(document => (document.ScopeDirectory, document.SourcePath,
+                                                                    LastUsedUtc : document.LoadedUtc))
+                                               .Concat(previous.Omissions.Select(omission => (omission.ScopeDirectory,
+                                                                                              omission.SourcePath,
+                                                                                              LastUsedUtc : omission.LastWriteUtc)))
+                                               .Where(candidate => !requiredDirectories.Contains(candidate.ScopeDirectory))
+                                               .OrderByDescending(candidate => candidate.LastUsedUtc)
+                                               .ThenByDescending(candidate => Depth(candidate.ScopeDirectory))
+                                               .ThenBy(candidate => candidate.ScopeDirectory, StringComparer.Ordinal)
+                                               .ToArray();
+
+            if (historicalCandidates.Length > 0)
+            {
+                var baselineRequiredLengths = ProjectInstructionRenderer.MeasureRenderedLengths(documents, omissions);
+                var requiredSources         = documents.Select(document => document.SourcePath).ToArray();
+
+                foreach (var candidate in historicalCandidates)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    // 已被更深历史候选连同祖先链整体纳入时跳过，不再重复读取。
+                    if (probedDirectories.Contains(candidate.ScopeDirectory)) continue;
+
+                    var absoluteDirectory = workspace.ResolveInside(candidate.ScopeDirectory,
+                                                                    "tracked instruction directory");
+                    var candidateChain = CollectChain(absoluteDirectory);
+                    var missingDirectories = candidateChain
+                                            .Where(directory => !probedDirectories.Contains(directory))
+                                            .OrderByDescending(Depth)
+                                            .ThenBy(path => path, StringComparer.Ordinal)
+                                            .ToArray();
+                    if (probedDirectories.Count + missingDirectories.Length > ProjectInstructionLimits.MaxProbedDirectories)
+                    {
+                        budgetEvictedSources.Add(candidate.SourcePath);
+                        continue;
+                    }
+
+                    // 以完整未覆盖祖先链为原子单元读取，保证 ProbedDirectories 中绝不残留被淘汰的祖先规则，
+                    // 使后续无范围刷新（before-model）成为快照不动点。
+                    var unitDocuments    = new List<ProjectInstructionDocument>();
+                    var unitOmissions    = new List<ProjectInstructionOmission>();
+                    var unitBytes        = 0;
+                    var candidatePresent = false;
+                    var exceededBudget   = false;
+                    foreach (var relativeDirectory in missingDirectories)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var dirAbsolute = workspace.ResolveInside(relativeDirectory, "tracked instruction directory");
+                        EnsureNoLinks(dirAbsolute, true);
+                        var source            = Path.Combine(dirAbsolute, "AGENTS.md");
+                        var isTargetCandidate = PathComparer.Equals(relativeDirectory, candidate.ScopeDirectory);
+                        EnsureNoLinks(source, false);
+                        var sourceAttributes = Attributes(source);
+                        if (sourceAttributes is null)
+                        {
+                            if (isTargetCandidate) break;
+                            continue;
+                        }
+
+                        if ((sourceAttributes.Value & FileAttributes.Directory) != 0)
+                            throw new
+                                InvalidDataException($"Instruction source '{workspace.ToDisplay(source)}' is a directory.");
+
+                        if (isTargetCandidate) candidatePresent = true;
+
+                        var remainingSnapshotBytes = ProjectInstructionLimits.MaxTotalBytes - totalBytes - unitBytes;
+                        var sourceLength           = new FileInfo(source).Length;
+                        if (sourceLength <= ProjectInstructionLimits.MaxDocumentBytes &&
+                            sourceLength <= remainingSnapshotBytes)
+                        {
+                            // 超过单文档渲染上限（32 KiB）或超出本次实际读取预算（1 MiB）的历史文档直接淘汰，不产生磁盘正文读取。
+                            if (sourceLength > ProjectInstructionLimits.MaxRenderedBytes ||
+                                actualReadBytes + sourceLength > ProjectInstructionLimits.MaxTotalBytes)
+                            {
+                                exceededBudget = true;
+                                break;
+                            }
+                        }
+
+                        var localOmissions = new List<ProjectInstructionOmission>();
+                        var document = await ReadDocumentAsync(source, relativeDirectory, remainingSnapshotBytes,
+                                                               localOmissions, cancellationToken)
+                                          .ConfigureAwait(false);
+                        if (document is null && localOmissions.Count == 0)
+                        {
+                            if (isTargetCandidate)
+                            {
+                                candidatePresent = false;
+                                break;
+                            }
+                            continue;
+                        }
+
+                        if (document is not null)
+                        {
+                            actualReadBytes += document.ByteCount;
+                            if (previousDocumentsByPath is not null &&
+                                previousDocumentsByPath.TryGetValue(document.SourcePath, out var previousDocument) &&
+                                string.Equals(previousDocument.ContentHash, document.ContentHash,
+                                              StringComparison.OrdinalIgnoreCase))
+                                document = document with { LoadedUtc = previousDocument.LoadedUtc };
+
+                            unitDocuments.Add(document);
+                            unitBytes += document.ByteCount;
+                        }
+                        else
+                        {
+                            unitOmissions.AddRange(localOmissions);
+                        }
+
+                        if (documents.Count + omissions.Count + unitDocuments.Count + unitOmissions.Count >
+                            ProjectInstructionLimits.MaxDocuments)
+                        {
+                            exceededBudget = true;
+                            break;
+                        }
+                    }
+
+                    if (!candidatePresent)
+                        // 磁盘上已删除的历史规则不再保留，也不记入预算淘汰，交由边界按真实磁盘变更处理。
+                        continue;
+
+                    if (exceededBudget)
+                    {
+                        budgetEvictedSources.Add(candidate.SourcePath);
+                        continue;
+                    }
+
+                    var trialDocuments = new List<ProjectInstructionDocument>(documents.Count + unitDocuments.Count);
+                    trialDocuments.AddRange(documents);
+                    trialDocuments.AddRange(unitDocuments);
+                    var trialOmissions = new List<ProjectInstructionOmission>(omissions.Count + unitOmissions.Count);
+                    trialOmissions.AddRange(omissions);
+                    trialOmissions.AddRange(unitOmissions);
+                    var trialLengths = ProjectInstructionRenderer.MeasureRenderedLengths(trialDocuments, trialOmissions);
+                    // 历史文档与历史省略项统一遵守同一保护标准：不得减少任何当前目标文档的可渲染字符数。
+                    var protectsRequired = requiredSources.All(requiredSource =>
+                                                                   trialLengths[requiredSource] >=
+                                                                   baselineRequiredLengths[requiredSource]);
+                    var unitDocsFitUntruncated = unitDocuments.All(unitDoc =>
+                                                                       trialLengths[unitDoc.SourcePath] ==
+                                                                       unitDoc.Content.Length);
+                    if (!protectsRequired || !unitDocsFitUntruncated)
+                    {
+                        budgetEvictedSources.Add(candidate.SourcePath);
+                        continue;
+                    }
+
+                    documents.AddRange(unitDocuments);
+                    omissions.AddRange(unitOmissions);
+                    totalBytes += unitBytes;
+                    probedDirectories.UnionWith(missingDirectories);
+                }
+            }
+        }
+
+        return new InstructionLoadResult(
+            ProjectInstructionRenderer.CreateWithOmissions(documents, probedDirectories.ToArray(), omissions),
+            budgetEvictedSources, actualReadBytes);
+    }
+
+    private async Task<(List<ProjectInstructionDocument> Documents, List<ProjectInstructionOmission> Omissions, int TotalBytes)>
+        ReadDirectorySetAsync(
+            IReadOnlyList<string> orderedDirectories,
+            Dictionary<string, ProjectInstructionDocument>? previousDocumentsByPath,
+            bool preserveUnchangedLoadedUtc,
+            CancellationToken cancellationToken)
+    {
+        var documents  = new List<ProjectInstructionDocument>();
+        var omissions  = new List<ProjectInstructionOmission>();
         var totalBytes = 0;
-        // 读取与渲染都优先保留更具体的规则；同深度按路径稳定排序。
-        foreach (var relativeDirectory in directories
-                                         .OrderByDescending(path => path == "." ? 0 : path.Count(c => c == '/') + 1)
-                                         .ThenBy(path => path, StringComparer.Ordinal))
+        foreach (var relativeDirectory in orderedDirectories)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var absoluteDirectory = workspace.ResolveInside(relativeDirectory, "instruction directory");
@@ -102,6 +338,13 @@ public sealed class ProjectInstructionLoader(Workspace workspace)
                                                    omissions, cancellationToken).ConfigureAwait(false);
             if (document is not null)
             {
+                if (preserveUnchangedLoadedUtc &&
+                    previousDocumentsByPath is not null &&
+                    previousDocumentsByPath.TryGetValue(document.SourcePath, out var previousDocument) &&
+                    string.Equals(previousDocument.ContentHash, document.ContentHash,
+                                  StringComparison.OrdinalIgnoreCase))
+                    document = document with { LoadedUtc = previousDocument.LoadedUtc };
+
                 documents.Add(document);
                 totalBytes += document.ByteCount;
             }
@@ -111,7 +354,25 @@ public sealed class ProjectInstructionLoader(Workspace workspace)
                     InstructionScopeLimitException($"Project instructions exceed the 64-document budget at '{workspace.ToDisplay(source)}'. Narrow the operation.");
         }
 
-        return ProjectInstructionRenderer.CreateWithOmissions(documents, directories.ToArray(), omissions);
+        return (documents, omissions, totalBytes);
+    }
+
+    private static int Depth(string path) => path == "." ? 0 : path.Count(character => character == '/') + 1;
+
+    private List<string> CollectChain(string absoluteDirectory)
+    {
+        var chain   = new List<string>();
+        var current = workspace.ResolveInside(absoluteDirectory, "instruction directory");
+        while (true)
+        {
+            chain.Add(workspace.ToDisplay(current));
+            if (PathComparer.Equals(current.TrimEnd(Path.DirectorySeparatorChar),
+                                    workspace.Root.TrimEnd(Path.DirectorySeparatorChar))) break;
+            current = Path.GetDirectoryName(current)
+                   ?? throw new InvalidDataException("Instruction discovery could not reach the workspace root.");
+        }
+
+        return chain;
     }
 
     /// <summary>

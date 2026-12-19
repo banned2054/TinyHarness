@@ -228,6 +228,38 @@ public static class ProjectInstructionRenderer
     }
 
     /// <summary>
+    ///     <para>按当前渲染预算测算候选文档与省略项中每份文档实际可渲染的字符数，不触发完整快照哈希校验。</para>
+    ///     <para>
+    ///         Measures the rendered character length each candidate document receives under the current render budget
+    ///         without computing full snapshot hashes.
+    ///     </para>
+    /// </summary>
+    internal static Dictionary<string, int> MeasureRenderedLengths(
+        IReadOnlyList<ProjectInstructionDocument> documents,
+        IReadOnlyList<ProjectInstructionOmission> omissions)
+    {
+        var orderedDocuments = documents.OrderBy(document => Depth(document.ScopeDirectory))
+                                        .ThenBy(document => document.SourcePath, StringComparer.Ordinal).ToArray();
+        var orderedOmissions = omissions.OrderBy(omission => Depth(omission.ScopeDirectory))
+                                        .ThenBy(omission => omission.SourcePath, StringComparer.Ordinal).ToArray();
+        // 使用与 SHA-256 修订等长的 64 位占位，确保头部字节与 token 估算和正式快照完全一致。
+        var probe = new ProjectInstructionSnapshot
+        {
+            Documents            = Array.AsReadOnly(orderedDocuments),
+            Omissions            = Array.AsReadOnly(orderedOmissions),
+            ProbedDirectories    = ["."],
+            Revision             = new string('0', 64),
+            DiscoveryFingerprint = string.Empty,
+            RenderedHash         = string.Empty
+        };
+        RenderBounded(probe, out var lengths);
+        var measured = new Dictionary<string, int>(orderedDocuments.Length, PathComparer);
+        for (var index = 0; index < orderedDocuments.Length; index++)
+            measured[orderedDocuments[index].SourcePath] = lengths[index];
+        return measured;
+    }
+
+    /// <summary>
     ///     <para>从结构化来源和实际裁剪结果生成展示提示，不将规则正文当作宿主提示解析。</para>
     ///     <para>Builds display notices from sources and actual trimming, never interpreting rule text as host notices.</para>
     /// </summary>

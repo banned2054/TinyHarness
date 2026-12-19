@@ -68,24 +68,33 @@ public class ProjectInstructionLoaderTests
     }
 
     [Test]
-    public async Task NewToolScopesReplacePreviousSiblingsAndRefreshOnlyTheActiveChain()
+    public async Task NewToolScopesRetainDiscoveredRulesAndDropEmptyProbedDirectories()
     {
         using var dir = new TestTempDir();
         dir.WriteFile("AGENTS.md", "root");
         dir.WriteFile("a/AGENTS.md", "a rule");
         dir.WriteFile("b/AGENTS.md", "b rule");
         var loader = new ProjectInstructionLoader(dir.Workspace);
-        var first = await loader.LoadAsync(null, [new InstructionScope("a/file.cs", InstructionScopeKind.File)],
+        var first = await loader.LoadAsync(null, [new InstructionScope("a/empty/file.cs", InstructionScopeKind.File)],
                                            CancellationToken.None);
+        Assert.That(first.Documents.Select(document => document.ScopeDirectory), Is.EqualTo([".", "a"]));
+        Assert.That(first.ProbedDirectories, Does.Contain("a/empty"));
+
         var second = await loader.LoadAsync(first, [new InstructionScope("b/file.cs", InstructionScopeKind.File)],
                                             CancellationToken.None);
-        Assert.That(second.Documents.Select(document => document.ScopeDirectory), Is.EqualTo([".", "b"]));
-        Assert.That(second.ProbedDirectories, Does.Not.Contain("a"));
-        dir.WriteBytes("a/AGENTS.md", [0xFF]);
+        Assert.That(second.Documents.Select(document => document.ScopeDirectory), Is.EqualTo([".", "a", "b"]));
+        Assert.That(second.ProbedDirectories, Does.Contain("a").And.Contain("b").And.Not.Contain("a/empty"));
+
+        File.Delete(Path.Combine(dir.Root, "a", "AGENTS.md"));
         dir.WriteFile("b/AGENTS.md", "updated b rule");
         var refreshed = await loader.LoadAsync(second, [], CancellationToken.None);
+        Assert.That(refreshed.Documents.Select(document => document.ScopeDirectory), Is.EqualTo([".", "b"]));
         Assert.That(refreshed.Documents.Last().Content, Is.EqualTo("updated b rule"));
-        Assert.That(refreshed.ProbedDirectories, Is.EqualTo(second.ProbedDirectories));
+
+        var afterDeleteScope = await loader.LoadAsync(refreshed,
+                                                      [new InstructionScope("b/file.cs", InstructionScopeKind.File)],
+                                                      CancellationToken.None);
+        Assert.That(afterDeleteScope.ProbedDirectories, Is.EqualTo([".", "b"]));
     }
 
     [Test]
@@ -243,5 +252,61 @@ public class ProjectInstructionLoaderTests
             new InstructionScope("linked/file.cs", InstructionScopeKind.File)
         ], CancellationToken.None));
         await Task.CompletedTask;
+    }
+
+    [Test]
+    public async Task HistoricalTrialReadsRespectOneMiBActualReadBudget()
+    {
+        using var dir = new TestTempDir();
+        dir.WriteFile("AGENTS.md", new string('r', 1024));
+        dir.WriteFile("small/AGENTS.md", new string('s', 4 * 1024));
+        dir.WriteFile("small/file.cs", "ok");
+
+        // 场景 1：历史快照携带多份 600 KiB 省略项，切到小目录时不得逐个读盘突破 1 MiB。
+        var bigScopes = new List<InstructionScope>();
+        for (var index = 0; index < 4; index++)
+        {
+            var name = $"big_{index}";
+            dir.WriteFile($"{name}/AGENTS.md", new string('b', 600 * 1024));
+            dir.WriteFile($"{name}/file.cs", "ok");
+            bigScopes.Add(new InstructionScope($"{name}/file.cs", InstructionScopeKind.File));
+        }
+
+        var loader = new ProjectInstructionLoader(dir.Workspace);
+        var bigInitial = await loader.LoadAsync(null, bigScopes, CancellationToken.None);
+        Assert.That(bigInitial.Omissions.Count, Is.GreaterThanOrEqualTo(3));
+
+        var smallResult = await loader.LoadForToolScopeAsync(
+            bigInitial, [new InstructionScope("small/file.cs", InstructionScopeKind.File)], CancellationToken.None);
+
+        // 场景 2：历史快照携带大量单份 <= 32 KiB 但总和 > 1 MiB 的候选（44 * 25 KiB = 1100 KiB），
+        // 切到 20 KiB 新目录后即使全部试读被渲染预算淘汰，单次实际读盘字节数也绝不超过 1 MiB。
+        using var manyDir = new TestTempDir();
+        manyDir.WriteFile("AGENTS.md", new string('r', 1024));
+        manyDir.WriteFile("target/AGENTS.md", new string('t', 20 * 1024));
+        manyDir.WriteFile("target/file.cs", "ok");
+        var manyScopes = new List<InstructionScope>();
+        for (var index = 0; index < 44; index++)
+        {
+            var name = $"m{index:D2}";
+            manyDir.WriteFile($"{name}/AGENTS.md", new string('m', 25 * 1024));
+            manyDir.WriteFile($"{name}/file.cs", "ok");
+            manyScopes.Add(new InstructionScope($"{name}/file.cs", InstructionScopeKind.File));
+        }
+
+        var manyLoader = new ProjectInstructionLoader(manyDir.Workspace);
+        var manyInitial = await manyLoader.LoadAsync(null, manyScopes, CancellationToken.None);
+        var manyResult = await manyLoader.LoadForToolScopeAsync(
+            manyInitial, [new InstructionScope("target/file.cs", InstructionScopeKind.File)], CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(smallResult.ActualReadBytes, Is.EqualTo(5 * 1024));
+            Assert.That(smallResult.Snapshot.Documents.Select(document => document.ScopeDirectory),
+                        Is.EqualTo([".", "small"]));
+            Assert.That(manyResult.ActualReadBytes, Is.LessThanOrEqualTo(ProjectInstructionLimits.MaxTotalBytes));
+            Assert.That(manyResult.Snapshot.Documents.Select(document => document.ScopeDirectory),
+                        Is.EqualTo([".", "target"]));
+        });
     }
 }
