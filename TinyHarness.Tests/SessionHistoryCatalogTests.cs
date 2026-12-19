@@ -919,6 +919,807 @@ public sealed class SessionHistoryCatalogTests
                     "合并后仍保留最新记录。");
     }
 
+    /// <summary>
+    ///     <para>
+    ///         含图恢复路径下，已绑定正式 <c>history</c> 记录的目录条目（无论直接复用正式历史还是补回图片事实）
+    ///         读出后均不再带有未绑定投影标记；只有真正缺少正式历史、按输入来源合成的条目才标记
+    ///         <see cref="SessionHistoryItem.IsProjectedInput" />，且分页输出与旧读取逐字段一致。
+    ///     </para>
+    ///     <para>
+    ///         Under image-recovery, catalog entries already bound to a formal <c>history</c> record (whether used
+    ///         directly or with a restored image fact) read out without the unbound projection flag; only entries
+    ///         synthesized from an input source without formal history carry <see cref="SessionHistoryItem.IsProjectedInput" />,
+    ///         and page output stays field-for-field identical to the legacy reader.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_ImageRecovery_BoundFormalHistoryClearsProjectedInputFlagWhileUnboundKeepsIt()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        var       turnId    = Guid.NewGuid().ToString("N");
+        var       runId     = Guid.NewGuid().ToString("N");
+        var       prepared  = MultimodalWireTests.SingleImageInput();
+        var       imageFact = new SessionImageInputFact(SessionImageInputFact.SchemaName, turnId, null, 0, prepared.Input);
+        var       imageText = imageFact.ValidateAndGetText();
+        var       session   = new ChatSession(sessionId, dir.Root,
+                                              new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                                       ChatApiKind.ChatCompletions));
+        var turn = new SessionTurn(turnId, imageText) { ImageInput = imageFact };
+        turn.AddRun(new SessionRun(runId, sessionId, turnId));
+        session.AddTurn(turn);
+        var token = TestContext.CurrentContext.CancellationToken;
+
+        string formalAmend1Id;
+        string formalAmend2Id;
+        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        {
+            await writer.SaveImagesAsync(prepared, token);
+            await writer.CommitAsync(session, new ConversationContext(), token);
+
+            // 首条正式用户历史故意缺少 imageInput，触发当前轮次的 UseHistoryWithImage 恢复路径。
+            await writer.AppendRecordsAsync([
+                new SessionLogRecord(string.Empty, "audit",
+                                     JsonSerializer.SerializeToElement(new AuditRecord { RunId = runId, Kind = "run.started" },
+                                                                       PersistenceJsonContext.Default.AuditRecord)),
+                HistoryRecord(HistoryItem(sessionId, turnId, runId, SessionHistoryKind.User, imageText))
+            ], token);
+
+            var amend1 = new RunAmendment
+            {
+                Id = Guid.NewGuid().ToString("N"), TurnId = turnId, RunId = runId, Text = "继续", DisplayText = "继续"
+            };
+            var batch1 = await writer.AppendRecordsAsync([
+                AmendmentRecord(amend1),
+                HistoryRecord(HistoryItem(sessionId, turnId, runId, SessionHistoryKind.User, "继续"))
+            ], token);
+            formalAmend1Id = batch1[1].Id;
+
+            var amend2 = new RunAmendment
+            {
+                Id = Guid.NewGuid().ToString("N"), TurnId = turnId, RunId = runId, Text = "继续", DisplayText = "继续"
+            };
+            var batch2 = await writer.AppendRecordsAsync([
+                AmendmentRecord(amend2),
+                HistoryRecord(HistoryItem(sessionId, turnId, runId, SessionHistoryKind.User, "继续"))
+            ], token);
+            formalAmend2Id = batch2[1].Id;
+
+            // 额外追加一条真正尚未落盘正式 history 的 run-amendment，验证未绑定输入仍保留 IsProjectedInput = true。
+            var unboundAmend = new RunAmendment
+            {
+                Id = Guid.NewGuid().ToString("N"), TurnId = turnId, RunId = runId, Text = "待落盘补充", DisplayText = "待落盘补充"
+            };
+            await writer.AppendRecordsAsync([AmendmentRecord(unboundAmend)], token);
+        }
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.FullScanCount, Is.EqualTo(3), "必须真实进入 SessionUserHistoryProjection.RequiresRecovery 的第三次扫描。");
+
+        var entries = catalog.SnapshotEntries().Entries;
+        Assert.That(entries, Has.Count.EqualTo(4));
+        Assert.That(entries.All(entry => entry.IsProjectedInput), Is.True, "恢复路径下四个输入位置均由目录按输入位置建项。");
+        Assert.That(entries[0].UseHistoryWithImage && entries[0].HistorySequence is not null, Is.True);
+        Assert.That(entries[1].UseHistoryDirectly && entries[1].HistorySequence is not null && entries[1].Id == formalAmend1Id, Is.True);
+        Assert.That(entries[2].UseHistoryDirectly && entries[2].HistorySequence is not null && entries[2].Id == formalAmend2Id, Is.True);
+        Assert.That(entries[3].HistorySequence, Is.Null, "未写正式 history 的补充不得绑定历史位置。");
+
+        var window = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20,
+                                                                            SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(window.Items, Has.Count.EqualTo(4));
+        Assert.That(window.Items[0].IsProjectedInput, Is.False, "已绑定正式历史并补回图片的记录不是未绑定投影。");
+        Assert.That(window.Items[0].Id, Is.EqualTo($"{sessionId}:image-input:{prepared.Input.Id:N}"));
+        Assert.That(window.Items[1].IsProjectedInput, Is.False, "已绑定正式历史的首条同正文补充不是未绑定投影。");
+        Assert.That(window.Items[1].Id, Is.EqualTo(formalAmend1Id));
+        Assert.That(window.Items[2].IsProjectedInput, Is.False, "已绑定正式历史的第二条同正文补充不是未绑定投影。");
+        Assert.That(window.Items[2].Id, Is.EqualTo(formalAmend2Id));
+        Assert.That(window.Items[3].IsProjectedInput, Is.True, "真正缺少正式历史的输入投影必须保持 IsProjectedInput = true。");
+        Assert.That(window.Items[3].Text, Is.EqualTo("待落盘补充"));
+
+        var catalogPage = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, token);
+        var legacyPage  = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
+            SessionHistoryReader.MaxPageItems, null, token);
+        Assert.That(Serialize(catalogPage.Items), Is.EqualTo(Serialize(legacyPage.Items)),
+                    "目录分页与旧读取的序列化输出必须保持逐字段一致。");
+        Assert.That(catalogPage.Items.Select(item => item.IsProjectedInput),
+                    Is.EqualTo(legacyPage.Items.Select(item => item.IsProjectedInput)),
+                    "目录与旧读取对未绑定投影标记的语义必须一致。");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         Finding 2（Core）：含图 Run 中存在未绑定纯文本补充投影时，在同一 <see cref="SessionHistoryCatalog" /> 实例上
+    ///         追加正式 <c>history</c> 并执行 <see cref="SessionHistoryCatalog.EnsureFreshAsync" /> 后，已落盘的同正文补充与
+    ///         图片首发必须一对一收敛为正式条目、不再保留旧未绑定投影，真正缺少正式历史的补充继续保留，旧分页游标保持契约，
+    ///         且后续正常追加不再触发完整重扫。
+    ///     </para>
+    ///     <para>
+    ///         Finding 2 (Core): when an image run has unbound plain-text amendment projections, appending formal
+    ///         <c>history</c> and calling <see cref="SessionHistoryCatalog.EnsureFreshAsync" /> on the same
+    ///         <see cref="SessionHistoryCatalog" /> instance must reconcile each persisted input one-to-one without
+    ///         retaining stale unbound duplicates, preserve genuinely missing inputs, honor old pagination cursors, and
+    ///         keep later normal appends incremental without full rescans.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_EnsureFresh_ReconcilesUnboundPlainTextAmendmentsWithoutDuplicatesAndKeepsNormalAppendsIncremental()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        var       turn1Id   = Guid.NewGuid().ToString("N");
+        var       run1Id    = Guid.NewGuid().ToString("N");
+        var       prepared  = MultimodalWireTests.SingleImageInput();
+        var       imageFact = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn1Id, null, 0, prepared.Input);
+        var       imageText = imageFact.ValidateAndGetText();
+        var       session   = new ChatSession(sessionId, dir.Root,
+                                              new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                                       ChatApiKind.ChatCompletions));
+        var turn1 = new SessionTurn(turn1Id, imageText) { ImageInput = imageFact };
+        turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
+        session.AddTurn(turn1);
+        var token = TestContext.CurrentContext.CancellationToken;
+
+        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        await writer.SaveImagesAsync(prepared, token);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+
+        // 在正式 history 写入前先追加两条同正文补充 "继续" 与一条始终缺正式历史的补充 "保留缺史"。
+        await writer.AppendRecordsAsync([AmendmentRecord(new RunAmendment
+        {
+            Id = Guid.NewGuid().ToString("N"), TurnId = turn1Id, RunId = run1Id, Text = "继续", DisplayText = "继续"
+        })], token);
+        await writer.AppendRecordsAsync([AmendmentRecord(new RunAmendment
+        {
+            Id = Guid.NewGuid().ToString("N"), TurnId = turn1Id, RunId = run1Id, Text = "继续", DisplayText = "继续"
+        })], token);
+        await writer.AppendRecordsAsync([AmendmentRecord(new RunAmendment
+        {
+            Id = Guid.NewGuid().ToString("N"), TurnId = turn1Id, RunId = run1Id, Text = "保留缺史", DisplayText = "保留缺史"
+        })], token);
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.FullScanCount, Is.EqualTo(3));
+
+        var beforeWindow = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(beforeWindow.Items, Has.Count.EqualTo(4));
+        Assert.That(beforeWindow.Items.All(item => item.IsProjectedInput), Is.True);
+
+        // 捕获追加前的旧分页游标（上界固定在追加前）。
+        var oldPage1 = await catalog.ReadPageAsync(2, null, token);
+        TestAssert.NotNull(oldPage1.NextCursor);
+        Assert.That(oldPage1.Items, Has.Count.EqualTo(2));
+
+        // 批量补写首发图片与两条 "继续" 的正式 history（故意不为 "保留缺史" 写正式 history）。
+        var formalBatch = await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, imageText) with
+            {
+                ImageInput = prepared.Input
+            }),
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, "继续")),
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, "继续"))
+        ], token);
+        var formalAId = formalBatch[1].Id;
+        var formalBId = formalBatch[2].Id;
+
+        // 必须在同一个目录实例上执行 EnsureFreshAsync，不得通过重新 LoadAsync 掩盖增量问题。
+        await catalog.EnsureFreshAsync(token);
+
+        var afterWindow = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(afterWindow.Items, Has.Count.EqualTo(4),
+                    "增量刷新后必须收敛为 4 条（首发图片 + 两条正式同正文补充 + 1 条真实缺史补充），不得把旧未绑定投影与正式历史并存。");
+        Assert.That(afterWindow.Items[0].Id, Is.EqualTo($"{sessionId}:image-input:{prepared.Input.Id:N}"));
+        Assert.That(afterWindow.Items[0].IsProjectedInput, Is.False);
+        Assert.That(afterWindow.Items[1].Id, Is.EqualTo(formalAId));
+        Assert.That(afterWindow.Items[1].IsProjectedInput, Is.False);
+        Assert.That(afterWindow.Items[2].Id, Is.EqualTo(formalBId));
+        Assert.That(afterWindow.Items[2].IsProjectedInput, Is.False);
+        Assert.That(afterWindow.Items[3].Text, Is.EqualTo("保留缺史"));
+        Assert.That(afterWindow.Items[3].IsProjectedInput, Is.True, "真实缺少正式历史的补充必须继续保留恢复展示。");
+
+        // 旧分页游标继续满足固定上界与不重不漏契约。
+        var oldPage2 = await catalog.ReadPageAsync(10, oldPage1.NextCursor, token);
+        Assert.That(oldPage2.Items, Has.Count.EqualTo(2));
+        Assert.That(oldPage2.NextCursor, Is.Null);
+        Assert.That(oldPage1.Items.Select(i => i.Text).Concat(oldPage2.Items.Select(i => i.Text)),
+                    Is.EqualTo(new[] { imageText, "继续", "继续", "保留缺史" }));
+
+        // 后续正常追加（当前 Run 的回复与新 Turn 的纯文本消息）不得触发完整重扫。
+        var scansAfterReconcile = catalog.FullScanCount;
+        await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.Final, "done-1")),
+            HistoryRecord(HistoryItem(sessionId, "turn-2", "run-2", SessionHistoryKind.User, "next question")),
+            HistoryRecord(HistoryItem(sessionId, "turn-2", "run-2", SessionHistoryKind.Final, "next answer"))
+        ], token);
+        await catalog.EnsureFreshAsync(token);
+        Assert.That(catalog.FullScanCount, Is.EqualTo(scansAfterReconcile),
+                    "其他轮次与正常回复追加必须走增量后缀扫描，即使较早轮次仍有永久缺史项也不得反复全扫。");
+        var finalWindow = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(finalWindow.Items, Has.Count.EqualTo(7));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         Finding 3（Core）：恢复目录中，图片补充 A（来源批内位置 1）与纯文本补充 B（来源批内位置 0）的正式历史
+    ///         在同一批次补写时，窗口读取返回的展示坐标必须与目录来源坐标一致，小预算单条逐页向前与向后遍历不重、
+    ///         不漏、不错序且不停滞。
+    ///     </para>
+    ///     <para>
+    ///         Finding 3 (Core): in a recovery catalog where image amendment A (source index 1) and text amendment B
+    ///         (source index 0) receive their formal history in one shared batch, window reads must return consistent
+    ///         display coordinates matching the catalog positions so 1-item paging backward and forward neither reorders,
+    ///         duplicates, drops, nor stalls.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_ImageRecovery_SameBatchFormalAmendmentsPreserveConsistentWindowCoordinatesAndSmallBudgetPaging()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        var       turn1Id   = Guid.NewGuid().ToString("N");
+        var       run1Id    = Guid.NewGuid().ToString("N");
+        var       turn2Id   = Guid.NewGuid().ToString("N");
+        var       run2Id    = Guid.NewGuid().ToString("N");
+
+        var imgTurn1 = MultimodalWireTests.SingleImageInput();
+        var imgTurn2 = MultimodalWireTests.SingleImageInput();
+        var imgAmend = MultimodalWireTests.SingleImageInput();
+        var factT1   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn1Id, null, 0, imgTurn1.Input);
+        var factT2   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn2Id, null, 0, imgTurn2.Input);
+        var amendAId = Guid.NewGuid().ToString("N");
+        var factA    = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn2Id, amendAId, 0, imgAmend.Input);
+
+        var session = new ChatSession(sessionId, dir.Root,
+                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                               ChatApiKind.ChatCompletions));
+        var turn1 = new SessionTurn(turn1Id, factT1.ValidateAndGetText()) { ImageInput = factT1 };
+        turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
+        session.AddTurn(turn1);
+        var token = TestContext.CurrentContext.CancellationToken;
+
+        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        {
+            // Turn 1 缺少正式 User history，触发全局恢复路径。
+            await writer.SaveImagesAsync(imgTurn1, token);
+            await writer.CommitAsync(session, new ConversationContext(), token);
+            await writer.AppendRecordsAsync([
+                HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.Final, "t1-ans"))
+            ], token);
+
+            // Turn 2：先落盘首发 turn，再先后落盘图片补充 A（批内 1 号位）与文本补充 B（批内 0 号位），
+            // 最后同一批次补写首发 + A + B 的正式 history（模拟 MCP discovery 后统一补写）。
+            var turn2 = new SessionTurn(turn2Id, factT2.ValidateAndGetText()) { ImageInput = factT2 };
+            turn2.AddRun(new SessionRun(run2Id, sessionId, turn2Id));
+            session.AddTurn(turn2);
+            await writer.SaveImagesAsync(imgTurn2, token);
+            await writer.CommitAsync(session, new ConversationContext(), token);
+
+            await writer.SaveImagesAsync(imgAmend, token);
+            await writer.AppendRecordsAsync([
+                factA.ToRecord(),
+                AmendmentRecord(new RunAmendment
+                {
+                    Id           = amendAId,
+                    TurnId       = turn2Id,
+                    RunId        = run2Id,
+                    Text         = factA.ValidateAndGetText(),
+                    DisplayText  = factA.ValidateAndGetText(),
+                    ImageInputId = imgAmend.Input.Id
+                })
+            ], token);
+            await writer.AppendRecordsAsync([
+                AmendmentRecord(new RunAmendment
+                {
+                    Id          = Guid.NewGuid().ToString("N"),
+                    TurnId      = turn2Id,
+                    RunId       = run2Id,
+                    Text        = "text-amend-B",
+                    DisplayText = "text-amend-B"
+                })
+            ], token);
+
+            await writer.AppendRecordsAsync([
+                HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, factT2.ValidateAndGetText()) with
+                {
+                    ImageInput = imgTurn2.Input
+                }),
+                HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, factA.ValidateAndGetText()) with
+                {
+                    ImageInput = imgAmend.Input
+                }),
+                HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, "text-amend-B"))
+            ], token);
+        }
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.FullScanCount, Is.EqualTo(3));
+        var entries = catalog.SnapshotEntries().Entries;
+        Assert.That(entries, Has.Count.EqualTo(5));
+
+        // 验证窗口返回一致的 DisplayPositions 坐标，同时保留正式 history.Sequence 不被篡改。
+        var tail = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 1, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(tail.Items, Has.Count.EqualTo(1));
+        Assert.That(tail.DisplayPositions, Has.Count.EqualTo(1));
+        var lastEntry = entries[^1];
+        Assert.That(tail.DisplayPositions[0], Is.EqualTo((lastEntry.DisplaySequence, lastEntry.DisplayRecordIndex)));
+        Assert.That(tail.Items[0].Sequence, Is.EqualTo(lastEntry.HistorySequence),
+                    "正式 history.Sequence 必须保持真实日志批次序号，不得伪造或覆盖。");
+        Assert.That(entries[^2].DisplaySequence, Is.LessThan(entries[^1].DisplaySequence),
+                    "图片补充 A 的来源批次严格早于纯文本补充 B。");
+        Assert.That(entries[^2].DisplayRecordIndex, Is.GreaterThan(entries[^1].DisplayRecordIndex),
+                    "图片补充 A 因前置 user-input 占 1 号位，大于纯文本补充 B 的 0 号位。");
+
+        // 1 条窗口预算下，使用 DisplayPositions 逐页向早端遍历到底，再逐页向晚端遍历回尾部，不重不漏不错序不停滞。
+        var backwardsIds = new List<string> { tail.Items[0].Id };
+        var cursor       = tail.DisplayPositions[0];
+        var hasEarlier   = tail.HasEarlier;
+        for (var step = 0; step < 10 && hasEarlier; step++)
+        {
+            var prev = await catalog.ReadWindowAsync(
+                new HistoryWindowRequest(HistoryWindowDirection.Earlier, cursor, 1, SessionHistoryReader.MaxPageBytes), token);
+            Assert.That(prev.Items, Has.Count.EqualTo(1));
+            backwardsIds.Add(prev.Items[0].Id);
+            cursor     = prev.DisplayPositions[0];
+            hasEarlier = prev.HasEarlier;
+        }
+
+        Assert.That(hasEarlier, Is.False);
+        backwardsIds.Reverse();
+        var expectedDisplayIds = entries.Select(e => e.DisplayId).ToArray();
+        Assert.That(backwardsIds, Is.EqualTo(expectedDisplayIds),
+                    "逐页向早端遍历必须与目录 DisplayId 正序完全一致且不重不漏。");
+
+        var forwardsIds = new List<string> { backwardsIds[0] };
+        var hasLater    = true;
+        for (var step = 0; step < 10 && hasLater; step++)
+        {
+            var next = await catalog.ReadWindowAsync(
+                new HistoryWindowRequest(HistoryWindowDirection.Later, cursor, 1, SessionHistoryReader.MaxPageBytes), token);
+            Assert.That(next.Items, Has.Count.EqualTo(1));
+            forwardsIds.Add(next.Items[0].Id);
+            cursor   = next.DisplayPositions[^1];
+            hasLater = next.HasLater;
+        }
+
+        Assert.That(hasLater, Is.False);
+        Assert.That(forwardsIds, Is.EqualTo(expectedDisplayIds),
+                    "逐页向晚端遍历必须与目录 DisplayId 正序完全一致且不重不漏。");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         Review6 F2（Core）：较早轮次 T1 包含图片（分别覆盖正式历史完整与永久缺史触发恢复两种前提）后，
+    ///         无关的纯文本轮次 T2 在 MCP discovery 期间先分批写入未附带正式 history 的 <c>run-amendment</c>，
+    ///         随后补写正式用户 history 时，同一目录实例的 <c>EnsureFreshAsync()</c> 不得触发额外全量扫描；
+    ///         同时验证“纯文本起始、同 Run 稍后追加图片补充”仍能正确恢复且不丢失、不重复。
+    ///     </para>
+    ///     <para>
+    ///         Review6 F2 (Core): after an earlier image turn T1 (covering both complete formal history and permanently
+    ///         missing history requiring recovery), an unrelated plain-text turn T2 whose deferred <c>run-amendment</c>
+    ///         records arrive before formal user history must not trigger extra full log scans during
+    ///         <c>EnsureFreshAsync()</c>; meanwhile a run starting as plain text and later receiving an image amendment
+    ///         still recovers without loss or duplication.
+    ///     </para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Catalog_EnsureFresh_UnrelatedPlainTextTurnDeferredAmendmentsInImageSessionDoNotTriggerFullRescan(
+        bool earlierTurnMissingHistory)
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        var       turn1Id   = Guid.NewGuid().ToString("N");
+        var       run1Id    = Guid.NewGuid().ToString("N");
+        var       turn2Id   = Guid.NewGuid().ToString("N");
+        var       run2Id    = Guid.NewGuid().ToString("N");
+        var       token     = TestContext.CurrentContext.CancellationToken;
+
+        var img1    = MultimodalWireTests.SingleImageInput();
+        var fact1   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn1Id, null, 0, img1.Input);
+        var session = new ChatSession(sessionId, dir.Root,
+                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                               ChatApiKind.ChatCompletions));
+        var turn1 = new SessionTurn(turn1Id, fact1.ValidateAndGetText()) { ImageInput = fact1 };
+        turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
+        session.AddTurn(turn1);
+
+        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        await writer.SaveImagesAsync(img1, token);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        if (!earlierTurnMissingHistory)
+        {
+            await writer.AppendRecordsAsync([
+                HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, fact1.ValidateAndGetText()) with
+                {
+                    ImageInput = img1.Input
+                })
+            ], token);
+        }
+
+        await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.Final, "t1-ans"))
+        ], token);
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        var baselineScans = catalog!.FullScanCount;
+        Assert.That(baselineScans, Is.EqualTo(earlierTurnMissingHistory ? 3 : 2));
+
+        // T2：完全无关的纯文本轮次，模拟 MCP discovery 阻塞期间先单独落盘多条 run-amendment，随后补写正式 history。
+        var turn2 = new SessionTurn(turn2Id, "plain-init");
+        turn2.AddRun(new SessionRun(run2Id, sessionId, turn2Id));
+        session.AddTurn(turn2);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        await writer.AppendRecordsAsync([
+            AmendmentRecord(new RunAmendment
+            {
+                Id          = Guid.NewGuid().ToString("N"),
+                TurnId      = turn2Id,
+                RunId       = run2Id,
+                Text        = "plain-amend-A",
+                DisplayText = "plain-amend-A"
+            })
+        ], token);
+
+        // 1. A 已落盘但正式 history 尚未写入时刷新一次：纯文本轮次不涉及图片恢复，不得全扫！
+        await catalog.EnsureFreshAsync(token);
+        Assert.That(catalog.FullScanCount, Is.EqualTo(baselineScans),
+                    "与图片无关的纯文本轮次在推迟 run-amendment 尚未补写正式 history 时刷新目录，不得触发额外全量扫描。");
+
+        // 2. 继续分批追加 B、C 两条推迟纯文本补充后再刷新。
+        await writer.AppendRecordsAsync([
+            AmendmentRecord(new RunAmendment
+            {
+                Id          = Guid.NewGuid().ToString("N"),
+                TurnId      = turn2Id,
+                RunId       = run2Id,
+                Text        = "plain-amend-B",
+                DisplayText = "plain-amend-B"
+            })
+        ], token);
+        await writer.AppendRecordsAsync([
+            AmendmentRecord(new RunAmendment
+            {
+                Id          = Guid.NewGuid().ToString("N"),
+                TurnId      = turn2Id,
+                RunId       = run2Id,
+                Text        = "plain-amend-B",
+                DisplayText = "plain-amend-B"
+            })
+        ], token);
+        await catalog.EnsureFreshAsync(token);
+        Assert.That(catalog.FullScanCount, Is.EqualTo(baselineScans),
+                    "多条无关纯文本推迟补充分批持久化时，同样不得触发额外全量扫描。");
+
+        // 3. 补写 T2 全部正式 history 后刷新：仍不得全扫，且内容、独立身份与顺序完全正确。
+        var formalBatch = await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, "plain-init")),
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, "plain-amend-A")),
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, "plain-amend-B")),
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, "plain-amend-B")),
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.Final, "t2-ans"))
+        ], token);
+        await catalog.EnsureFreshAsync(token);
+        Assert.That(catalog.FullScanCount, Is.EqualTo(baselineScans),
+                    "纯文本轮次补写正式 history 后增量刷新不得触发额外全量扫描。");
+
+        var afterT2 = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+        var t2Users = afterT2.Items.Where(i => i.TurnId == turn2Id && i.Kind == SessionHistoryKind.User).ToArray();
+        Assert.That(t2Users.Select(i => i.Id),
+                    Is.EqualTo(new[] { formalBatch[0].Id, formalBatch[1].Id, formalBatch[2].Id, formalBatch[3].Id }));
+        Assert.That(t2Users.Select(i => i.Text),
+                    Is.EqualTo(new[] { "plain-init", "plain-amend-A", "plain-amend-B", "plain-amend-B" }));
+
+        // 4. T3：初始为纯文本、先收到推迟纯文本补充，稍后同 Run 才追加未绑定图片补充 -> 必须正确触发恢复并全部呈现。
+        var turn3Id   = Guid.NewGuid().ToString("N");
+        var run3Id    = Guid.NewGuid().ToString("N");
+        var turn3     = new SessionTurn(turn3Id, "t3-plain-start");
+        turn3.AddRun(new SessionRun(run3Id, sessionId, turn3Id));
+        session.AddTurn(turn3);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        await writer.AppendRecordsAsync([
+            AmendmentRecord(new RunAmendment
+            {
+                Id          = Guid.NewGuid().ToString("N"),
+                TurnId      = turn3Id,
+                RunId       = run3Id,
+                Text        = "t3-early-text-amend",
+                DisplayText = "t3-early-text-amend"
+            })
+        ], token);
+        await catalog.EnsureFreshAsync(token);
+        Assert.That(catalog.FullScanCount, Is.EqualTo(baselineScans), "T3 尚未出现图片时仍按纯文本增量处理。");
+
+        var img3     = MultimodalWireTests.SingleImageInput();
+        var amend3Id = Guid.NewGuid().ToString("N");
+        var fact3    = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn3Id, amend3Id, 0, img3.Input);
+        await writer.SaveImagesAsync(img3, token);
+        await writer.AppendRecordsAsync([
+            fact3.ToRecord(),
+            AmendmentRecord(new RunAmendment
+            {
+                Id           = amend3Id,
+                TurnId       = turn3Id,
+                RunId        = run3Id,
+                Text         = fact3.ValidateAndGetText(),
+                DisplayText  = fact3.ValidateAndGetText(),
+                ImageInputId = img3.Input.Id
+            })
+        ], token);
+        await catalog.EnsureFreshAsync(token);
+        Assert.That(catalog.FullScanCount, Is.GreaterThan(baselineScans), "同 Run 后续出现未绑定图片补充时必须进入恢复路径。");
+        var afterT3 = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 30, SessionHistoryReader.MaxPageBytes), token);
+        var t3Users = afterT3.Items.Where(i => i.TurnId == turn3Id && i.Kind == SessionHistoryKind.User).ToArray();
+        Assert.That(t3Users.Select(i => i.Text),
+                    Is.EqualTo(new[] { "t3-plain-start", "t3-early-text-amend", fact3.ValidateAndGetText() }));
+        Assert.That(t3Users[2].ImageInput?.Id, Is.EqualTo(img3.Input.Id));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         Review6 F3（Core）：较早轮次 T1 缺失正式用户 history 使目录处于恢复状态，随后同一目录实例增量合并
+    ///         完整含图轮次 T2 并产出落在 T2 图片消息上的分页游标；当后续 T3 追加未绑定图片输入触发恢复重建后，
+    ///         原样使用该旧游标继续翻页不得抛“游标位置无效”异常，且返回结果与严格 <see cref="SessionHistoryReader" />
+    ///         在相同固定前缀上逐项一致、不重不漏、不越界。
+    ///     </para>
+    ///     <para>
+    ///         Review6 F3 (Core): when earlier turn T1 lacks formal user history (putting the catalog in recovery mode),
+    ///         appending a complete image turn T2 through the same catalog instance and taking a pagination cursor that
+    ///         lands on T2's image message must remain valid after a subsequent recovery rebuild triggered by T3,
+    ///         matching strict <see cref="SessionHistoryReader" /> item-for-item over the fixed prefix without duplicates,
+    ///         omissions, or leakage.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_ReadPage_OldCursorOnIncrementallyMergedImageTurnSurvivesSubsequentRecoveryRebuild()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        var       turn1Id   = Guid.NewGuid().ToString("N");
+        var       run1Id    = Guid.NewGuid().ToString("N");
+        var       turn2Id   = Guid.NewGuid().ToString("N");
+        var       run2Id    = Guid.NewGuid().ToString("N");
+        var       turn3Id   = Guid.NewGuid().ToString("N");
+        var       run3Id    = Guid.NewGuid().ToString("N");
+        var       token     = TestContext.CurrentContext.CancellationToken;
+
+        var img1    = MultimodalWireTests.SingleImageInput();
+        var img2    = MultimodalWireTests.SingleImageInput();
+        var img3    = MultimodalWireTests.SingleImageInput();
+        var fact1   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn1Id, null, 0, img1.Input);
+        var fact2   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn2Id, null, 0, img2.Input);
+        var fact3   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn3Id, null, 0, img3.Input);
+        var session = new ChatSession(sessionId, dir.Root,
+                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                               ChatApiKind.ChatCompletions));
+        var turn1 = new SessionTurn(turn1Id, fact1.ValidateAndGetText()) { ImageInput = fact1 };
+        turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
+        session.AddTurn(turn1);
+
+        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        // 1. T1 含图且真实缺失正式 User history -> 建立目录进入 RequiresRecovery 恢复路径。
+        await writer.SaveImagesAsync(img1, token);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.Final, "t1-ans"))
+        ], token);
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.FullScanCount, Is.EqualTo(3));
+
+        // 2. 保持同一目录实例，追加完整配对的含图轮次 T2（输入来源与正式 history 分属不同批次）。
+        var turn2 = new SessionTurn(turn2Id, fact2.ValidateAndGetText()) { ImageInput = fact2 };
+        turn2.AddRun(new SessionRun(run2Id, sessionId, turn2Id));
+        session.AddTurn(turn2);
+        await writer.SaveImagesAsync(img2, token);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, fact2.ValidateAndGetText()) with
+            {
+                ImageInput = img2.Input
+            }),
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.Final, "t2-ans"))
+        ], token);
+
+        await catalog.EnsureFreshAsync(token);
+
+        // 3. 在 T2 图片用户记录上精确停下分页游标（limit = 3：t1-img, t1-ans, t2-img）。
+        var page1 = await catalog.ReadPageAsync(3, null, token);
+        Assert.That(page1.Items, Has.Count.EqualTo(3));
+        Assert.That(page1.Items[2].ImageInput?.Id, Is.EqualTo(img2.Input.Id));
+        Assert.That(page1.NextCursor, Is.Not.Null);
+        var oldCursor = page1.NextCursor!;
+
+        // 4. 追加 T3 未绑定图片输入并 EnsureFreshAsync 触发恢复重建。
+        var turn3 = new SessionTurn(turn3Id, fact3.ValidateAndGetText()) { ImageInput = fact3 };
+        turn3.AddRun(new SessionRun(run3Id, sessionId, turn3Id));
+        session.AddTurn(turn3);
+        await writer.SaveImagesAsync(img3, token);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        await catalog.EnsureFreshAsync(token);
+
+        // 5. 原样使用第 3 步旧游标继续翻页：必须不抛“游标位置无效”异常、准确返回 t2-ans 且绝不泄露 T3。
+        var page2 = await catalog.ReadPageAsync(10, oldCursor, token);
+        Assert.That(page2.Items.Select(i => i.Text), Is.EqualTo(new[] { "t2-ans" }));
+        Assert.That(page2.NextCursor, Is.Null);
+        Assert.That(page2.UpperSequence, Is.EqualTo(oldCursor.UpperSequence));
+
+        // 6. 与严格 SessionHistoryReader 在相同旧前缀上的结果与游标位置逐项一致。
+        var reader = new SessionHistoryReader();
+        var strictPage1 = await reader.ReadPageAsync(dir.Root, sessionId, 3, null, token);
+        Assert.That(page1.Items.Select(i => i.Id), Is.EqualTo(strictPage1.Items.Select(i => i.Id)));
+        Assert.That(oldCursor.LastSequence, Is.EqualTo(strictPage1.NextCursor!.LastSequence));
+        Assert.That(oldCursor.LastRecordIndex, Is.EqualTo(strictPage1.NextCursor.LastRecordIndex));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         Review6 F3（全位置游标矩阵、连续多次恢复重建与安全边界）：覆盖 <c>limit = 1</c> 下游标停在图片首条、
+    ///         图片补充、同批多条同正文纯文本补充与普通 Final/Process 的全部位置；验证后续连续多次恢复重建、
+    ///         旧游标翻页期间继续追加、非法游标拒绝以及会话删除拒绝均严格成立。
+    ///     </para>
+    ///     <para>
+    ///         Review6 F3 (full-position cursor matrix, repeated recovery rebuilds &amp; safety checks): exercises
+    ///         <c>limit = 1</c> cursors landing on initial image, image amendment, same-body plain-text amendments, and
+    ///         Final/Process records across repeated recovery rebuilds, concurrent appends during paging, invalid-cursor
+    ///         rejection, and deleted-session rejection.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_ReadPage_AllCursorPositionsSurviveRepeatedRebuildsAndStillRejectInvalidOrDeleted()
+    {
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        var       turn1Id   = Guid.NewGuid().ToString("N");
+        var       run1Id    = Guid.NewGuid().ToString("N");
+        var       turn2Id   = Guid.NewGuid().ToString("N");
+        var       run2Id    = Guid.NewGuid().ToString("N");
+        var       token     = TestContext.CurrentContext.CancellationToken;
+
+        var img1    = MultimodalWireTests.SingleImageInput();
+        var imgA    = MultimodalWireTests.SingleImageInput();
+        var fact1   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn1Id, null, 0, img1.Input);
+        var amendA  = Guid.NewGuid().ToString("N");
+        var factA   = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn1Id, amendA, 0, imgA.Input);
+        var session = new ChatSession(sessionId, dir.Root,
+                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                               ChatApiKind.ChatCompletions));
+        var turn1 = new SessionTurn(turn1Id, fact1.ValidateAndGetText()) { ImageInput = fact1 };
+        turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
+        session.AddTurn(turn1);
+
+        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        // 1. T1 完整含图首条 + 图片补充 + 两条同批同正文纯文本补充 + Process + Final（初始 RequiresRecovery = false）。
+        await writer.SaveImagesAsync(img1, token);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        await writer.SaveImagesAsync(imgA, token);
+        await writer.AppendRecordsAsync([
+            factA.ToRecord(),
+            AmendmentRecord(new RunAmendment
+            {
+                Id = amendA, TurnId = turn1Id, RunId = run1Id,
+                Text = factA.ValidateAndGetText(), DisplayText = factA.ValidateAndGetText(),
+                ImageInputId = imgA.Input.Id
+            })
+        ], token);
+        await writer.AppendRecordsAsync([
+            AmendmentRecord(new RunAmendment
+            {
+                Id = Guid.NewGuid().ToString("N"), TurnId = turn1Id, RunId = run1Id,
+                Text = "继续", DisplayText = "继续"
+            }),
+            AmendmentRecord(new RunAmendment
+            {
+                Id = Guid.NewGuid().ToString("N"), TurnId = turn1Id, RunId = run1Id,
+                Text = "继续", DisplayText = "继续"
+            })
+        ], token);
+        await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, fact1.ValidateAndGetText()) with
+            {
+                ImageInput = img1.Input
+            }),
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, factA.ValidateAndGetText()) with
+            {
+                ImageInput = imgA.Input
+            }),
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, "继续")),
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.User, "继续")),
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.Process, "thinking-step")),
+            HistoryRecord(HistoryItem(sessionId, turn1Id, run1Id, SessionHistoryKind.Final, "t1-done"))
+        ], token);
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+
+        // 2. 用 limit = 1 逐项采集 6 条记录之后每个位置产生的真实旧游标（覆盖图片首发/图片补充/同正文补充/Process）。
+        var prefixItems   = new List<SessionHistoryItem>();
+        var savedCursors  = new List<(int SeenCount, SessionHistoryCursor Cursor)>();
+        SessionHistoryCursor? walk = null;
+        while (true)
+        {
+            var page = await catalog!.ReadPageAsync(1, walk, token);
+            prefixItems.AddRange(page.Items);
+            if (page.NextCursor is null) break;
+            savedCursors.Add((prefixItems.Count, page.NextCursor));
+            walk = page.NextCursor;
+        }
+
+        Assert.That(prefixItems, Has.Count.EqualTo(6));
+        Assert.That(savedCursors, Has.Count.EqualTo(6));
+
+        // 3. 第一次恢复重建：T2 写入未绑定图片输入（RequiresRecovery 从 false 翻转为 true，移动 T1 全部坐标！）。
+        var img2  = MultimodalWireTests.SingleImageInput();
+        var fact2 = new SessionImageInputFact(SessionImageInputFact.SchemaName, turn2Id, null, 0, img2.Input);
+        var turn2 = new SessionTurn(turn2Id, fact2.ValidateAndGetText()) { ImageInput = fact2 };
+        turn2.AddRun(new SessionRun(run2Id, sessionId, turn2Id));
+        session.AddTurn(turn2);
+        await writer.SaveImagesAsync(img2, token);
+        await writer.CommitAsync(session, new ConversationContext(), token);
+        await catalog.EnsureFreshAsync(token);
+
+        // 4. 第二次恢复重建：补写 T2 正式 history（RequiresRecovery 再翻回 false！）。
+        await writer.AppendRecordsAsync([
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.User, fact2.ValidateAndGetText()) with
+            {
+                ImageInput = img2.Input
+            }),
+            HistoryRecord(HistoryItem(sessionId, turn2Id, run2Id, SessionHistoryKind.Final, "t2-done"))
+        ], token);
+        await catalog.EnsureFreshAsync(token);
+
+        // 5. 所有 5 个旧游标在经历两次恢复翻转及翻页期间继续追加后，均必须精确读出旧前缀剩余条目，不重不漏不越界。
+        foreach (var (seenCount, cursor) in savedCursors)
+        {
+            var remainder = new List<SessionHistoryItem>();
+            var cur       = cursor;
+            while (cur is not null)
+            {
+                var p = await catalog.ReadPageAsync(1, cur, token);
+                remainder.AddRange(p.Items);
+                Assert.That(p.UpperSequence, Is.EqualTo(cursor.UpperSequence));
+                cur = p.NextCursor;
+            }
+
+            Assert.That(remainder.Select(i => i.Id),
+                        Is.EqualTo(prefixItems.Skip(seenCount).Select(i => i.Id)),
+                        $"旧游标（已读 {seenCount} 条）在多次恢复重建后必须精确返回剩余旧前缀条目。");
+        }
+
+        // 6. 无效游标（跨会话或不存在的位置）仍被严格拒绝。
+        var wrongSession = new SessionHistoryCursor(Guid.NewGuid().ToString("N"), savedCursors[0].Cursor.UpperSequence,
+                                                    savedCursors[0].Cursor.LastSequence,
+                                                    savedCursors[0].Cursor.LastRecordIndex, null);
+        Assert.That(async () => await catalog.ReadPageAsync(1, wrongSession, token),
+                    Throws.TypeOf<SessionStoreException>());
+        var bogusPosition = new SessionHistoryCursor(sessionId, savedCursors[0].Cursor.UpperSequence,
+                                                     savedCursors[0].Cursor.UpperSequence, 999, null);
+        Assert.That(async () => await catalog.ReadPageAsync(1, bogusPosition, token),
+                    Throws.TypeOf<SessionStoreException>());
+
+        // 7. 已删除会话（移入待删墓碑目录）拒绝通过旧游标读取。
+        var logPath = writer.SnapshotPath;
+        writer.Dispose();
+        var pending = Path.Combine(dir.Root, ".pending-session-deletions");
+        Directory.CreateDirectory(pending);
+        File.Move(logPath, Path.Combine(pending, sessionId + SessionStoreWriter.LogFileSuffix));
+        Assert.That(async () => await catalog.ReadPageAsync(1, savedCursors[0].Cursor, token),
+                    Throws.TypeOf<SessionStoreException>());
+    }
+
+    private static SessionLogRecord AmendmentRecord(RunAmendment amendment) =>
+        new(string.Empty, "run-amendment",
+            JsonSerializer.SerializeToElement(amendment, SessionLogJsonContext.Default.RunAmendment));
+
     private static async Task<SessionStoreWriter> CreateWriterAsync(string directory, string sessionId)
     {
         var session = new ChatSession(sessionId, directory,
