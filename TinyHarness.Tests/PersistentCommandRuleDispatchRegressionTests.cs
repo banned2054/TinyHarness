@@ -906,6 +906,308 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
         Assert.That(loaded.FileError, Does.Contain("duplicate JSON key"));
     }
 
+    [Test]
+    public async Task CancelWhileWaitingForCommandRuleLock_LeavesCallKnownNotStartedWithoutCountingDispatch()
+    {
+        using var root         = new TestTempDir();
+        using var cancellation = new CancellationTokenSource();
+        var (workspace, _, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "target");
+        await SaveProbeRuleAsync(rules, workspace, executable);
+        var backend = new RecordingBackend();
+        var tool    = CreateGuardedShell(workspace, backend);
+        var model   = ScriptTool("shell", HostDirectArguments(executable));
+
+        FileStream? heldLock = null;
+        try
+        {
+            var loop = new AgentLoop(model, new ToolRegistry([tool]),
+                                     new AgentOptions { Model = "scripted", MaxAgentSteps = 3, DefaultToolTimeoutSeconds = 15 },
+                                     CreateEngine(workspace, rules),
+                                     new Approver(_ => ApprovalResolution.Denied("rule should match")),
+                                     recorder: null, events: null, context: null,
+                                     executionCheckpoint: async (_, _) =>
+                                     {
+                                         // 在规则已命中并通过授权、即将进入 AcquireExecutionLockAsync 前占住跨进程规则锁。
+                                         heldLock = await PersistentCommandRuleStore.OpenLockAsync(
+                                             rules.RulesFilePath, CancellationToken.None);
+                                         _ = Task.Run(async () =>
+                                         {
+                                             await Task.Delay(50);
+                                             cancellation.Cancel();
+                                         });
+                                     });
+
+            var result = await loop.RunTurnAsync("system", "run matched rule", cancellation.Token);
+
+            Assert.That(heldLock, Is.Not.Null);
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled), result.Error);
+            Assert.That(result.ToolExecutions, Is.Zero);
+            Assert.That(backend.Execution, Is.Null);
+            var record = TestAssert.Single(result.ToolCalls!);
+            Assert.That(record.State, Is.EqualTo(ToolCallExecutionState.KnownNotStarted));
+            Assert.That(ChatHistoryInvariants.LastCompleteBoundary(loop.History), Is.EqualTo(loop.History.Count));
+            Assert.That(loop.History.Single(m => m.Role == ChatRole.Tool).Content,
+                        Does.Contain("cancelled before this call started"));
+        }
+        finally
+        {
+            if (heldLock is not null) await heldLock.DisposeAsync();
+        }
+    }
+
+    [TestCase("cancel")]
+    [TestCase("amendment")]
+    public async Task ApproveAndSave_FinalLaunchWindowBlock_StillReportsAlreadyCommittedRule(string interruption)
+    {
+        using var root         = new TestTempDir();
+        using var cancellation = new CancellationTokenSource();
+        var (workspace, configPath, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "target");
+        var backend    = new RecordingBackend();
+        var tool       = CreateGuardedShell(workspace, backend);
+        var model      = ScriptTool("shell", HostDirectArguments(executable));
+        var run        = new SessionRun("run", "session", "turn");
+        var applied    = 0;
+        using var control = new SessionRunControl(run, (_, _) =>
+        {
+            applied++;
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+        control.Ready();
+
+        var gateAcquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGate  = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? pendingAmendment = null;
+        var   sawPostCommit    = false;
+        var boundary = new DispatchInstructionBoundary(async token =>
+        {
+            _ = token;
+            if (!File.Exists(configPath) || sawPostCommit) return Unchanged;
+
+            sawPostCommit = true;
+            // 规则已落盘：占住补充受理锁且暂不入队，让主循环通过前序复核并停在 StartToolAsync 的最终启动窗口。
+            pendingAmendment = EnqueueAmendmentAsync(control, run, CancellationToken.None, async () =>
+            {
+                gateAcquired.TrySetResult();
+                await releaseGate.Task.WaitAsync(cancellation.Token).ConfigureAwait(false);
+            });
+            await gateAcquired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(50);
+                if (interruption == "cancel") cancellation.Cancel();
+                else releaseGate.TrySetResult();
+            });
+            return Unchanged;
+        });
+        var recorder = new RuleSaveRecorder((_, _) => { });
+        var loop = CreateLoop(model, tool, CreateEngine(workspace, rules),
+                              new Approver(_ => ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact)),
+                              boundary, control, recorder: recorder);
+
+        AgentResult result;
+        try
+        {
+            result = await loop.RunTurnAsync("system", "approve and save", cancellation.Token);
+        }
+        finally
+        {
+            releaseGate.TrySetResult();
+            if (pendingAmendment is not null)
+                await pendingAmendment.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        Assert.That(sawPostCommit, Is.True);
+        Assert.That(backend.Execution, Is.Null);
+        Assert.That(IsLocked(PersistentCommandRuleStore.GetLockFilePath(rules.RulesFilePath)), Is.False);
+        Assert.That(result.ToolExecutions, Is.EqualTo(1));
+        Assert.That(result.ToolCalls!.Single().State, Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
+        Assert.That(recorder.Result?.Content, Does.Contain("was saved").And.Contain("command was not started"));
+        var loaded = await rules.LoadAsync(CancellationToken.None);
+        Assert.That(loaded.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.Active));
+        if (interruption == "cancel")
+        {
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled), result.Error);
+            Assert.That(ChatHistoryInvariants.LastCompleteBoundary(loop.History), Is.EqualTo(loop.History.Count));
+            Assert.That(loop.History.Single(m => m.Role == ChatRole.Tool).Content,
+                        Does.Contain("was saved").And.Contain("command was not started"));
+        }
+        else
+        {
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
+            Assert.That(applied, Is.EqualTo(1));
+            Assert.That(LastToolMessage(model), Does.Contain("was saved").And.Contain("command was not started"));
+        }
+    }
+
+    [TestCase("amendment")]
+    [TestCase("cancel")]
+    public async Task ApproveAndSave_FinalLaunchWindowBlock_ResultPersistenceFailure_StopsRunWithoutDroppingWarning(
+        string interruption)
+    {
+        using var root         = new TestTempDir();
+        using var cancellation = new CancellationTokenSource();
+        var (workspace, configPath, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "target");
+        var backend    = new RecordingBackend();
+        var shellTool  = CreateGuardedShell(workspace, backend);
+        var laterTool  = new FakeTool("later");
+        var model      = new FakeChatClient();
+        model.Enqueue([
+            new ChatStreamEvent
+            {
+                Kind                 = ChatStreamEventKind.ToolCallDelta, ToolCallIndex = 0, ToolCallId = "shell_1",
+                ToolCallFunctionName = "shell", ToolCallArgumentsDelta                  = HostDirectArguments(executable)
+            },
+            new ChatStreamEvent
+            {
+                Kind                 = ChatStreamEventKind.ToolCallDelta, ToolCallIndex = 1, ToolCallId = "later_2",
+                ToolCallFunctionName = "later", ToolCallArgumentsDelta                  = "{}"
+            },
+            new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" }
+        ]);
+        model.Enqueue(FakeChatClient.Text("unexpected follow-up"));
+
+        var run     = new SessionRun("run", "session", "turn");
+        var applied = 0;
+        using var control = new SessionRunControl(run, (_, _) =>
+        {
+            applied++;
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+        control.Ready();
+
+        var gateAcquired     = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGate      = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? pendingAmendment = null;
+        var   sawPostCommit    = false;
+        var boundary = new DispatchInstructionBoundary(async token =>
+        {
+            _ = token;
+            if (!File.Exists(configPath) || sawPostCommit) return Unchanged;
+
+            sawPostCommit = true;
+            pendingAmendment = EnqueueAmendmentAsync(control, run, CancellationToken.None, async () =>
+            {
+                gateAcquired.TrySetResult();
+                await releaseGate.Task.WaitAsync(cancellation.Token).ConfigureAwait(false);
+            });
+            await gateAcquired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(50);
+                if (interruption == "cancel") cancellation.Cancel();
+                else releaseGate.TrySetResult();
+            });
+            return Unchanged;
+        });
+        var recorder = new RuleSaveRecorder((_, _) => { }, _ => throw new IOException("injected rule result fault"));
+        var loop = new AgentLoop(model, new ToolRegistry([shellTool, laterTool]),
+                                 new AgentOptions { Model = "scripted", MaxAgentSteps = 3, DefaultToolTimeoutSeconds = 15 },
+                                 CreateEngine(workspace, rules),
+                                 new Approver(request => request.Preparation.ToolName == "shell"
+                                     ? ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact)
+                                     : ApprovalResolution.Granted(GrantScope.SingleOperation)),
+                                 recorder: recorder, events: null, context: null, executionCheckpoint: null,
+                                 instructionBoundary: boundary, control: control);
+
+        AgentResult result;
+        try
+        {
+            result = await loop.RunTurnAsync("system", "approve and save then later", cancellation.Token);
+        }
+        finally
+        {
+            releaseGate.TrySetResult();
+            if (pendingAmendment is not null)
+                await pendingAmendment.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        Assert.That(sawPostCommit, Is.True);
+        Assert.That(backend.Execution, Is.Null);
+        Assert.That(laterTool.ExecuteCount, Is.Zero);
+        Assert.That(applied, Is.Zero);
+        Assert.That(model.Requests, Is.EqualTo(1));
+        Assert.That(result.Status, Is.EqualTo(interruption == "cancel" ? AgentStatus.Cancelled : AgentStatus.Failed));
+        Assert.That(result.PersistenceWarning, Does.Contain("injected rule result fault"));
+        Assert.That(result.Error, Does.Contain("was saved")
+                                      .And.Contain("command was not started")
+                                      .And.Contain("not reliably recorded"));
+        Assert.That(result.ToolExecutions, Is.EqualTo(1));
+        var shellRecord = result.ToolCalls!.Single(call => call.CallId == "shell_1");
+        var laterRecord = result.ToolCalls!.Single(call => call.CallId == "later_2");
+        Assert.That(shellRecord.State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+        Assert.That(shellRecord.SideEffects, Is.True);
+        Assert.That(laterRecord.State, Is.EqualTo(ToolCallExecutionState.KnownNotStarted));
+        Assert.That(ChatHistoryInvariants.LastCompleteBoundary(loop.History), Is.EqualTo(loop.History.Count));
+        Assert.That(loop.History.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "shell_1" }).Content,
+                    Does.Contain("was saved").And.Contain("command was not started"));
+        Assert.That(loop.History.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "later_2" }).Content,
+                    Does.Contain(interruption == "cancel"
+                        ? "cancelled before this call started"
+                        : "could not be reliably recorded"));
+        var loaded = await rules.LoadAsync(CancellationToken.None);
+        Assert.That(loaded.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.Active));
+    }
+
+    [TestCase("audit cancellation")]
+    [TestCase("post-commit recheck cancellation")]
+    public async Task ApproveAndSave_PostCommitCancelAndResultPersistenceFailure_LeavesUnknownResult(string cancelPoint)
+    {
+        using var root         = new TestTempDir();
+        using var cancellation = new CancellationTokenSource();
+        var (workspace, configPath, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "target");
+        var backend    = new RecordingBackend();
+        var tool       = CreateGuardedShell(workspace, backend);
+        var model      = ScriptTool("shell", HostDirectArguments(executable));
+        var boundary = new DispatchInstructionBoundary(token =>
+        {
+            if (cancelPoint == "post-commit recheck cancellation" && File.Exists(configPath))
+            {
+                cancellation.Cancel();
+                token.ThrowIfCancellationRequested();
+            }
+
+            return Task.FromResult(Unchanged);
+        });
+        var recorder = new RuleSaveRecorder(
+            (outcome, token) =>
+            {
+                if (cancelPoint != "audit cancellation" ||
+                    !outcome.Contains("saved persistent-rule", StringComparison.Ordinal))
+                    return;
+                Assert.That(File.Exists(configPath), Is.True);
+                cancellation.Cancel();
+                token.ThrowIfCancellationRequested();
+            },
+            _ => throw new IOException("injected post-commit result fault"));
+        var loop = CreateLoop(model, tool, CreateEngine(workspace, rules), new Approver(_ =>
+            ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact)), boundary,
+            recorder: recorder);
+
+        var result = await loop.RunTurnAsync("system", "approve and save", cancellation.Token);
+
+        Assert.That(backend.Execution, Is.Null);
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled));
+        Assert.That(result.ToolExecutions, Is.EqualTo(1));
+        var record = TestAssert.Single(result.ToolCalls!);
+        // 即使 CheckFinalDispatchAsync 的取消捕获曾把记录标为 KnownNotStarted，
+        // 已提交规则的结果落盘失败后仍须保持 UnknownResult，避免绕过检查阻断。
+        Assert.That(record.State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+        Assert.That(record.SideEffects, Is.True);
+        Assert.That(result.PersistenceWarning, Does.Contain("injected post-commit result fault"));
+        Assert.That(result.Error, Does.Contain("was saved")
+                                      .And.Contain("command was not started")
+                                      .And.Contain("not reliably recorded"));
+        Assert.That(ChatHistoryInvariants.LastCompleteBoundary(loop.History), Is.EqualTo(loop.History.Count));
+        Assert.That(loop.History.Single(m => m.Role == ChatRole.Tool).Content,
+                    Does.Contain("was saved").And.Contain("command was not started"));
+        var loaded = await rules.LoadAsync(CancellationToken.None);
+        Assert.That(loaded.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.Active));
+    }
+
     private static InstructionBoundaryCheck Unchanged => new(InstructionBoundaryStatus.Unchanged, null, null, null);
 
     private static async Task EnqueueAmendmentAsync(
@@ -1050,7 +1352,8 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
         }
     }
 
-    private sealed class RuleSaveRecorder(Action<string, CancellationToken> onPermission) : IRunRecorder
+    private sealed class RuleSaveRecorder(
+        Action<string, CancellationToken> onPermission, Action<ToolResult>? onResult = null) : IRunRecorder
     {
         public ToolResult? Result { get; private set; }
 
@@ -1070,6 +1373,7 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
         public Task RecordResultAsync(ToolPreparation preparation, ToolResult result, CancellationToken cancellationToken)
         {
             Result = result;
+            onResult?.Invoke(result);
             return Task.CompletedTask;
         }
 

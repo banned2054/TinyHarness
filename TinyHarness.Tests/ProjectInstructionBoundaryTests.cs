@@ -1109,6 +1109,181 @@ public class ProjectInstructionBoundaryTests
             new(InstructionBoundaryStatus.Unchanged, null, null, null);
     }
 
+    [Test]
+    public async Task CancelDuringRecheckBeforeDispatchAfterFirstTool_PairsRemainingCallsAndPreservesFirstToolResult()
+    {
+        using var dir       = new TestTempDir();
+        using var cts       = new CancellationTokenSource();
+        var       firstPath = dir.WriteFile("first.txt", "before\n");
+        var       editTool  = new EditFileTool(dir.Workspace);
+        var       laterTool = new FakeTool("later");
+        var       editArgs  = new JsonObject
+        {
+            ["path"]        = "first.txt",
+            ["target"]      = "before",
+            ["replacement"] = "after"
+        }.ToJsonString();
+        var client = new FakeChatClient();
+        client.Enqueue([
+            new ChatStreamEvent
+            {
+                Kind                 = ChatStreamEventKind.ToolCallDelta, ToolCallIndex = 0, ToolCallId = "edit_1",
+                ToolCallFunctionName = "edit_file", ToolCallArgumentsDelta              = editArgs
+            },
+            new ChatStreamEvent
+            {
+                Kind                 = ChatStreamEventKind.ToolCallDelta, ToolCallIndex = 1, ToolCallId = "later_2",
+                ToolCallFunctionName = "later", ToolCallArgumentsDelta                  = "{}"
+            },
+            new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" }
+        ]);
+        client.Enqueue(FakeChatClient.Text("continued with complete tool history"));
+
+        var boundary = new CancelOnSecondDispatchRecheckBoundary(cts, firstPath);
+        var loop = new AgentLoop(client, new ToolRegistry([editTool, laterTool]), Options(),
+                                 null, null, null, null, null, null, boundary);
+
+        var cancelled = await loop.RunTurnAsync("sys", "edit then later", cts.Token);
+
+        Assert.That(cancelled.Status, Is.EqualTo(AgentStatus.Cancelled));
+        Assert.That(cancelled.ToolCalls!.Single(call => call.CallId == "edit_1").State,
+                    Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
+        Assert.That(cancelled.ToolCalls!.Single(call => call.CallId == "later_2").State,
+                    Is.EqualTo(ToolCallExecutionState.KnownNotStarted));
+        Assert.That(await File.ReadAllTextAsync(firstPath), Is.EqualTo("after\n"));
+        Assert.That(laterTool.ExecuteCount, Is.Zero);
+        Assert.That(ChatHistoryInvariants.LastCompleteBoundary(loop.History), Is.EqualTo(loop.History.Count));
+        Assert.That(loop.History.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "edit_1" }).Content,
+                    Does.Contain("Edited first.txt"));
+        Assert.That(loop.History.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "later_2" }).Content,
+                    Does.Contain("cancelled before this call started"));
+
+        // 紧接着续聊：第一条已提交编辑与第二条未启动结果都在发给模型的上下文中，未被尾部回退抹除。
+        var followUp = await loop.RunTurnAsync("sys", "continue", CancellationToken.None);
+        Assert.That(followUp.Status, Is.EqualTo(AgentStatus.Completed));
+        var nextMessages = client.RequestLog[1].Messages;
+        Assert.That(nextMessages.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "edit_1" }).Content,
+                    Does.Contain("Edited first.txt"));
+        Assert.That(nextMessages.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "later_2" }).Content,
+                    Does.Contain("cancelled before this call started"));
+    }
+
+    [Test]
+    public async Task CancelDuringCheckToolRoundPreflight_RecordsKnownNotStartedWithoutTriggeringInspection()
+    {
+        using var workspace = new TestTempDir();
+        using var directory = new TestTempDir();
+        using var cts       = new CancellationTokenSource();
+        workspace.WriteFile("first.txt", "before\n");
+        var editTool = new EditFileTool(workspace.Workspace);
+        var editArgs = new JsonObject
+        {
+            ["path"]        = "first.txt",
+            ["target"]      = "before",
+            ["replacement"] = "after"
+        }.ToJsonString();
+        var client = new FakeChatClient();
+        client.Enqueue(FakeChatClient.ToolCall("edit_file", editArgs, "edit_1"));
+
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Model);
+        var context = new TinyHarness.Core.Services.Context.ConversationContext(Options().Context);
+        var turn    = new SessionTurn(Guid.NewGuid().ToString("N"), "edit during preflight");
+        var run     = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
+        turn.AddRun(run);
+        session.AddTurn(turn);
+
+        string sessionId;
+        using (var writer = new SessionStoreWriter(directory.Root, session.Id))
+        {
+            var recorder = new SessionLogRunRecorder(writer, session.Id, turn.Id, run.Id,
+                                                     token => writer.CommitAsync(session, context, token));
+            var boundary = new CancelInCheckToolRoundBoundary(cts);
+            var loop = new AgentLoop(client, new ToolRegistry([editTool]), Options(),
+                                     null, null, recorder, null, context, null, boundary);
+
+            var result = await loop.RunTurnAsync("sys", "edit during preflight", cts.Token);
+            run.Finish(result);
+
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled));
+            Assert.That(result.ToolExecutions, Is.Zero);
+            var record = TestAssert.Single(result.ToolCalls!);
+            Assert.That(record.CallId, Is.EqualTo("edit_1"));
+            Assert.That(record.InvocationId, Is.EqualTo("call-00000001"));
+            Assert.That(record.Capability, Is.EqualTo("filesystem.write"));
+            Assert.That(record.SideEffects, Is.True);
+            Assert.That(record.State, Is.EqualTo(ToolCallExecutionState.KnownNotStarted));
+
+            await writer.CommitAsync(session, context, CancellationToken.None);
+            sessionId = session.Id;
+        }
+
+        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+                                                                        CancellationToken.None);
+        var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, "sys");
+        Assert.That(restored.NeedsInspection, Is.Null);
+        Assert.That(restored.RewoundTail, Is.True);
+    }
+
+    private sealed class CancelInCheckToolRoundBoundary(CancellationTokenSource cts) : IAgentInstructionBoundary
+    {
+        public Task PrepareUserContextAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<ProjectInstructionsChanged?> ConfirmInitialCommitAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<ProjectInstructionsChanged?>(null);
+
+        public Task<ProjectInstructionsChanged?> RefreshBeforeModelRequestAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<ProjectInstructionsChanged?>(null);
+
+        public Task<InstructionBoundaryCheck> CheckToolRoundAsync(
+            IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken)
+        {
+            cts.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new InstructionBoundaryCheck(InstructionBoundaryStatus.Unchanged, null, null, null));
+        }
+
+        public Task<InstructionBoundaryCheck> RecheckBeforeDispatchAsync(
+            IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken) =>
+            Task.FromResult(new InstructionBoundaryCheck(InstructionBoundaryStatus.Unchanged, null, null, null));
+
+        public Task<ProjectInstructionsChanged?> ApplyToolRoundUpdateAsync(
+            IReadOnlyList<ToolCallRecord> records, CancellationToken cancellationToken) =>
+            Task.FromResult<ProjectInstructionsChanged?>(null);
+    }
+
+    private sealed class CancelOnSecondDispatchRecheckBoundary(CancellationTokenSource cts, string firstPath)
+        : IAgentInstructionBoundary
+    {
+        public Task PrepareUserContextAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<ProjectInstructionsChanged?> ConfirmInitialCommitAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<ProjectInstructionsChanged?>(null);
+
+        public Task<ProjectInstructionsChanged?> RefreshBeforeModelRequestAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<ProjectInstructionsChanged?>(null);
+
+        public Task<InstructionBoundaryCheck> CheckToolRoundAsync(
+            IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken) =>
+            Task.FromResult(new InstructionBoundaryCheck(InstructionBoundaryStatus.Unchanged, null, null, null));
+
+        public Task<InstructionBoundaryCheck> RecheckBeforeDispatchAsync(
+            IReadOnlyList<ToolPreparation> preparations, CancellationToken cancellationToken)
+        {
+            // 等第一个工具实际完成磁盘编辑后，在第二个工具的派发前复检处注入取消。
+            if (File.ReadAllText(firstPath) == "after\n")
+            {
+                cts.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            return Task.FromResult(new InstructionBoundaryCheck(InstructionBoundaryStatus.Unchanged, null, null, null));
+        }
+
+        public Task<ProjectInstructionsChanged?> ApplyToolRoundUpdateAsync(
+            IReadOnlyList<ToolCallRecord> records, CancellationToken cancellationToken) =>
+            Task.FromResult<ProjectInstructionsChanged?>(null);
+    }
+
     // 模拟生产 Debug 诊断写入：工具启动决定的异步等待期间发生组合身份漂移。
     private sealed class ToolStartDecisionInstructionBoundary : IAgentInstructionBoundary
     {

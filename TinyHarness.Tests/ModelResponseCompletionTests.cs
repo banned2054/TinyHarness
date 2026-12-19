@@ -29,18 +29,23 @@ public sealed class ModelResponseCompletionTests
     public async Task UnusableAnswerFailsWithoutAppendingAssistant(
         string text, bool usage, bool reasoning, string? finishReason)
     {
-        var model = new FakeChatClient();
-        var events = new List<ChatStreamEvent>
-            { new() { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = text } };
-        if (reasoning)
-            events.Add(new ChatStreamEvent
-                           { Kind = ChatStreamEventKind.ReasoningDelta, ReasoningDelta = "private reasoning" });
-        events.Add(new ChatStreamEvent
+        var model          = new FakeChatClient();
+        var expectedTrials = string.Equals(finishReason, "stop", StringComparison.OrdinalIgnoreCase) ? 3 : 1;
+        for (var attempt = 0; attempt < expectedTrials; attempt++)
         {
-            Kind        = ChatStreamEventKind.End, FinishReason = finishReason,
-            InputTokens = usage ? 12 : null, OutputTokens       = usage ? 7 : null
-        });
-        model.Enqueue(events);
+            var events = new List<ChatStreamEvent>
+                { new() { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = text } };
+            if (reasoning)
+                events.Add(new ChatStreamEvent
+                               { Kind = ChatStreamEventKind.ReasoningDelta, ReasoningDelta = "private reasoning" });
+            events.Add(new ChatStreamEvent
+            {
+                Kind        = ChatStreamEventKind.End, FinishReason = finishReason,
+                InputTokens = usage ? 12 : null, OutputTokens       = usage ? 7 : null
+            });
+            model.Enqueue(events);
+        }
+
         var sink = new TestHostEventSink();
         var loop = new AgentLoop(model, new ToolRegistry([]), Options(), null, null, events : sink);
 
@@ -48,15 +53,21 @@ public sealed class ModelResponseCompletionTests
 
         Assert.That(result.Status, Is.EqualTo(AgentStatus.Failed));
         Assert.That(result.ToolExecutions, Is.Zero);
-        Assert.That(result.InputTokens, Is.EqualTo(usage ? (long?)12 : null));
-        Assert.That(result.OutputTokens, Is.EqualTo(usage ? (long?)7 : null));
-        Assert.That(model.Requests, Is.EqualTo(1));
+        Assert.That(result.InputTokens, Is.EqualTo(usage ? (long?)(12 * expectedTrials) : null));
+        Assert.That(result.OutputTokens, Is.EqualTo(usage ? (long?)(7 * expectedTrials) : null));
+        Assert.That(model.Requests, Is.EqualTo(expectedTrials));
         Assert.That(loop.History.Select(message => message.Role), Is.EqualTo([ChatRole.System, ChatRole.User]));
-        Assert.That(sink.Events.Count(e => e.Kind == HostEventKind.ModelRequestStarted), Is.EqualTo(1));
-        Assert.That(sink.Events.Count(e => e.Kind == HostEventKind.ModelRequestFinished), Is.EqualTo(1));
-        Assert.That(((ModelRequestProgress)
-                        sink.Events.Single(e => e.Kind == HostEventKind.ModelRequestFinished).Payload!).Outcome,
-                    Is.EqualTo("failed"));
+        Assert.That(sink.Events.Count(e => e.Kind == HostEventKind.ModelRequestStarted), Is.EqualTo(expectedTrials));
+        var finished = sink.Events.Where(e => e.Kind == HostEventKind.ModelRequestFinished)
+                           .Select(e => (ModelRequestProgress)e.Payload!).ToArray();
+        Assert.That(finished, Has.Length.EqualTo(expectedTrials));
+        Assert.That(finished.Select(item => item.Outcome), Is.All.EqualTo("failed"));
+        if (expectedTrials > 1)
+        {
+            Assert.That(result.Error, Does.Contain("finishReason=stop"));
+            Assert.That(result.Error, Does.Contain($"reasoningOnly={(reasoning ? "true" : "false")}"));
+            Assert.That(result.Error, Does.Contain("retries=2"));
+        }
     }
 
     /// <summary>
@@ -111,6 +122,8 @@ public sealed class ModelResponseCompletionTests
         var model = new FakeChatClient();
         model.Enqueue(FakeChatClient.ToolCall("probe", "{}"));
         model.Enqueue(FakeChatClient.ReasonedText("private reasoning", "rs_1", "opaque"));
+        model.Enqueue(FakeChatClient.ReasonedText("private reasoning", "rs_2", "opaque"));
+        model.Enqueue(FakeChatClient.ReasonedText("private reasoning", "rs_3", "opaque"));
         var    tool = new FakeTool("probe");
         string sessionId;
         using (var host = new ChatSessionHost(directory.Root, identity, Options(), model, new ToolRegistry([tool]),
@@ -165,6 +178,171 @@ public sealed class ModelResponseCompletionTests
         var finished =
             (ModelRequestProgress)sink.Events.Events.Single(e => e.Kind == HostEventKind.ModelRequestFinished).Payload!;
         Assert.That(finished.Outcome, Is.EqualTo(callerCancelled ? "cancelled" : "failed"));
+    }
+
+    [TestCase(1)]
+    [TestCase(2)]
+    public async Task EmptyStopResponse_PureIdenticalRetrySucceedsWithoutReplayingConfirmedTools(int emptyResponsesBeforeSuccess)
+    {
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.ToolCall("probe", "{}"));
+        for (var i = 0; i < emptyResponsesBeforeSuccess; i++)
+            model.Enqueue([
+                new ChatStreamEvent { Kind = ChatStreamEventKind.ReasoningDelta, ReasoningDelta = "thinking..." },
+                new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop", InputTokens = 10, OutputTokens = 5 }
+            ]);
+        model.Enqueue(FakeChatClient.Text("final answer after retry"));
+
+        var tool = new FakeTool("probe");
+        var loop = new AgentLoop(model, new ToolRegistry([tool]), Options());
+
+        var result = await loop.RunAsync("sys", "go", CancellationToken.None);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(result.FinalMessage, Is.EqualTo("final answer after retry"));
+        Assert.That(tool.ExecuteCount, Is.EqualTo(1));
+        Assert.That(result.ToolExecutions, Is.EqualTo(1));
+        Assert.That(model.Requests, Is.EqualTo(2 + emptyResponsesBeforeSuccess));
+        // 验证纯原样重试：所有空响应重试请求的消息列表与首次请求完全一致，未注入任何临时提示。
+        var firstPostToolRequest = model.RequestLog[1];
+        for (var i = 2; i < model.RequestLog.Count; i++)
+        {
+            Assert.That(model.RequestLog[i].Messages.Select(m => (m.Role, m.Content, m.ToolCallId)),
+                        Is.EqualTo(firstPostToolRequest.Messages.Select(m => (m.Role, m.Content, m.ToolCallId))));
+        }
+    }
+
+    [Test]
+    public async Task EmptyStopResponse_CancellingAfterFirstAttemptStopsImmediatelyWithoutRetry()
+    {
+        using var cts   = new CancellationTokenSource();
+        var       model = new FakeChatClient();
+        model.Enqueue([new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" }]);
+        model.Enqueue(FakeChatClient.Text("should not be requested"));
+        var sink = new CancelOnFinishSink(cts.Cancel);
+        var loop = new AgentLoop(model, new ToolRegistry([]), Options(), null, null, events : sink);
+
+        var result = await loop.RunAsync("sys", "go", cts.Token);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled));
+        Assert.That(model.Requests, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task EmptyStopResponse_RespectsModelRequestBudgetLimit()
+    {
+        var model = new FakeChatClient();
+        model.Enqueue([new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" }]);
+        model.Enqueue([new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" }]);
+        model.Enqueue(FakeChatClient.Text("over budget"));
+        var options = new AgentOptions
+        {
+            Model                     = "offline-test",
+            MaxAgentSteps             = 8,
+            DefaultToolTimeoutSeconds = 30,
+            Budget                    = new RunBudgetLimits { MaxModelRequests = 2 }
+        };
+        var loop = new AgentLoop(model, new ToolRegistry([]), options);
+
+        var result = await loop.RunAsync("sys", "go", CancellationToken.None);
+
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.BudgetLimitReached));
+        Assert.That(result.Budget!.LimitReason, Is.EqualTo("model-requests"));
+        Assert.That(model.Requests, Is.EqualTo(2));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task EmptyStopResponse_PauseBeforeRetryWaitsUntilResumedOrCancelled(bool cancelWhilePaused)
+    {
+        var model = new FakeChatClient();
+        model.Enqueue([new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" }]);
+        model.Enqueue(FakeChatClient.Text("recovered after resume"));
+        var              paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var              first  = true;
+        ChatSessionHost? host   = null;
+        var sink = new CallbackHostSink(value =>
+        {
+            if (value.Kind == HostEventKind.ModelRequestFinished && first)
+            {
+                first = false;
+                host!.RequestPause();
+            }
+
+            if (value.Kind == HostEventKind.RunControlChanged && value.Payload as string == "paused")
+                paused.TrySetResult();
+        });
+        var identity = new SessionModelIdentity("offline-test", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
+        using (host = new ChatSessionHost(Path.GetTempPath(), identity, Options(), model, new ToolRegistry([]), "sys",
+                                          events : sink))
+        {
+            var running = host.SubmitTurnAsync("go", CancellationToken.None);
+            await paused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // 暂停后不得继续发出第二次空响应重试请求。
+            Assert.That(model.Requests, Is.EqualTo(1));
+            Assert.That(running.IsCompleted, Is.False);
+            if (cancelWhilePaused) host.CancelRun();
+            else host.ResumeRun();
+            var result = (await running.WaitAsync(TimeSpan.FromSeconds(5))).Result!;
+            Assert.That(result.Status, Is.EqualTo(cancelWhilePaused ? AgentStatus.Cancelled : AgentStatus.Completed));
+            Assert.That(model.Requests, Is.EqualTo(cancelWhilePaused ? 1 : 2));
+            if (!cancelWhilePaused) Assert.That(result.FinalMessage, Is.EqualTo("recovered after resume"));
+        }
+    }
+
+    [Test]
+    public async Task EmptyStopResponse_AmendmentBeforeRetryEntersNextRequest()
+    {
+        var model = new FakeChatClient();
+        model.Enqueue([new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" }]);
+        model.Enqueue(FakeChatClient.Text("answered with amendment"));
+        var              paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var              first  = true;
+        ChatSessionHost? host   = null;
+        var sink = new CallbackHostSink(value =>
+        {
+            if (value.Kind == HostEventKind.ModelRequestFinished && first)
+            {
+                first = false;
+                host!.RequestPause();
+            }
+
+            if (value.Kind == HostEventKind.RunControlChanged && value.Payload as string == "paused")
+                paused.TrySetResult();
+        });
+        var identity = new SessionModelIdentity("offline-test", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
+        using (host = new ChatSessionHost(Path.GetTempPath(), identity, Options(), model, new ToolRegistry([]), "sys",
+                                          events : sink))
+        {
+            var running = host.SubmitTurnAsync("initial", CancellationToken.None);
+            await paused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(model.Requests, Is.EqualTo(1));
+            await host.QueueAmendmentAsync("new requirement before retry", CancellationToken.None);
+            host.ResumeRun();
+            var result = (await running.WaitAsync(TimeSpan.FromSeconds(5))).Result!;
+            Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(result.FinalMessage, Is.EqualTo("answered with amendment"));
+            Assert.That(model.Requests, Is.EqualTo(2));
+            Assert.That(model.RequestLog[1].Messages[^1].Content, Is.EqualTo("new requirement before retry"));
+        }
+    }
+
+    private sealed class CallbackHostSink(Action<HostEvent> onEvent) : IHostEventSink
+    {
+        public ValueTask PublishAsync(HostEvent value, CancellationToken cancellationToken)
+        {
+            onEvent(value);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class CancelOnFinishSink(Action cancel) : IHostEventSink
+    {
+        public ValueTask PublishAsync(HostEvent value, CancellationToken cancellationToken)
+        {
+            if (value.Kind == HostEventKind.ModelRequestFinished) cancel();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class CancellingSink(Action? cancel) : IHostEventSink
