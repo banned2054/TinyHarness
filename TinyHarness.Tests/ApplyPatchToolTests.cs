@@ -436,12 +436,12 @@ public class ApplyPatchToolTests
     }
 
     [Test]
-    public async Task ApplyPatch_CancelAfterWriteStartedCarriesPartialFacts()
+    public async Task ApplyPatch_CancelBeforeFirstWrite_ReturnsDeterministicNotDispatchedResult()
     {
         using var cts = new CancellationTokenSource();
         using var dir = new TestTempDir();
-        dir.WriteFile("first.txt", "x\n");
-        dir.WriteFile("second.txt", "x\n");
+        var       first  = dir.WriteFile("first.txt", "x\n");
+        var       second = dir.WriteFile("second.txt", "x\n");
         var tool = new ApplyPatchTool(dir.Workspace)
         {
             WriteAttemptStarting = path =>
@@ -462,15 +462,111 @@ public class ApplyPatchToolTests
                                   -x
                                   +second-x
                                   """);
-        var execution = tool.ExecuteAsync(preparation, cts.Token);
+        var result = await tool.ExecuteAsync(preparation, cts.Token);
 
-        var exception = await TestAssert.ThrowsAsync<ToolExecutionCanceledException>(() => execution);
-        Assert.That(exception.CancellationToken, Is.EqualTo(cts.Token));
-        Assert.That(exception.Result.Succeeded, Is.False);
-        Assert.That(exception.Result.PatchChanges, Is.Not.Null);
-        Assert.That(exception.Result.PatchChanges!, Is.Not.Empty);
-        Assert.That(exception.Result.PatchChanges![0].Path, Is.EqualTo("first.txt"));
-        Assert.That(exception.Result.PatchChanges[0].State, Is.EqualTo(PatchChange.UnknownState));
+        Assert.That(result.Succeeded, Is.False);
+        Assert.That(result.ExecutionIncomplete, Is.False);
+        Assert.That(result.ConfirmedNotDispatched, Is.True);
+        Assert.That(result.CanceledWithKnownOutcome, Is.True);
+        Assert.That(result.PatchChanges, Is.Null);
+        Assert.That(await File.ReadAllTextAsync(first), Is.EqualTo("x\n"));
+        Assert.That(await File.ReadAllTextAsync(second), Is.EqualTo("x\n"));
+    }
+
+    [Test]
+    public async Task ApplyPatch_CancelBetweenFiles_ReturnsDeterministicPartialProgress()
+    {
+        using var cts    = new CancellationTokenSource();
+        using var dir    = new TestTempDir();
+        var       first  = dir.WriteFile("first.txt", "x\n");
+        var       second = dir.WriteFile("second.txt", "x\n");
+        var tool = new ApplyPatchTool(dir.Workspace)
+        {
+            WriteCompleted = path =>
+            {
+                if (path.EndsWith("first.txt", StringComparison.Ordinal)) cts.Cancel();
+            }
+        };
+
+        var preparation = Prepare(tool, """
+                                  --- a/first.txt
+                                  +++ b/first.txt
+                                  @@ -1 +1 @@
+                                  -x
+                                  +first-x
+                                  --- a/second.txt
+                                  +++ b/second.txt
+                                  @@ -1 +1 @@
+                                  -x
+                                  +second-x
+                                  """);
+        var result = await tool.ExecuteAsync(preparation, cts.Token);
+
+        Assert.That(result.Succeeded, Is.False);
+        Assert.That(result.ExecutionIncomplete, Is.False);
+        Assert.That(result.ConfirmedNotDispatched, Is.False);
+        Assert.That(result.CanceledWithKnownOutcome, Is.True);
+        Assert.That(result.PatchChanges, Is.Not.Null);
+        Assert.That(result.PatchChanges!, Has.Length.EqualTo(1));
+        Assert.That(result.PatchChanges![0].Path, Is.EqualTo("first.txt"));
+        Assert.That(result.PatchChanges[0].State, Is.EqualTo(PatchChange.ConfirmedState));
+        Assert.That(result.Content, Does.Contain("succeeded=[first.txt]"));
+        Assert.That(result.Content, Does.Contain("not_started=[second.txt]"));
+        Assert.That(await File.ReadAllTextAsync(first), Is.EqualTo("first-x\n"));
+        Assert.That(await File.ReadAllTextAsync(second), Is.EqualTo("x\n"));
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task ApplyPatch_CancelWithTempCleanupFailure_ThrowsToolExecutionCanceledException()
+    {
+        using var cts          = new CancellationTokenSource();
+        using var dir          = new TestTempDir();
+        var       first        = dir.WriteFile("first.txt", "x\n");
+        var       second       = dir.WriteFile("second.txt", "x\n");
+        string?   capturedTemp = null;
+
+        try
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting = _ => cts.Cancel();
+            ApplyPatchTool.DeleteTempFileHookForTesting = temp =>
+            {
+                capturedTemp = temp;
+                throw new IOException("injected cleanup failure");
+            };
+
+            var tool = new ApplyPatchTool(dir.Workspace);
+            var preparation = Prepare(tool, """
+                                      --- a/first.txt
+                                      +++ b/first.txt
+                                      @@ -1 +1 @@
+                                      -x
+                                      +first-x
+                                      --- a/second.txt
+                                      +++ b/second.txt
+                                      @@ -1 +1 @@
+                                      -x
+                                      +second-x
+                                      """);
+
+            var exception = await TestAssert.ThrowsAsync<ToolExecutionCanceledException>(
+                () => tool.ExecuteAsync(preparation, cts.Token));
+            Assert.That(exception.CancellationToken, Is.EqualTo(cts.Token));
+            Assert.That(exception.Result.Succeeded, Is.False);
+            Assert.That(exception.Result.ExecutionIncomplete, Is.True);
+            Assert.That(exception.Result.PatchChanges, Is.Not.Null);
+            Assert.That(exception.Result.PatchChanges![0].Path, Is.EqualTo("first.txt"));
+            Assert.That(exception.Result.PatchChanges[0].State, Is.EqualTo(PatchChange.UnknownState));
+            Assert.That(exception.Result.Content, Does.Contain("injected cleanup failure"));
+            Assert.That(await File.ReadAllTextAsync(first), Is.EqualTo("x\n"));
+            Assert.That(await File.ReadAllTextAsync(second), Is.EqualTo("x\n"));
+        }
+        finally
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting  = null;
+            ApplyPatchTool.DeleteTempFileHookForTesting = null;
+            if (capturedTemp is not null && File.Exists(capturedTemp)) File.Delete(capturedTemp);
+        }
     }
 
     [Test]

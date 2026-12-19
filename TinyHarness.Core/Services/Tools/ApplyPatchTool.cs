@@ -281,6 +281,10 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                         .ConfigureAwait(false);
                     if (failure is not null)
                     {
+                        if (failure.Exception is OperationCanceledException)
+                            return HandleWriteCancellation(plan, index, path, failure, changes, workspace,
+                                                           cancellationToken);
+
                         var summary = BuildPartialProgressSummary(plan, index, workspace);
                         return CreateWriteFailureResult("apply_patch", failure, changes, summary);
                     }
@@ -306,11 +310,16 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                 PatchChanges = changes.ToArray()
             };
         }
-        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (ex is not ToolExecutionCanceledException &&
+                                                    cancellationToken.IsCancellationRequested)
         {
-            if (changes.Count == 0) throw;
+            if (changes.Count == 0)
+                return CreateCanceledBeforeWriteResult("apply_patch");
 
-            // 只有写入已开始才携带结果；无副作用取消保持普通取消语义。
+            if (changes.All(change => change.State == PatchChange.ConfirmedState))
+                return CreateCanceledWithProgressResult("apply_patch", plan, changes.Count, workspace, changes);
+
+            // 仅在仍存在未知变更状态时抛出不确定取消异常以触发检查阻断。
             throw new ToolExecutionCanceledException(new ToolResult
             {
                 Succeeded           = false,
@@ -481,6 +490,7 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var targetPath = ResolveWriteTargetPath(path, createNew);
             if (!createNew)
             {
@@ -542,8 +552,17 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                     {
                         attempts++;
                         inReplaceAttempt = true;
-                        replaceAction(source, destination);
-                        inReplaceAttempt = false;
+                        try
+                        {
+                            replaceAction(source, destination);
+                            inReplaceAttempt = false;
+                        }
+                        catch (IOException ex) when (AtomicFileReplacement.IsTransientCommitFailure(ex))
+                        {
+                            // Win32 32/33/1175 保证源与目标保持原名未替换；清零标记避免重试等待期间取消误判为未知。
+                            inReplaceAttempt = false;
+                            throw;
+                        }
                     },
                     validateBeforeAttemptAsync : expectedOriginalSha256 is null
                         ? null
@@ -561,9 +580,11 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                 UnixFileReplacement.Replace(tempPath, targetPath, cancellationToken);
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (ex is not ToolExecutionCanceledException &&
+                                                    cancellationToken.IsCancellationRequested)
         {
-            throw;
+            primaryException = ex;
+            targetUnchanged  = !inReplaceAttempt;
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {
@@ -599,9 +620,9 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
                         stage           = "cleanup-temp";
                         targetUnchanged = false;
                     }
-                    else if (primaryException is not OperationCanceledException)
+                    else
                     {
-                        // 保留原始主异常及其 HRESULT，仅单独记录清理失败以阻断降级。
+                        // 保留原始主异常及其 HRESULT（含取消异常），仅单独记录清理失败以阻断降级。
                         cleanupException = cleanupError;
                         targetUnchanged  = false;
                     }
@@ -648,6 +669,119 @@ public sealed class ApplyPatchTool(Workspace workspace, ResourceAccessPolicy? re
             Content             = message,
             PatchChanges        = changes.Count == 0 ? null : changes.ToArray()
         };
+    }
+
+    /// <summary>
+    ///     <para>构建写入开始前被取消的确定性工具结果；目标文件未变更，不触发检查阻断。</para>
+    ///     <para>Builds a deterministic cancelled result before any write starts; no files were modified and inspection is not triggered.</para>
+    /// </summary>
+    internal static ToolResult CreateCanceledBeforeWriteResult(string toolName, string? displayPath = null) => new()
+    {
+        Succeeded                = false,
+        ConfirmedNotDispatched   = true,
+        CanceledWithKnownOutcome = true,
+        Content                  = string.IsNullOrWhiteSpace(displayPath)
+            ? $"{toolName} was cancelled before modifying any files."
+            : $"{toolName} was cancelled before modifying {displayPath}; no files were modified."
+    };
+
+    /// <summary>
+    ///     <para>处理单文件写入阶段捕获到的用户取消：目标确认未变更且无残留临时文件时返回确定结果，否则抛出不确定取消异常。</para>
+    ///     <para>
+    ///         Handles user cancellation captured during single-file write: returns a deterministic result when the target is
+    ///         proven unchanged with no leftover temp file, or throws <see cref="ToolExecutionCanceledException" /> otherwise.
+    ///     </para>
+    /// </summary>
+    internal static ToolResult HandleSingleFileWriteCancellation(
+        string toolName, string displayPath, FileWriteFailure failure, List<PatchChange> changes,
+        CancellationToken cancellationToken)
+    {
+        var targetConfirmedUnchanged = failure.TargetUnchanged && failure.CleanupException is null;
+        if (!targetConfirmedUnchanged)
+            throw CreateUncertainCancellationException(toolName, failure, changes, cancellationToken);
+
+        if (changes.Count > 0 && changes[^1].State == PatchChange.UnknownState)
+            changes.RemoveAt(changes.Count - 1);
+
+        if (string.Equals(failure.Stage, "resolve-target", StringComparison.Ordinal))
+            return CreateCanceledBeforeWriteResult(toolName, displayPath);
+
+        return new ToolResult
+        {
+            Succeeded                = false,
+            CanceledWithKnownOutcome = true,
+            Content                  = $"{toolName} was cancelled at stage '{failure.Stage}' before modifying {displayPath}; no files were modified."
+        };
+    }
+
+    private static ToolResult HandleWriteCancellation(
+        IReadOnlyList<ResolvedPatchFile> plan, int fileIndex, string path, FileWriteFailure failure,
+        List<PatchChange> changes, Workspace workspace, CancellationToken cancellationToken)
+    {
+        var targetConfirmedUnchanged = failure.TargetUnchanged && failure.CleanupException is null;
+        if (!targetConfirmedUnchanged)
+        {
+            var summary = BuildPartialProgressSummary(plan, fileIndex, workspace);
+            throw CreateUncertainCancellationException("apply_patch", failure, changes, cancellationToken, summary);
+        }
+
+        if (changes.Count > 0 && changes[^1].State == PatchChange.UnknownState)
+            changes.RemoveAt(changes.Count - 1);
+
+        if (changes.Count == 0)
+        {
+            var display = workspace.ToDisplay(path);
+            if (string.Equals(failure.Stage, "resolve-target", StringComparison.Ordinal))
+                return CreateCanceledBeforeWriteResult("apply_patch");
+
+            return new ToolResult
+            {
+                Succeeded                = false,
+                CanceledWithKnownOutcome = true,
+                Content                  = $"apply_patch was cancelled at stage '{failure.Stage}' before modifying {display}; no files were modified."
+            };
+        }
+
+        return CreateCanceledWithProgressResult("apply_patch", plan, fileIndex, workspace, changes, failure.Stage);
+    }
+
+    private static ToolResult CreateCanceledWithProgressResult(
+        string toolName, IReadOnlyList<ResolvedPatchFile> plan, int canceledIndex, Workspace workspace,
+        List<PatchChange> changes, string? stage = null)
+    {
+        var succeeded  = plan.Take(canceledIndex).Select(f => workspace.ToDisplay(f.Path)).ToList();
+        var notStarted = plan.Skip(canceledIndex).Select(f => workspace.ToDisplay(f.Path)).ToList();
+        var progress   = $"Partial {toolName} progress: succeeded=[{string.Join(", ", succeeded)}], " +
+                         $"not_started=[{string.Join(", ", notStarted)}].";
+        var stageNote = string.IsNullOrWhiteSpace(stage) ? string.Empty : $" at stage '{stage}'";
+        return new ToolResult
+        {
+            Succeeded                = false,
+            CanceledWithKnownOutcome = true,
+            Content                  = $"{toolName} was cancelled{stageNote} after modifying {changes.Count} of {plan.Count} file(s). {progress}",
+            PatchChanges             = changes.ToArray()
+        };
+    }
+
+    private static ToolExecutionCanceledException CreateUncertainCancellationException(
+        string toolName, FileWriteFailure failure, List<PatchChange> changes, CancellationToken cancellationToken,
+        string? partialProgressSummary = null)
+    {
+        var cleanupNote = failure.CleanupException is not null
+            ? $" (failed to delete temporary file: {failure.CleanupException.Message})"
+            : string.Empty;
+        var progressNote = string.IsNullOrWhiteSpace(partialProgressSummary)
+            ? string.Empty
+            : $" {partialProgressSummary}";
+        var message =
+            $"{toolName} was cancelled at stage '{failure.Stage}'; recorded file state may be partial{cleanupNote}.{progressNote}";
+        return new ToolExecutionCanceledException(new ToolResult
+        {
+            Succeeded           = false,
+            ExecutionIncomplete = true,
+            Content             = message,
+            PatchChanges        = changes.Count == 0 ? null : changes.ToArray()
+        }, cancellationToken, failure.Exception);
     }
 
     private static string? BuildPartialProgressSummary(

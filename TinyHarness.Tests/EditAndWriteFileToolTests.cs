@@ -830,6 +830,237 @@ public class EditAndWriteFileToolTests
         Assert.That(await File.ReadAllTextAsync(first), Is.EqualTo("A\n"));
     }
 
+    [Test]
+    public async Task EditFile_PreCancelledBeforeWrite_ReturnsConfirmedNotDispatched()
+    {
+        using var dir  = new TestTempDir();
+        var       path = dir.WriteFile("note.cs", "before\n");
+        using var cts  = new CancellationTokenSource();
+        cts.Cancel();
+
+        var tool = new EditFileTool(dir.Workspace);
+        var prep = tool.Prepare(Call("edit_file", new JsonObject
+        {
+            ["path"]        = "note.cs",
+            ["target"]      = "before",
+            ["replacement"] = "after"
+        }));
+        var result = await tool.ExecuteAsync(prep, cts.Token);
+
+        Assert.That(result.Succeeded, Is.False);
+        Assert.That(result.ExecutionIncomplete, Is.False);
+        Assert.That(result.ConfirmedNotDispatched, Is.True);
+        Assert.That(result.CanceledWithKnownOutcome, Is.True);
+        Assert.That(result.PatchChanges, Is.Null);
+        Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task EditFile_CancelledBeforeReplaceWithCleanTempCleanup_RemainsNonBlocking()
+    {
+        using var dir  = new TestTempDir();
+        var       path = dir.WriteFile("note.cs", "before\n");
+        using var cts  = new CancellationTokenSource();
+
+        try
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting = _ => cts.Cancel();
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "note.cs",
+                ["target"]      = "before",
+                ["replacement"] = "after"
+            }));
+            var result = await tool.ExecuteAsync(prep, cts.Token);
+
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.CanceledWithKnownOutcome, Is.True);
+            Assert.That(result.PatchChanges, Is.Null);
+            Assert.That(result.Content, Does.Contain("no files were modified"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+            Assert.That(Directory.GetFiles(dir.Root, ".tinyharness-write-*"), Is.Empty);
+        }
+        finally
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting = null;
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task EditFile_CancelledBeforeReplaceAndTempCleanupFails_RemainsBlocked()
+    {
+        using var dir          = new TestTempDir();
+        var       path         = dir.WriteFile("note.cs", "before\n");
+        using var cts          = new CancellationTokenSource();
+        string?   capturedTemp = null;
+
+        try
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting = _ => cts.Cancel();
+            ApplyPatchTool.DeleteTempFileHookForTesting = temp =>
+            {
+                capturedTemp = temp;
+                throw new IOException("injected cleanup failure");
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "note.cs",
+                ["target"]      = "before",
+                ["replacement"] = "after"
+            }));
+
+            var ex = await TestAssert.ThrowsAsync<ToolExecutionCanceledException>(
+                () => tool.ExecuteAsync(prep, cts.Token));
+            Assert.That(ex.Result.ExecutionIncomplete, Is.True);
+            Assert.That(ex.Result.PatchChanges, Is.Not.Null);
+            Assert.That(ex.Result.PatchChanges![0].State, Is.EqualTo(PatchChange.UnknownState));
+            Assert.That(ex.Result.Content, Does.Contain("injected cleanup failure"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+        }
+        finally
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting  = null;
+            ApplyPatchTool.DeleteTempFileHookForTesting = null;
+            if (capturedTemp is not null && File.Exists(capturedTemp)) File.Delete(capturedTemp);
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task WriteFile_CancelledBeforeReplaceWithCleanTempCleanup_RemainsNonBlocking()
+    {
+        using var dir  = new TestTempDir();
+        var       path = dir.WriteFile("target.txt", "before\n");
+        using var cts  = new CancellationTokenSource();
+
+        try
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting = _ => cts.Cancel();
+            var tool = new WriteFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("write_file", new JsonObject
+            {
+                ["path"]      = "target.txt",
+                ["content"]   = "after\n",
+                ["overwrite"] = true
+            }));
+            var result = await tool.ExecuteAsync(prep, cts.Token);
+
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.CanceledWithKnownOutcome, Is.True);
+            Assert.That(result.PatchChanges, Is.Null);
+            Assert.That(result.Content, Does.Contain("no files were modified"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+            Assert.That(Directory.GetFiles(dir.Root, ".tinyharness-write-*"), Is.Empty);
+        }
+        finally
+        {
+            ApplyPatchTool.BeforeReplaceHookForTesting = null;
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task EditFile_CancelledDuring1175RetryWait_RemainsNonBlockingAndPreservesOriginal()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir      = new TestTempDir();
+        var       path     = dir.WriteFile("retry-cancel.cs", "before\n");
+        using var cts      = new CancellationTokenSource();
+        var       attempts = 0;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 5000;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 500;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+            {
+                attempts++;
+                cts.Cancel();
+                throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "retry-cancel.cs",
+                ["target"]      = "before",
+                ["replacement"] = "after"
+            }));
+            var result = await tool.ExecuteAsync(prep, cts.Token);
+
+            Assert.That(attempts, Is.EqualTo(1));
+            Assert.That(result.Succeeded, Is.False);
+            Assert.That(result.ExecutionIncomplete, Is.False);
+            Assert.That(result.CanceledWithKnownOutcome, Is.True);
+            Assert.That(result.PatchChanges, Is.Null);
+            Assert.That(result.Content, Does.Contain("no files were modified"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+            Assert.That(Directory.GetFiles(dir.Root, ".tinyharness-write-*"), Is.Empty);
+        }
+        finally
+        {
+            ResetReplaceHooks();
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task EditFile_CancelledDuring1175RetryWaitAndTempCleanupFails_RemainsBlocked()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var dir          = new TestTempDir();
+        var       path         = dir.WriteFile("retry-cancel-cleanup.cs", "before\n");
+        using var cts          = new CancellationTokenSource();
+        string?   capturedTemp = null;
+
+        try
+        {
+            ApplyPatchTool.ReplaceRetryTimeoutMsForTesting = 5000;
+            ApplyPatchTool.ReplaceRetryDelayMsForTesting   = 500;
+            ApplyPatchTool.ReplaceFileHookForTesting = (_, _) =>
+            {
+                cts.Cancel();
+                throw new IOException("无法删除要被替换的文件。", unchecked((int)0x80070497));
+            };
+            ApplyPatchTool.DeleteTempFileHookForTesting = temp =>
+            {
+                capturedTemp = temp;
+                throw new IOException("injected cleanup failure");
+            };
+
+            var tool = new EditFileTool(dir.Workspace);
+            var prep = tool.Prepare(Call("edit_file", new JsonObject
+            {
+                ["path"]        = "retry-cancel-cleanup.cs",
+                ["target"]      = "before",
+                ["replacement"] = "after"
+            }));
+            var ex = await TestAssert.ThrowsAsync<ToolExecutionCanceledException>(
+                () => tool.ExecuteAsync(prep, cts.Token));
+
+            Assert.That(ex.Result.ExecutionIncomplete, Is.True);
+            Assert.That(ex.Result.PatchChanges, Is.Not.Null);
+            Assert.That(ex.Result.PatchChanges![0].State, Is.EqualTo(PatchChange.UnknownState));
+            Assert.That(ex.Result.Content, Does.Contain("injected cleanup failure"));
+            Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("before\n"));
+        }
+        finally
+        {
+            ApplyPatchTool.DeleteTempFileHookForTesting = null;
+            ResetReplaceHooks();
+            if (capturedTemp is not null && File.Exists(capturedTemp)) File.Delete(capturedTemp);
+        }
+    }
+
     private static void ResetReplaceHooks()
     {
         ApplyPatchTool.ReplaceFileHookForTesting      = null;

@@ -16,6 +16,8 @@ public sealed record ToolResult
 {
     internal bool ConfirmedNotDispatched { get; init; }
 
+    internal bool CanceledWithKnownOutcome { get; init; }
+
     /// <summary>
     ///     <para>执行是否在没有抛出异常的情况下完成。</para>
     ///     <para>Whether execution completed without throwing.</para>

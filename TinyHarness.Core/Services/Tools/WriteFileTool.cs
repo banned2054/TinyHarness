@@ -105,11 +105,12 @@ public sealed class WriteFileTool(Workspace workspace, ResourceAccessPolicy? res
     {
         var plan    = ReadPlan(preparation);
         var changes = new List<PatchChange>();
+        var display = workspace.ToDisplay(plan.Path);
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var absolute = plan.Path;
-            var display  = workspace.ToDisplay(absolute);
             preparation.Coverage?.EnsureCoveredDirectory(Path.GetDirectoryName(absolute)!);
 
             if (Directory.Exists(absolute))
@@ -132,6 +133,7 @@ public sealed class WriteFileTool(Workspace workspace, ResourceAccessPolicy? res
 
             if (!exists)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var parent = Path.GetDirectoryName(absolute);
                 if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                 ApplyPatchTool.EnsureNewFileInside(workspace, absolute);
@@ -152,7 +154,13 @@ public sealed class WriteFileTool(Workspace workspace, ResourceAccessPolicy? res
                 preparation.Coverage is null ? null : preparation.Coverage.EnsureCoveredDirectory)
                 .ConfigureAwait(false);
             if (failure is not null)
+            {
+                if (failure.Exception is OperationCanceledException)
+                    return ApplyPatchTool.HandleSingleFileWriteCancellation("write_file", display, failure, changes,
+                                                                            cancellationToken);
+
                 return ApplyPatchTool.CreateWriteFailureResult("write_file", failure, changes);
+            }
 
             changes[^1] = change with { State = PatchChange.ConfirmedState };
 
@@ -163,9 +171,11 @@ public sealed class WriteFileTool(Workspace workspace, ResourceAccessPolicy? res
                 PatchChanges = changes.ToArray()
             };
         }
-        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (ex is not ToolExecutionCanceledException &&
+                                                    cancellationToken.IsCancellationRequested)
         {
-            if (changes.Count == 0) throw;
+            if (changes.Count == 0)
+                return ApplyPatchTool.CreateCanceledBeforeWriteResult("write_file", display);
 
             throw new ToolExecutionCanceledException(new ToolResult
             {
