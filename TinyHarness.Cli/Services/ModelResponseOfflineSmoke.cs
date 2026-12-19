@@ -45,8 +45,13 @@ internal static class ModelResponseOfflineSmoke
                                               sessionWriterFactory : id => new SessionStoreWriter(directory, id)))
         {
             var result = (await host.SubmitTurnAsync("read sample", cancellationToken).ConfigureAwait(false)).Result!;
-            Require(result is { Status: AgentStatus.Failed, ToolExecutions: 1 } && model.Requests == 2,
-                    "reasoning-only response did not fail after the single confirmed read");
+            // 空的 stop 回答按有界重试（最多 2 次）原样重发：1 次工具调用 + 1 次空响应 + 2 次重试共 4 次请求，
+            // 已确认的工具不重放，最终仍以带重试计数的失败收尾。
+            // An empty stop answer is retried as-is up to twice: one tool call, one empty response and two retries
+            // make four requests, the confirmed tool is never replayed, and the run still fails with the retry count.
+            Require(result is { Status: AgentStatus.Failed, ToolExecutions: 1 } && model.Requests == 4 &&
+                    result.Error?.Contains("retries=2", StringComparison.Ordinal) == true,
+                    "reasoning-only response did not fail after the single confirmed read with bounded retries");
             Require(result.ToolCalls?.Single().State == ToolCallExecutionState.ConfirmedResult &&
                     !host.InspectionPending && host.PersistenceWarning is null,
                     "confirmed tool or failure persistence changed");
@@ -85,8 +90,12 @@ internal static class ModelResponseOfflineSmoke
                 !rendered.Contains("private reasoning", StringComparison.Ordinal),
                 "request progress or reasoning privacy failed");
         var observations = await ReadObservationsAsync(directory, sessionId, cancellationToken).ConfigureAwait(false);
-        Require(observations.Count == 4 && observations[1].FirstReasoningMilliseconds is not null &&
-                observations[2].FirstStreamEventMilliseconds is null && observations[3].CachedInputTokens == 0,
+        // 首轮 4 次请求（含 2 次空响应重试）与恢复后 2 次请求的观测全部落盘；每次重试的空响应都保留思考阶段事实。
+        // Observations for the first run's four requests (including two empty-response retries) and the two resumed
+        // requests all round-trip; every retried empty response keeps its reasoning-phase fact.
+        Require(observations.Count == 6 &&
+                observations.Skip(1).Take(3).All(observation => observation.FirstReasoningMilliseconds is not null) &&
+                observations[4].FirstStreamEventMilliseconds is null && observations[5].CachedInputTokens == 0,
                 "request timings or optional cache values did not round-trip");
 
         using var contentDisplay = new StringWriter();
@@ -169,14 +178,22 @@ internal static class ModelResponseOfflineSmoke
         internal int Requests { get; private set; }
 
         /// <summary>
-        ///     <para>播放有界响应并核查恢复视图，禁止隐式重试和历史工具重放。</para>
-        ///     <para>Plays bounded responses and checks the restored view, rejecting implicit retries and tool replay.</para>
+        ///     <para>
+        ///         播放有界响应并核查恢复视图：仅允许空响应的既有界重试（最多 2 次），拒绝超出该上界的隐式重试与历史工具重放。
+        ///     </para>
+        ///     <para>
+        ///         Plays bounded responses and checks the restored view: permits only the existing bounded empty-response
+        ///         retries (at most two) and rejects implicit retries beyond that bound or tool replay.
+        ///     </para>
         /// </summary>
         public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
             ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             var index = Requests++;
-            Require(index < 2, "unexpected model retry");
+            // 首轮：1 次工具调用 + 1 次空响应 + 2 次有界重试；恢复后：缺失终止信息不重试，随后 1 次成功回合。
+            // First run: one tool call, one empty response and two bounded retries; resumed: a missing finish reason is
+            // never retried, followed by one successful turn.
+            Require(index < (resumed ? 2 : 4), "unexpected model retry beyond the bounded empty-response retries");
             if (readable)
             {
                 yield return new ChatStreamEvent

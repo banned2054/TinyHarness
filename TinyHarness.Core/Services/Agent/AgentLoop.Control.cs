@@ -99,30 +99,81 @@ public sealed partial class AgentLoop
     }
 
     private async Task DeferForAmendmentAsync(
-        IReadOnlyList<RoundCall> calls, Dictionary<string, ToolCallRecord> records, CancellationToken cancellationToken)
+        IReadOnlyList<RoundCall> calls, Dictionary<string, ToolCallRecord> records, CancellationToken cancellationToken,
+        int roundAssistantIndex, HashSet<string> recorded, Dictionary<string, string> refusals)
     {
-        await RecordDeferredCallsAsync(calls, records,
+        await SettleDeferredCallsAsync(calls, records,
                                        "Not started because a user amendment invalidated this plan; replan and request approval again.",
-                                       cancellationToken).ConfigureAwait(false);
+                                       roundAssistantIndex, recorded, refusals, cancellationToken,
+                                       swallowPersistenceErrors : false).ConfigureAwait(false);
         await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task RecordDeferredCallsAsync(
-        IReadOnlyList<RoundCall> calls, Dictionary<string, ToolCallRecord> records,
-        string deferredReason, CancellationToken cancellationToken)
+    /// <summary>
+    ///     <para>
+    ///         统一收尾本轮未执行的工具调用：先同步补齐上下文配对与已知未启动状态，再逐项持久化，
+    ///         保留已拒绝调用的原始原因并跳过已落盘的拒绝记录。
+    ///     </para>
+    ///     <para>
+    ///         Settles unexecuted tool calls for the current round uniformly: synchronously pairs missing context
+    ///         messages and sets known-not-started state before persisting each record, preserving original denial
+    ///         reasons and skipping invocations already persisted by permission recording.
+    ///     </para>
+    /// </summary>
+    private async Task<string?> SettleDeferredCallsAsync(
+        IReadOnlyList<RoundCall> calls, Dictionary<string, ToolCallRecord> records, string deferredReason,
+        int roundAssistantIndex, HashSet<string> recorded, Dictionary<string, string> refusals,
+        CancellationToken persistenceToken, bool swallowPersistenceErrors)
     {
+        var pendingPersistence = new List<ToolCallRecord>(calls.Count);
         foreach (var item in calls)
         {
-            var record = records[item.Call.Id];
-            var denied = record.Approval?.StartsWith("Permission denied", StringComparison.Ordinal)          == true ||
-                         record.Approval?.StartsWith("Blocked pending inspection", StringComparison.Ordinal) == true;
-            var reason = denied ? record.Approval! : deferredReason;
-            _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
-            if (denied) continue;
-            record.State = ToolCallExecutionState.KnownNotStarted;
-            record.NotStartedReason = reason;
-            if (_recorder is not null)
-                await _recorder.RecordNotStartedAsync(record.Snapshot(), cancellationToken).ConfigureAwait(false);
+            var record  = records[item.Call.Id];
+            var refused = refusals.TryGetValue(item.Call.Id, out var refusalReason) ? refusalReason : null;
+            var reason  = refused ?? deferredReason;
+            if (!HasRoundToolResultInContext(item.Call.Id, roundAssistantIndex))
+                _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
+
+            if (recorded.Contains(item.Call.Id)) continue;
+
+            record.State              =   ToolCallExecutionState.KnownNotStarted;
+            record.NotStartedReason ??= reason;
+            if (_recorder is not null) pendingPersistence.Add(record);
         }
+
+        string? persistenceWarning = null;
+        foreach (var record in pendingPersistence)
+        {
+            if (!swallowPersistenceErrors)
+            {
+                await _recorder!.RecordNotStartedAsync(record.Snapshot(), persistenceToken).ConfigureAwait(false);
+                recorded.Add(record.CallId);
+                continue;
+            }
+
+            try
+            {
+                await _recorder!.RecordNotStartedAsync(record.Snapshot(), persistenceToken).ConfigureAwait(false);
+                recorded.Add(record.CallId);
+            }
+            catch (Exception ex)
+            {
+                persistenceWarning ??= ex.Message;
+            }
+        }
+
+        return persistenceWarning;
+    }
+
+    private bool HasRoundToolResultInContext(string callId, int roundAssistantIndex)
+    {
+        for (var index = roundAssistantIndex + 1; index < _context.Messages.Count; index++)
+        {
+            var message = _context.Messages[index];
+            if (message.Role == ChatRole.Tool && string.Equals(message.ToolCallId, callId, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
     }
 }

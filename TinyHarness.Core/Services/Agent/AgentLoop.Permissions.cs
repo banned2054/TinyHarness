@@ -128,7 +128,7 @@ public sealed partial class AgentLoop
                 await RecordPermissionAsync(preparation, evaluation, reason, cancellationToken).ConfigureAwait(false);
                 await PublishResolutionAsync(ApprovalResolution.Denied(evaluation.Reason), cancellationToken)
                    .ConfigureAwait(false);
-                return AuthorizationOutcome.Denied(reason);
+                return AuthorizationOutcome.Denied(reason, persistedAsDenied : true);
             }
 
             default :
@@ -324,7 +324,7 @@ public sealed partial class AgentLoop
                         await RecordPermissionAsync(preparation, evaluation, reason, cancellationToken)
                            .ConfigureAwait(false);
                         await PublishResolutionAsync(resolution, cancellationToken).ConfigureAwait(false);
-                        return AuthorizationOutcome.Denied(reason);
+                        return AuthorizationOutcome.Denied(reason, persistedAsDenied : true);
                     }
 
                     default :
@@ -552,7 +552,8 @@ public sealed partial class AgentLoop
         string                                  Reason,
         PermissionEngine.DispatchAuthorization? Dispatch = null)
     {
-        internal bool Unavailable { get; init; }
+        internal bool Unavailable       { get; init; }
+        internal bool PersistedAsDenied { get; init; }
         internal ImageObservationStatus RefusalStatus =>
             Unavailable ? ImageObservationStatus.NotDispatched : ImageObservationStatus.Rejected;
 
@@ -562,6 +563,7 @@ public sealed partial class AgentLoop
         ///     <para>创建带说明的拒绝结果。</para>
         ///     <para>Creates a denied outcome with an explanatory reason.</para>
         /// </summary>
-        public static AuthorizationOutcome Denied(string reason) => new(false, reason);
+        public static AuthorizationOutcome Denied(string reason, bool persistedAsDenied = false) =>
+            new(false, reason) { PersistedAsDenied = persistedAsDenied };
     }
 }

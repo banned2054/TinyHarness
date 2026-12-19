@@ -385,11 +385,12 @@ public sealed partial class AgentLoop
             if (userInput.ImageInput is { } initial)
                 await RegisterImageAsync(initial, cancellationToken).ConfigureAwait(false);
 
+            var emptyResponseRetries = 0;
             while (_options.MaxAgentSteps == 0 || steps < _options.MaxAgentSteps)
             {
                 budget.Check();
                 await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
-                await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false);
+                if (await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false)) emptyResponseRetries = 0;
                 steps++;
 
                 // 摘要输入也受预算限制，可能需多批压缩；只在模型请求之间进行。
@@ -398,7 +399,7 @@ public sealed partial class AgentLoop
                 while (true)
                 {
                     await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
-                    await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false);
+                    if (await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false)) emptyResponseRetries = 0;
                     await RefreshRequestInstructionsAsync(cancellationToken).ConfigureAwait(false);
 
                     permissionNotice = BuildPermissionNotice();
@@ -407,7 +408,9 @@ public sealed partial class AgentLoop
                 }
 
                 await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
-                if (await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false) ||
+                var amendmentApplied = await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false);
+                if (amendmentApplied) emptyResponseRetries = 0;
+                if (amendmentApplied ||
                     await RefreshRequestInstructionsAsync(cancellationToken).ConfigureAwait(false) ||
                     BuildPermissionNotice() != permissionNotice)
                 {
@@ -470,13 +473,40 @@ public sealed partial class AgentLoop
                 var estimatedPromptTokens = TokenEstimator.EstimateMessages(request.Messages)
                                           + (ImageProjection is null ? 0 : request.Messages.Sum(ImageProjection.EstimateTokens))
                                           + TokenEstimator.EstimateToolDefinitions(definitions);
-                var assistant = await RequestAssistantMessageAsync(request, cancellationToken, estimatedPromptTokens,
-                                                                   true);
+                ChatMessage assistant;
+                try
+                {
+                    assistant = await RequestAssistantMessageAsync(request, cancellationToken, estimatedPromptTokens,
+                                                                   true).ConfigureAwait(false);
+                    emptyResponseRetries = 0;
+                }
+                catch (EmptyModelResponseException ex) when (emptyResponseRetries < MaxEmptyModelResponseRetries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    emptyResponseRetries++;
+                    ModelRequestDiagnosticLog.Event("model-request",
+                                                    $"phase=empty-retry retry={emptyResponseRetries}/{MaxEmptyModelResponseRetries} " +
+                                                    $"finishReason={ex.FinishReason ?? "none"} reasoningOnly={(ex.HasReasoning ? "true" : "false")} " +
+                                                    $"reasoningChars={ex.ReasoningCharacters} textChars={ex.TextCharacters} " +
+                                                    $"outputTokens={ex.OutputTokens}");
+                    // 回到主循环顶部重新经历暂停、补充、指令、权限提示、版本校验与上下文管理策略，保持不注入临时提示的原样重试。
+                    steps--;
+                    continue;
+                }
+                catch (EmptyModelResponseException ex)
+                {
+                    throw ex.WithRetries(emptyResponseRetries);
+                }
 
                 ValidateCallIds(assistant.ToolCalls);
                 ValidateMcpArgumentCredentials(assistant.ToolCalls);
                 ValidateBoundToolArguments(assistant, request.Tools);
                 _context.Append(assistant);
+                var roundAssistantIndex   = _context.Messages.Count - 1;
+                var roundRecordStartIndex = _toolCallRecords.Count;
+                var initialRoundRecords   = assistant.ToolCalls is { Count: > 0 }
+                    ? BeginRound(assistant.ToolCalls)
+                    : null;
                 RefreshImageAdmissionFloor();
                 if (_recorder is not null)
                     await _recorder.RecordAssistantAsync(assistant, cancellationToken).ConfigureAwait(false);
@@ -498,8 +528,10 @@ public sealed partial class AgentLoop
                 }
 
                 // 整轮先准备运行基础设施并冻结计划；任一调用无效时整轮不执行请求的操作。
+                var roundRecords = initialRoundRecords!;
                 var round = await PrepareRoundAsync(_tools, definitions, assistant.ToolCalls, cancellationToken)
                    .ConfigureAwait(false);
+                UpdatePreparedRound(round, roundRecords, roundRecordStartIndex);
                 if (_instructionBoundary is not null && round.Any(item => item.Preparation is not null))
                 {
                     var instructionCheck =
@@ -538,21 +570,19 @@ public sealed partial class AgentLoop
                     {
                         case InstructionBoundaryStatus.ScopeTooBroad :
                         {
-                            var records = RecordRound(round);
-                            AppendDeferredToolResults(round,
+                            AppendDeferredToolResults(round, roundRecords,
                                                       "The tool round was not started because its project instruction scope is too broad. " +
                                                       instructionCheck.Error +
                                                       " Retry with fewer calls or a narrower path; no tool in this round ran.");
-                            await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                            await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
                             continue;
                         }
                         case InstructionBoundaryStatus.Failed :
                         {
-                            var records = RecordRound(round);
-                            AppendDeferredToolResults(round,
+                            AppendDeferredToolResults(round, roundRecords,
                                                       "The tool round was not started because project instructions could not be refreshed. " +
                                                       instructionCheck.Error);
-                            await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                            await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
                             return await FinishAsync(new AgentResult
                             {
                                 Status         = AgentStatus.Failed,
@@ -564,17 +594,16 @@ public sealed partial class AgentLoop
                         }
                         case InstructionBoundaryStatus.Updated :
                         {
-                            var records = RecordRound(round);
                             if (isScopeDiscovery)
                             {
                                 var loadedSummary = instructionCheck.AddedSources is { Count: > 0 }
                                     ? $" ({string.Join(", ", instructionCheck.AddedSources)})"
                                     : string.Empty;
-                                AppendDeferredToolResults(round,
+                                AppendDeferredToolResults(round, roundRecords,
                                                           $"Not started because new project instructions were loaded{loadedSummary} at revision {instructionCheck.NewRevision}; retry the tool call under the updated instructions.");
                                 if (discoveryDeferralsSinceExecution >= MaxDiscoveryDeferralsSinceExecution)
                                 {
-                                    await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                                    await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
                                     return await FinishAsync(new AgentResult
                                     {
                                         Status         = AgentStatus.Failed,
@@ -585,20 +614,20 @@ public sealed partial class AgentLoop
                                     }).ConfigureAwait(false);
                                 }
 
-                                await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                                await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
                                 var discoveryEvent = await _instructionBoundary
-                                                          .ApplyToolRoundUpdateAsync(records.Values.ToArray(),
+                                                          .ApplyToolRoundUpdateAsync(roundRecords.Values.ToArray(),
                                                                                      cancellationToken).ConfigureAwait(false);
                                 await PublishInstructionChangedAsync(discoveryEvent, cancellationToken).ConfigureAwait(false);
                                 discoveryDeferralsSinceExecution++;
                                 continue;
                             }
 
-                            AppendDeferredToolResults(round,
+                            AppendDeferredToolResults(round, roundRecords,
                                                       $"Not started because project instructions changed to revision {instructionCheck.NewRevision}; the tool round will be retried.");
                             if (diskChangeDeferralsSinceExecution >= 1)
                             {
-                                await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                                await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
                                 return await FinishAsync(new AgentResult
                                 {
                                     Status = AgentStatus.Failed,
@@ -610,9 +639,9 @@ public sealed partial class AgentLoop
                                 }).ConfigureAwait(false);
                             }
 
-                            await RecordNotStartedRoundAsync(records, cancellationToken).ConfigureAwait(false);
+                            await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
                             var changedEvent = await _instructionBoundary
-                                                    .ApplyToolRoundUpdateAsync(records.Values.ToArray(),
+                                                    .ApplyToolRoundUpdateAsync(roundRecords.Values.ToArray(),
                                                                                cancellationToken).ConfigureAwait(false);
                             await PublishInstructionChangedAsync(changedEvent, cancellationToken).ConfigureAwait(false);
                             diskChangeDeferralsSinceExecution++;
@@ -624,7 +653,6 @@ public sealed partial class AgentLoop
                     }
                 }
 
-                var roundRecords = RecordRound(round);
                 if (_recorder is not null)
                     foreach (var prepared in round)
                         if (prepared.Preparation is not null)
@@ -651,11 +679,15 @@ public sealed partial class AgentLoop
                     continue;
                 }
 
+                var roundNotStartedRecorded = new HashSet<string>(StringComparer.Ordinal);
+                var roundRefusals           = new Dictionary<string, string>(StringComparer.Ordinal);
                 // 整轮完成授权后才顺序执行获批调用，审批期间不提前产生副作用。
                 await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
                 if (_control?.HasAmendments == true)
                 {
-                    await DeferForAmendmentAsync(round, roundRecords, cancellationToken).ConfigureAwait(false);
+                    await DeferForAmendmentAsync(round, roundRecords, cancellationToken,
+                                                 roundAssistantIndex, roundNotStartedRecorded, roundRefusals)
+                       .ConfigureAwait(false);
                     continue;
                 }
 
@@ -668,6 +700,11 @@ public sealed partial class AgentLoop
                         ? AuthorizationOutcome.Granted
                         : await AuthorizeAsync(item.Preparation!, roundRecords, cancellationToken);
                     authorized.Add(new AuthorizedRoundCall(item, authorization));
+                    if (!authorization.Allowed)
+                    {
+                        roundRefusals[item.Call.Id] = authorization.Reason;
+                        if (authorization.PersistedAsDenied) roundNotStartedRecorded.Add(item.Call.Id);
+                    }
                     if (!authorization.Allowed && item.Preparation.McpImageApproval is not null && McpImages is not null)
                         await McpImages.FinishAsync(item.Preparation, authorization.RefusalStatus, authorization.Reason)
                                         .ConfigureAwait(false);
@@ -688,7 +725,9 @@ public sealed partial class AgentLoop
                 await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
                 if (_control?.HasAmendments == true)
                 {
-                    await DeferForAmendmentAsync(round, roundRecords, cancellationToken).ConfigureAwait(false);
+                    await DeferForAmendmentAsync(round, roundRecords, cancellationToken,
+                                                 roundAssistantIndex, roundNotStartedRecorded, roundRefusals)
+                       .ConfigureAwait(false);
                     continue;
                 }
 
@@ -706,8 +745,9 @@ public sealed partial class AgentLoop
                     var reason = approvalChange.Status == InstructionBoundaryStatus.Updated
                         ? $"Not started because project instructions changed to revision {approvalChange.NewRevision}; approval is obsolete."
                         : "Not started because project instructions could not be refreshed. " + approvalChange.Error;
-                    AppendDeferredToolResults(round, reason);
-                    await RecordNotStartedRoundAsync(roundRecords, cancellationToken).ConfigureAwait(false);
+                    await SettleDeferredCallsAsync(round, roundRecords, reason, roundAssistantIndex,
+                                                   roundNotStartedRecorded, roundRefusals, cancellationToken,
+                                                   swallowPersistenceErrors : false).ConfigureAwait(false);
                     if (approvalChange.Status             == InstructionBoundaryStatus.Failed ||
                         diskChangeDeferralsSinceExecution >= 1)
                         return await FinishAsync(new AgentResult
@@ -733,172 +773,183 @@ public sealed partial class AgentLoop
                 var dispatchDeferred = false;
                 for (var dispatchIndex = 0; dispatchIndex < authorized.Count && !dispatchDeferred; dispatchIndex++)
                 {
-                    var item = authorized[dispatchIndex];
-                    await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
-                    if (_control?.HasAmendments == true)
+                    var item           = authorized[dispatchIndex];
+                    var dispatchCalls  = authorized.Skip(dispatchIndex).Select(candidate => candidate.RoundCall).ToArray();
+                    var record         = roundRecords[item.RoundCall.Call.Id];
+                    try
                     {
-                        await DeferForAmendmentAsync(authorized.Skip(dispatchIndex)
-                                                               .Select(candidate => candidate.RoundCall).ToArray(),
-                                                     roundRecords, cancellationToken).ConfigureAwait(false);
-                        dispatchDeferred = true;
-                        break;
-                    }
-
-                    if (_instructionBoundary is not null)
-                    {
-                        var dispatchCheck =
-                            await _instructionBoundary
-                                 .RecheckBeforeDispatchAsync(roundPreparations, cancellationToken)
-                                 .ConfigureAwait(false);
-                        if (dispatchCheck.Status is InstructionBoundaryStatus.Failed
-                                                 or InstructionBoundaryStatus.Updated)
+                        await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
+                        if (_control?.HasAmendments == true)
                         {
-                            await _instructionBoundary.RecordDecisionAsync("dispatch-recheck",
-                                                                           dispatchCheck.Status ==
-                                                                           InstructionBoundaryStatus.Failed
-                                                                               ? "stop-load-failure"
-                                                                               : diskChangeDeferralsSinceExecution >= 1
-                                                                                   ? "stop-deferral-limit"
-                                                                                   : "retry",
-                                                                           diskChangeDeferralsSinceExecution, steps,
-                                                                           toolExecutions).ConfigureAwait(false);
-                            var deferred = authorized.SkipWhile(candidate => !ReferenceEquals(candidate, item))
-                                                     .ToArray();
-                            var deferredCalls = deferred.Select(candidate => candidate.RoundCall).ToArray();
-                            var reason = dispatchCheck.Status == InstructionBoundaryStatus.Updated
-                                ? $"Not started because project instructions changed to revision {dispatchCheck.NewRevision}; the tool round will be retried."
-                                : "The tool was not started because project instructions could not be refreshed. " +
-                                  dispatchCheck.Error;
-                            AppendDeferredToolResults(deferredCalls, reason);
+                            await DeferForAmendmentAsync(dispatchCalls, roundRecords, cancellationToken,
+                                                         roundAssistantIndex, roundNotStartedRecorded, roundRefusals)
+                               .ConfigureAwait(false);
+                            dispatchDeferred = true;
+                            break;
+                        }
 
-                            if (dispatchCheck.Status == InstructionBoundaryStatus.Updated)
+                        if (_instructionBoundary is not null)
+                        {
+                            var dispatchCheck =
+                                await _instructionBoundary
+                                     .RecheckBeforeDispatchAsync(roundPreparations, cancellationToken)
+                                     .ConfigureAwait(false);
+                            if (dispatchCheck.Status is InstructionBoundaryStatus.Failed
+                                                     or InstructionBoundaryStatus.Updated)
                             {
-                                if (diskChangeDeferralsSinceExecution >= 1)
+                                await _instructionBoundary.RecordDecisionAsync("dispatch-recheck",
+                                                                               dispatchCheck.Status ==
+                                                                               InstructionBoundaryStatus.Failed
+                                                                                   ? "stop-load-failure"
+                                                                                   : diskChangeDeferralsSinceExecution >= 1
+                                                                                       ? "stop-deferral-limit"
+                                                                                       : "retry",
+                                                                               diskChangeDeferralsSinceExecution, steps,
+                                                                               toolExecutions).ConfigureAwait(false);
+                                var deferred = authorized.SkipWhile(candidate => !ReferenceEquals(candidate, item))
+                                                         .ToArray();
+                                var deferredCalls = deferred.Select(candidate => candidate.RoundCall).ToArray();
+                                var reason = dispatchCheck.Status == InstructionBoundaryStatus.Updated
+                                    ? $"Not started because project instructions changed to revision {dispatchCheck.NewRevision}; the tool round will be retried."
+                                    : "The tool was not started because project instructions could not be refreshed. " +
+                                      dispatchCheck.Error;
+                                await SettleDeferredCallsAsync(deferredCalls, roundRecords, reason, roundAssistantIndex,
+                                                               roundNotStartedRecorded, roundRefusals, cancellationToken,
+                                                               swallowPersistenceErrors : false).ConfigureAwait(false);
+
+                                if (dispatchCheck.Status == InstructionBoundaryStatus.Updated)
                                 {
-                                    await RecordNotStartedCallsAsync(roundRecords, deferredCalls, cancellationToken)
+                                    if (diskChangeDeferralsSinceExecution >= 1)
+                                        return await FinishAsync(new AgentResult
+                                        {
+                                            Status = AgentStatus.Failed,
+                                            Error =
+                                                "Project instructions changed again after the tool round was already deferred once.",
+                                            Steps          = steps,
+                                            ToolExecutions = toolExecutions,
+                                            Compactions    = compactions
+                                        }).ConfigureAwait(false);
+
+                                    var changedEvent =
+                                        await _instructionBoundary
+                                             .ApplyToolRoundUpdateAsync(deferred.Select(candidate =>
+                                                                            roundRecords[candidate.RoundCall.Call
+                                                                               .Id]).ToArray(),
+                                                                        cancellationToken).ConfigureAwait(false);
+                                    await PublishInstructionChangedAsync(changedEvent, cancellationToken)
                                        .ConfigureAwait(false);
-                                    return await FinishAsync(new AgentResult
-                                    {
-                                        Status = AgentStatus.Failed,
-                                        Error =
-                                            "Project instructions changed again after the tool round was already deferred once.",
-                                        Steps          = steps,
-                                        ToolExecutions = toolExecutions,
-                                        Compactions    = compactions
-                                    }).ConfigureAwait(false);
+                                    diskChangeDeferralsSinceExecution++;
+                                    dispatchDeferred = true;
+                                    break;
                                 }
 
-                                await RecordNotStartedCallsAsync(roundRecords, deferredCalls, cancellationToken)
-                                   .ConfigureAwait(false);
-                                var changedEvent =
-                                    await _instructionBoundary
-                                         .ApplyToolRoundUpdateAsync(deferred.Select(candidate =>
-                                                                        roundRecords[candidate.RoundCall.Call
-                                                                           .Id]).ToArray(),
-                                                                    cancellationToken).ConfigureAwait(false);
-                                await PublishInstructionChangedAsync(changedEvent, cancellationToken)
-                                   .ConfigureAwait(false);
-                                diskChangeDeferralsSinceExecution++;
-                                dispatchDeferred = true;
-                                break;
+                                return await FinishAsync(new AgentResult
+                                {
+                                    Status         = AgentStatus.Failed,
+                                    Error          = dispatchCheck.Error,
+                                    Steps          = steps,
+                                    ToolExecutions = toolExecutions,
+                                    Compactions    = compactions
+                                }).ConfigureAwait(false);
                             }
+                        }
 
-                            await RecordNotStartedCallsAsync(roundRecords, deferredCalls, cancellationToken)
-                               .ConfigureAwait(false);
+                        if (!item.Authorization.Allowed)
+                        {
+                            _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
+                                                             item.Authorization.Reason));
+                            continue;
+                        }
+
+                        // 组合授权守卫（每次派发前检查点）：失配或已闩死时本次及剩余调用不启动，
+                        // 运行以失败终态收束并附中文提示；不自动重放、不自动重组合运行栈。
+                        if (_compositionGuardCheck?.Invoke() is { } guardReason)
+                        {
+                            await SettleDeferredCallsAsync(dispatchCalls, roundRecords, guardReason, roundAssistantIndex,
+                                                           roundNotStartedRecorded, roundRefusals, cancellationToken,
+                                                           swallowPersistenceErrors : false).ConfigureAwait(false);
                             return await FinishAsync(new AgentResult
                             {
                                 Status         = AgentStatus.Failed,
-                                Error          = dispatchCheck.Error,
+                                Error          = guardReason,
                                 Steps          = steps,
                                 ToolExecutions = toolExecutions,
                                 Compactions    = compactions
                             }).ConfigureAwait(false);
                         }
-                    }
 
-                    if (!item.Authorization.Allowed)
-                    {
-                        _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
-                                                         item.Authorization.Reason));
-                        continue;
-                    }
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
+                        if (_control?.HasAmendments == true)
+                        {
+                            await DeferForAmendmentAsync(dispatchCalls, roundRecords, cancellationToken,
+                                                         roundAssistantIndex, roundNotStartedRecorded, roundRefusals)
+                               .ConfigureAwait(false);
+                            dispatchDeferred = true;
+                            break;
+                        }
 
-                    // 组合授权守卫（每次派发前检查点）：失配或已闩死时本次及剩余调用不启动，
-                    // 运行以失败终态收束并附中文提示；不自动重放、不自动重组合运行栈。
-                    if (_compositionGuardCheck?.Invoke() is { } guardReason)
+                        try
+                        {
+                            budget.CheckTool();
+                        }
+                        catch (RunBudgetExceededException)
+                        {
+                            await SettleDeferredCallsAsync(dispatchCalls, roundRecords,
+                                                           "Not started because the run budget was reached.",
+                                                           roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                                           CancellationToken.None, swallowPersistenceErrors : false)
+                               .ConfigureAwait(false);
+                            throw;
+                        }
+
+                        // 派发前持久化未知状态；检查点使用快照，不能共享可变执行记录。
+                        record.State = ToolCallExecutionState.UnknownResult;
+                        try
+                        {
+                            if (record.SideEffects && _executionCheckpoint is not null)
+                                await _executionCheckpoint(_toolCallRecords.Select(call => call.Snapshot()).ToArray(),
+                                                           cancellationToken).ConfigureAwait(false);
+                            if (item.RoundCall.Preparation!.McpImageApproval is not null && McpImages is not null)
+                                await McpImages.RecordIntentAsync(item.RoundCall.Preparation, cancellationToken)
+                                               .ConfigureAwait(false);
+                            await PublishEventAsync(HostEventKind.ToolStarted, item.RoundCall.Preparation!,
+                                                    cancellationToken).ConfigureAwait(false);
+                            cancellationToken.ThrowIfCancellationRequested();
+                        }
+                        catch (Exception)
+                        {
+                            record.State = ToolCallExecutionState.KnownNotStarted;
+                            throw;
+                        }
+
+                        // 检查点、ToolStarted 回调和诊断之后复核。持久规则派发及提案提交在取得规则锁后再复核，
+                        // 失配时将本轮剩余调用标记为未启动。
+                        if (_instructionBoundary is not null && _control?.PersistenceFailure is null)
+                            await _instructionBoundary.RecordDecisionAsync("tool-start", "reset-deferrals",
+                                                                           diskChangeDeferralsSinceExecution +
+                                                                           discoveryDeferralsSinceExecution, steps,
+                                                                           toolExecutions).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
-                        var deferredCalls = authorized.Skip(dispatchIndex)
-                                                      .Select(candidate => candidate.RoundCall)
-                                                      .ToArray();
-                        AppendDeferredToolResults(deferredCalls, guardReason);
-                        await RecordNotStartedCallsAsync(roundRecords, deferredCalls, cancellationToken)
-                           .ConfigureAwait(false);
+                        // 派发前任意检查点（暂停等待、指令复检、检查点写入等）取消均统一收尾，补齐本轮剩余调用，防止尾部回退丢失已确认结果。
+                        if (record.State == ToolCallExecutionState.UnknownResult)
+                            record.State = ToolCallExecutionState.KnownNotStarted;
+                        var deferredWarning = await SettleDeferredCallsAsync(
+                            dispatchCalls, roundRecords, "The run was cancelled before this call started.",
+                            roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                            CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
                         return await FinishAsync(new AgentResult
                         {
-                            Status         = AgentStatus.Failed,
-                            Error          = guardReason,
-                            Steps          = steps,
-                            ToolExecutions = toolExecutions,
-                            Compactions    = compactions
+                            Status             = AgentStatus.Cancelled,
+                            Error              = "Run cancelled",
+                            PersistenceWarning = deferredWarning,
+                            Steps              = steps,
+                            ToolExecutions     = toolExecutions,
+                            Compactions        = compactions
                         }).ConfigureAwait(false);
                     }
-
-                    cancellationToken.ThrowIfCancellationRequested();
-                    await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
-                    if (_control?.HasAmendments == true)
-                    {
-                        await DeferForAmendmentAsync(authorized.Skip(dispatchIndex)
-                                                               .Select(candidate => candidate.RoundCall).ToArray(),
-                                                     roundRecords, cancellationToken).ConfigureAwait(false);
-                        dispatchDeferred = true;
-                        break;
-                    }
-
-                    try
-                    {
-                        budget.CheckTool();
-                    }
-                    catch (RunBudgetExceededException)
-                    {
-                        var deferredCalls = authorized.Skip(dispatchIndex).Select(candidate => candidate.RoundCall)
-                                                      .ToArray();
-                        await RecordDeferredCallsAsync(deferredCalls, roundRecords,
-                                                       "Not started because the run budget was reached.",
-                                                       CancellationToken.None).ConfigureAwait(false);
-                        throw;
-                    }
-
-                    var record = roundRecords[item.RoundCall.Call.Id];
-                    // 派发前持久化未知状态；检查点使用快照，不能共享可变执行记录。
-                    record.State = ToolCallExecutionState.UnknownResult;
-                    try
-                    {
-                        if (record.SideEffects && _executionCheckpoint is not null)
-                            await _executionCheckpoint(_toolCallRecords.Select(call => call.Snapshot()).ToArray(),
-                                                       cancellationToken).ConfigureAwait(false);
-                        if (item.RoundCall.Preparation!.McpImageApproval is not null && McpImages is not null)
-                            await McpImages.RecordIntentAsync(item.RoundCall.Preparation, cancellationToken).ConfigureAwait(false);
-                        await PublishEventAsync(HostEventKind.ToolStarted, item.RoundCall.Preparation!,
-                                                cancellationToken).ConfigureAwait(false);
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
-                    catch (Exception)
-                    {
-                        record.State = ToolCallExecutionState.KnownNotStarted;
-                        throw;
-                    }
-
-                    // 检查点、ToolStarted 回调和诊断之后复核。持久规则派发及提案提交在取得规则锁后再复核，
-                    // 失配时将本轮剩余调用标记为未启动。
-                    if (_instructionBoundary is not null && _control?.PersistenceFailure is null)
-                        await _instructionBoundary.RecordDecisionAsync("tool-start", "reset-deferrals",
-                                                                       diskChangeDeferralsSinceExecution +
-                                                                       discoveryDeferralsSinceExecution, steps,
-                                                                       toolExecutions).ConfigureAwait(false);
-
-                    var dispatchCalls = authorized.Skip(dispatchIndex)
-                                                  .Select(candidate => candidate.RoundCall)
-                                                  .ToArray();
                     // 最终派发复核使用整轮准备范围，避免剩余调用缩窄后漏掉前序调用激活的子目录规则。
                     async Task CheckFinalDispatchAsync(CancellationToken token)
                     {
@@ -937,16 +988,19 @@ public sealed partial class AgentLoop
                     }
                     catch (FinalDispatchBlockedException block)
                     {
-                        var note = PersistentCommandRuleService.GetActivationInterruptionNote(block);
+                        var note   = PersistentCommandRuleService.GetActivationInterruptionNote(block);
                         var reason = note is null ? block.Message : $"{block.Message} {note}";
-                        string? persistenceWarning = null;
                         if (block.CommittedResult is { } committed)
                         {
-                            // 工具调用已有已知的持久副作用，但该调用的宿主进程没有启动。
+                            // 工具调用已有已知的持久副作用，但该调用的宿主进程没有启动；
+                            // 先显式恢复 UnknownResult 并保留模型可见结果，待结果可靠落盘后再确认状态，
+                            // 防止提交后的复检取消把它留在 KnownNotStarted 而绕过落盘失败后的检查阻断。
+                            record.State = ToolCallExecutionState.UnknownResult;
                             CountDispatch();
-                            record.State = ToolCallExecutionState.ConfirmedResult;
                             _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
                                                              committed.Content));
+                            reason        = committed.Content;
+                            dispatchCalls = dispatchCalls[1..];
                             if (_recorder is not null)
                                 try
                                 {
@@ -955,22 +1009,58 @@ public sealed partial class AgentLoop
                                 }
                                 catch (Exception ex)
                                 {
-                                    persistenceWarning = ex.Message;
+                                    var remainingReason = block.Cancelled || cancellationToken.IsCancellationRequested
+                                        ? "The run was cancelled before this call started."
+                                        : "Not started because an earlier tool's result could not be reliably recorded.";
+                                    var remainingWarning = await SettleDeferredCallsAsync(
+                                        dispatchCalls, roundRecords, remainingReason,
+                                        roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                        CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
+                                    await PublishEventAsync(HostEventKind.ToolFinished,
+                                                            new ToolExecutionOutcome(item.RoundCall.Preparation!, committed),
+                                                            CancellationToken.None).ConfigureAwait(false);
+                                    var primaryWarning =
+                                        block.InnerException is RunJournalUnavailableException journalFailure &&
+                                        !string.IsNullOrWhiteSpace(journalFailure.Failure)
+                                            ? journalFailure.Failure
+                                            : ex.Message;
+                                    return await FinishAsync(new AgentResult
+                                    {
+                                        Status = block.Cancelled || cancellationToken.IsCancellationRequested
+                                            ? AgentStatus.Cancelled
+                                            : AgentStatus.Failed,
+                                        Error =
+                                            $"{committed.Content} The result was not reliably recorded; later tools were stopped.",
+                                        PersistenceWarning = string.IsNullOrWhiteSpace(primaryWarning)
+                                            ? remainingWarning
+                                            : primaryWarning,
+                                        Steps          = steps,
+                                        ToolExecutions = toolExecutions,
+                                        Compactions    = compactions
+                                    }).ConfigureAwait(false);
                                 }
+
+                            record.State = ToolCallExecutionState.ConfirmedResult;
                             await PublishEventAsync(HostEventKind.ToolFinished,
                                                     new ToolExecutionOutcome(item.RoundCall.Preparation!, committed),
                                                     CancellationToken.None).ConfigureAwait(false);
-                            reason = committed.Content;
-                            dispatchCalls = dispatchCalls[1..];
                         }
 
+                        var deferredReason = block.CommittedResult is null ? reason : block.Message;
                         foreach (var call in dispatchCalls)
                             MarkRecordState(roundRecords, call.Call.Id, ToolCallExecutionState.KnownNotStarted);
 
                         if (block.InnerException is RunJournalUnavailableException journal)
                         {
-                            foreach (var call in dispatchCalls) roundRecords[call.Call.Id].NotStartedReason = reason;
-                            AppendDeferredToolResults(dispatchCalls, reason);
+                            foreach (var call in dispatchCalls)
+                            {
+                                var callReason = roundRefusals.TryGetValue(call.Call.Id, out var refused)
+                                    ? refused
+                                    : deferredReason;
+                                roundRecords[call.Call.Id].NotStartedReason ??= callReason;
+                                if (!HasRoundToolResultInContext(call.Call.Id, roundAssistantIndex))
+                                    _context.Append(ChatMessage.Tool(call.Call.FunctionName, call.Call.Id, callReason));
+                            }
                             return await FinishAsync(new AgentResult
                             {
                                 Status = AgentStatus.Failed,
@@ -984,14 +1074,15 @@ public sealed partial class AgentLoop
 
                         if (block.Cancelled)
                         {
-                            AppendDeferredToolResults(dispatchCalls, "The run was cancelled before this call started.");
-                            await RecordNotStartedCallsAsync(roundRecords, dispatchCalls, CancellationToken.None)
-                               .ConfigureAwait(false);
+                            var deferredWarning = await SettleDeferredCallsAsync(
+                                dispatchCalls, roundRecords, "The run was cancelled before this call started.",
+                                roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
                             return await FinishAsync(new AgentResult
                             {
                                 Status             = AgentStatus.Cancelled,
                                 Error              = reason,
-                                PersistenceWarning = persistenceWarning,
+                                PersistenceWarning = deferredWarning,
                                 Steps              = steps,
                                 ToolExecutions     = toolExecutions,
                                 Compactions        = compactions
@@ -1001,19 +1092,21 @@ public sealed partial class AgentLoop
                         if (block.AmendmentPending)
                         {
                             if (note is null)
-                                await DeferForAmendmentAsync(dispatchCalls, roundRecords, cancellationToken)
+                                await DeferForAmendmentAsync(dispatchCalls, roundRecords, cancellationToken,
+                                                             roundAssistantIndex, roundNotStartedRecorded, roundRefusals)
                                     .ConfigureAwait(false);
                             else
                             {
-                                await RecordDeferredCallsAsync(dispatchCalls, roundRecords, reason, cancellationToken)
-                                    .ConfigureAwait(false);
+                                await SettleDeferredCallsAsync(dispatchCalls, roundRecords, deferredReason,
+                                                               roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                                               cancellationToken, swallowPersistenceErrors : false)
+                                   .ConfigureAwait(false);
                                 await ApplyAmendmentsAsync(cancellationToken).ConfigureAwait(false);
                             }
                             dispatchDeferred = true;
                             break;
                         }
 
-                        AppendDeferredToolResults(dispatchCalls, block.CommittedResult is null ? reason : block.Message);
                         if (_instructionBoundary is not null && block.InstructionCheck is { } final)
                             await _instructionBoundary.RecordDecisionAsync("dispatch-final-recheck",
                                                                            final.Status ==
@@ -1023,13 +1116,14 @@ public sealed partial class AgentLoop
                                                                            diskChangeDeferralsSinceExecution +
                                                                            discoveryDeferralsSinceExecution, steps,
                                                                            toolExecutions).ConfigureAwait(false);
-                        await RecordNotStartedCallsAsync(roundRecords, dispatchCalls, cancellationToken)
+                        await SettleDeferredCallsAsync(dispatchCalls, roundRecords, deferredReason,
+                                                       roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                                       CancellationToken.None, swallowPersistenceErrors : false)
                            .ConfigureAwait(false);
                         return await FinishAsync(new AgentResult
                         {
                             Status         = AgentStatus.Failed,
                             Error          = reason,
-                            PersistenceWarning = persistenceWarning,
                             Steps          = steps,
                             ToolExecutions = toolExecutions,
                             Compactions    = compactions
@@ -1037,25 +1131,55 @@ public sealed partial class AgentLoop
                     }
                     catch (ImageObservationNotStartedException)
                     {
-                        await RecordDeferredCallsAsync(dispatchCalls, roundRecords,
-                                                       "Not started because the run was cancelled.", CancellationToken.None)
+                        await SettleDeferredCallsAsync(dispatchCalls, roundRecords,
+                                                       "Not started because the run was cancelled.",
+                                                       roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                                       CancellationToken.None, swallowPersistenceErrors : false)
                            .ConfigureAwait(false);
                         throw;
                     }
                     catch (RunBudgetExceededException ex)
                     {
                         if (!ex.ToolKnownNotStarted) CountDispatch();
-                        await RecordDeferredCallsAsync(ex.ToolKnownNotStarted ? dispatchCalls : dispatchCalls[1..], roundRecords,
-                                                       "Not started because the run budget was reached.", CancellationToken.None)
+                        await SettleDeferredCallsAsync(ex.ToolKnownNotStarted ? dispatchCalls : dispatchCalls[1..],
+                                                       roundRecords, "Not started because the run budget was reached.",
+                                                       roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                                       CancellationToken.None, swallowPersistenceErrors : false)
                            .ConfigureAwait(false);
                         throw;
                     }
                     catch (OperationCanceledException ex) when (
                         PersistentCommandRuleService.GetActivationInterruptionNote(ex) is { } note)
                     {
-                        record.State = ToolCallExecutionState.KnownNotStarted;
+                        record.State            = ToolCallExecutionState.KnownNotStarted;
                         record.NotStartedReason = note;
-                        throw;
+                        _context.Append(ChatMessage.Tool(record.ToolName, record.CallId, note));
+                        string? persistenceWarning = null;
+                        if (_recorder is not null && !roundNotStartedRecorded.Contains(record.CallId))
+                            try
+                            {
+                                await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None)
+                                               .ConfigureAwait(false);
+                                roundNotStartedRecorded.Add(record.CallId);
+                            }
+                            catch (Exception writeError)
+                            {
+                                persistenceWarning = writeError.Message;
+                            }
+
+                        var deferredWarning = await SettleDeferredCallsAsync(
+                            dispatchCalls[1..], roundRecords, "The run was cancelled before this call started.",
+                            roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                            CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
+                        return await FinishAsync(new AgentResult
+                        {
+                            Status             = AgentStatus.Cancelled,
+                            Error              = $"Run cancelled. {note}",
+                            PersistenceWarning = persistenceWarning ?? deferredWarning,
+                            Steps              = steps,
+                            ToolExecutions     = toolExecutions,
+                            Compactions        = compactions
+                        }).ConfigureAwait(false);
                     }
                     catch (ToolExecutionCanceledException ex)
                     {
@@ -1082,12 +1206,34 @@ public sealed partial class AgentLoop
                         await PublishEventAsync(HostEventKind.ToolFinished,
                                                 new ToolExecutionOutcome(item.RoundCall.Preparation!, result),
                                                 CancellationToken.None).ConfigureAwait(false);
+                        // 保留当前调用的 UnknownResult 与检查阻断，同时补齐同轮后续未启动调用，避免整组上下文回退。
+                        var deferredWarning = await SettleDeferredCallsAsync(
+                            dispatchCalls[1..], roundRecords, "The run was cancelled before this call started.",
+                            roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                            CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
                         return await FinishAsync(new AgentResult
                         {
                             Status = AgentStatus.Cancelled,
                             Error =
                                 "Run cancelled after tool execution started; partial results were retained for inspection.",
-                            PersistenceWarning = persistenceWarning,
+                            PersistenceWarning = persistenceWarning ?? deferredWarning,
+                            Steps              = steps,
+                            ToolExecutions     = toolExecutions,
+                            Compactions        = compactions
+                        }).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested &&
+                                                             record.State == ToolCallExecutionState.KnownNotStarted)
+                    {
+                        var deferredWarning = await SettleDeferredCallsAsync(
+                            dispatchCalls, roundRecords, "The run was cancelled before this call started.",
+                            roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                            CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
+                        return await FinishAsync(new AgentResult
+                        {
+                            Status             = AgentStatus.Cancelled,
+                            Error              = "Run cancelled",
+                            PersistenceWarning = deferredWarning,
                             Steps              = steps,
                             ToolExecutions     = toolExecutions,
                             Compactions        = compactions
@@ -1099,11 +1245,60 @@ public sealed partial class AgentLoop
                         throw;
                     }
 
+                    if (result.ConfirmedNotDispatched && result.CanceledWithKnownOutcome)
+                    {
+                        record.State            = ToolCallExecutionState.KnownNotStarted;
+                        record.NotStartedReason = result.Content;
+                        _context.Append(ChatMessage.Tool(record.ToolName, record.CallId, result.Content));
+                        string? persistenceWarning = null;
+                        if (_recorder is not null && !roundNotStartedRecorded.Contains(record.CallId))
+                            try
+                            {
+                                await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None)
+                                               .ConfigureAwait(false);
+                                roundNotStartedRecorded.Add(record.CallId);
+                            }
+                            catch (Exception ex)
+                            {
+                                persistenceWarning = ex.Message;
+                            }
+
+                        var deferredWarning = await SettleDeferredCallsAsync(
+                            dispatchCalls[1..], roundRecords, "The run was cancelled before this call started.",
+                            roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                            CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
+                        return await FinishAsync(new AgentResult
+                        {
+                            Status             = AgentStatus.Cancelled,
+                            Error              = "Run cancelled",
+                            PersistenceWarning = persistenceWarning ?? deferredWarning,
+                            Steps              = steps,
+                            ToolExecutions     = toolExecutions,
+                            Compactions        = compactions
+                        }).ConfigureAwait(false);
+                    }
+
                     if (result.ConfirmedNotDispatched && item.RoundCall.Preparation!.McpImageApproval is not null)
                     {
                         await RecordImageNotStartedAsync(item.RoundCall.Preparation, record, result).ConfigureAwait(false);
+                        roundNotStartedRecorded.Add(record.CallId);
                         _context.Append(ChatMessage.Tool(record.ToolName, record.CallId, result.Content));
-                        cancellationToken.ThrowIfCancellationRequested();
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            var deferredWarning = await SettleDeferredCallsAsync(
+                                dispatchCalls[1..], roundRecords, "The run was cancelled before this call started.",
+                                roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
+                            return await FinishAsync(new AgentResult
+                            {
+                                Status             = AgentStatus.Cancelled,
+                                Error              = "Run cancelled",
+                                PersistenceWarning = deferredWarning,
+                                Steps              = steps,
+                                ToolExecutions     = toolExecutions,
+                                Compactions        = compactions
+                            }).ConfigureAwait(false);
+                        }
                         continue;
                     }
 
@@ -1122,11 +1317,19 @@ public sealed partial class AgentLoop
                     if (_recorder is not null)
                         try
                         {
-                            await _recorder.RecordResultAsync(item.RoundCall.Preparation!, result, cancellationToken)
+                            // 工具结果已产生，结果落盘不接受运行取消令牌，避免已提交文件状态丢失。
+                            await _recorder.RecordResultAsync(item.RoundCall.Preparation!, result, CancellationToken.None)
                                            .ConfigureAwait(false);
                         }
                         catch (Exception ex)
                         {
+                            var deferredReason = cancellationToken.IsCancellationRequested
+                                ? "The run was cancelled before this call started."
+                                : "Not started because an earlier tool's result could not be reliably recorded.";
+                            var deferredWarning = await SettleDeferredCallsAsync(
+                                dispatchCalls[1..], roundRecords, deferredReason,
+                                roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                                CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
                             return await FinishAsync(new AgentResult
                             {
                                 Status = cancellationToken.IsCancellationRequested
@@ -1134,7 +1337,9 @@ public sealed partial class AgentLoop
                                     : AgentStatus.Failed,
                                 Error =
                                     "The tool ran but its result was not reliably recorded; later tools were stopped.",
-                                PersistenceWarning = ex.Message,
+                                PersistenceWarning = string.IsNullOrWhiteSpace(ex.Message)
+                                    ? deferredWarning
+                                    : ex.Message,
                                 Steps              = steps,
                                 ToolExecutions     = toolExecutions,
                                 Compactions        = compactions
@@ -1151,6 +1356,14 @@ public sealed partial class AgentLoop
                         await PublishEventAsync(HostEventKind.ToolFinished,
                                                 new ToolExecutionOutcome(item.RoundCall.Preparation!, result),
                                                 CancellationToken.None).ConfigureAwait(false);
+                        // 保留当前调用的 UnknownResult 与检查阻断，同时补齐同轮后续未启动调用，避免整组上下文回退。
+                        var deferredReason = cancellationToken.IsCancellationRequested
+                            ? "The run was cancelled before this call started."
+                            : "Not started because an earlier tool in this round left file outcomes unknown.";
+                        var deferredWarning = await SettleDeferredCallsAsync(
+                            dispatchCalls[1..], roundRecords, deferredReason,
+                            roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                            CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
                         const string baseError =
                             "The tool execution is incomplete or left file outcomes unknown; later tools were stopped pending inspection.";
                         var error = string.IsNullOrWhiteSpace(result.Content)
@@ -1161,17 +1374,35 @@ public sealed partial class AgentLoop
                             Status = cancellationToken.IsCancellationRequested
                                 ? AgentStatus.Cancelled
                                 : AgentStatus.Failed,
-                            Error          = error,
-                            Steps          = steps,
-                            ToolExecutions = toolExecutions,
-                            Compactions    = compactions
+                            Error              = error,
+                            PersistenceWarning = deferredWarning,
+                            Steps              = steps,
+                            ToolExecutions     = toolExecutions,
+                            Compactions        = compactions
                         }).ConfigureAwait(false);
                     }
 
                     MarkRecordState(roundRecords, item.RoundCall.Call.Id, ToolCallExecutionState.ConfirmedResult);
                     await PublishEventAsync(HostEventKind.ToolFinished,
                                             new ToolExecutionOutcome(item.RoundCall.Preparation!, result),
-                                            cancellationToken).ConfigureAwait(false);
+                                            CancellationToken.None).ConfigureAwait(false);
+
+                    if (result.CanceledWithKnownOutcome || cancellationToken.IsCancellationRequested)
+                    {
+                        var deferredWarning = await SettleDeferredCallsAsync(
+                            dispatchCalls[1..], roundRecords, "The run was cancelled before this call started.",
+                            roundAssistantIndex, roundNotStartedRecorded, roundRefusals,
+                            CancellationToken.None, swallowPersistenceErrors : true).ConfigureAwait(false);
+                        return await FinishAsync(new AgentResult
+                        {
+                            Status             = AgentStatus.Cancelled,
+                            Error              = "Run cancelled",
+                            PersistenceWarning = deferredWarning,
+                            Steps              = steps,
+                            ToolExecutions     = toolExecutions,
+                            Compactions        = compactions
+                        }).ConfigureAwait(false);
+                    }
                 }
 
                 if (dispatchDeferred)
@@ -1440,11 +1671,12 @@ public sealed partial class AgentLoop
         return bound;
     }
 
-    private void AppendDeferredToolResults(IReadOnlyList<RoundCall> round, string reason)
+    private void AppendDeferredToolResults(
+        IReadOnlyList<RoundCall> round, Dictionary<string, ToolCallRecord> records, string reason)
     {
         foreach (var item in round)
         {
-            _toolCallRecords.Last(record => record.CallId == item.Call.Id).NotStartedReason = reason;
+            records[item.Call.Id].NotStartedReason = reason;
             _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
         }
     }
@@ -1455,15 +1687,6 @@ public sealed partial class AgentLoop
         if (_recorder is null) return;
         foreach (var record in records.Values)
             await _recorder.RecordNotStartedAsync(record.Snapshot(), cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task RecordNotStartedCallsAsync(
-        Dictionary<string, ToolCallRecord> records, IReadOnlyList<RoundCall> calls, CancellationToken cancellationToken)
-    {
-        if (_recorder is null) return;
-        foreach (var call in calls)
-            await _recorder.RecordNotStartedAsync(records[call.Call.Id].Snapshot(), cancellationToken)
-                           .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1762,6 +1985,11 @@ public sealed partial class AgentLoop
                 {
                     startLock = await ruleService.AcquireExecutionLockAsync(cancellationToken).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw new FinalDispatchBlockedException("The run was cancelled before this call started.",
+                                                            cancelled: true, innerException: ex);
+                }
                 catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
                 {
                     if (_control?.HasAmendments == true)
@@ -1834,8 +2062,17 @@ public sealed partial class AgentLoop
                             return RuleSavedWithoutLaunch(commit, ruleEvaluation.Reason, saveAuditWarning);
 
                         using var ruleScope = HostProcessDispatchLock.Attach(startLock, ruleEvaluation.LaunchBinding);
-                        var result = await ExecuteToolAsync(tool, preparation, authorization, checkFinalDispatch,
+                        ToolResult result;
+                        try
+                        {
+                            result = await ExecuteToolAsync(tool, preparation, authorization, checkFinalDispatch,
                                                             cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (FinalDispatchBlockedException block)
+                        {
+                            block.CommittedResult ??= RuleSavedWithoutLaunch(commit, block.Message, saveAuditWarning);
+                            throw;
+                        }
                         return result.ProcessLaunchFailed
                             ? RuleSavedWithoutLaunch(commit, result.Content, saveAuditWarning, result)
                             : WithRuleSaveAuditWarning(result, saveAuditWarning);
@@ -2199,49 +2436,73 @@ public sealed partial class AgentLoop
 
     /// <summary>
     ///     <para>
-    ///         为本轮调用建立执行记录，供运行终态的中断判定与持久化检查。
+    ///         在助手工具请求进入上下文后立即建立已知未启动记录，防止准备或预检阶段取消时缺少执行记录。
     ///     </para>
     ///     <para>
-    ///         Creates round execution records for terminal interruption checks and persisted inspection.
+    ///         Creates initial known-not-started records as soon as assistant tool calls enter context, preventing
+    ///         missing execution records when cancellation occurs during preparation or preflight.
     ///     </para>
     /// </summary>
-    /// <remarks>
-    ///     <para>
-    ///         初始状态为已知未开始；准备失败只记录错误，不认定发生副作用。
-    ///     </para>
-    ///     <para>
-    ///         Records start as known-not-started; preparation failures record errors without implying side effects.
-    ///     </para>
-    /// </remarks>
-    private Dictionary<string, ToolCallRecord> RecordRound(IReadOnlyList<RoundCall> round)
+    private Dictionary<string, ToolCallRecord> BeginRound(IReadOnlyList<ChatToolCall> calls)
     {
-        var records = new Dictionary<string, ToolCallRecord>(round.Count, StringComparer.Ordinal);
-        foreach (var item in round)
+        var records = new Dictionary<string, ToolCallRecord>(calls.Count, StringComparer.Ordinal);
+        foreach (var call in calls)
         {
-            var record = item.Preparation is { } preparation
-                ? new ToolCallRecord
-                {
-                    CallId       = item.Call.Id,
-                    InvocationId = NextInvocationId(),
-                    ToolName     = item.Call.FunctionName,
-                    Capability   = preparation.Capability,
-                    SideEffects  = !ToolCapabilities.IsReadOnly(preparation.Capability),
-                    Summary      = preparation.Summary
-                }
-                : new ToolCallRecord
-                {
-                    CallId           = item.Call.Id,
-                    InvocationId     = NextInvocationId(),
-                    ToolName         = item.Call.FunctionName,
-                    Summary          = $"{item.Call.FunctionName}()",
-                    PreparationError = item.Error,
-                    ExternalCallTarget = item.ExternalCallTarget
-                };
-            records[item.Call.Id] = record;
+            var record = new ToolCallRecord
+            {
+                CallId       = call.Id,
+                InvocationId = NextInvocationId(),
+                ToolName     = call.FunctionName,
+                Summary      = $"{call.FunctionName}()",
+                State        = ToolCallExecutionState.KnownNotStarted
+            };
+            records[call.Id] = record;
             _toolCallRecords.Add(record);
         }
 
         return records;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         工具准备完成后原地补齐本轮执行记录的能力、副作用标记、摘要与准备错误，保留原有调用标识。
+    ///     </para>
+    ///     <para>
+    ///         Enriches the round's execution records in place with capability, side-effect flag, summary and
+    ///         preparation errors after preparation completes, preserving each original invocation identity.
+    ///     </para>
+    /// </summary>
+    private void UpdatePreparedRound(
+        IReadOnlyList<RoundCall> round, Dictionary<string, ToolCallRecord> records, int roundRecordStartIndex)
+    {
+        for (var index = 0; index < round.Count; index++)
+        {
+            var item     = round[index];
+            var existing = records[item.Call.Id];
+            var updated = item.Preparation is { } preparation
+                ? new ToolCallRecord
+                {
+                    CallId       = item.Call.Id,
+                    InvocationId = existing.InvocationId,
+                    ToolName     = item.Call.FunctionName,
+                    Capability   = preparation.Capability,
+                    SideEffects  = !ToolCapabilities.IsReadOnly(preparation.Capability),
+                    Summary      = preparation.Summary,
+                    State        = existing.State
+                }
+                : new ToolCallRecord
+                {
+                    CallId             = item.Call.Id,
+                    InvocationId       = existing.InvocationId,
+                    ToolName           = item.Call.FunctionName,
+                    Summary            = $"{item.Call.FunctionName}()",
+                    PreparationError   = item.Error,
+                    ExternalCallTarget = item.ExternalCallTarget,
+                    State              = existing.State
+                };
+            records[item.Call.Id]                           = updated;
+            _toolCallRecords[roundRecordStartIndex + index] = updated;
+        }
     }
 
     /// <summary>
