@@ -13,6 +13,8 @@ namespace TinyHarness.Core.Services.Agent;
 
 public sealed partial class AgentLoop
 {
+    private const int MaxEmptyModelResponseRetries = 2;
+
     private string? _modelRequestPersistenceWarning;
 
     /// <summary>
@@ -30,6 +32,8 @@ public sealed partial class AgentLoop
     ///     <para>Checks decoded historical arguments for credentials known to the host or current run.</para>
     /// </summary>
     internal Func<JsonElement, bool>? ContainsMcpReplayCredential { private get; init; }
+
+    internal TimeProvider TimeProvider { private get; init; } = TimeProvider.System;
 
     internal Func<string, bool>? ContainsImageReplayCredential { private get; init; }
 
@@ -64,7 +68,7 @@ public sealed partial class AgentLoop
         using var charge        = _budget!.BeginRequest(estimatedPromptTokens);
         var       requestNumber = _budget.Snapshot.ModelRequests;
         var observation = new ModelRequestObservation(requestNumber, !publishTextDeltas, estimatedPromptTokens,
-                                                      request.Messages.Count, accumulator);
+                                                      request.Messages.Count, accumulator, TimeProvider);
         var outcome      = "failed";
         var streamedText = false;
 #if DEBUG
@@ -201,7 +205,9 @@ public sealed partial class AgentLoop
                 ModelRequestDiagnosticLog.Event("model-request",
                                                 $"phase=finished request={progress.RequestNumber} outcome={progress.Outcome} " +
                                                 $"elapsedMs={progress.ElapsedMilliseconds} firstStreamEventMs={progress.FirstStreamEventMilliseconds} " +
-                                                $"streamPhase={progress.Phase} inputTokens={progress.InputTokens} outputTokens={progress.OutputTokens}");
+                                                $"streamPhase={progress.Phase} finishReason={accumulator.FinishReason ?? "none"} " +
+                                                $"reasoningChars={accumulator.ReasoningCharacters} textChars={accumulator.TextCharacters} " +
+                                                $"toolCalls={accumulator.ToolCalls.Count} inputTokens={progress.InputTokens} outputTokens={progress.OutputTokens}");
                 await PublishEventAsync(HostEventKind.ModelRequestFinished, progress, CancellationToken.None)
                    .ConfigureAwait(false);
             }
@@ -320,25 +326,34 @@ public sealed partial class AgentLoop
     }
 
     /// <summary>
-    ///     <para>串行读取模型流，等待期间每十秒发布状态；同一时刻只有一次流推进和一次计时等待。</para>
     ///     <para>
-    ///         Reads the model stream serially with ten-second wait notices; only one stream move and timer wait are
-    ///         pending.
+    ///         串行读取模型流，挂起期间先在 1 秒刷新窗口内补发被限频合并的最新活动，再每十秒发布等待状态；
+    ///         同一时刻只有一次流推进与串行的等待/补发循环。
+    ///     </para>
+    ///     <para>
+    ///         Reads the model stream serially, flushing any throttled activity within its 1-second window and then
+    ///         publishing ten-second wait notices while suspended; only one stream move and a single serialized
+    ///         waiting/flush loop run at a time.
     ///     </para>
     /// </summary>
     /// <remarks>
-    ///     <para>计时器不并发调用事件接收方；取消和释放仍等待当前流推进结束，不遗留后台读取。</para>
     ///     <para>
-    ///         The timer never publishes concurrently; cancellation and disposal await the pending stream move without
-    ///         orphaned reads.
+    ///         计时器不并发调用事件接收方，也不为每个流片段分配独立计时器；取消和释放仍等待当前流推进和
+    ///         补发循环退出，不遗留后台读取或迟到补发。
+    ///     </para>
+    ///     <para>
+    ///         Timers never publish concurrently and are reused per request rather than allocated per fragment;
+    ///         cancellation and disposal await the pending stream move and flush loop without orphaned reads or late
+    ///         flushes.
     ///     </para>
     /// </remarks>
     private async IAsyncEnumerable<ChatStreamEvent> ReadModelStreamAsync(
         ChatCompletionRequest                      request, ModelRequestObservation observation,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        await using var stream = _model.CompleteAsync(request, cancellationToken).GetAsyncEnumerator(cancellationToken);
-        using var       timer  = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        await using var stream             = _model.CompleteAsync(request, cancellationToken).GetAsyncEnumerator(cancellationToken);
+        using var       timer              = new PeriodicTimer(TimeSpan.FromSeconds(10), TimeProvider);
+        using var       activityFlushTimer = new SingleShotTimer(TimeProvider);
         while (true)
         {
             var  next = stream.MoveNextAsync();
@@ -353,14 +368,14 @@ public sealed partial class AgentLoop
                 // catch 暂存，VS「仅我的代码」据此把停止中断为用户未处理异常；原生等待
                 // 该 ValueTask，异常直接在本迭代器边界浮出，由调用方的取消分类捕获。
                 using var waitingScope = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                var       notices      = PublishWaitingNoticesAsync(timer, observation, waitingScope.Token);
+                var       notices      = PublishWaitingNoticesAsync(timer, activityFlushTimer, observation, waitingScope.Token);
                 try
                 {
                     hasNext = await next.ConfigureAwait(false);
                 }
                 finally
                 {
-                    // 先停止等待通知并等它退出，再让消费方继续发布；事件接收方不被并发调用。
+                    // 先停止等待/补发循环并等它退出，再让消费方继续发布；事件接收方不被并发调用，也不发生迟到补发。
                     waitingScope.Cancel();
                     try
                     {
@@ -380,15 +395,38 @@ public sealed partial class AgentLoop
     }
 
     /// <summary>
-    ///     <para>在模型流推进挂起期间每十秒发布一次等待状态；令牌取消即退出，等待发布不经请求令牌中断回收。</para>
     ///     <para>
-    ///         Publishes a ten-second waiting notice while the model stream move is pending; the loop exits on
-    ///         cancellation, and the notice itself never aborts the pending move via the request token.
+    ///         在模型流推进挂起期间：若存在被限频合并的最新活动状态，先在剩余 1 秒刷新窗口到期时补发一次
+    ///         <see cref="HostEventKind.ModelRequestActivity" />（保留真实末次数据时间），随后继续按十秒节拍
+    ///         发布 <see cref="HostEventKind.ModelRequestWaiting" />；令牌取消即退出。
+    ///     </para>
+    ///     <para>
+    ///         While a model stream move is pending: if a throttled activity state is pending, flushes one
+    ///         <see cref="HostEventKind.ModelRequestActivity" /> when its 1-second refresh window expires (preserving
+    ///         the real last-data timestamp), then continues publishing ten-second
+    ///         <see cref="HostEventKind.ModelRequestWaiting" /> notices; exits immediately on cancellation.
     ///     </para>
     /// </summary>
     private async Task PublishWaitingNoticesAsync(
-        PeriodicTimer timer, ModelRequestObservation observation, CancellationToken cancellationToken)
+        PeriodicTimer timer, SingleShotTimer activityFlushTimer, ModelRequestObservation observation,
+        CancellationToken cancellationToken)
     {
+        if (observation.GetPendingActivityFlushDelay() is { } flushDelay)
+        {
+            if (flushDelay > TimeSpan.Zero)
+                await activityFlushTimer.WaitAsync(flushDelay, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (observation.TryTakePendingActivityFlush() is { } activity)
+            {
+                ModelRequestDiagnosticLog.Event("model-request",
+                                                $"phase=activity request={activity.RequestNumber} streamPhase={activity.Phase} " +
+                                                $"elapsedMs={activity.ElapsedMilliseconds} firstStreamEventMs={activity.FirstStreamEventMilliseconds} " +
+                                                $"firstReasoningMs={activity.FirstReasoningMilliseconds} firstTextMs={activity.FirstTextMilliseconds}");
+                await PublishEventAsync(HostEventKind.ModelRequestActivity, activity, CancellationToken.None)
+                   .ConfigureAwait(false);
+            }
+        }
+
         while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
         {
             var waiting = observation.Snapshot();
@@ -398,6 +436,142 @@ public sealed partial class AgentLoop
             // 展示取消不能中断当前 MoveNext 的回收；请求令牌仍传给模型流，等待通知用 None 发布。
             await PublishEventAsync(HostEventKind.ModelRequestWaiting, waiting, CancellationToken.None)
                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         请求级单实例可复用单次计时器：通过 <see cref="ITimer.Change" /> 反复武装与解除，避免为每个流片段
+    ///         分配独立计时器或后台任务；遵循注入的 <see cref="TimeProvider" /> 并在释放时确定性取消等待。
+    ///         <see cref="ITimer.Change" /> 不能撤回已排队的一次性回调，因此每次等待记录单调截止时间，回调只在
+    ///         截止时间到达时完成当前等待，否则按剩余时间重新武装。
+    ///     </para>
+    ///     <para>
+    ///         Request-scoped reusable single-shot timer: arms and disarms one <see cref="ITimer" /> via
+    ///         <see cref="ITimer.Change" /> instead of allocating per stream fragment; honors the injected
+    ///         <see cref="TimeProvider" /> and deterministically cancels pending waits on disposal.
+    ///         <see cref="ITimer.Change" /> cannot recall an already queued one-shot callback, so every wait records a
+    ///         monotonic deadline and a callback completes the current wait only once that deadline has arrived;
+    ///         otherwise it re-arms for the remaining time.
+    ///     </para>
+    /// </summary>
+    private sealed class SingleShotTimer : IDisposable
+    {
+        private readonly Lock                  _lock = new();
+        private readonly ITimer                _timer;
+        private readonly TimeProvider         _timeProvider;
+        private readonly long                 _timestampFrequency;
+        private readonly long                 _earlyFireTolerance;
+        private          TaskCompletionSource? _pending;
+        private          long                  _pendingDeadline;
+        private          bool                  _disposed;
+
+        internal SingleShotTimer(TimeProvider timeProvider)
+        {
+            _timeProvider      = timeProvider;
+            _timestampFrequency = timeProvider.TimestampFrequency;
+            _earlyFireTolerance = Math.Max(1, ToTimestampTicks(TimeSpan.FromMilliseconds(1)));
+            _timer = timeProvider.CreateTimer(OnTick, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+
+        internal async Task WaitAsync(TimeSpan delay, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (delay <= TimeSpan.Zero) return;
+
+            TaskCompletionSource waiter;
+            lock (_lock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                waiter            = new TaskCompletionSource();
+                _pending          = waiter;
+                _pendingDeadline  = _timeProvider.GetTimestamp() + ToTimestampTicks(delay);
+                _timer.Change(delay, Timeout.InfiniteTimeSpan);
+            }
+
+            using var registration = cancellationToken.Register(
+                static state => ((SingleShotTimer)state!).CancelPending(), this);
+            try
+            {
+                await waiter.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                Disarm(waiter);
+            }
+        }
+
+        // 先除后乘的浮点换算避免高频率时间戳下的大数溢出；毫秒级精度对本计时器足够。
+        // The divide-then-multiply floating conversions avoid overflowing large products with high-resolution
+        // timestamps; millisecond precision is sufficient for this timer.
+        private long ToTimestampTicks(TimeSpan delay) =>
+            (long)(delay.Ticks * (double)_timestampFrequency / TimeSpan.TicksPerSecond);
+
+        private TimeSpan ToElapsedTime(long timestampTicks) =>
+            TimeSpan.FromTicks((long)(timestampTicks * (double)TimeSpan.TicksPerSecond / _timestampFrequency));
+
+        private void OnTick(object? _)
+        {
+            TaskCompletionSource? waiter;
+            lock (_lock)
+            {
+                if (_pending is null || _disposed) return;
+
+                // 上一次武装遗留的回调可能在解除并重新武装之后才执行，计时器也可能略早触发：截止时间未到时只按
+                // 剩余时间重新武装，不提前完成当前等待；剩余时间不超过容差则视为到期，不会永久悬挂。
+                // A callback left over from an earlier arming may run after the timer was disarmed and re-armed, and a
+                // timer may also fire slightly early: before this wait's deadline it only re-arms for the remaining time
+                // instead of completing the wait early; a remainder within the tolerance counts as due, so it never hangs.
+                var remaining = _pendingDeadline - _timeProvider.GetTimestamp();
+                if (remaining > _earlyFireTolerance)
+                {
+                    _timer.Change(ToElapsedTime(remaining), Timeout.InfiniteTimeSpan);
+                    return;
+                }
+
+                waiter   = _pending;
+                _pending = null;
+            }
+
+            waiter.TrySetResult();
+        }
+
+        private void CancelPending()
+        {
+            TaskCompletionSource? waiter;
+            lock (_lock)
+            {
+                waiter   = _pending;
+                _pending = null;
+                if (!_disposed) _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            }
+
+            waiter?.TrySetCanceled();
+        }
+
+        private void Disarm(TaskCompletionSource waiter)
+        {
+            lock (_lock)
+            {
+                if (!ReferenceEquals(_pending, waiter)) return;
+                _pending = null;
+                if (!_disposed) _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            }
+        }
+
+        public void Dispose()
+        {
+            TaskCompletionSource? waiter;
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                waiter    = _pending;
+                _pending  = null;
+                _timer.Dispose();
+            }
+
+            waiter?.TrySetCanceled();
         }
     }
 
@@ -418,13 +592,39 @@ public sealed partial class AgentLoop
                 InvalidDataException("Model response has an incomplete, unsupported or inconsistent finish reason; no tools from this response were started.");
 
         if (!hasTools && string.IsNullOrWhiteSpace(response.Content))
-            throw new EmptyModelResponseException();
+        {
+            var hasReasoning = response.ReasoningCharacters > 0 ||
+                               response.Reasoning is { Count: > 0 } ||
+                               response.ReasoningTokens > 0;
+            throw new EmptyModelResponseException(response.FinishReason, hasReasoning, response.ReasoningCharacters,
+                                                  response.TextCharacters, response.OutputTokens);
+        }
     }
 
     /// <summary>
     ///     <para>区分空回答与协议截断，使压缩继续保留 EmptySummary 的诊断契约。</para>
     ///     <para>Distinguishes empty output from protocol truncation so compaction retains its EmptySummary diagnostic.</para>
     /// </summary>
-    private sealed class EmptyModelResponseException() : Exception(
-                                                                   "Model response contained no usable answer or tool calls; reasoning and usage alone do not complete a turn.");
+    private sealed class EmptyModelResponseException(
+        string? finishReason, bool hasReasoning, long reasoningCharacters, long textCharacters, int? outputTokens,
+        int retries = 0)
+        : Exception(FormatMessage(finishReason, hasReasoning, reasoningCharacters, textCharacters, outputTokens, retries))
+    {
+        internal string? FinishReason        { get; } = finishReason;
+        internal bool    HasReasoning        { get; } = hasReasoning;
+        internal long    ReasoningCharacters { get; } = reasoningCharacters;
+        internal long    TextCharacters      { get; } = textCharacters;
+        internal int?    OutputTokens        { get; } = outputTokens;
+
+        internal EmptyModelResponseException WithRetries(int retryCount) =>
+            new(FinishReason, HasReasoning, ReasoningCharacters, TextCharacters, OutputTokens, retryCount);
+
+        private static string FormatMessage(
+            string? finishReason, bool hasReasoning, long reasoningCharacters, long textCharacters, int? outputTokens,
+            int retries) =>
+            "Model response contained no usable answer or tool calls; reasoning and usage alone do not complete a turn. " +
+            $"(finishReason={finishReason ?? "none"}, reasoningOnly={(hasReasoning ? "true" : "false")}, " +
+            $"reasoningChars={reasoningCharacters}, textChars={textCharacters}, " +
+            $"outputTokens={(outputTokens?.ToString() ?? "none")}, retries={retries})";
+    }
 }

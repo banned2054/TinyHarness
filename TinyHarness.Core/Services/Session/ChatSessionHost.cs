@@ -95,9 +95,10 @@ public sealed partial class ChatSessionHost : IDisposable
     private readonly string                      _systemPrompt;
     private readonly ToolRegistry                _tools;
 
-    private IRunRecorder?        _activeRecorder;
-    private int                  _activeRuns;
-    private SessionModelBinding? _binding;
+    private readonly Lock                         _runLifecycleGate = new();
+    private          IRunRecorder?                _activeRecorder;
+    private          int                          _activeRuns;
+    private          SessionModelBinding?         _binding;
 
     /// <summary>
     ///     <para>
@@ -358,6 +359,50 @@ public sealed partial class ChatSessionHost : IDisposable
     public bool HasActiveRun => Volatile.Read(ref _activeRuns) == 1;
 
     /// <summary>
+    ///     <para>当前活动运行的标识；自运行创建起至收尾结束前有效，供界面可靠识别运行生命周期。</para>
+    ///     <para>
+    ///         The active run identifier from run creation until teardown completes, providing the UI a reliable
+    ///         source of truth for run lifecycle checks.
+    ///     </para>
+    /// </summary>
+    internal string? ActiveRunId => Volatile.Read(ref _activeControl)?.Run.Id;
+
+    /// <summary>
+    ///     <para>线程安全地判定指定运行是否已在宿主中达到终态；当前活动运行始终返回 false。</para>
+    ///     <para>
+    ///         Thread-safely checks whether the given run has reached a terminal result on this host; always returns
+    ///         false for the currently active run.
+    ///     </para>
+    /// </summary>
+    internal bool IsFinishedRun(string runId)
+    {
+        if (string.IsNullOrEmpty(runId)) return false;
+        if (string.Equals(ActiveRunId, runId, StringComparison.Ordinal)) return false;
+        lock (_runLifecycleGate)
+        {
+            var turns = Session.Turns;
+            for (var index = turns.Count - 1; index >= 0; index--)
+            {
+                var runs = turns[index].Runs;
+                for (var runIndex = runs.Count - 1; runIndex >= 0; runIndex--)
+                {
+                    var run = runs[runIndex];
+                    if (string.Equals(run.Id, runId, StringComparison.Ordinal))
+                        return run.Result is not null;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    ///     <para>测试接缝：为本宿主的模型请求观测和等待计时注入可控时钟；生产不设置。</para>
+    ///     <para>Test seam injecting a controllable clock for model-request observations and wait timers; unset in production.</para>
+    /// </summary>
+    internal TimeProvider? ModelRequestTimeProvider { private get; set; }
+
+    /// <summary>
     ///     <para>是否已有可执行模型绑定；未绑定宿主在应用候选选择前禁止发送。</para>
     ///     <para>
     ///         Whether an executable model binding exists; an unbound host refuses sending until a candidate selection is
@@ -558,8 +603,11 @@ public sealed partial class ChatSessionHost : IDisposable
         }
 
         var turn = new SessionTurn(turnId, userInput) { ImageInput = imageInput };
-        Session.AddTurn(turn);
-        turn.AddRun(run);
+        lock (_runLifecycleGate)
+        {
+            Session.AddTurn(turn);
+            turn.AddRun(run);
+        }
         using var control = CreateRunControl(run, cancellationToken);
         var exposeInspect = imageAvailability.Route == ImageInputRoute.OnDemand &&
                             (imageInput is not null || _context.InspectionInputs().Any());
@@ -570,7 +618,7 @@ public sealed partial class ChatSessionHost : IDisposable
         var initialMessage = ChatMessage.User(userInput) with { ImageInput = imageInput };
         if (initialProjection is not null)
             control.SetImageAdmissionFloor(_context.MinimumEncodedImageBytes(initialProjection, _systemPrompt, initialMessage));
-        _activeControl = control;
+        Volatile.Write(ref _activeControl, control);
         var events = _events is null ? null : new RunEventCorrelator(Session.Id, run.TurnId, run.Id, _events);
         RunBudget? budget = null;
         var initialCommitConfirmed = false;
@@ -606,12 +654,12 @@ public sealed partial class ChatSessionHost : IDisposable
             }
             if (!string.IsNullOrWhiteSpace(result.PersistenceWarning))
                 PersistenceWarning = result.PersistenceWarning;
-            run.Finish(result);
+            FinishRun(run, result);
             return run;
         }
         catch (Exception ex) when (imageInput is not null && !initialCommitConfirmed)
         {
-            Session.RemoveUncommittedTurn(turn);
+            lock (_runLifecycleGate) Session.RemoveUncommittedTurn(turn);
             if (_sessionWriter is SessionStoreWriter imageWriter)
             {
                 if (!imageWriter.IsHealthy) PersistenceWarning = ex.Message;
@@ -621,7 +669,7 @@ public sealed partial class ChatSessionHost : IDisposable
         }
         catch (Exception ex) when (budget?.DeadlineReached == true)
         {
-            run.Finish(new AgentResult
+            FinishRun(run, new AgentResult
             {
                 Status         = AgentStatus.BudgetLimitReached,
                 Error          = ex is OperationCanceledException or RunBudgetExceededException
@@ -636,7 +684,7 @@ public sealed partial class ChatSessionHost : IDisposable
         catch (OperationCanceledException) when (control.Token.IsCancellationRequested)
         {
             // 循环之外的调用方取消也须留下终态；其他取消异常交由失败分支保留原因。
-            run.Finish(new AgentResult
+            FinishRun(run, new AgentResult
             {
                 Status         = AgentStatus.Cancelled,
                 Error          = "Run cancelled",
@@ -648,7 +696,7 @@ public sealed partial class ChatSessionHost : IDisposable
         }
         catch (Exception ex)
         {
-            run.Finish(new AgentResult
+            FinishRun(run, new AgentResult
             {
                 Status         = AgentStatus.Failed,
                 Error          = ex.Message,
@@ -704,13 +752,18 @@ public sealed partial class ChatSessionHost : IDisposable
                 }
 
                 _activeRecorder = null;
-                _activeControl  = null;
+                Volatile.Write(ref _activeControl, null);
                 Interlocked.Exchange(ref _activeRuns, 0);
             }
 
             // 在首轮/本轮回复完整收尾后再通知完成，避免自动标题与主模型请求开局并发。
             if (run.Result?.Status == AgentStatus.Completed) TurnCompleted?.Invoke();
         }
+    }
+
+    private void FinishRun(SessionRun run, AgentResult result)
+    {
+        lock (_runLifecycleGate) run.Finish(result);
     }
 
     private void EnsureImageInputIsNew(Guid inputId)
@@ -1044,7 +1097,8 @@ public sealed partial class ChatSessionHost : IDisposable
 #if DEBUG
             DiagnosticRunId            = run.Id,
 #endif
-            ContainsMcpReplayCredential = containsMcpReplayCredential
+            ContainsMcpReplayCredential = containsMcpReplayCredential,
+            TimeProvider                = ModelRequestTimeProvider ?? TimeProvider.System
         };
 
         async ValueTask PublishHistoryItemAsync(SessionHistoryItem item, CancellationToken token)
