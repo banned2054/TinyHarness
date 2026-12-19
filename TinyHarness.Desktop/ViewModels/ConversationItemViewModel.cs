@@ -80,21 +80,36 @@ public abstract class ConversationItemViewModel : ObservableObject
         LogOrderKey(leftSequence, leftRecordIndex).CompareTo(LogOrderKey(rightSequence, rightRecordIndex));
 
     /// <summary>
-    ///     <para>把日志位置折算成可排序的键；负序号（未知占位）落到键空间末尾。</para>
     ///     <para>
-    ///         Projects a log position onto a sortable key; negative sequences (unlocated placeholders) land at the
-    ///         end of the key space.
+    ///         把日志位置折算成可排序的键；正式记录占每个批内槽位的 0 号子位，附着在其后的未落盘临时项占
+    ///         1..RecordKeyStride-1 子位，完全未锚定的负序号占位落到键空间末尾。
+    ///     </para>
+    ///     <para>
+    ///         Projects a log position onto a sortable key; recorded items take sub-slot 0 of each record slot,
+    ///         anchored ephemeral items take sub-slots 1..RecordKeyStride-1 right after their anchor, and unanchored
+    ///         negative placeholders land at the end of the key space.
     ///     </para>
     /// </summary>
-    internal static long LogOrderKey(long sequence, int recordIndex)
+    internal static long LogOrderKey(long sequence, int recordIndex, int subOrder = 0)
     {
-        if (sequence < 0) return long.MaxValue;
-        // 批内位置远小于一个批次键步长；用饱和加法避免大序号溢出。
-        var batch = sequence > long.MaxValue / BatchKeyStride
+        if (sequence < 0)
+            return subOrder > 0 ? Math.Clamp(subOrder, 1, (int)(RecordKeyStride - 1)) : long.MaxValue;
+
+        // 正式批次从 BatchKeyStride 起步，为紧邻首批之前结束的未落盘项保留 1..RecordKeyStride-1；
+        // 每个批内位置保留 RecordKeyStride 个子位，并采用饱和运算避免大序号溢出。
+        var clampedSubOrder = Math.Clamp(subOrder, 0, (int)(RecordKeyStride - 1));
+        var normalizedIndex = Math.Max(recordIndex, 0);
+        var maxSequence     = (long.MaxValue / BatchKeyStride) - 2;
+        var batch = sequence > maxSequence
             ? long.MaxValue / 2
-            : sequence * BatchKeyStride;
-        return batch > long.MaxValue - recordIndex ? long.MaxValue : batch + recordIndex;
+            : (sequence + 1) * BatchKeyStride;
+        var recordOffset = normalizedIndex > (long.MaxValue - batch) / RecordKeyStride
+            ? long.MaxValue - batch
+            : normalizedIndex * RecordKeyStride;
+        var position = batch + recordOffset;
+        return position > long.MaxValue - clampedSubOrder ? long.MaxValue : position + clampedSubOrder;
     }
 
-    private const long BatchKeyStride = 1L << 20;
+    private const long RecordKeyStride = 1L << 10;
+    private const long BatchKeyStride  = 1L << 28;
 }

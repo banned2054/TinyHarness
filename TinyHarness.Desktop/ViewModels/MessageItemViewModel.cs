@@ -21,6 +21,12 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     internal string? TurnId { get; init; }
     internal string? RunId { get; init; }
 
+    /// <summary>
+    ///     <para>正式 <c>history</c> 记录的真实日志批次序号；未绑定输入投影或临时占位为负值。</para>
+    ///     <para>The true log batch sequence of a formal <c>history</c> record; negative for unbound input projections or temporary placeholders.</para>
+    /// </summary>
+    internal long FormalHistorySequence { get; init; } = -1;
+
     private string _imageObservationHint = string.Empty;
 
     public string ImageObservationHint

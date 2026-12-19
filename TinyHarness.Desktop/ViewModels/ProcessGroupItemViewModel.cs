@@ -33,6 +33,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         (Type ItemType, long Seq, string? Id) New)> _replacedIdentities = [];
 
     private readonly HashSet<ProcessSegmentItemViewModel> _batchedSegments = [];
+    private          (long Sequence, int RecordIndex, int SubOrder, bool FromRun)? _displayAnchor;
     private int  _batchDepth;
     private bool _isExpanded;
     private bool _isRunning;
@@ -183,14 +184,56 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
 
     /// <summary>
     ///     <para>
-    ///         组起点的日志排序键；未知占位（负序号）落到键空间末尾。
+    ///         组起点的日志排序键：已有正式记录时按真实日志位置；尚未落盘的临时或已中断组沿用显示锚点，
+    ///         保持在所属轮次的原始位置而不伪造持久化序号；未锚定占位落到键空间末尾。
     ///     </para>
     ///     <para>
-    ///         The group start's log sort key; an unknown placeholder (negative sequence) lands at the end of the key
-    ///         space.
+    ///         The group start's log sort key: uses the true log position once recorded; an unpersisted live or
+    ///         interrupted group follows its display anchor so it stays at its original turn position without faking
+    ///         a persisted sequence; an unanchored placeholder lands at the end of the key space.
     ///     </para>
     /// </summary>
-    internal long StartKey => ConversationItemViewModel.LogOrderKey(Seq, RecordIndex);
+    internal long StartKey => Seq >= 0
+        ? ConversationItemViewModel.LogOrderKey(Seq, RecordIndex)
+        : _displayAnchor is { } anchor
+            ? ConversationItemViewModel.LogOrderKey(anchor.Sequence, anchor.RecordIndex, anchor.SubOrder)
+            : long.MaxValue;
+
+    /// <summary>
+    ///     <para>未落盘过程组是否已绑定显示锚点。</para>
+    ///     <para>Whether an unpersisted process group already has a display anchor.</para>
+    /// </summary>
+    internal bool HasDisplayAnchor => _displayAnchor is not null;
+
+    /// <summary>
+    ///     <para>当前显示锚点是否直接来自同一 Run 的正式历史位置。</para>
+    ///     <para>Whether the current display anchor came directly from a recorded history item of the same run.</para>
+    /// </summary>
+    internal bool HasRunAnchor => _displayAnchor is { FromRun: true };
+
+    /// <summary>
+    ///     <para>未落盘过程组当前的显示锚点坐标与子位；已绑定正式日志位置或未锚定时为 null。</para>
+    ///     <para>Current display-anchor coordinates and sub-order for an unpersisted group; null once located or unanchored.</para>
+    /// </summary>
+    internal (long Sequence, int RecordIndex, int SubOrder)? DisplayAnchor =>
+        Seq < 0 && _displayAnchor is { } anchor ? (anchor.Sequence, anchor.RecordIndex, anchor.SubOrder) : null;
+
+    /// <summary>
+    ///     <para>
+    ///         为尚未落盘的过程组登记时间线显示锚点，不改写 <see cref="ConversationItemViewModel.Seq" />；
+    ///         组一旦绑定正式日志位置即忽略显示锚点。
+    ///     </para>
+    ///     <para>
+    ///         Registers a timeline display anchor for an unpersisted process group without modifying
+    ///         <see cref="ConversationItemViewModel.Seq" />; once the group binds to a real log position the display
+    ///         anchor is ignored.
+    ///     </para>
+    /// </summary>
+    internal void SetDisplayAnchor(long sequence, int recordIndex, int subOrder, bool fromRun)
+    {
+        if (Seq >= 0) return;
+        _displayAnchor = (sequence, recordIndex, Math.Max(1, subOrder), fromRun);
+    }
 
     /// <summary>
     ///     <para>展开时返回自身，供视图按需实例化分段内容模板；折叠时为 null。</para>
@@ -258,6 +301,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     internal void AlignStart(long sequence, int recordIndex)
     {
         if (sequence < 0) return;
+        _displayAnchor = null;
         if (Seq < 0)
         {
             SetLogPosition(sequence, recordIndex);

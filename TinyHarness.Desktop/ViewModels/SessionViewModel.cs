@@ -65,6 +65,7 @@ public sealed partial class SessionViewModel : ObservableObject
     private readonly Func<Action, ValueTask>                       _dispatch;
     private readonly DesktopSessionFactory                         _factory;
     private readonly HashSet<string>                               _historyIds = new(StringComparer.Ordinal);
+    private (string RunId, long Sequence, int RecordIndex)?        _activeRunAnchor;
     private readonly DesktopSessionManager                         _manager;
     private readonly Dictionary<string, ProcessGroupItemViewModel> _processGroups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string>                    _runLabels     = new(StringComparer.Ordinal);

@@ -42,8 +42,35 @@ public sealed record DesktopEvent(
     DesktopWorkspaceRepairState? WorkspaceRepair = null,
     DesktopToolStart?            ToolStart       = null)
 {
-    internal ImageObservationUpdate? ImageObservation { get; init; }
+    internal ImageObservationUpdate?  ImageObservation { get; init; }
+    public   DesktopModelRequestState? ModelRequest    { get; init; }
 }
+
+/// <summary>
+///     <para>
+///         单次模型请求向桌面投影的只读阶段与计时快照；只携带脱敏后的阶段元数据与工具名，
+///         不包含模型原文、思考内容、未完成工具参数或凭据。
+///     </para>
+///     <para>
+///         Read-only phase and timing snapshot of one model request projected to the desktop; carries only redacted
+///         phase metadata and tool name, never model text, reasoning, incomplete tool arguments or credentials.
+///     </para>
+/// </summary>
+public sealed record DesktopModelRequestState(
+    int               RequestNumber,
+    bool              SummaryRequest,
+    ModelRequestPhase Phase,
+    long              ElapsedMilliseconds,
+    long?             FirstStreamEventMilliseconds,
+    long?             LastStreamEventMilliseconds,
+    long?             PhaseStartedMilliseconds,
+    string?           ActiveToolName,
+    bool              IsFinished,
+    string?           Outcome,
+    long?             ActiveToolStartedMilliseconds = null,
+    int               ObservedToolCallCount         = 0,
+    bool              HasInterleavedToolCalls       = false,
+    bool              ToolCallTrackingOverflowed    = false);
 
 /// <summary>
 ///     <para>
@@ -941,6 +968,26 @@ internal sealed class DesktopEventSink(
             HostEventKind.RunStarted => new DesktopEvent("state", @event.RunId, "运行中"),
             HostEventKind.RunControlChanged when @event.Payload is string state =>
                 new DesktopEvent("state", @event.RunId, state),
+            HostEventKind.ModelRequestStarted when @event.Payload is ModelRequestProgress started =>
+                new DesktopEvent("model-request", @event.RunId)
+                {
+                    ModelRequest = ProjectModelRequest(started, false)
+                },
+            HostEventKind.ModelRequestActivity when @event.Payload is ModelRequestProgress activity =>
+                new DesktopEvent("model-request", @event.RunId)
+                {
+                    ModelRequest = ProjectModelRequest(activity, false)
+                },
+            HostEventKind.ModelRequestWaiting when @event.Payload is ModelRequestProgress waiting =>
+                new DesktopEvent("model-request", @event.RunId)
+                {
+                    ModelRequest = ProjectModelRequest(waiting, false)
+                },
+            HostEventKind.ModelRequestFinished when @event.Payload is ModelRequestProgress finished =>
+                new DesktopEvent("model-request", @event.RunId)
+                {
+                    ModelRequest = ProjectModelRequest(finished, true)
+                },
             HostEventKind.ModelRequestStarted => new DesktopEvent("state", @event.RunId, "等待模型响应"),
             HostEventKind.ModelRequestWaiting => new DesktopEvent("state", @event.RunId, "等待模型响应"),
             // 工具开始执行：透传只读展示投影，让桌面在落盘前就能显示“运行中”条目；底栏状态语义不变。
@@ -968,6 +1015,24 @@ internal sealed class DesktopEventSink(
     ///         constraints never enter the display channel.
     ///     </para>
     /// </summary>
+    private DesktopModelRequestState ProjectModelRequest(ModelRequestProgress progress, bool isFinished) =>
+        new(progress.RequestNumber,
+            progress.SummaryRequest,
+            progress.Phase,
+            Math.Max(0, progress.ElapsedMilliseconds),
+            progress.FirstStreamEventMilliseconds,
+            progress.LastStreamEventMilliseconds,
+            progress.PhaseStartedMilliseconds,
+            progress.HasInterleavedToolCalls || string.IsNullOrWhiteSpace(progress.ActiveToolName)
+                ? null
+                : _diagnostics.Redact(progress.ActiveToolName),
+            isFinished,
+            progress.Outcome,
+            progress.HasInterleavedToolCalls ? null : progress.ActiveToolStartedMilliseconds,
+            Math.Max(0, progress.ObservedToolCallCount),
+            progress.HasInterleavedToolCalls,
+            progress.ToolCallTrackingOverflowed);
+
     private DesktopToolStart ProjectToolStart(ToolPreparation preparation)
     {
         var target = preparation.ExternalCallTarget;
