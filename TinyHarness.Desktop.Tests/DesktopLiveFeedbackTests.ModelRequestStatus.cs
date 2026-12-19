@@ -406,6 +406,601 @@ public sealed partial class DesktopLiveFeedbackTests
         page.Draft = "write, edit, and patch large-test.txt";
         await page.SendAsync();
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+        await batcher.FlushAsync();
+
+        Assert.That(page.Status, Is.EqualTo("Completed"));
+        Assert.That(seenReceivingTools, Does.Contain("write_file"));
+        Assert.That(seenToolStarted, Is.EqualTo(new[] { "write_file", "edit_file", "apply_patch" }),
+                    "write_file、edit_file、apply_patch 均必须经过通用 ToolStarted 路径。");
+
+        var settledTools = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                               .OfType<ToolActivityItemViewModel>().ToArray();
+        Assert.That(settledTools.Select(t => t.Name), Is.EqualTo(new[] { "write_file", "edit_file", "apply_patch" }),
+                    "每个工具原地落定为一条记录，不重复生成工具条目。");
+        Assert.That(settledTools.All(t => t.IsSucceeded && !t.IsRunning), Is.True);
+        Assert.That(File.ReadAllText(Path.Combine(fixture.First, "large-test.txt")), Is.EqualTo("line-1-patched\nline-2\n"));
+    }
+
+    [TestCase(ChatApiKind.ChatCompletions)]
+    [TestCase(ChatApiKind.Responses)]
+    public async Task DirectStreamingToolArgumentsWithoutLeadingTextEndsWaitingHintAndExecutesThroughFullSdkChain(
+        ChatApiKind api)
+    {
+        using var root    = new TestTempDir();
+        var       fixture = await Fixture.CreateAsync(root.Root);
+        var       clock   = new ManualProgressClock();
+        var       ws      = new Workspace(fixture.First);
+        var       tools   = new ITool[] { new WriteFileTool(ws) };
+
+        var firstTurn = new GatedSseStream();
+        var secondTurn = new GatedSseStream();
+        using var handler = new GatedSseReplayHandler(firstTurn, secondTurn);
+        using var http    = new HttpClient(handler);
+        using var client  = CreateRealSdkClient(http, api);
+
+        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        var page = harness.Page;
+        page.IsSelected = true;
+
+        page.Draft = "write 500 lines directly without preamble";
+        await page.SendAsync();
+        await handler.WaitForRequestAsync(1);
+        await harness.Batcher.FlushAsync();
+
+        Assert.That(page.IsAwaitingResponse, Is.True);
+        Assert.That(page.ShowWaitingText, Is.True, "用户历史落盘后、尚未收到有效响应前显示等待提示。");
+        Assert.That(page.Status, Is.EqualTo("等待模型响应"));
+
+        // 1. 纯协议响应头/角色帧（无正文、无工具活动）：不得提前清除首发等待提示。
+        clock.Advance(TimeSpan.FromSeconds(2));
+        if (api == ChatApiKind.ChatCompletions)
+        {
+            firstTurn.Write("data: {\"id\":\"cmpl-direct\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+        }
+        else
+        {
+            firstTurn.Write("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_direct\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"m\",\"output\":[]}}\n\n");
+        }
+
+        await WaitUntilAsync(() => page.Status == "模型响应中 · 请求已耗时 2 秒");
+        Assert.That(page.IsAwaitingResponse, Is.True, "纯协议响应不得提前清除时间线等待提示。");
+        Assert.That(page.ShowWaitingText, Is.True);
+        Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
+                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+
+        // 2. 无前置正文，直接开始长时间流式生成 write_file 参数（持续 35 秒）。
+        clock.Advance(TimeSpan.FromSeconds(1));
+        if (api == ChatApiKind.ChatCompletions)
+        {
+            firstTurn.Write("data: {\"id\":\"cmpl-direct\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"direct.txt\\\",\"}}]},\"finish_reason\":null}]}\n\n");
+        }
+        else
+        {
+            firstTurn.Write("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_w1\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n");
+            firstTurn.Write("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"direct.txt\\\",\"}\n\n");
+        }
+
+        await WaitUntilAsync(() => page.Status.StartsWith("正在接收工具参数（write_file）", StringComparison.Ordinal));
+        Assert.That(page.IsAwaitingResponse, Is.False, "确认收到真实工具调用活动后必须结束首发等待提示。");
+        Assert.That(page.ShowWaitingText, Is.False, "底栏已显示正在接收工具参数时，时间线尾部不得同时显示正在等待响应。");
+        Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
+                          .OfType<ToolActivityItemViewModel>(), Is.Empty, "接收工具参数期间不得提前创建虚假运行中工具条目。");
+
+        // 持续 35 秒参数流式到达（每 1 秒一段，模拟大文件写入参数生成）。
+        var contentBuilder = new StringBuilder();
+        for (var sec = 1; sec <= 35; sec++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            var piece = sec == 1 ? "\\\"content\\\":\\\"line1\\\\n" : $"line{sec}\\\\n";
+            contentBuilder.Append($"line{sec}\n");
+            if (api == ChatApiKind.ChatCompletions)
+            {
+                firstTurn.Write($"data: {{\"id\":\"cmpl-direct\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{piece}\"}}}}]}},\"finish_reason\":null}}]}}\n\n");
+            }
+            else
+            {
+                firstTurn.Write($"event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{piece}\"}}\n\n");
+            }
+
+            if (sec == 35)
+                await WaitUntilAsync(() => page.Status.Contains("已接收 35 秒", StringComparison.Ordinal));
+        }
+
+        Assert.That(page.Status, Is.EqualTo("正在接收工具参数（write_file） · 已接收 35 秒 · 请求已耗时 38 秒"));
+        Assert.That(page.IsAwaitingResponse, Is.False);
+        Assert.That(page.ShowWaitingText, Is.False);
+        Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
+                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+
+        // 3. 结束工具参数流，模型请求完成 -> 实际执行 write_file 并落定。
+        var fullArgs = new JsonObject
+        {
+            ["path"]    = "direct.txt",
+            ["content"] = contentBuilder.ToString()
+        }.ToJsonString();
+        if (api == ChatApiKind.ChatCompletions)
+        {
+            firstTurn.Write("data: {\"id\":\"cmpl-direct\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},\"finish_reason\":null}]}\n\n");
+            firstTurn.Write("data: {\"id\":\"cmpl-direct\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
+            firstTurn.Write("data: [DONE]\n\n");
+        }
+        else
+        {
+            var escapedFullArgs = System.Text.Json.JsonSerializer.Serialize(fullArgs);
+            firstTurn.Write("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"\\\"}\"}\n\n");
+            firstTurn.Write($"event: response.function_call_arguments.done\ndata: {{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"output_index\":0,\"arguments\":{escapedFullArgs}}}\n\n");
+            firstTurn.Write($"event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_w1\",\"name\":\"write_file\",\"arguments\":{escapedFullArgs}}}}}\n\n");
+            firstTurn.Write($"event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_direct\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"m\",\"output\":[{{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_w1\",\"name\":\"write_file\",\"arguments\":{escapedFullArgs}}}]}}}}\n\n");
+        }
+        firstTurn.Complete();
+
+        await handler.WaitForRequestAsync(2);
+        if (api == ChatApiKind.ChatCompletions)
+        {
+            secondTurn.Write("data: {\"id\":\"cmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":1700000001,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"已写入 direct.txt。\"},\"finish_reason\":null}]}\n\n");
+            secondTurn.Write("data: {\"id\":\"cmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":1700000001,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+            secondTurn.Write("data: [DONE]\n\n");
+        }
+        else
+        {
+            secondTurn.Write("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"m\",\"output\":[]}}\n\n");
+            secondTurn.Write("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"已写入 direct.txt。\"}\n\n");
+            secondTurn.Write("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"m\",\"output\":[]}}\n\n");
+        }
+        secondTurn.Complete();
+
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+        await harness.Batcher.FlushAsync();
+
+        Assert.That(page.Status, Is.EqualTo("Completed"));
+        Assert.That(page.IsAwaitingResponse, Is.False);
+        Assert.That(page.ShowWaitingText, Is.False);
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        var settledTool = page.Items.OfType<ProcessGroupItemViewModel>().Single()
+                              .Items.OfType<ToolActivityItemViewModel>().Single();
+        Assert.That(settledTool.Name, Is.EqualTo("write_file"));
+        Assert.That(settledTool.IsSucceeded && !settledTool.IsRunning, Is.True);
+        Assert.That(File.ReadAllText(Path.Combine(fixture.First, "direct.txt")), Is.EqualTo(contentBuilder.ToString()));
+    }
+
+    [Test]
+    public async Task LeadingTextThenLargeToolArgumentsAndCancelMidArgumentsNeverStartsWriteFileThroughFullSdkChain()
+    {
+        using var root    = new TestTempDir();
+        var       fixture = await Fixture.CreateAsync(root.Root);
+        var       clock   = new ManualProgressClock();
+        var       ws      = new Workspace(fixture.First);
+        var       tools   = new ITool[] { new WriteFileTool(ws) };
+
+        var gatedStream = new GatedSseStream();
+        using var handler = new GatedSseReplayHandler(gatedStream);
+        using var http    = new HttpClient(handler);
+        using var client  = CreateRealSdkClient(http, ChatApiKind.Responses);
+
+        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        var page = harness.Page;
+        page.IsSelected = true;
+
+        page.Draft = "explain briefly then write large-cancel.txt";
+        await page.SendAsync();
+        await handler.WaitForRequestAsync(1);
+
+        // 先输出少量前置正文（t = 2s）。
+        clock.Advance(TimeSpan.FromSeconds(2));
+        gatedStream.Write("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_c1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"m\",\"output\":[]}}\n\n");
+        gatedStream.Write("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"准备写入文件。\"}\n\n");
+        await WaitUntilAsync(() => page.Status.StartsWith("正在接收回复", StringComparison.Ordinal) &&
+                                   !page.IsAwaitingResponse);
+        Assert.That(page.IsAwaitingResponse, Is.False);
+
+        // 随后开始生成大段 write_file 工具参数（t = 5s .. 11s）。
+        clock.Advance(TimeSpan.FromSeconds(3));
+        gatedStream.Write("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_c1\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n");
+        gatedStream.Write("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"path\\\":\\\"large-cancel.txt\\\",\"}\n\n");
+        await WaitUntilAsync(() => page.Status.StartsWith("正在接收工具参数（write_file）", StringComparison.Ordinal));
+
+        for (var sec = 1; sec <= 6; sec++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            gatedStream.Write($"event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"\\\"chunk{sec}\\\":\\\"data\\\",\" }}\n\n");
+        }
+
+        await WaitUntilAsync(() => page.Status == "正在接收工具参数（write_file） · 已接收 6 秒 · 请求已耗时 11 秒");
+        Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
+                          .OfType<ToolActivityItemViewModel>(), Is.Empty, "参数生成期间不得提前创建工具条目。");
+
+        // 参数生成中途用户取消：立即停表，确认未启动任何文件写入。
+        page.CancelCommand.Execute(null);
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        Assert.That(page.Status, Is.EqualTo("取消中，等待清理和保存"));
+
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+        await harness.Batcher.FlushAsync();
+
+        Assert.That(page.Status, Is.EqualTo("Cancelled"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        Assert.That(File.Exists(Path.Combine(fixture.First, "large-cancel.txt")), Is.False,
+                    "工具参数生成阶段取消时不得写入磁盘文件。");
+        Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
+                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+    }
+
+    [Test]
+    public async Task ProtocolFramingHiddenReasoningAndCompactionKeepAwaitingResponseUntilEffectiveResponse()
+    {
+        var             clock   = new ManualProgressClock();
+        await using var manager = new DesktopSessionManager();
+        var             page    = Page(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        page.TestTimeProvider = clock;
+        page.IsSelected       = true;
+
+        // 模拟发送已确认、进入等待响应状态。
+        typeof(SessionViewModel).GetProperty(nameof(SessionViewModel.IsAwaitingResponse))!
+                                .SetValue(page, true);
+        Assert.That(page.IsAwaitingResponse, Is.True);
+        Assert.That(page.ShowWaitingText, Is.True);
+
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-1", "运行中"));
+        // 1. 摘要请求（包括摘要接收正文／思考／工具）不得提前结束首发等待提示。
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.WaitingForResponse, 0,
+                                              summaryRequest : true));
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingText, 2_000,
+                                              firstEventMs : 1_000, lastEventMs : 2_000, phaseStartedMs : 1_000,
+                                              summaryRequest : true));
+        Assert.That(page.IsAwaitingResponse && page.ShowWaitingText, Is.True, "摘要压缩不得结束首发等待提示。");
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingText, 3_000,
+                                              summaryRequest : true, isFinished : true, outcome : "completed"));
+        Assert.That(page.IsAwaitingResponse && page.ShowWaitingText, Is.True);
+
+        // 2. 纯协议响应与隐藏思考（无可见 reasoning 事件）均不提前结束等待提示。
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 2, ModelRequestPhase.WaitingForResponse, 0));
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 2, ModelRequestPhase.ReceivingResponse, 1_000,
+                                              firstEventMs : 1_000, lastEventMs : 1_000, phaseStartedMs : 1_000));
+        Assert.That(page.IsAwaitingResponse && page.ShowWaitingText, Is.True, "纯协议响应不得提前结束等待提示。");
+
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 2, ModelRequestPhase.ReceivingReasoning, 2_000,
+                                              firstEventMs : 1_000, lastEventMs : 2_000, phaseStartedMs : 2_000));
+        Assert.That(page.IsAwaitingResponse && page.ShowWaitingText, Is.True, "隐藏思考在未展示到时间线前不结束等待提示。");
+
+        // 3. 真实工具调用活动（非摘要）立即结束首发等待提示，且不创建虚假工具行。
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 2, ModelRequestPhase.ReceivingTools, 3_000,
+                                              firstEventMs : 1_000, lastEventMs : 3_000, phaseStartedMs : 3_000,
+                                              activeToolName : "write_file"));
+        Assert.That(page.IsAwaitingResponse, Is.False);
+        Assert.That(page.ShowWaitingText, Is.False);
+        Assert.That(page.Status, Does.StartWith("正在接收工具参数（write_file）"));
+        Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
+                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+    }
+
+    [Test]
+    public async Task CompactionStreamingTextStaysActiveThenDetectsRealSilenceThroughFullChain()
+    {
+        using var root    = new TestTempDir();
+        var       fixture = await Fixture.CreateAsync(root.Root);
+        var       clock   = new ManualProgressClock();
+        var       stalled = Signal();
+        var       resume  = Signal();
+
+        var contextOptions = new ContextOptions
+        {
+            ContextWindowTokens = 5_000, ReservedOutputTokens = 30, CompactionThresholdTokens = 600
+        };
+        var context = new ConversationContext(contextOptions);
+        context.Append(CoreChatMessage.System("offline test prompt"));
+        context.Append(CoreChatMessage.User("original prompt"));
+        for (var index = 0; index < 5; index++)
+        {
+            context.Append(CoreChatMessage.Assistant("", [new ChatToolCall("old" + index, "probe", "{}")]));
+            context.Append(CoreChatMessage.Tool("probe", "old" + index, new string('x', 1_000)));
+        }
+
+        var client = new CompactionDesktopModel(clock, stalled, resume);
+        await using var harness = CreateFullChainHarness(fixture, client, [], clock, context, contextOptions);
+        var page = harness.Page;
+        page.IsSelected = true;
+
+        page.Draft = "continue after compaction";
+        await page.SendAsync();
+        await stalled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+
+        // 摘要连续输出 8 秒：必须保持“正在压缩上下文 · 请求已耗时 8 秒”，绝不误报静默，且不泄露摘要正文。
+        Assert.That(page.Status, Is.EqualTo("正在压缩上下文 · 请求已耗时 8 秒"));
+        Assert.That(page.Status, Does.Not.Contain("距上次收到数据"));
+        Assert.That(page.IsAwaitingResponse, Is.True, "压缩期间尚未产出主回复，保持等待响应。");
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Any(m => m.Content.Contains("Goal:", StringComparison.Ordinal)),
+                    Is.False, "摘要正文不得进入对话时间线。");
+
+        // 随后真正停止接收数据 6 秒：准确切换为静默等待。
+        clock.Advance(TimeSpan.FromSeconds(6));
+        Assert.That(page.Status, Is.EqualTo("正在压缩上下文 · 距上次收到数据 6 秒 · 请求已耗时 14 秒"));
+
+        // 恢复接收摘要并完成本轮。
+        resume.TrySetResult();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+
+        Assert.That(page.Status, Is.EqualTo("Completed"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Last().Content, Is.EqualTo("compaction done reply"));
+    }
+
+    [Test]
+    public async Task NonTerminalUiShowErrorPreservesActiveModelRequestProgressAndTimer()
+    {
+        var             clock   = new ManualProgressClock();
+        await using var manager = new DesktopSessionManager();
+        var             page    = Page(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        page.TestTimeProvider = clock;
+        page.IsSelected       = true;
+
+        // 空闲态调用 ShowError：仍按原有行为展示错误并置为“操作失败”。
+        page.ShowError(new InvalidOperationException("idle error"));
+        Assert.That(page.Notice, Is.EqualTo("idle error"));
+        Assert.That(page.Status, Is.EqualTo("操作失败"));
+
+        // 模型请求进行中发生无关 UI 错误（如复制历史回复、读取图片或剪贴板失败）：
+        // 必须保留错误提示，但不得清除活动模型请求、停止计时器或把进度覆盖为“操作失败”。
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-1", "运行中"));
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 3_000,
+                                              firstEventMs : 1_000, lastEventMs : 3_000, phaseStartedMs : 2_000,
+                                              activeToolName : "write_file"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.True);
+        Assert.That(page.Status, Is.EqualTo("正在接收工具参数（write_file） · 已接收 1 秒 · 请求已耗时 3 秒"));
+
+        page.ShowError(new IOException("clipboard access denied"));
+        Assert.That(page.Notice, Is.EqualTo("clipboard access denied"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.True, "无关界面错误不得释放模型请求计时器。");
+        Assert.That(page.Status, Is.EqualTo("正在接收工具参数（write_file） · 已接收 1 秒 · 请求已耗时 3 秒"));
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.That(page.Status, Is.EqualTo("正在接收工具参数（write_file） · 已接收 3 秒 · 请求已耗时 5 秒"));
+
+        // 后续普通正文增量仍能正常更新进度。
+        page.ApplyLiveEvent(new DesktopEvent("text", "run-1", "continuing text"));
+        Assert.That(page.Status, Is.EqualTo("正在接收回复 · 请求已耗时 5 秒"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.True);
+    }
+
+    [Test]
+    public async Task EmptyResponseRetryAndLateFinishedRequestOrPriorRunEventsStayIsolated()
+    {
+        // Part A: 真实 AgentLoop 空响应重试（请求 #1 空响应 -> 请求 #2 正常返回）与计时隔离。
+        using var root    = new TestTempDir();
+        var       fixture = await Fixture.CreateAsync(root.Root);
+        var       clock   = new ManualProgressClock();
+        var       client  = new ScriptedInterruptModel([
+            StreamEvents(new ChatStreamEvent { Kind = ChatStreamEventKind.ResponseStarted },
+                         new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" }),
+            StreamEvents(new ChatStreamEvent { Kind = ChatStreamEventKind.ResponseStarted },
+                         new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "retried answer" },
+                         new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" })
+        ]);
+        await using var harness = CreateFullChainHarness(fixture, client, [], clock);
+        var             page    = harness.Page;
+        page.IsSelected = true;
+
+        page.Draft = "trigger empty retry";
+        await page.SendAsync();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+
+        Assert.That(page.Status, Is.EqualTo("Completed"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Last().Content, Is.EqualTo("retried answer"));
+
+        // 已结束的上一 Run 迟到事件不得复活活动 Run、改写终态或重启计时器。
+        var finishedRunId = page.Items.OfType<ProcessGroupItemViewModel>().Last().RunId;
+        page.ApplyLiveEvent(ModelRequestEvent(finishedRunId, 1, ModelRequestPhase.ReceivingTools, 9_000,
+                                              firstEventMs : 1_000, lastEventMs : 9_000, activeToolName : "write_file"));
+        page.ApplyLiveEvent(new DesktopEvent("state", finishedRunId, "运行中"));
+        Assert.That(page.Status, Is.EqualTo("Completed"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+
+        // Part B: 同一 Run 内 ModelRequestFinished 之后迟到的同序号 Activity / Waiting 不得重启计时器或覆盖工具状态。
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-next", "运行中"));
+        page.ApplyLiveEvent(ModelRequestEvent("run-next", 1, ModelRequestPhase.ReceivingTools, 5_000,
+                                              firstEventMs : 1_000, lastEventMs : 5_000, phaseStartedMs : 2_000,
+                                              activeToolName : "write_file"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.True);
+
+        page.ApplyLiveEvent(ModelRequestEvent("run-next", 1, ModelRequestPhase.ReceivingTools, 6_000,
+                                              firstEventMs : 1_000, lastEventMs : 5_000, phaseStartedMs : 2_000,
+                                              activeToolName : "write_file", isFinished : true, outcome : "completed"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        Assert.That(page.Status, Is.EqualTo("运行中"), "ModelRequestFinished 后应退出陈旧的工具参数接收文案。");
+
+        page.ApplyLiveEvent(ModelRequestEvent("run-next", 1, ModelRequestPhase.ReceivingTools, 7_000,
+                                              firstEventMs : 1_000, lastEventMs : 7_000, activeToolName : "write_file"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.False, "请求结束后迟到的同序号 Activity 不得重启计时器。");
+        Assert.That(page.Status, Is.EqualTo("运行中"));
+
+        // 下一请求序号 #2 正常启动。
+        page.ApplyLiveEvent(ModelRequestEvent("run-next", 2, ModelRequestPhase.WaitingForResponse, 0));
+        Assert.That(page.HasActiveModelRequestTimer, Is.True);
+        Assert.That(page.Status, Is.EqualTo("等待模型响应"));
+        page.ClearModelRequestProgress();
+    }
+
+    [Test]
+    public async Task SequentialDifferentAndSameNamedToolsSeparateCallElapsedFromPhaseAndRequestElapsed()
+    {
+        using var root    = new TestTempDir();
+        var       fixture = await Fixture.CreateAsync(root.Root);
+        var       clock   = new ManualProgressClock();
+        var       ws      = new Workspace(fixture.First);
+        var       tools   = new ITool[] { new WriteFileTool(ws), new EditFileTool(ws) };
+
+        var gate1Reached = Signal();
+        var gate1Release = Signal();
+        var gate2Reached = Signal();
+        var gate2Release = Signal();
+        var gate3Reached = Signal();
+        var gate3Release = Signal();
+
+        var client = new SequentialToolsDesktopModel(clock, gate1Reached, gate1Release, gate2Reached, gate2Release,
+                                                     gate3Reached, gate3Release);
+        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        var             page    = harness.Page;
+        page.IsSelected = true;
+
+        page.Draft = "run write then two edits";
+        await page.SendAsync();
+
+        // 1. t=5s write_file 开始，持续到 t=65s（阶段与当前工具均耗时 60 秒）。
+        await gate1Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+        Assert.That(page.Status, Is.EqualTo("正在接收工具参数（write_file） · 已接收 1 分钟 · 请求已耗时 1 分 5 秒"));
+        Assert.That(page.IsAwaitingResponse, Is.False);
+        Assert.That(page.ShowWaitingText, Is.False);
+
+        // 2. t=65s 切换到不同工具 edit_file；推进 1 秒到 t=66s：
+        //    edit_file 仅耗时 1 秒，不得错误显示“正在接收工具参数（edit_file） · 已接收 1 分 1 秒”。
+        gate1Release.TrySetResult();
+        await gate2Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.That(page.Status,
+                    Is.EqualTo("正在接收工具参数（edit_file，第 2 个调用） · 当前工具 1 秒 · 参数阶段 1 分 1 秒 · 请求已耗时 1 分 6 秒"));
+        Assert.That(page.Status, Does.Not.Contain("已接收 1 分 1 秒"));
+
+        // 3. t=80s 同名工具 edit_file 的独立第 3 个调用（不同 CallId / Index）；推进 2 秒到 t=82s：
+        //    当前工具耗时独立为 2 秒，参数阶段累计 1 分 17 秒，请求总耗时 1 分 22 秒。
+        gate2Release.TrySetResult();
+        await gate3Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.That(page.Status,
+                    Is.EqualTo("正在接收工具参数（edit_file，第 3 个调用） · 当前工具 2 秒 · 参数阶段 1 分 17 秒 · 请求已耗时 1 分 22 秒"));
+
+        gate3Release.TrySetResult();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+        await harness.Batcher.FlushAsync();
+
+        Assert.That(page.Status, Is.EqualTo("Completed"));
+        Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        Assert.That(File.ReadAllText(Path.Combine(fixture.First, "seq.txt")), Is.EqualTo("line-1-v2\nline-2-v2\n"));
+    }
+
+    [TestCase(ChatApiKind.ChatCompletions)]
+    [TestCase(ChatApiKind.Responses)]
+    public async Task HighFrequencyInterleavedToolCallsBoundDesktopDispatchesPreventFalseSilenceAndRecoverOnResume(
+        ChatApiKind api)
+    {
+        using var root    = new TestTempDir();
+        var       fixture = await Fixture.CreateAsync(root.Root);
+        var       clock   = new ManualProgressClock();
+        var       ws      = new Workspace(fixture.First);
+        File.WriteAllText(Path.Combine(fixture.First, "target-b.txt"), "seed\n");
+        var tools = new ITool[] { new WriteFileTool(ws), new EditFileTool(ws) };
+
+        var writeContent    = new StringBuilder();
+        var editReplacement = new StringBuilder();
+        var firstSse        = new StringBuilder();
+        if (api == ChatApiKind.ChatCompletions)
+        {
+            firstSse.Append("data: {\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+            firstSse.Append("data: {\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"target-a.txt\\\",\\\"content\\\":\\\"\"}}]},\"finish_reason\":null}]}\n\n");
+            firstSse.Append("data: {\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"target-b.txt\\\",\\\"target\\\":\\\"seed\\\",\\\"replacement\\\":\\\"\"}}]},\"finish_reason\":null}]}\n\n");
+            for (var index = 0; index < 60; index++)
+            {
+                var w = $"a{index}_";
+                var e = $"b{index}_";
+                writeContent.Append(w);
+                editReplacement.Append(e);
+                firstSse.Append($"data: {{\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{w}\"}}}}]}},\"finish_reason\":null}}]}}\n\n");
+                firstSse.Append($"data: {{\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":1,\"function\":{{\"arguments\":\"{e}\"}}}}]}},\"finish_reason\":null}}]}}\n\n");
+            }
+            writeContent.Append("end");
+            editReplacement.Append("end");
+            firstSse.Append("data: {\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"end\\\"}\"}}]},\"finish_reason\":null}]}\n\n");
+            firstSse.Append("data: {\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"end\\\"}\"}}]},\"finish_reason\":null}]}\n\n");
+            firstSse.Append("data: {\"id\":\"cmpl-il\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
+            firstSse.Append("data: [DONE]\n\n");
+        }
+        else
+        {
+            firstSse.Append("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_il\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"m\",\"output\":[]}}\n\n");
+            firstSse.Append("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_a\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_a\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n");
+            firstSse.Append("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_b\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_b\",\"name\":\"edit_file\",\"arguments\":\"\"}}\n\n");
+            firstSse.Append("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"target-a.txt\\\",\\\"content\\\":\\\"\"}\n\n");
+            firstSse.Append("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"output_index\":1,\"delta\":\"{\\\"path\\\":\\\"target-b.txt\\\",\\\"target\\\":\\\"seed\\\",\\\"replacement\\\":\\\"\"}\n\n");
+            for (var index = 0; index < 60; index++)
+            {
+                var w = $"a{index}_";
+                var e = $"b{index}_";
+                writeContent.Append(w);
+                editReplacement.Append(e);
+                firstSse.Append($"event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":0,\"delta\":\"{w}\"}}\n\n");
+                firstSse.Append($"event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"output_index\":1,\"delta\":\"{e}\"}}\n\n");
+            }
+            writeContent.Append("end");
+            editReplacement.Append("end");
+            var fullWriteArgs = new JsonObject { ["path"] = "target-a.txt", ["content"] = writeContent.ToString() }.ToJsonString();
+            var fullEditArgs  = new JsonObject { ["path"] = "target-b.txt", ["target"] = "seed", ["replacement"] = editReplacement.ToString() }.ToJsonString();
+            var escapedWrite  = System.Text.Json.JsonSerializer.Serialize(fullWriteArgs);
+            var escapedEdit   = System.Text.Json.JsonSerializer.Serialize(fullEditArgs);
+            firstSse.Append("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":0,\"delta\":\"end\\\"}\"}\n\n");
+            firstSse.Append("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"output_index\":1,\"delta\":\"end\\\"}\"}\n\n");
+            firstSse.Append($"event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"fc_a\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_a\",\"name\":\"write_file\",\"arguments\":{escapedWrite}}}}}\n\n");
+            firstSse.Append($"event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"id\":\"fc_b\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_b\",\"name\":\"edit_file\",\"arguments\":{escapedEdit}}}}}\n\n");
+            firstSse.Append($"event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_il\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"m\",\"output\":[{{\"id\":\"fc_a\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_a\",\"name\":\"write_file\",\"arguments\":{escapedWrite}}},{{\"id\":\"fc_b\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_b\",\"name\":\"edit_file\",\"arguments\":{escapedEdit}}}]}}}}\n\n");
+        }
+
+        var secondSse = api == ChatApiKind.ChatCompletions
+            ? "data: {\"id\":\"cmpl-il-2\",\"object\":\"chat.completion.chunk\",\"created\":1700000001,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"双工具交错完成。\"},\"finish_reason\":null}]}\n\n" +
+              "data: {\"id\":\"cmpl-il-2\",\"object\":\"chat.completion.chunk\",\"created\":1700000001,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+              "data: [DONE]\n\n"
+            : "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_il_2\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"m\",\"output\":[]}}\n\n" +
+              "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"双工具交错完成。\"}\n\n" +
+              "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_il_2\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"m\",\"output\":[]}}\n\n";
+
+        var firstTurn  = new GatedSseStream();
+        var secondTurn = new GatedSseStream();
+        firstTurn.Write(firstSse.ToString());
+        firstTurn.Complete();
+        secondTurn.Write(secondSse);
+        secondTurn.Complete();
+
+        var stalled    = Signal();
+        var resume     = Signal();
+        var resumedAck = Signal();
+        var allowEnd   = Signal();
+        using var handler = new GatedSseReplayHandler(firstTurn, secondTurn);
+        using var http    = new HttpClient(handler);
+        using var sdk     = CreateRealSdkClient(http, api);
+        var       client  = new PacedDesktopSdkClient(sdk, clock, 120, TimeSpan.FromMilliseconds(50),
+                                                      stalled, resume, resumedAck, allowEnd);
+
+        var modelRequestToolActivities = 0;
+        var uiDispatches               = 0;
+        var sawFalseSilence            = false;
+        await using var harness = CreateFullChainHarness(fixture, client, tools, clock,
+            onEvent : update =>
+            {
+                if (update is { Kind: "model-request", ModelRequest: { Phase: ModelRequestPhase.ReceivingTools, IsFinished: false } })
+                    Interlocked.Increment(ref modelRequestToolActivities);
+            },
+            onDispatch : () => Interlocked.Increment(ref uiDispatches));
+        var page = harness.Page;
+        page.IsSelected = true;
+        page.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(SessionViewModel.Status) &&
+                !stalled.Task.IsCompleted &&
+                page.Status.Contains("距上次收到数据", StringComparison.Ordinal))
+                sawFalseSilence = true;
+        };
+
+        page.Draft = "interleave write_file and edit_file";
+        await page.SendAsync();
+
+        // 1. 等待 120 段交错参数（精确覆盖 6 秒）到达停顿点。
+        await stalled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+
+        Assert.That(sawFalseSilence, Is.False, "持续交错接收 120 段参数期间不得误报静默。");
 
         using var root    = new TestTempDir();
         var       fixture = await Fixture.CreateAsync(root.Root);
@@ -602,7 +1197,264 @@ public sealed partial class DesktopLiveFeedbackTests
                       .ToList();
         private int _index;
 
+        public Task WaitForRequestAsync(int requestNumber) =>
+            _requestSignals[requestNumber - 1].Task.WaitAsync(TimeSpan.FromSeconds(10));
 
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            int current;
+            lock (_lock) current = _index++;
+            _requestSignals[current].TrySetResult();
+            var content = new StreamContent(streams[current]);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        }
+    }
+
+    private sealed class GatedSseStream : Stream
+    {
+        private readonly Channel<byte[]>         _chunks   = Channel.CreateUnbounded<byte[]>();
+        private readonly CancellationTokenSource _disposed = new();
+        private          byte[]?                 _current;
+        private          int                     _offset;
+
+        public void Write(string sseChunk) => _chunks.Writer.TryWrite(Encoding.UTF8.GetBytes(sseChunk));
+        public void Complete() => _chunks.Writer.TryComplete();
+
+        public override bool CanRead  => true;
+        public override bool CanSeek  => false;
+        public override bool CanWrite => false;
+        public override long Length   => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) =>
+            ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+        public override Task<int> ReadAsync(
+            byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposed.Token);
+            while (_current is null || _offset >= _current.Length)
+            {
+                if (!await _chunks.Reader.WaitToReadAsync(linked.Token).ConfigureAwait(false))
+                    return 0;
+                if (_chunks.Reader.TryRead(out var next))
+                {
+                    _current = next;
+                    _offset  = 0;
+                }
+            }
+
+            var toCopy = Math.Min(buffer.Length, _current.Length - _offset);
+            _current.AsSpan(_offset, toCopy).CopyTo(buffer.Span);
+            _offset += toCopy;
+            return toCopy;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _chunks.Writer.TryComplete();
+                _disposed.Cancel();
+                _disposed.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class CompactionDesktopModel(
+        ManualProgressClock clock, TaskCompletionSource stalled, TaskCompletionSource resume) : IChatCompletionClient
+    {
+        private int _calls;
+
+        public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
+            ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            if (_calls++ == 0)
+            {
+                // 连续 8 秒输出压缩摘要正文（每秒 2 段，每段间隔 500ms）。
+                string[] parts =
+                [
+                    "Goal: finish migration. ", "Modified: a.cs. ", "Decision: keep API. ", "Note 1. ",
+                    "Note 2. ", "Note 3. ", "Note 4. ", "Note 5. ",
+                    "Note 6. ", "Note 7. ", "Note 8. ", "Note 9. ",
+                    "Note 10. ", "Note 11. ", "Note 12. ", "Note 13. "
+                ];
+                foreach (var part in parts)
+                {
+                    clock.Advance(TimeSpan.FromMilliseconds(500));
+                    yield return new ChatStreamEvent
+                    {
+                        Kind         = ChatStreamEventKind.ContentDelta,
+                        ContentDelta = part
+                    };
+                }
+
+                stalled.TrySetResult();
+                await resume.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                clock.Advance(TimeSpan.FromMilliseconds(500));
+                yield return new ChatStreamEvent
+                {
+                    Kind         = ChatStreamEventKind.ContentDelta,
+                    ContentDelta = "Continue pending work."
+                };
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" };
+                yield break;
+            }
+
+            yield return new ChatStreamEvent
+            {
+                Kind         = ChatStreamEventKind.ContentDelta,
+                ContentDelta = "compaction done reply"
+            };
+            yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" };
+        }
+    }
+
+    private sealed class SequentialToolsDesktopModel(
+        ManualProgressClock clock,
+        TaskCompletionSource gate1Reached, TaskCompletionSource gate1Release,
+        TaskCompletionSource gate2Reached, TaskCompletionSource gate2Release,
+        TaskCompletionSource gate3Reached, TaskCompletionSource gate3Release) : IChatCompletionClient
+    {
+        private int _calls;
+
+        public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
+            ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            if (_calls++ == 0)
+            {
+                clock.Advance(TimeSpan.FromSeconds(5));
+                yield return new ChatStreamEvent
+                {
+                    Kind                 = ChatStreamEventKind.ToolCallActivity,
+                    ToolCallIndex        = 0,
+                    ToolCallId           = "call-1",
+                    ToolCallFunctionName = "write_file"
+                };
+
+                // 模拟持续 59 秒生成 write_file 参数（t=5s -> t=64s），再推进 1 秒到 t=65s，使 1Hz 计时器显示 1 分钟。
+                for (var sec = 1; sec <= 59; sec++)
+                {
+                    clock.Advance(TimeSpan.FromSeconds(1));
+                    yield return new ChatStreamEvent
+                    {
+                        Kind                 = ChatStreamEventKind.ToolCallActivity,
+                        ToolCallIndex        = 0,
+                        ToolCallId           = "call-1",
+                        ToolCallFunctionName = "write_file"
+                    };
+                }
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+                gate1Reached.TrySetResult();
+                await gate1Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                // t=65s: 不同工具 edit_file 开始生成参数（距上次发布 t=64s 已满 1 秒，立即发布）。
+                yield return new ChatStreamEvent
+                {
+                    Kind                 = ChatStreamEventKind.ToolCallActivity,
+                    ToolCallIndex        = 1,
+                    ToolCallId           = "call-2",
+                    ToolCallFunctionName = "edit_file"
+                };
+                gate2Reached.TrySetResult();
+                await gate2Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                // gate2 期间时钟已推进到 t=66s；再推进 14 秒到 t=80s，启动同名工具 edit_file 的第 3 个独立调用。
+                clock.Advance(TimeSpan.FromSeconds(14));
+                yield return new ChatStreamEvent
+                {
+                    Kind                 = ChatStreamEventKind.ToolCallActivity,
+                    ToolCallIndex        = 2,
+                    ToolCallId           = "call-3",
+                    ToolCallFunctionName = "edit_file"
+                };
+                gate3Reached.TrySetResult();
+                await gate3Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                yield return new ChatStreamEvent
+                {
+                    Kind                   = ChatStreamEventKind.ToolCallDelta,
+                    ToolCallIndex          = 0,
+                    ToolCallId             = "call-1",
+                    ToolCallFunctionName   = "write_file",
+                    ToolCallArgumentsDelta = """{"path":"seq.txt","content":"line-1\nline-2\n"}"""
+                };
+                yield return new ChatStreamEvent
+                {
+                    Kind                   = ChatStreamEventKind.ToolCallDelta,
+                    ToolCallIndex          = 1,
+                    ToolCallId             = "call-2",
+                    ToolCallFunctionName   = "edit_file",
+                    ToolCallArgumentsDelta = """{"path":"seq.txt","target":"line-1","replacement":"line-1-v2"}"""
+                };
+                yield return new ChatStreamEvent
+                {
+                    Kind                   = ChatStreamEventKind.ToolCallDelta,
+                    ToolCallIndex          = 2,
+                    ToolCallId             = "call-3",
+                    ToolCallFunctionName   = "edit_file",
+                    ToolCallArgumentsDelta = """{"path":"seq.txt","target":"line-2","replacement":"line-2-v2"}"""
+                };
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" };
+                yield break;
+            }
+
+            yield return new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "sequential done" };
+            yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" };
+        }
+    }
+
+    private sealed class PhasedRunBModel(
+        ManualProgressClock clock,
+        TaskCompletionSource waitingGate, TaskCompletionSource allowReasoning,
+        TaskCompletionSource reasoningGate, TaskCompletionSource allowText,
+        TaskCompletionSource textGate, TaskCompletionSource allowTool,
+        TaskCompletionSource toolGate, TaskCompletionSource allowFinish) : IChatCompletionClient
+    {
+        private int _calls;
+
+        public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
+            ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var call = ++_calls;
+            if (call == 1)
+            {
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "run-A answer" };
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" };
+                yield break;
+            }
+
+            if (call == 2)
+            {
+                waitingGate.TrySetResult();
+                await allowReasoning.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.ResponseStarted };
+                yield return new ChatStreamEvent
+                {
+                    Kind           = ChatStreamEventKind.ReasoningDelta,
+                    ReasoningDelta = "run-B thought"
+                };
+                reasoningGate.TrySetResult();
+                await allowText.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
 
                 clock.Advance(TimeSpan.FromSeconds(1));
                 yield return new ChatStreamEvent
