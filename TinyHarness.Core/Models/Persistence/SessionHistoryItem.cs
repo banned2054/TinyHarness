@@ -22,6 +22,24 @@ public sealed record SessionHistoryItem
     [JsonIgnore]
     internal UserImageInput? ImageInput { get; init; }
 
+    /// <summary>
+    ///     <para>
+    ///         读取层的未绑定输入投影标记：仅当该条目因缺少正式 <c>history</c> 记录而直接由
+    ///         <c>turn</c>／<c>run-amendment</c> 来源记录合成时为 <see langword="true" />；已绑定正式
+    ///         <c>history</c>（即使在恢复路径下按输入位置展示或补回图片事实）仍为 <see langword="false" />。
+    ///         只在内存中传递，不写入日志。
+    ///     </para>
+    ///     <para>
+    ///         Reader-side unbound input-projection flag: <see langword="true" /> only when the item was synthesized
+    ///         directly from a <c>turn</c> or <c>run-amendment</c> source record because no formal <c>history</c>
+    ///         record was bound; items bound to formal <c>history</c> (even when placed at the input position or
+    ///         enriched with an image fact during recovery) keep <see langword="false" />. Carried in memory only and
+    ///         never written to the log.
+    ///     </para>
+    /// </summary>
+    [JsonIgnore]
+    internal bool IsProjectedInput { get; init; }
+
     [JsonInclude, JsonPropertyName("imageInput"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     internal JsonElement? ImageInputPayload
     {
@@ -32,11 +50,18 @@ public sealed record SessionHistoryItem
     }
 
     /// <summary>
+    ///     <para>计算含图用户输入的稳定展示身份，供历史条目、实时事件与目录条目统一对齐。</para>
+    ///     <para>Computes the stable display identity of an image-bearing user input so history items, live events, and catalog entries align.</para>
+    /// </summary>
+    internal static string ImageInputDisplayId(string sessionId, Guid imageInputId) =>
+        $"{sessionId}:image-input:{imageInputId:N}";
+
+    /// <summary>
     ///     <para>让恢复展示和实时含图条目按输入身份去重。</para>
     ///     <para>Lets recovered and live image history items deduplicate by input identity.</para>
     /// </summary>
     internal SessionHistoryItem WithImageInputDisplayId() => ImageInput is { } input
-        ? this with { Id = $"{SessionId}:image-input:{input.Id:N}" }
+        ? this with { Id = ImageInputDisplayId(SessionId, input.Id) }
         : this;
 
     /// <summary>

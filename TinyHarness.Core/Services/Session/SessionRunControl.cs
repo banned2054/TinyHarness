@@ -14,6 +14,8 @@ namespace TinyHarness.Core.Services.Session;
 /// </summary>
 internal sealed class SessionRunControl : IDisposable
 {
+    internal const int MaxAcceptedAmendments = 256;
+
     internal ImageInputAvailability? ImageAvailability { get; set; }
     private readonly CancellationTokenSource       _cancel;
     private readonly object                        _gate           = new();
@@ -254,7 +256,7 @@ internal sealed class SessionRunControl : IDisposable
             {
                 if (_ended)
                     throw new InvalidOperationException("The run no longer accepts amendments; submit a new turn.");
-                if (_pending.Count >= 32 || _accepted >= 256 || _characters + amendment.Text.Length > 65_536)
+                if (_pending.Count >= 32 || _accepted >= MaxAcceptedAmendments || _characters + amendment.Text.Length > 65_536)
                     throw new InvalidOperationException("The run amendment queue is full; wait for a safe boundary.");
                 if (amendment.ImageInput is { } fact)
                     UserImageRequestProjection.ValidateImageBytes(_pending.Where(item => item.ImageInput is not null)

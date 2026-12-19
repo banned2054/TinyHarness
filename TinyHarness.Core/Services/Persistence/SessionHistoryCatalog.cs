@@ -25,6 +25,7 @@ internal sealed record SessionCatalogBatch(long Sequence, long Offset, int Lengt
 /// </summary>
 internal sealed record SessionCatalogEntry(
     string   Id,
+    string   DisplayId,
     string   Kind,
     long     Sequence,
     int      RecordIndex,
@@ -84,24 +85,31 @@ internal sealed record HistoryWindowOverflow(string Id, long Sequence, int Recor
 
 /// <summary>
 ///     <para>
-///         有界窗口结果：条目按正序排列并附带目录中的真实批内位置，两端标记是否仍有未覆盖的目录条目，
-///         超限记录单独报告而不静默跳过。
+///         有界窗口结果：条目按正序排列并附带目录中的完整展示坐标（批次序号与批内位置），两端标记是否仍有
+///         未覆盖的目录条目，超限记录单独报告而不静默跳过。
 ///     </para>
 ///     <para>
-///         A bounded window result: items in forward order with their true in-batch positions from the catalog, flags
-///         for uncovered catalog entries at either end, and oversized records reported separately instead of being
-///         skipped silently.
+///         A bounded window result: items in forward order with their complete display coordinates (batch sequence and
+///         in-batch position) from the catalog, flags for uncovered catalog entries at either end, and oversized
+///         records reported separately instead of being skipped silently.
 ///     </para>
 /// </summary>
 internal sealed record HistoryWindow(
-    IReadOnlyList<SessionHistoryItem>    Items,
-    IReadOnlyList<int>                   RecordIndexes,
-    bool                                 HasEarlier,
-    bool                                 HasLater,
-    long                                 UpperSequence,
-    long                                 BytesRead,
-    string?                              Warning,
-    IReadOnlyList<HistoryWindowOverflow> Overflow);
+    IReadOnlyList<SessionHistoryItem>               Items,
+    IReadOnlyList<(long Sequence, int RecordIndex)> DisplayPositions,
+    bool                                            HasEarlier,
+    bool                                            HasLater,
+    long                                            UpperSequence,
+    long                                            BytesRead,
+    string?                                         Warning,
+    IReadOnlyList<HistoryWindowOverflow>            Overflow)
+{
+    /// <summary>
+    ///     <para>与 <see cref="Items" /> 一一对应的展示批内位置视图。</para>
+    ///     <para>In-batch display record index view aligned with <see cref="Items" />.</para>
+    /// </summary>
+    internal IReadOnlyList<int> RecordIndexes { get; } = DisplayPositions.Select(position => position.RecordIndex).ToArray();
+}
 
 /// <summary>
 ///     <para>
@@ -153,6 +161,10 @@ internal sealed class SessionHistoryCatalog
     private long    _batchReadBytes;
     private long    _truncatedEntries;
     private string? _truncationNotice;
+    private bool    _requiresRecovery;
+    private HashSet<string>? _imageTurnIds;
+    private HashSet<string>? _unboundInputTurnIds;
+    private long    _reconciledRebuildSequence;
 
     internal int FullScanCount => Volatile.Read(ref _fullScanCount);
     internal int CatalogVersion => (int)Interlocked.Read(ref _version);
@@ -258,6 +270,7 @@ internal sealed class SessionHistoryCatalog
             var info = new FileInfo(_path);
             if (!info.Exists)
             {
+                _reconciledRebuildSequence = 0;
                 await RebuildAsync(cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -268,6 +281,7 @@ internal sealed class SessionHistoryCatalog
                 (info.Length == _capturedLength &&
                  info.LastWriteTimeUtc.Ticks != _lastWriteTicks))
             {
+                _reconciledRebuildSequence = 0;
                 await RebuildAsync(cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -285,7 +299,17 @@ internal sealed class SessionHistoryCatalog
             var scan          = await ScanSuffixAsync(captured, cancellationToken).ConfigureAwait(false);
             if (scan is null)
             {
-                if (_version == beforeVersion) await RebuildAsync(cancellationToken).ConfigureAwait(false);
+                if (_version == beforeVersion)
+                {
+                    var oldEntries = _entries;
+                    var oldUpper   = _reliableUpperSequence;
+                    await RebuildAsync(cancellationToken).ConfigureAwait(false);
+                    // 仅当旧前缀 <= oldUpper 内的条目实际发生坐标或绑定变化时才推进旧游标回退水位；
+                    // 仅新增更晚轮次且旧前缀条目保持不变时，旧游标可直接命中当前目录而无需额外前缀回扫。
+                    if (PrefixEntriesChanged(oldEntries, _entries, oldUpper))
+                        _reconciledRebuildSequence = Math.Max(_reconciledRebuildSequence, _reliableUpperSequence);
+                }
+
                 return;
             }
 
@@ -330,6 +354,15 @@ internal sealed class SessionHistoryCatalog
                 {
                     await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
                     if (!TryVerifyFileSnapshot()) await RebuildAsync(cancellationToken).ConfigureAwait(false);
+                    if (cursor is not null && cursor.UpperSequence < _reconciledRebuildSequence)
+                    {
+                        // 增量对账重建可能把旧未绑定输入重排或绑定到更新批次：早于该重建上界的旧分页游标回退到严格前缀读取，
+                        // 保持“固定快照上界、不重不漏”的既有游标契约。
+                        return await new SessionHistoryReader()
+                            .ReadPageAsync(_directory, _sessionId, limit, cursor, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
                     var entries = _entries;
                     var cache = new Dictionary<long, SessionLogRecord[]>();
 
@@ -499,11 +532,11 @@ internal sealed class SessionHistoryCatalog
                             ? LowerBound(entries, anchor.Sequence, anchor.RecordIndex) - 1
                             : UpperBound(entries, anchor.Sequence, anchor.RecordIndex);
 
-                    var items       = new List<SessionHistoryItem>(request.MaxItems);
-                    var recordIndex = new List<int>(request.MaxItems);
-                    var overflow    = new List<HistoryWindowOverflow>();
-                    var bytes       = 0;
-                    var step        = backwards ? -1 : 1;
+                    var items            = new List<SessionHistoryItem>(request.MaxItems);
+                    var displayPositions = new List<(long Sequence, int RecordIndex)>(request.MaxItems);
+                    var overflow         = new List<HistoryWindowOverflow>();
+                    var bytes            = 0;
+                    var step             = backwards ? -1 : 1;
                     int index;
                     for (index = start; index >= 0 && index < entries.Count; index += step)
                     {
@@ -527,14 +560,14 @@ internal sealed class SessionHistoryCatalog
                             // 单项超过窗口预算：记录位置与大小后跳过，由页面明示，不静默丢弃也不中断其余条目。
                             // An item above the window budget: record its position and size, then skip; the page surfaces it
                             // instead of dropping it silently or aborting the remaining entries.
-                            overflow.Add(new HistoryWindowOverflow(entry.Id, entry.DisplaySequence,
-                                                                  entry.DisplayRecordIndex, size));
+                            overflow.Add(new HistoryWindowOverflow(entry.DisplayId, entry.DisplaySequence,
+                                                                   entry.DisplayRecordIndex, size));
                             continue;
                         }
 
                         if (items.Count == request.MaxItems || size > request.MaxBytes - bytes) break;
                         items.Add(item);
-                        recordIndex.Add(entry.DisplayRecordIndex);
+                        displayPositions.Add((entry.DisplaySequence, entry.DisplayRecordIndex));
                         bytes += size;
                     }
 
@@ -543,15 +576,15 @@ internal sealed class SessionHistoryCatalog
                     if (backwards)
                     {
                         items.Reverse();
-                        recordIndex.Reverse();
+                        displayPositions.Reverse();
                     }
 
                     await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
                     if (!TryVerifyFileSnapshot())
                         throw new CatalogSnapshotInvalidException(
                             new SessionStoreException("Session log changed during window reading."));
-                    return new HistoryWindow(items, recordIndex, hasEarlier, hasLater, _reliableUpperSequence,
-                                              _batchReadBytes - initialBytes, _warning, overflow);
+                    return new HistoryWindow(items, displayPositions, hasEarlier, hasLater, _reliableUpperSequence,
+                                             _batchReadBytes - initialBytes, _warning, overflow);
                 }
                 catch (CatalogSnapshotInvalidException) when (attempt == 0)
                 {
@@ -662,47 +695,7 @@ internal sealed class SessionHistoryCatalog
         SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken)
     {
         if (entry.IsProjectedInput)
-        {
-            var source = await ReadRecordPayloadAsync(entry.SourceSequence, entry.SourceRecordIndex, cache, cancellationToken)
-                               .ConfigureAwait(false);
-            if (source is null) return null;
-            if (source.Kind is not ("turn" or "run-amendment"))
-                throw new SessionStoreException($"Catalog entry '{entry.Id}' does not point at an input source.");
-            if (entry.HistorySequence is not null)
-            {
-                var historyRecord = await ReadRecordPayloadAsync(entry.HistorySequence.Value,
-                                                                  entry.HistoryRecordIndex!.Value,
-                                                                  cache, cancellationToken).ConfigureAwait(false);
-                if (historyRecord is null) return null;
-                var history = historyRecord.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
-                              ?? throw new SessionStoreException("Catalog entry has an empty history payload.");
-                if (entry.UseHistoryDirectly && history.ImageInput is not null) return history;
-                if (entry.UseHistoryDirectly || (entry.UseHistoryWithImage && history.ImageInput is null))
-                {
-                    var fact = await ReadFactInputAsync(entry, cache, cancellationToken).ConfigureAwait(false);
-                    return fact is null ? history : history with { ImageInput = fact };
-                }
-            }
-
-            var textProperty = source.Kind == "turn" ? "userInput" : "displayText";
-            var sourceText = source.Payload.TryGetProperty(textProperty, out var textValue)
-                ? textValue.GetString()
-                : null;
-            var sourceImage = entry.FactSequence is not null
-                ? await ReadFactInputAsync(entry, cache, cancellationToken).ConfigureAwait(false)
-                : null;
-            return new SessionHistoryItem
-            {
-                Id         = entry.Id,
-                Sequence   = entry.Sequence,
-                SessionId  = _sessionId,
-                TurnId     = entry.TurnId,
-                RunId      = entry.RunId,
-                Kind       = SessionHistoryKind.User,
-                Text       = sourceText,
-                ImageInput = sourceImage
-            };
-        }
+            return await ReadProjectedInputAsync(entry, cache, cancellationToken).ConfigureAwait(false);
 
         var record = await ReadRecordPayloadAsync(entry.SourceSequence, entry.SourceRecordIndex, cache, cancellationToken)
                            .ConfigureAwait(false);
@@ -710,6 +703,57 @@ internal sealed class SessionHistoryCatalog
             throw new SessionStoreException($"Catalog entry '{entry.Id}' does not match its history record.");
         return record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
             ?? throw new SessionStoreException("Catalog entry has an empty history payload.");
+    }
+
+    /// <summary>
+    ///     <para>按输入来源读取一条目录投影的用户输入：来源为 <c>turn</c> 或 <c>run-amendment</c> 记录，绑定了正式历史时优先使用历史正文并按需补回图片输入。</para>
+    ///     <para>Reads one catalog-projected user input from its source: a <c>turn</c> or <c>run-amendment</c> record, preferring the bound history body and restoring the image input when needed.</para>
+    /// </summary>
+    private async Task<SessionHistoryItem?> ReadProjectedInputAsync(
+        SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken)
+    {
+        var source = await ReadRecordPayloadAsync(entry.SourceSequence, entry.SourceRecordIndex, cache, cancellationToken)
+                           .ConfigureAwait(false);
+        if (source is null) return null;
+        if (source.Kind is not ("turn" or "run-amendment"))
+            throw new SessionStoreException($"Catalog entry '{entry.Id}' does not point at an input source.");
+        if (entry.HistorySequence is not null)
+        {
+            var historyRecord = await ReadRecordPayloadAsync(entry.HistorySequence.Value,
+                                                              entry.HistoryRecordIndex!.Value,
+                                                              cache, cancellationToken).ConfigureAwait(false);
+            if (historyRecord is null) return null;
+            var history = historyRecord.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                          ?? throw new SessionStoreException("Catalog entry has an empty history payload.");
+            if (entry.UseHistoryDirectly && history.ImageInput is not null) return history;
+            if (entry.UseHistoryDirectly || (entry.UseHistoryWithImage && history.ImageInput is null))
+            {
+                var fact = await ReadFactInputAsync(entry, cache, cancellationToken).ConfigureAwait(false);
+                return fact is null ? history : history with { ImageInput = fact };
+            }
+        }
+
+        var textProperty = source.Kind == "turn" ? "userInput" : "displayText";
+        var sourceText = source.Payload.TryGetProperty(textProperty, out var textValue)
+            ? textValue.GetString()
+            : null;
+        var sourceImage = entry.FactSequence is not null
+            ? await ReadFactInputAsync(entry, cache, cancellationToken).ConfigureAwait(false)
+            : null;
+        // 只有缺少绑定正式 history、直接从 turn／run-amendment 合成的条目才标记 IsProjectedInput = true；
+        // 上方已绑定正式 history 的分支返回真实历史身份，供展示层按稳定 ID 去重。
+        return new SessionHistoryItem
+        {
+            Id               = entry.Id,
+            Sequence         = entry.Sequence,
+            SessionId        = _sessionId,
+            TurnId           = entry.TurnId,
+            RunId            = entry.RunId,
+            Kind             = SessionHistoryKind.User,
+            Text             = sourceText,
+            ImageInput       = sourceImage,
+            IsProjectedInput = true
+        };
     }
 
     private async Task<UserImageInput?> ReadFactInputAsync(SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken token)
@@ -956,6 +1000,51 @@ internal sealed class SessionHistoryCatalog
         _warning              = scan.Warning;
         _truncatedEntries     = dropped;
         _truncationNotice     = DescribeTruncation(entries.Count, dropped);
+        RefreshProjectionTracking(entries, userHistory.RequiresRecovery, userHistory.ImageTurnIds);
+    }
+
+    private void RefreshProjectionTracking(IReadOnlyList<SessionCatalogEntry> entries, bool requiresRecovery,
+                                           IReadOnlyCollection<string>? imageTurns)
+    {
+        _requiresRecovery = requiresRecovery;
+        _imageTurnIds     = imageTurns is { Count: > 0 }
+            ? new HashSet<string>(imageTurns, StringComparer.Ordinal)
+            : null;
+        RefreshUnboundTurns(entries);
+    }
+
+    private void RefreshUnboundTurns(IReadOnlyList<SessionCatalogEntry> entries)
+    {
+        HashSet<string>? unboundTurns = null;
+        foreach (var entry in entries)
+        {
+            if (entry.IsProjectedInput && entry.HistorySequence is null)
+                (unboundTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(entry.TurnId);
+        }
+
+        _unboundInputTurnIds = unboundTurns;
+    }
+
+    private static bool PrefixEntriesChanged(IReadOnlyList<SessionCatalogEntry> previous,
+                                             IReadOnlyList<SessionCatalogEntry> current, long oldUpper)
+    {
+        var previousIndex = 0;
+        var currentIndex  = 0;
+        while (true)
+        {
+            var hasPrevious = previousIndex < previous.Count && previous[previousIndex].DisplaySequence <= oldUpper;
+            var hasCurrent  = currentIndex < current.Count && current[currentIndex].DisplaySequence <= oldUpper;
+            if (!hasPrevious && !hasCurrent) return false;
+            if (hasPrevious != hasCurrent) return true;
+            var left  = previous[previousIndex++];
+            var right = current[currentIndex++];
+            if (left.DisplaySequence != right.DisplaySequence ||
+                left.DisplayRecordIndex != right.DisplayRecordIndex ||
+                left.IsProjectedInput != right.IsProjectedInput ||
+                left.HistorySequence != right.HistorySequence ||
+                !string.Equals(left.DisplayId, right.DisplayId, StringComparison.Ordinal))
+                return true;
+        }
     }
 
     /// <summary>
@@ -994,7 +1083,13 @@ internal sealed class SessionHistoryCatalog
     {
         // 后缀本身不裁剪：上限作用于合并后的完整目录，避免只按后缀内部顺序丢弃。
         // The suffix is never trimmed on its own: the cap applies to the merged catalog so records are never dropped by suffix-internal order.
-        var builder = new CatalogBuilder(_sessionId, int.MaxValue);
+        var builder              = new CatalogBuilder(_sessionId, int.MaxValue);
+        var needsRecoveryRebuild = false;
+        long? lastNonUserHistorySeq = null;
+        HashSet<string>?                        suffixNewTurns           = null;
+        HashSet<string>?                        suffixImageTurns         = null;
+        Dictionary<Guid, long>?                 pendingSuffixImages      = null;
+        Dictionary<string, (int Count, long EarliestSeq)>? suffixDeferredAmendments = null;
         try
         {
             var scan = await SessionLogScanner.ScanAsync(
@@ -1002,11 +1097,25 @@ internal sealed class SessionHistoryCatalog
                                 (batch, token) =>
                                 {
                                     token.ThrowIfCancellationRequested();
-                                    builder.Apply(batch, userHistory: null);
+                                    InspectSuffixBatch(batch, ref needsRecoveryRebuild, ref lastNonUserHistorySeq,
+                                                       ref suffixNewTurns, ref suffixImageTurns,
+                                                       ref pendingSuffixImages, ref suffixDeferredAmendments);
+                                    if (!needsRecoveryRebuild) builder.Apply(batch, userHistory: null);
                                     return ValueTask.CompletedTask;
                                 }, cancellationToken, builder.OnBatchSpan, _capturedLength, _reliableUpperSequence + 1,
                                 _logBoundProjectId, _logAssignmentState).ConfigureAwait(false);
-            MergeAppend(builder.Entries, builder.Batches);
+            if (needsRecoveryRebuild || pendingSuffixImages is { Count: > 0 })
+                return null;
+            if (suffixDeferredAmendments is not null)
+            {
+                foreach (var pair in suffixDeferredAmendments)
+                {
+                    if (pair.Value.Count > 0 && IsTrackedImageTurn(pair.Key, suffixImageTurns))
+                        return null;
+                }
+            }
+
+            MergeAppend(builder.Entries, builder.Batches, suffixImageTurns);
             return (scan.LastSequence, scan.Warning);
         }
         catch (SessionStoreException)
@@ -1015,15 +1124,189 @@ internal sealed class SessionHistoryCatalog
         }
     }
 
+    private bool IsTrackedImageTurn(string turnId, HashSet<string>? suffixImageTurns) =>
+        (_imageTurnIds is not null && _imageTurnIds.Contains(turnId)) ||
+        (suffixImageTurns is not null && suffixImageTurns.Contains(turnId));
+
+    /// <summary>
+    ///     <para>
+    ///         在后缀扫描中按轮次维度识别真正需要恢复重建的条件（与 <see cref="SessionUserHistoryProjection" />
+    ///         语义对齐）：无关纯文本轮次的推迟 <c>run-amendment</c> 不触发全量扫描；当已有未绑定轮次收到正式
+    ///         用户历史、恢复模式下新增含图轮次或记录、既往纯文本轮次首次追加图片、或含图轮次出现未配对／乱序
+    ///         来源时返回重建信号，保证增量目录与完整恢复在相同前缀下保持一致。
+    ///     </para>
+    ///     <para>
+    ///         Detects true recovery-rebuild triggers per turn during suffix scanning aligned with
+    ///         <see cref="SessionUserHistoryProjection" />: deferred <c>run-amendment</c> records in unrelated plain-text
+    ///         turns stay incremental, while formal user history for an unbound turn, image records arriving in recovery
+    ///         mode, an earlier plain-text turn gaining its first image, or unpaired/out-of-order image-turn inputs
+    ///         request a rebuild so incremental and full-recovery catalogs match on identical prefixes.
+    ///     </para>
+    /// </summary>
+    private void InspectSuffixBatch(SessionLogBatch batch, ref bool needsRecoveryRebuild,
+                                    ref long? lastNonUserHistorySeq, ref HashSet<string>? suffixNewTurns,
+                                    ref HashSet<string>? suffixImageTurns,
+                                    ref Dictionary<Guid, long>? pendingSuffixImages,
+                                    ref Dictionary<string, (int Count, long EarliestSeq)>? suffixDeferredAmendments)
+    {
+        if (needsRecoveryRebuild) return;
+        HashSet<string>? batchUserHistoryTurns  = null;
+        HashSet<string>? batchInlineSourceTurns = null;
+
+        // 第一遍收集本批新建 turn、user-input 与非注入 run-amendment 来源，用于准确判断同批配对。
+        foreach (var record in batch.Records)
+        {
+            switch (record.Kind)
+            {
+                case "turn":
+                {
+                    var turnId = record.Payload.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+                    if (turnId is not null)
+                        (suffixNewTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(turnId);
+                    break;
+                }
+                case "user-input":
+                {
+                    var turnId = record.Payload.TryGetProperty("turnId", out var turnProp) ? turnProp.GetString() : null;
+                    if (turnId is not null)
+                    {
+                        (suffixImageTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(turnId);
+                        (batchInlineSourceTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(turnId);
+                        // 已处于恢复模式时，新增含图轮次必须按输入来源坐标落位以与 SessionHistoryReader 保持一致；
+                        // 若先前存在于后缀之前的纯文本轮次首次收到图片，也需重建纳入该轮次之前的 turn／run-amendment。
+                        if (_requiresRecovery ||
+                            ((_imageTurnIds is null || !_imageTurnIds.Contains(turnId)) &&
+                             (suffixNewTurns is null || !suffixNewTurns.Contains(turnId))))
+                        {
+                            needsRecoveryRebuild = true;
+                            return;
+                        }
+                    }
+
+                    if (TryReadGuidProperty(record.Payload, "input", "id", out var imageId))
+                        (pendingSuffixImages ??= [])[imageId] = batch.Sequence;
+                    break;
+                }
+                case "run-amendment":
+                {
+                    // 带 canonicalMessageIndex 的 run-amendment 是上下文注入确认记录，不是新用户输入。
+                    if (record.Payload.TryGetProperty("canonicalMessageIndex", out var canonicalProp) &&
+                        canonicalProp.ValueKind != JsonValueKind.Null)
+                        break;
+                    var turnId = record.Payload.TryGetProperty("turnId", out var turnProp) ? turnProp.GetString() : null;
+                    if (turnId is not null)
+                        (batchInlineSourceTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(turnId);
+                    break;
+                }
+            }
+        }
+
+        // 第二遍检查本批 history 记录与未绑定／含图轮次的对账与顺序约束。
+        foreach (var record in batch.Records)
+        {
+            if (record.Kind != "history" ||
+                !record.Payload.TryGetProperty("kind", out var kindProp) ||
+                kindProp.GetString() is not { } kind ||
+                string.Equals(kind, SessionHistoryKind.ProjectInstructions, StringComparison.Ordinal))
+                continue;
+
+            if (!string.Equals(kind, SessionHistoryKind.User, StringComparison.Ordinal))
+            {
+                lastNonUserHistorySeq = batch.Sequence;
+                continue;
+            }
+
+            var turnId = record.Payload.TryGetProperty("turnId", out var turnProp) ? turnProp.GetString() : null;
+            if (turnId is not null)
+            {
+                if (_unboundInputTurnIds is not null && _unboundInputTurnIds.Contains(turnId))
+                {
+                    needsRecoveryRebuild = true;
+                    return;
+                }
+
+                if (_requiresRecovery && IsTrackedImageTurn(turnId, suffixImageTurns))
+                {
+                    needsRecoveryRebuild = true;
+                    return;
+                }
+
+                (batchUserHistoryTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(turnId);
+            }
+
+            var hasHistoryImage = TryReadGuidProperty(record.Payload, "imageInput", "id", out var historyImageId);
+            if (hasHistoryImage && pendingSuffixImages is not null &&
+                pendingSuffixImages.Remove(historyImageId, out var imageSourceSeq))
+            {
+                if (lastNonUserHistorySeq is { } nonUserSeq && nonUserSeq >= imageSourceSeq)
+                {
+                    needsRecoveryRebuild = true;
+                    return;
+                }
+            }
+            else if (turnId is not null)
+            {
+                if (suffixDeferredAmendments is not null &&
+                    suffixDeferredAmendments.TryGetValue(turnId, out var deferred) && deferred.Count > 0)
+                {
+                    if (IsTrackedImageTurn(turnId, suffixImageTurns) &&
+                        lastNonUserHistorySeq is { } nonUserSeq && nonUserSeq >= deferred.EarliestSeq)
+                    {
+                        needsRecoveryRebuild = true;
+                        return;
+                    }
+
+                    if (deferred.Count == 1) suffixDeferredAmendments.Remove(turnId);
+                    else suffixDeferredAmendments[turnId] = (deferred.Count - 1, deferred.EarliestSeq);
+                }
+                else if (_imageTurnIds is not null && _imageTurnIds.Contains(turnId) &&
+                         (batchInlineSourceTurns is null || !batchInlineSourceTurns.Contains(turnId)))
+                {
+                    // 既有含图轮次收到非同批来源的迟到或重复用户历史，交由标准恢复路径核对。
+                    needsRecoveryRebuild = true;
+                    return;
+                }
+            }
+        }
+
+        // 第三遍登记无同批正式用户历史的推迟 run-amendment；后缀末尾只对实际含图轮次触发重建。
+        foreach (var record in batch.Records)
+        {
+            if (record.Kind != "run-amendment") continue;
+            if (record.Payload.TryGetProperty("canonicalMessageIndex", out var canonicalProp) &&
+                canonicalProp.ValueKind != JsonValueKind.Null)
+                continue;
+            var turnId = record.Payload.TryGetProperty("turnId", out var turnProp) ? turnProp.GetString() : null;
+            if (turnId is null || (batchUserHistoryTurns is not null && batchUserHistoryTurns.Contains(turnId)))
+                continue;
+            suffixDeferredAmendments ??= new Dictionary<string, (int Count, long EarliestSeq)>(StringComparer.Ordinal);
+            if (suffixDeferredAmendments.TryGetValue(turnId, out var existing))
+                suffixDeferredAmendments[turnId] = (existing.Count + 1, existing.EarliestSeq);
+            else
+                suffixDeferredAmendments[turnId] = (1, batch.Sequence);
+        }
+    }
+
+    private static bool TryReadGuidProperty(JsonElement payload, string containerName, string idName, out Guid value)
+    {
+        value = Guid.Empty;
+        return payload.TryGetProperty(containerName, out var container) &&
+               container.ValueKind == JsonValueKind.Object &&
+               container.TryGetProperty(idName, out var idProp) &&
+               idProp.ValueKind == JsonValueKind.String &&
+               idProp.TryGetGuid(out value);
+    }
+
     private void MergeAppend(IReadOnlyList<SessionCatalogEntry> appended,
-                             IReadOnlyDictionary<long, SessionCatalogBatch> appendedBatches, bool replace = false)
+                             IReadOnlyDictionary<long, SessionCatalogBatch> appendedBatches,
+                             HashSet<string>? appendedImageTurns = null, bool replace = false)
     {
         var byId = new Dictionary<string, SessionCatalogEntry>(StringComparer.Ordinal);
-        foreach (var entry in _entries) byId.TryAdd(entry.Id, entry);
+        foreach (var entry in _entries) byId.TryAdd(entry.DisplayId, entry);
         foreach (var entry in appended)
         {
-            if (replace) byId[entry.Id] = entry;
-            else byId.TryAdd(entry.Id, entry);
+            if (replace) byId[entry.DisplayId] = entry;
+            else byId.TryAdd(entry.DisplayId, entry);
         }
 
         var merged = byId.Values.OrderBy(entry => entry.DisplaySequence)
@@ -1038,6 +1321,13 @@ internal sealed class SessionHistoryCatalog
         _truncationNotice  = DescribeTruncation(merged.Count, _truncatedEntries);
         _entries = merged;
         _batches = dropped > 0 ? PruneBatches(batches, merged) : batches;
+        if (appendedImageTurns is { Count: > 0 })
+        {
+            _imageTurnIds ??= new HashSet<string>(StringComparer.Ordinal);
+            foreach (var turnId in appendedImageTurns) _imageTurnIds.Add(turnId);
+        }
+
+        RefreshUnboundTurns(merged);
     }
 
     /// <summary>
@@ -1217,20 +1507,27 @@ internal sealed class SessionHistoryCatalog
                     var id = useHistoryDirectly || useHistoryWithImage
                         ? inputProjection.BoundHistoryId!
                         : inputProjection.SourceRecordId;
+                    var effectiveImageId = inputProjection.ImageId ?? inputProjection.BoundHistoryImageId;
+                    var displayId = effectiveImageId is { } imageId
+                        ? SessionHistoryItem.ImageInputDisplayId(sessionId, imageId)
+                        : id;
                     _entries.Add(new SessionCatalogEntry(
-                                    id, SessionHistoryKind.User, batch.Sequence, index, batch.Sequence, index,
-                                    inputProjection.TurnId, inputProjection.RunId, null, null, null, true,
+                                    id, displayId, SessionHistoryKind.User, batch.Sequence, index, batch.Sequence,
+                                    index, inputProjection.TurnId, inputProjection.RunId, null, null, null, true,
                                     batch.Sequence, index, historySeq, historyIdx, factSequence, factIndex,
-                                    useHistoryDirectly, useHistoryWithImage, inputProjection.ImageId));
+                                    useHistoryDirectly, useHistoryWithImage, effectiveImageId));
                     continue;
                 }
 
                 var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
                            ?? throw new SessionStoreException($"Session '{sessionId}' has an empty history item.");
-                _entries.Add(new SessionCatalogEntry(item.Id, item.Kind, batch.Sequence, index, batch.Sequence, index,
-                                                     item.TurnId, item.RunId, item.InvocationId, item.CallId,
-                                                     item.ToolName, false, batch.Sequence, index, null, null, null,
-                                                     null, false, false, item.ImageInput?.Id));
+                var itemDisplayId = item.ImageInput is { } imageInput
+                    ? SessionHistoryItem.ImageInputDisplayId(sessionId, imageInput.Id)
+                    : item.Id;
+                _entries.Add(new SessionCatalogEntry(item.Id, itemDisplayId, item.Kind, batch.Sequence, index,
+                                                     batch.Sequence, index, item.TurnId, item.RunId, item.InvocationId,
+                                                     item.CallId, item.ToolName, false, batch.Sequence, index, null,
+                                                     null, null, null, false, false, item.ImageInput?.Id));
             }
 
             // 每个批次结束后检查一次上限：单批条目有限，不需要逐条搬移。

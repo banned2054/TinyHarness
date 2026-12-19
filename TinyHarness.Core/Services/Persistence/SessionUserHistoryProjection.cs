@@ -26,6 +26,7 @@ internal sealed class SessionUserHistoryProjection
 
     internal bool HasImages => _imageTurns.Count > 0;
     internal bool RequiresRecovery => _requiresRecovery || _representedSources != _sources.Count;
+    internal IReadOnlyCollection<string> ImageTurnIds => _imageTurns;
 
     internal void FindImageSources(SessionLogBatch batch)
     {
@@ -151,14 +152,15 @@ internal sealed class SessionUserHistoryProjection
 
         return new SessionHistoryItem
         {
-            Id = record.Id,
-            Sequence = batch.Sequence,
-            SessionId = batch.SessionId,
-            TurnId = source.TurnId,
-            RunId = source.RunId,
-            Kind = SessionHistoryKind.User,
-            Text = record.Payload.GetProperty(textProperty).GetString(),
-            ImageInput = image
+            Id               = record.Id,
+            Sequence         = batch.Sequence,
+            SessionId        = batch.SessionId,
+            TurnId           = source.TurnId,
+            RunId            = source.RunId,
+            Kind             = SessionHistoryKind.User,
+            Text             = record.Payload.GetProperty(textProperty).GetString(),
+            ImageInput       = image,
+            IsProjectedInput = true
         };
     }
 
