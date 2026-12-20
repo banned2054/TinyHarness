@@ -18,6 +18,7 @@ using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
@@ -36,6 +37,140 @@ namespace TinyHarness.Desktop.Tests;
 
 public sealed partial class DesktopLiveFeedbackTests
 {
+    [Test]
+    public async Task AnonymousPreviewIsNotRenamedByOrdinaryActivity()
+    {
+        await using var manager = new DesktopSessionManager();
+        var page = Page(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-1", "运行中"));
+        var first = ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 0);
+        page.ApplyLiveEvent(first with { ModelRequest = first.ModelRequest! with { ToolPreview = (0, null, null) } });
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 1000, activeToolName: "second"));
+        var row = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                      .OfType<ToolActivityItemViewModel>().Single();
+        Assert.That(row.Name, Is.EqualTo("工具调用"));
+        page.ApplyLiveEvent(first with { ModelRequest = first.ModelRequest! with { ToolPreview = (0, null, "first") } });
+        Assert.That(row.Name, Is.EqualTo("first"));
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 2000, activeToolName: "second"));
+        Assert.That(row.Name, Is.EqualTo("first"));
+        page.ApplyLiveEvent(first with { ModelRequest = first.ModelRequest! with { ToolPreview = (0, "call-1", "first") } });
+        Assert.That(row.Name, Is.EqualTo("first"));
+    }
+
+    [Test]
+    public async Task SameNameApprovalUpdatesOnlyMatchingCallAndReturnsToWaiting()
+    {
+        await using var manager = new DesktopSessionManager();
+        var page = Page(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-1", "运行中"));
+        var activity = ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 0);
+        page.ApplyLiveEvent(activity with { ModelRequest = activity.ModelRequest! with { ToolPreview = (0, "a", "write_file") } });
+        page.ApplyLiveEvent(new DesktopEvent("tool-preview", "run-1")
+        {
+            ModelRequest = activity.ModelRequest! with { ToolPreview = (1, "b", "write_file") }
+        });
+        var rows = page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.OfType<ToolActivityItemViewModel>().ToArray();
+        Assert.That(rows.Select(row => row.StatusText), Is.EqualTo(new[] { "正在接收参数", "正在接收参数" }));
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 1,
+                                              isFinished: true, outcome: "completed"));
+        Assert.That(rows.Select(row => row.StatusText), Is.EqualTo(new[] { "等待执行", "等待执行" }));
+
+        var onApproval = typeof(SessionViewModel).GetMethod("OnApprovalAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var provider = new DesktopApprovalProvider(approval => (ValueTask)onApproval.Invoke(page, [approval])!, text => text);
+        var preparation = new ToolPreparation
+        {
+            ToolName = "write_file", CallId = "b", Arguments = new JsonObject(), Capability = "file.write",
+            Summary = "write", TargetPaths = []
+        };
+        var pending = provider.PromptAsync(new ApprovalRequest(preparation, PermissionLevel.Level2,
+                                                               [GrantScope.SingleOperation], null, null), CancellationToken.None);
+        Assert.That(rows.Select(row => row.StatusText), Is.EqualTo(new[] { "等待执行", "等待审批" }));
+        Assert.That(page.Status, Is.EqualTo("等待审批"));
+        var approvalId = page.ApprovalId;
+        Assert.That(provider.Respond(approvalId!, ApprovalResolution.Granted(GrantScope.SingleOperation)), Is.True);
+        await pending;
+        Assert.That(rows.Select(row => row.StatusText), Is.EqualTo(new[] { "等待执行", "等待执行" }));
+        page.ApplyLiveEvent(ToolStarted("run-1", "b", "write_file", "{}"));
+        Assert.That(rows[0].StatusText, Is.EqualTo("等待执行"));
+        Assert.That(rows[1].IsRunning, Is.True);
+        Assert.That(rows[1].StatusText, Is.EqualTo("运行中…"));
+    }
+
+    [Test]
+    public async Task PreviewOverflowDoesNotCarryIntoNextRequestAfterAllRowsAreTaken()
+    {
+        await using var manager = new DesktopSessionManager();
+        var page = Page(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-1", "运行中"));
+        var activity = ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 0);
+        for (var i = 0; i < 64; i++)
+        {
+            var state = activity.ModelRequest! with { ToolPreview = (i, $"call-{i}", "write_file") };
+            page.ApplyLiveEvent(i == 0 ? activity with { ModelRequest = state }
+                                      : new DesktopEvent("tool-preview", "run-1") { ModelRequest = state });
+        }
+        page.ApplyLiveEvent(new DesktopEvent("tool-preview", "run-1")
+        {
+            ModelRequest = activity.ModelRequest! with { ToolPreview = (-1, null, null) }
+        });
+        Assert.That(page.Status, Does.Contain("仅展示前 64 个工具预览"));
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 1,
+                                              isFinished: true, outcome: "completed"));
+        for (var i = 0; i < 64; i++)
+            page.ApplyLiveEvent(ToolStarted("run-1", $"call-{i}", "write_file", "{}"));
+        var next = ModelRequestEvent("run-1", 2, ModelRequestPhase.ReceivingTools, 0);
+        page.ApplyLiveEvent(next with { ModelRequest = next.ModelRequest! with { ToolPreview = (0, "next", "write_file") } });
+        Assert.That(page.Status, Does.Not.Contain("仅展示前 64 个工具预览"));
+        Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                        .OfType<ToolActivityItemViewModel>().Count(row => row.IsReceivingArguments), Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task FailedModelRequestInterruptsUnexecutedPreviews()
+    {
+        await using var manager = new DesktopSessionManager();
+        var page = Page(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-1", "运行中"));
+        var activity = ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 0);
+        page.ApplyLiveEvent(activity with { ModelRequest = activity.ModelRequest! with { ToolPreview = (0, "a", "write_file") } });
+        var row = page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.OfType<ToolActivityItemViewModel>().Single();
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 1,
+                                              isFinished: true, outcome: "cancelled"));
+        Assert.That(row.StatusText, Is.EqualTo("已中断"));
+    }
+
+    [Test]
+    public async Task CancelDuringApprovalDoesNotRestoreRunningStatusAndInterruptsPendingRow()
+    {
+        await using var manager = new DesktopSessionManager();
+        var page = Page(manager, new DesktopSessionFactory(), Path.GetTempPath());
+        page.ApplyLiveEvent(new DesktopEvent("state", "run-1", "运行中"));
+        var activity = ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 0);
+        page.ApplyLiveEvent(activity with { ModelRequest = activity.ModelRequest! with { ToolPreview = (0, "a", "write_file") } });
+        var row = page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.OfType<ToolActivityItemViewModel>().Single();
+        page.ApplyLiveEvent(ModelRequestEvent("run-1", 1, ModelRequestPhase.ReceivingTools, 1,
+                                              isFinished: true, outcome: "completed"));
+        var onApproval = typeof(SessionViewModel).GetMethod("OnApprovalAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var provider = new DesktopApprovalProvider(approval => (ValueTask)onApproval.Invoke(page, [approval])!, text => text);
+        var preparation = new ToolPreparation
+        {
+            ToolName = "write_file", CallId = "a", Arguments = new JsonObject(), Capability = "file.write",
+            Summary = "write", TargetPaths = []
+        };
+        using var cancellation = new CancellationTokenSource();
+        var pending = provider.PromptAsync(new ApprovalRequest(preparation, PermissionLevel.Level2,
+                                                               [GrantScope.SingleOperation], null, null), cancellation.Token);
+        Assert.That(row.StatusText, Is.EqualTo("等待审批"));
+        typeof(SessionViewModel).GetField("_cancelRequestedForActiveRun", BindingFlags.Instance | BindingFlags.NonPublic)!
+                                .SetValue(page, true);
+        await cancellation.CancelAsync();
+        Assert.That(async () => await pending, Throws.InstanceOf<OperationCanceledException>());
+        Assert.That(page.Status, Is.Not.EqualTo("运行中"));
+        typeof(SessionViewModel).GetMethod("SettleAbandonedRunningTools", BindingFlags.Instance | BindingFlags.NonPublic)!
+                                .Invoke(page, null);
+        Assert.That(row.StatusText, Is.EqualTo("已中断"));
+    }
+
     // ---------- 问题二：模型请求等待与工具参数接收阶段反馈、计时器生命周期与工具实时落定 ----------
 
     [Test]
@@ -143,9 +278,9 @@ public sealed partial class DesktopLiveFeedbackTests
 
         Assert.That(page.Status, Is.EqualTo("正在接收工具参数（write_file） · 已接收 8 秒 · 请求已耗时 12 秒"));
 
-        // 此时仅在接收工具参数，工具尚未执行，不得出现工具条目。
+        // 只展示参数接收状态，尚未执行。
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
-                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+                          .OfType<ToolActivityItemViewModel>().Single().StatusText, Is.EqualTo("正在接收参数"));
 
         // 工具参数阶段突然静默 6 秒：切换为静默等待文案。
         clock.Advance(TimeSpan.FromSeconds(6));
@@ -484,7 +619,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(page.IsAwaitingResponse, Is.False, "确认收到真实工具调用活动后必须结束首发等待提示。");
         Assert.That(page.ShowWaitingText, Is.False, "底栏已显示正在接收工具参数时，时间线尾部不得同时显示正在等待响应。");
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
-                          .OfType<ToolActivityItemViewModel>(), Is.Empty, "接收工具参数期间不得提前创建虚假运行中工具条目。");
+                          .OfType<ToolActivityItemViewModel>().Single().StatusText, Is.EqualTo("正在接收参数"));
 
         // 持续 35 秒参数流式到达（每 1 秒一段，模拟大文件写入参数生成）。
         var contentBuilder = new StringBuilder();
@@ -510,7 +645,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(page.IsAwaitingResponse, Is.False);
         Assert.That(page.ShowWaitingText, Is.False);
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
-                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+                          .OfType<ToolActivityItemViewModel>().Single().StatusText, Is.EqualTo("正在接收参数"));
 
         // 3. 结束工具参数流，模型请求完成 -> 实际执行 write_file 并落定。
         var fullArgs = new JsonObject
@@ -607,7 +742,7 @@ public sealed partial class DesktopLiveFeedbackTests
 
         await WaitUntilAsync(() => page.Status == "正在接收工具参数（write_file） · 已接收 6 秒 · 请求已耗时 11 秒");
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
-                          .OfType<ToolActivityItemViewModel>(), Is.Empty, "参数生成期间不得提前创建工具条目。");
+                          .OfType<ToolActivityItemViewModel>().Single().StatusText, Is.EqualTo("正在接收参数"));
 
         // 参数生成中途用户取消：立即停表，确认未启动任何文件写入。
         page.CancelCommand.Execute(null);
@@ -622,7 +757,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(File.Exists(Path.Combine(fixture.First, "large-cancel.txt")), Is.False,
                     "工具参数生成阶段取消时不得写入磁盘文件。");
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
-                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+                          .OfType<ToolActivityItemViewModel>().Single().StatusText, Is.EqualTo("已中断"));
     }
 
     [Test]
@@ -670,7 +805,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(page.ShowWaitingText, Is.False);
         Assert.That(page.Status, Does.StartWith("正在接收工具参数（write_file）"));
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
-                          .OfType<ToolActivityItemViewModel>(), Is.Empty);
+                          .OfType<ToolActivityItemViewModel>().Single().StatusText, Is.EqualTo("正在接收参数"));
     }
 
     [Test]
@@ -1161,7 +1296,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(runAGroup.IsRunning, Is.False);
         Assert.That(runAGroup.Items, Is.Empty);
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
-                          .OfType<ToolActivityItemViewModel>(), Is.Empty, "不得创建虚假运行中工具条目。");
+                          .OfType<ToolActivityItemViewModel>().Single().StatusText, Is.EqualTo("正在接收参数"));
 
         // 阶段 5：放行 Run B 正常执行工具并完成。
         allowFinish.TrySetResult();
@@ -1317,6 +1452,10 @@ public sealed partial class DesktopLiveFeedbackTests
         await overflowReached.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await harness.Batcher.FlushAsync();
 
+        var receiving = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                            .OfType<ToolActivityItemViewModel>().Where(tool => tool.IsReceivingArguments).ToArray();
+        Assert.That(receiving, Has.Length.EqualTo(18));
+
         // 推进 1 秒确保限频合并的降级状态已补发到 Desktop。
         clock.Advance(TimeSpan.FromSeconds(1));
         await WaitUntilAsync(() => page.Status.StartsWith("正在接收多个工具参数（超过 16 个调用）", StringComparison.Ordinal));
@@ -1347,9 +1486,42 @@ public sealed partial class DesktopLiveFeedbackTests
         var settledTools = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(g => g.Items)
                                .OfType<ToolActivityItemViewModel>().ToArray();
         Assert.That(settledTools, Has.Length.EqualTo(18));
+        Assert.That(settledTools, Is.EquivalentTo(receiving));
         Assert.That(settledTools.All(t => t.IsSucceeded && !t.IsRunning), Is.True);
         Assert.That(File.ReadAllText(Path.Combine(fixture.First, "f17.txt")), Is.EqualTo("body-17"));
         Assert.That(File.ReadAllText(Path.Combine(fixture.First, "f18.txt")), Is.EqualTo("body-18"));
+    }
+
+    [Test]
+    public async Task PreviewLimitAggregatesWithoutLosingExecutedCalls()
+    {
+        using var root = new TestTempDir();
+        var fixture = await Fixture.CreateAsync(root.Root);
+        var clock = new ManualProgressClock();
+        var reached = Signal();
+        var release = Signal();
+        var client = new ManyPreviewModel(reached, release);
+        await using var harness = CreateFullChainHarness(fixture, client, [new WriteFileTool(new Workspace(fixture.First))], clock);
+        var page = harness.Page;
+        page.IsSelected = true;
+        page.Draft = "write 70 files";
+        await page.SendAsync();
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.Batcher.FlushAsync();
+        var previews = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                           .OfType<ToolActivityItemViewModel>().ToArray();
+        Assert.That(previews, Has.Length.EqualTo(64));
+        Assert.That(previews.All(row => row.IsReceivingArguments), Is.True);
+        Assert.That(page.Status, Does.Contain("仅展示前 64 个工具预览"));
+        release.TrySetResult();
+        await page.Completion.WaitAsync(TimeSpan.FromSeconds(30));
+        await harness.Batcher.FlushAsync();
+        var rows = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                       .OfType<ToolActivityItemViewModel>().ToArray();
+        Assert.That(rows, Has.Length.EqualTo(70));
+        Assert.That(rows.All(row => row.IsSucceeded), Is.True);
+        Assert.That(previews.All(rows.Contains), Is.True);
+        Assert.That(File.ReadAllText(Path.Combine(fixture.First, "many-70.txt")), Is.EqualTo("70"));
     }
 
     /// <summary>
@@ -1433,6 +1605,10 @@ public sealed partial class DesktopLiveFeedbackTests
         await switchedCancel.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await harness.Batcher.FlushAsync();
 
+        var previews = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                           .OfType<ToolActivityItemViewModel>().Where(tool => tool.IsReceivingArguments).ToArray();
+        Assert.That(previews.Select(tool => tool.Name), Is.EqualTo(new[] { "write_file", "edit_file" }));
+        Assert.That(previews.Select(tool => tool.ArgumentsText), Is.All.Null);
         clock.Advance(TimeSpan.FromMilliseconds(300));
         page.CancelCommand.Execute(null);
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
@@ -1440,6 +1616,7 @@ public sealed partial class DesktopLiveFeedbackTests
 
         Assert.That(page.Status, Is.EqualTo("Cancelled"));
         Assert.That(page.HasActiveModelRequestTimer, Is.False);
+        Assert.That(previews.Select(tool => tool.StatusText), Is.All.EqualTo("已中断"));
         Assert.That(clock.ActiveTimerCount, Is.Zero, "取消后所有请求与界面计时器必须完全释放。");
 
         // 再推进时钟验证绝无迟到补发把状态改回工具参数接收。
@@ -2015,6 +2192,38 @@ public sealed partial class DesktopLiveFeedbackTests
                 Dispose();
                 return ValueTask.CompletedTask;
             }
+        }
+    }
+
+    private sealed class ManyPreviewModel(TaskCompletionSource reached, TaskCompletionSource release) : IChatCompletionClient
+    {
+        private int _requests;
+
+        public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(
+            ChatCompletionRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            if (++_requests == 1)
+            {
+                for (var i = 0; i < 70; i++)
+                    yield return new ChatStreamEvent
+                    {
+                        Kind = ChatStreamEventKind.ToolCallActivity, ToolCallIndex = i,
+                        ToolCallId = $"many-{i}", ToolCallFunctionName = "write_file"
+                    };
+                reached.TrySetResult();
+                await release.Task.WaitAsync(cancellationToken);
+                for (var i = 0; i < 70; i++)
+                    yield return new ChatStreamEvent
+                    {
+                        Kind = ChatStreamEventKind.ToolCallDelta, ToolCallIndex = i,
+                        ToolCallId = $"many-{i}", ToolCallFunctionName = "write_file",
+                        ToolCallArgumentsDelta = $"{{\"path\":\"many-{i + 1}.txt\",\"content\":\"{i + 1}\"}}"
+                    };
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" };
+                yield break;
+            }
+            yield return new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "done" };
+            yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" };
         }
     }
 

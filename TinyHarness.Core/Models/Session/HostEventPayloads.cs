@@ -54,6 +54,9 @@ public sealed record ModelRequestProgress(
     string? Outcome     = null,
     bool    PartialText = false)
 {
+    internal bool PreviewOnly { get; init; }
+    internal (int Slot, string? Id, string? Name)? ToolPreview { get; init; }
+
     public ModelRequestPhase Phase                { get; init; }
     public int               EstimatedInputTokens { get; init; }
     public int               InputMessageCount    { get; init; }

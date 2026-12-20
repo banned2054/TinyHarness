@@ -70,7 +70,10 @@ public sealed record DesktopModelRequestState(
     long?             ActiveToolStartedMilliseconds = null,
     int               ObservedToolCallCount         = 0,
     bool              HasInterleavedToolCalls       = false,
-    bool              ToolCallTrackingOverflowed    = false);
+    bool              ToolCallTrackingOverflowed    = false)
+{
+    internal (int Slot, string? Id, string? Name)? ToolPreview { get; init; }
+}
 
 /// <summary>
 ///     <para>
@@ -899,6 +902,7 @@ internal sealed class DesktopEventSink(
 {
     private readonly DisplaySecretRedactor _diagnostics = new(secrets);
     public           bool                  IncludeReasoningText => includeReasoning;
+    bool IHostEventSink.IncludeToolPreviews => true;
 
     /// <summary>
     ///     <para>
@@ -974,7 +978,7 @@ internal sealed class DesktopEventSink(
                     ModelRequest = ProjectModelRequest(started, false)
                 },
             HostEventKind.ModelRequestActivity when @event.Payload is ModelRequestProgress activity =>
-                new DesktopEvent("model-request", @event.RunId)
+                new DesktopEvent(activity.PreviewOnly ? "tool-preview" : "model-request", @event.RunId)
                 {
                     ModelRequest = ProjectModelRequest(activity, false)
                 },
@@ -1031,7 +1035,12 @@ internal sealed class DesktopEventSink(
             progress.HasInterleavedToolCalls ? null : progress.ActiveToolStartedMilliseconds,
             Math.Max(0, progress.ObservedToolCallCount),
             progress.HasInterleavedToolCalls,
-            progress.ToolCallTrackingOverflowed);
+            progress.ToolCallTrackingOverflowed)
+        {
+            ToolPreview = progress.ToolPreview is { } call
+                ? (call.Slot, call.Id, call.Name is null ? null : _diagnostics.Redact(call.Name))
+                : null
+        };
 
     private DesktopToolStart ProjectToolStart(ToolPreparation preparation)
     {

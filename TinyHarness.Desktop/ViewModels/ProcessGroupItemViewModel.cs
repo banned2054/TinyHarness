@@ -511,6 +511,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
 
         if (sender is ToolActivityItemViewModel tool &&
             args.PropertyName is nameof(ToolActivityItemViewModel.Name) or
+                                 nameof(ToolActivityItemViewModel.InterruptedBeforeStart) or
                                  nameof(ToolActivityItemViewModel.IsRunning))
         {
             // 折叠期间不维护分段，标脏待下次展开时刷新；展开态不改变分段边界，直接原地更新所属分段。
@@ -524,7 +525,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
             foreach (var segment in SegmentedItems.OfType<ProcessSegmentItemViewModel>())
                 if (segment.Items.Contains(tool))
                 {
-                    if (args.PropertyName == nameof(ToolActivityItemViewModel.Name))
+                    if (args.PropertyName != nameof(ToolActivityItemViewModel.IsRunning))
                         segment.RefreshSummary();
                     else
                         segment.RefreshRunningState();

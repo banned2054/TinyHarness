@@ -258,6 +258,12 @@ public sealed partial class SessionViewModel
                 state.RequestNumber >= finishedTarget.RequestNumber)
             {
                 ClearModelRequestProgress();
+                if (state.Outcome == "completed" && !_cancelRequestedForActiveRun && !_pauseRequestedForActiveRun)
+                {
+                    foreach (var entry in _receivingTools) entry.Row.SetPendingStatus("等待执行");
+                }
+                else
+                    InterruptReceivingTools();
                 if (!_cancelRequestedForActiveRun && !_pauseRequestedForActiveRun && _approval is null)
                     Status = "运行中";
             }
@@ -318,6 +324,7 @@ public sealed partial class SessionViewModel
         }
         else
         {
+            _toolPreviewOverflowed = false;
             _activeModelRequest = new ActiveModelRequest
             {
                 RunId                      = trackingRunId,
@@ -337,7 +344,10 @@ public sealed partial class SessionViewModel
 
         // 确认收到非摘要的真实工具调用活动后结束首发等待提示；纯协议响应、隐藏思考和压缩摘要仍保持原语义。
         if (!state.SummaryRequest && state.Phase == ModelRequestPhase.ReceivingTools)
+        {
             IsAwaitingResponse = false;
+            ShowReceivingTools(trackingRunId ?? "unidentified-run", state);
+        }
 
         RefreshModelRequestStatus();
         if (IsSelected) EnsureModelRequestTimerStarted();
@@ -473,7 +483,8 @@ public sealed partial class SessionViewModel
     private void RefreshModelRequestStatus()
     {
         if (_activeModelRequest is not { } active) return;
-        Status = FormatModelRequestStatus(active, _clock.GetUtcNow());
+        Status = FormatModelRequestStatus(active, _clock.GetUtcNow()) +
+                 (_toolPreviewOverflowed && active.Phase == ModelRequestPhase.ReceivingTools ? " · 仅展示前 64 个工具预览" : "");
     }
 
     /// <summary>

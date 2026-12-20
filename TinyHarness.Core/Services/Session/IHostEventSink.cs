@@ -25,6 +25,12 @@ public interface IHostEventSink
     bool IncludeReasoningText => false;
 
     /// <summary>
+    ///     <para>按调用身份变化通知时间线，独立于状态栏限频。</para>
+    ///     <para>Reports call identity changes independently of status throttling.</para>
+    /// </summary>
+    internal virtual bool IncludeToolPreviews => false;
+
+    /// <summary>
     ///     发布一条事件。事件按发出顺序送达。M12.2 落定的交付策略：发布方内联等待接收方
     ///     返回——不设中间队列，内存占用有界，缓慢的消费者直接拖慢发布方（模型流在事件边界
     ///     停止），不会无限缓存或丢失事件；需要解耦的宿主自行持有有界缓冲与合并策略。

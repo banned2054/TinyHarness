@@ -13,6 +13,59 @@ namespace TinyHarness.Core.Services.Agent;
 
 public sealed partial class AgentLoop
 {
+    /// <summary>
+    ///     <para>每个请求仅在调用首次出现或补齐身份时更新桌面，不存储参数。</para>
+    ///     <para>Updates the desktop only on new or resolved identities per request, without retaining arguments.</para>
+    /// </summary>
+    private sealed class ToolPreviewIndex
+    {
+        private const int MaximumCalls = 64;
+        private readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal);
+        private readonly Dictionary<int, int> _indices = [];
+        private readonly List<(string? Id, string? Name)> _calls = [];
+        private bool _overflowReported;
+
+        /// <summary>
+        ///     <para>按调用标识关联不同协议索引，匿名片段沿用流索引。</para>
+        ///     <para>Joins protocol indices by call ID and uses the stream index for anonymous fragments.</para>
+        /// </summary>
+        internal (int Slot, string? Id, string? Name)? Observe(ChatStreamEvent value)
+        {
+            if (value.Kind is not (ChatStreamEventKind.ToolCallActivity or ChatStreamEventKind.ToolCallDelta))
+                return null;
+
+            var index = value.ToolCallIndex ?? 0;
+            var id = string.IsNullOrWhiteSpace(value.ToolCallId) ? null : value.ToolCallId;
+            var name = string.IsNullOrWhiteSpace(value.ToolCallFunctionName) ? null : value.ToolCallFunctionName;
+            if (id is null || !_ids.TryGetValue(id, out var slot))
+            {
+                if (!_indices.TryGetValue(index, out slot) || (id is not null && _calls[slot].Id is not null))
+                {
+                    if (_calls.Count == MaximumCalls)
+                    {
+                        if (_overflowReported) return null;
+                        _overflowReported = true;
+                        // 负槽位只表达预览超限，不对应任何工具调用。
+                        return (-1, null, null);
+                    }
+                    slot = _calls.Count;
+                    _calls.Add((id, name));
+                    _indices[index] = slot;
+                    if (id is not null) _ids[id] = slot;
+                    return (slot, id, name);
+                }
+            }
+
+            var previous = _calls[slot];
+            id = previous.Id ?? id;
+            name = previous.Name ?? name;
+            if (previous == (id, name)) return null;
+            _calls[slot] = (id, name);
+            if (id is not null) _ids[id] = slot;
+            return (slot, id, name);
+        }
+    }
+
     private const int MaxEmptyModelResponseRetries = 2;
 
     private string? _modelRequestPersistenceWarning;
@@ -89,6 +142,7 @@ public sealed partial class AgentLoop
             if (publishTextDeltas && request.UserContent is not null)
                 foreach (var message in request.Messages)
                     if (message.ImageInput is { } fact) _dispatchedImageInputs.Add(fact.Input.Id);
+            var previews = publishTextDeltas && _events?.IncludeToolPreviews == true ? new ToolPreviewIndex() : null;
             await foreach (var value in ReadModelStreamAsync(request, observation, cancellationToken)
                               .ConfigureAwait(false))
             {
@@ -105,9 +159,11 @@ public sealed partial class AgentLoop
                                           : string.Empty
                                   }
                                   : value);
-                if (observation.Observe(value))
+                var publishActivity = observation.Observe(value);
+                var preview = previews?.Observe(value);
+                if (publishActivity || preview is not null)
                 {
-                    var activity = observation.Snapshot();
+                    var activity = observation.Snapshot() with { ToolPreview = preview, PreviewOnly = !publishActivity };
                     ModelRequestDiagnosticLog.Event("model-request",
                                                     $"phase=activity request={activity.RequestNumber} streamPhase={activity.Phase} " +
                                                     $"elapsedMs={activity.ElapsedMilliseconds} firstStreamEventMs={activity.FirstStreamEventMilliseconds} " +

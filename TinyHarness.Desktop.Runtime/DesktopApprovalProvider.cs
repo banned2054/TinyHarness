@@ -43,6 +43,7 @@ public sealed record DesktopApproval(
     bool                      IsRuleChange          = false,
     bool                      IsExternalCall        = false)
 {
+    internal string? CallId { get; init; }
     public bool IsImageObservation => ImagePreviews.Count > 0;
     public IReadOnlyList<DesktopImageApprovalPreview> ImagePreviews { get; internal init; } = [];
 }
@@ -115,7 +116,7 @@ public sealed class DesktopApprovalProvider(
                                           request.DisplayNotes?.Select(redact).ToArray(),
                                           request.CanSavePersistentRule,
                                           request.IsRuleChange,
-                                          request.IsExternalCall);
+                                          request.IsExternalCall) { CallId = preparation.CallId };
         return PromptAsync(changed, pending, cancellationToken);
     }
 
@@ -242,7 +243,8 @@ public sealed class DesktopApprovalProvider(
             var pending = new DesktopApproval(id, preparation.ToolName, summary, snapshot.Question, [destination], null,
                                               request.Level, [GrantScope.SingleOperation], IsExternalCall: true)
             {
-                ImagePreviews = previews.AsReadOnly()
+                ImagePreviews = previews.AsReadOnly(),
+                CallId = preparation.CallId
             };
             var result = await PromptAsync(changed, pending, cancellationToken).ConfigureAwait(false);
             return result is { Kind: ApprovalResolutionKind.Granted, Scope: GrantScope.SingleOperation, SavePersistentRuleMatch: null }

@@ -1697,6 +1697,7 @@ public sealed partial class ChatSessionHost : IDisposable
     {
         private long _sequence;
         public  bool IncludeReasoningText => inner.IncludeReasoningText;
+        bool IHostEventSink.IncludeToolPreviews => inner.IncludeToolPreviews;
 
         public async ValueTask PublishAsync(HostEvent @event, CancellationToken cancellationToken)
         {

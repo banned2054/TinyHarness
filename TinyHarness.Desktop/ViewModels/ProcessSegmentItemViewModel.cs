@@ -26,6 +26,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     private bool _hasInterrupted;
     private bool _hasReasoning;
     private bool _hasRunningTool;
+    private bool _receivingArguments;
     private bool _autoExpandedForRunning;
     private bool _userToggled;
     private string _summaryText = string.Empty;
@@ -93,14 +94,20 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     internal void RefreshRunningState()
     {
         var running = false;
+        var receiving = false;
         foreach (var item in Items)
-            if (item is ToolActivityItemViewModel { IsRunning: true })
-            {
-                running = true;
-                break;
-            }
+        {
+            if (item is not ToolActivityItemViewModel tool) continue;
+            receiving |= tool.IsReceivingArguments;
+            if (!tool.IsRunning) continue;
+            running = true;
+            break;
+        }
 
-        if (running == _hasRunningTool) return;
+        receiving &= !running;
+        running |= receiving;
+        if (running == _hasRunningTool && receiving == _receivingArguments) return;
+        _receivingArguments = receiving;
         _hasRunningTool = running;
         _summaryRevision++;
         OnPropertyChanged(nameof(HasRunningTool));
@@ -337,6 +344,12 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         switch (item)
         {
             case ToolActivityItemViewModel tool:
+                if (tool.InterruptedBeforeStart && !_hasInterrupted)
+                {
+                    _hasInterrupted = true;
+                    _summaryRevision++;
+                }
+
                 if (_firstTool is null)
                 {
                     _firstTool = tool;
@@ -377,7 +390,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         labels.AddRange(_toolTitles);
         // 折叠态段头也体现运行态：运行中工具无需展开即可看出仍在执行。
         // A collapsed header also reflects the running state so a running tool is visible without expanding.
-        if (_hasRunningTool) labels.Add("运行中");
+        if (_hasRunningTool) labels.Add(_receivingArguments ? "正在接收参数" : "运行中");
         if (_hasInterrupted) labels.Add("已中断");
 
         SummaryText           =  labels.Count == 0 ? "执行过程" : string.Join(" · ", labels);

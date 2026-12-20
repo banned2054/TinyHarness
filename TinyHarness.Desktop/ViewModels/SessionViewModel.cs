@@ -24,6 +24,76 @@ namespace TinyHarness.Desktop.ViewModels;
 /// </summary>
 public sealed partial class SessionViewModel : ObservableObject
 {
+    private readonly List<(string Run, int Request, string? Id, ToolActivityItemViewModel Row)> _receivingTools = [];
+    private bool _toolPreviewOverflowed;
+
+    /// <summary>
+    ///     <para>按请求内的首次出现顺序展示调用，名称和标识可以稍后补齐。</para>
+    ///     <para>Shows calls in first-seen order within a request, allowing late names and IDs.</para>
+    /// </summary>
+    private void ShowReceivingTools(string run, DesktopModelRequestState state)
+    {
+        if (_receivingTools.Count > 0 && _receivingTools[0].Request != state.RequestNumber)
+            InterruptReceivingTools();
+
+        if (state.ToolPreview is { Slot: < 0 })
+        {
+            _toolPreviewOverflowed = true;
+            RefreshModelRequestStatus();
+            return;
+        }
+        if (state.ToolPreview is null && _receivingTools.Count > 0) return;
+        var (slot, id, name) = state.ToolPreview ?? (0, null, state.ActiveToolName);
+        if (slot >= 64 || slot > _receivingTools.Count) return;
+        var key = $"{run}:receiving:{state.RequestNumber}:{slot}";
+        if (slot < _receivingTools.Count)
+        {
+            var existing = _receivingTools[slot];
+            if (id is not null) _receivingTools[slot] = (run, state.RequestNumber, id, existing.Row);
+            if (name is not null && name != existing.Row.Name)
+                existing.Row.SettleCore(new ToolActivity(-1, key, name, null, ToolActivityStatus.NotStarted,
+                                                         null, null, DateTimeOffset.Now));
+            return;
+        }
+
+        var group = EnsureProcessGroup(run, -1, 0);
+        group.MarkRunning();
+        var activity = new ToolActivity(-1, key, name ?? "工具调用", null, ToolActivityStatus.NotStarted,
+                                        null, null, DateTimeOffset.Now);
+        var row = new ToolActivityItemViewModel(activity);
+        row.SetReceivingArguments(true);
+        row.MarkInProcessGroup();
+        _receivingTools.Add((run, state.RequestNumber, id, row));
+        group.Items.Add(row);
+    }
+
+    /// <summary>
+    ///     <para>优先匹配调用标识，仅在缺少标识时按名称匹配。</para>
+    ///     <para>Matches call IDs first and falls back to names only for unidentified calls.</para>
+    /// </summary>
+    private ToolActivityItemViewModel? TakeReceivingTool(string run, string? id, string? name)
+    {
+        var index = _receivingTools.FindIndex(entry => entry.Run == run && id is not null && entry.Id == id);
+        if (index < 0)
+            index = _receivingTools.FindIndex(entry => entry.Run == run && entry.Id is null &&
+                                                       (entry.Row.Name == name || entry.Row.Name == "工具调用"));
+        if (index < 0) return null;
+        var row = _receivingTools[index].Row;
+        _receivingTools.RemoveAt(index);
+        return row;
+    }
+
+    /// <summary>
+    ///     <para>保留未进入执行阶段的中断记录。</para>
+    ///     <para>Retains interrupted calls that never reached execution.</para>
+    /// </summary>
+    private void InterruptReceivingTools()
+    {
+        foreach (var entry in _receivingTools) entry.Row.SetReceivingArguments(false, interrupted: true);
+        _receivingTools.Clear();
+        _toolPreviewOverflowed = false;
+    }
+
     /// <summary>
     ///     <para>会话提示里最多并列的外部 MCP 诊断行数；超出部分只注明数量。</para>
     ///     <para>
@@ -1384,6 +1454,12 @@ public sealed partial class SessionViewModel : ObservableObject
         await _streamingEvents.FlushAsync().ConfigureAwait(false);
         await _dispatch(() =>
         {
+            var previousApproval = _approval;
+            if (previousApproval?.CallId is { } previousCallId)
+            {
+                var previous = _receivingTools.Find(entry => entry.Id == previousCallId);
+                previous.Row?.SetPendingStatus("等待执行");
+            }
             _approval = approval;
             OnPropertyChanged(nameof(HasApproval));
             OnPropertyChanged(nameof(CanSavePersistentRule));
@@ -1404,7 +1480,14 @@ public sealed partial class SessionViewModel : ObservableObject
                 ClearModelRequestProgress();
                 Status = "等待审批";
                 IsAwaitingResponse = false;
+                if (approval.CallId is { } callId)
+                {
+                    var pending = _receivingTools.Find(entry => entry.Id == callId);
+                    pending.Row?.SetPendingStatus("等待审批");
+                }
             }
+            else if (previousApproval is not null && !_cancelRequestedForActiveRun && !_pauseRequestedForActiveRun)
+                Status = "运行中";
         }).ConfigureAwait(false);
     }
 
@@ -1430,6 +1513,10 @@ public sealed partial class SessionViewModel : ObservableObject
                 EnsureStream(update.RunId).AppendReasoning(update.Text);
                 NoteModelStreamDelta(update.RunId, ModelRequestPhase.ReceivingReasoning);
                 IsAwaitingResponse = false;
+                break;
+            case "tool-preview" when update.ModelRequest is { SummaryRequest: false } preview :
+                if (!IsStaleLiveRun(update.RunId) && _activeModelRequest?.RequestNumber == preview.RequestNumber)
+                    ShowReceivingTools(update.RunId ?? _activeRunId ?? "unidentified-run", preview);
                 break;
             case "model-request" when update.ModelRequest is { } modelRequest :
                 ApplyModelRequestState(update.RunId, modelRequest);
@@ -1522,6 +1609,16 @@ public sealed partial class SessionViewModel : ObservableObject
         {
             McpSourceTitle = McpSourceTitle(start.McpServerId, start.McpOriginalToolName, start.Capability, start.Summary)
         };
+        var pending = TakeReceivingTool(ownerRunId, start.CallId, start.ToolName);
+        if (pending is not null)
+        {
+            pending.BindToHistory(key);
+            pending.SetReceivingArguments(false);
+            pending.SettleCore(activity);
+            _runningTools.Add(key, pending);
+            return;
+        }
+
         var tool = new ToolActivityItemViewModel(activity);
         tool.MarkInProcessGroup();
         _runningTools.Add(key, tool);
@@ -1541,7 +1638,12 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private bool BindRunningTool(SessionHistoryItem item, string key, int recordIndex, ProcessGroupItemViewModel group)
     {
-        if (!_runningTools.Remove($"{group.RunId}:{item.CallId}", out var running)) return false;
+        if (!_runningTools.Remove($"{group.RunId}:{item.CallId}", out var running))
+        {
+            running = TakeReceivingTool(group.RunId, item.CallId, item.ToolName);
+            if (running is null) return false;
+            running.SetReceivingArguments(false);
+        }
         running.BindToHistory(key);
         _tools.Add(key, running);
         RememberToolFact(running, item.Id);
@@ -1564,6 +1666,7 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     private void SettleAbandonedRunningTools()
     {
+        InterruptReceivingTools();
         if (_runningTools.Count == 0) return;
         foreach (var tool in _runningTools.Values)
             tool.Settle(new ToolActivity(-1, tool.CallId, tool.Name, tool.ArgumentsText, ToolActivityStatus.Unknown, null,

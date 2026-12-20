@@ -123,9 +123,43 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
         ? ToolCallText.FirstLine(ErrorReason)
         : JoinWithDiff(ToolCallText.GetSummary(Name, ArgumentsText), _todoDiffSummary);
 
-    public string StatusText => ToolCallLabels.GetStatusText(Name, Status);
+    internal bool IsReceivingArguments { get; private set; }
+    internal bool InterruptedBeforeStart { get; private set; }
+    private string? _pendingStatus;
 
-    public bool IsRunning => Status == ToolActivityStatus.Running;
+    public string StatusText => IsReceivingArguments ? "正在接收参数" :
+        InterruptedBeforeStart ? "已中断" : _pendingStatus ?? ToolCallLabels.GetStatusText(Name, Status);
+
+    /// <summary>
+    ///     <para>更新参数接收状态，不把未完成的参数作为执行事实。</para>
+    ///     <para>Updates argument reception without treating partial arguments as execution facts.</para>
+    /// </summary>
+    internal void SetReceivingArguments(bool receiving, bool interrupted = false)
+    {
+        IsReceivingArguments = receiving;
+        InterruptedBeforeStart = interrupted;
+        _pendingStatus = null;
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(IsRunning));
+        OnPropertyChanged(nameof(IsReceivingArguments));
+        if (interrupted) OnPropertyChanged(nameof(InterruptedBeforeStart));
+    }
+
+    /// <summary>
+    ///     <para>显示执行前等待阶段，正式工具事实到达时清除。</para>
+    ///     <para>Displays a pre-execution wait, cleared when a formal tool fact arrives.</para>
+    /// </summary>
+    internal void SetPendingStatus(string status)
+    {
+        IsReceivingArguments = false;
+        InterruptedBeforeStart = false;
+        _pendingStatus = status;
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(IsRunning));
+        OnPropertyChanged(nameof(IsReceivingArguments));
+    }
+
+    public bool IsRunning => !IsReceivingArguments && Status == ToolActivityStatus.Running;
 
     public bool IsFailed => Status == ToolActivityStatus.Failed;
 
