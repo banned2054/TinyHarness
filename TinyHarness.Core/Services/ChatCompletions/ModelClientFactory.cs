@@ -87,6 +87,7 @@ public static class ModelClientFactory
             if (disableRetries) options.RetryPolicy = new ClientRetryPolicy(0);
 #if DEBUG
             options.AddPolicy(new ModelRetryDiagnosticPolicy(model, api), PipelinePosition.PerTry);
+            options.AddPolicy(ResponsesSseDiagnosticPolicy.Instance, PipelinePosition.PerCall);
 #endif
             switch (api)
             {

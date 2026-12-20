@@ -125,8 +125,8 @@ public sealed partial class AgentLoop
         var outcome      = "failed";
         var streamedText = false;
 #if DEBUG
-        using var responsesTrace = (_model as MicrosoftAiChatClient)?.BeginResponsesTrace(McpReplaySession ?? (object)this,
-                                                                                         DiagnosticRunId, requestNumber);
+        using var streamTrace = (_model as MicrosoftAiChatClient)?.BeginStreamTrace(
+            McpReplaySession ?? (object)this, DiagnosticRunId, requestNumber);
 #endif
         try
         {

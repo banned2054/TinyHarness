@@ -121,8 +121,8 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     public ModelTimeouts EffectiveTimeouts => _timeouts;
 
 #if DEBUG
-    internal ResponsesStreamTrace? BeginResponsesTrace(object session, string? runId, int requestNumber) =>
-        _api == ChatApiKind.Responses ? ResponsesStreamTrace.TryBegin(session, runId, requestNumber) : null;
+    internal ResponsesStreamTrace? BeginStreamTrace(object session, string? runId, int requestNumber) =>
+        ResponsesStreamTrace.TryBegin(session, runId, requestNumber, _api == ChatApiKind.ChatCompletions);
 #endif
 
     /// <summary>
@@ -250,6 +250,9 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
             var hasFunctionCallContent = HasFunctionCallContent(update.Contents);
             if (chatArgumentFragments is not null && update.RawRepresentation is StreamingChatCompletionUpdate chatUpdate)
             {
+#if DEBUG
+                ResponsesStreamTrace.Current?.ObserveChatSdk(chatUpdate);
+#endif
                 var identityConflict = CollectChatArguments(chatArgumentFragments, chatUpdate, mcpValidators.Count > 0);
                 toolArgumentError ??= identityConflict;
                 if (chatUpdate.ToolCallUpdates.Count > 0 && !hasFunctionCallContent)

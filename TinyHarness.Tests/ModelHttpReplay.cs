@@ -38,11 +38,15 @@ internal class ModelHttpReplay(params string[] replies) : HttpMessageHandler
         var endpoint = new Uri(address);
         var key = new ApiKeyCredential(apiKey);
         if (api == ChatApiKind.ChatCompletions)
-            return new MicrosoftAiChatClient(new ChatClient(model, key, new OpenAIClientOptions
+        {
+            var chatOptions = new OpenAIClientOptions
             {
                 Endpoint = endpoint, Transport = transport,
                 RetryPolicy = disableRetries ? new ClientRetryPolicy(0) : ClientRetryPolicy.Default
-            }).AsIChatClient(), api);
+            };
+            if (responsesPolicy is not null) chatOptions.AddPolicy(responsesPolicy, PipelinePosition.PerCall);
+            return new MicrosoftAiChatClient(new ChatClient(model, key, chatOptions).AsIChatClient(), api);
+        }
 
 #pragma warning disable OPENAI001
         var options = new ResponsesClientOptions

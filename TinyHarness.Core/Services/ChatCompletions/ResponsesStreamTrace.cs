@@ -9,10 +9,10 @@ using System.Text.Json;
 namespace TinyHarness.Core.Services.ChatCompletions;
 
 /// <summary>
-///     <para>用进程内的会话密钥关联 Responses 原始帧、SDK 更新和校验结果。</para>
-///     <para>Correlates raw Responses frames, SDK updates, and validation results with an in-process session key.</para>
+///     <para>用进程内的会话密钥关联模型原始帧、SDK 更新和校验结果。</para>
+///     <para>Correlates raw model frames, SDK updates, and validation results with an in-process session key.</para>
 /// </summary>
-internal sealed class ResponsesStreamTrace : IDisposable
+internal sealed partial class ResponsesStreamTrace : IDisposable
 {
     private const string Category = "responses-stream";
     private const int MaximumEventRows = 1_024;
@@ -27,8 +27,9 @@ internal sealed class ResponsesStreamTrace : IDisposable
     private int _sdkUpdate;
     private int _rawStream;
 
-    private ResponsesStreamTrace(byte[] key, string? runId, int requestNumber)
+    private ResponsesStreamTrace(byte[] key, string? runId, int requestNumber, bool isChat)
     {
+        IsChat = isChat;
         _key = key;
         _scope = $"run={Alias(runId)} request={requestNumber} trace={Convert.ToHexString(RandomNumberGenerator.GetBytes(12))}";
         _previous = Active.Value;
@@ -38,13 +39,13 @@ internal sealed class ResponsesStreamTrace : IDisposable
 
     internal static ResponsesStreamTrace? Current => Active.Value;
 
-    internal static ResponsesStreamTrace? TryBegin(object session, string? runId, int requestNumber)
+    internal static ResponsesStreamTrace? TryBegin(object session, string? runId, int requestNumber, bool isChat)
     {
         if (!ModelRequestDiagnosticLog.IsEnabled) return null;
         try
         {
             return new ResponsesStreamTrace(SessionKeys.GetValue(session, static _ => RandomNumberGenerator.GetBytes(32)),
-                                            runId, requestNumber);
+                                            runId, requestNumber, isChat);
         }
         catch (CryptographicException)
         {
@@ -54,19 +55,29 @@ internal sealed class ResponsesStreamTrace : IDisposable
 
     public void Dispose()
     {
+        if (IsChat) FinishChat();
         Write("side=check event=request-end");
         Active.Value = _previous;
     }
 
     internal int StartRawStream() => Interlocked.Increment(ref _rawStream);
 
-    internal void RawStatus(int stream, string reason) => Write($"side=raw stream={stream} event={reason}");
+    internal void RawStatus(int stream, string reason)
+    {
+        if (IsChat)
+        {
+            if (reason == "capture-through-terminal") _chatTerminal = true;
+            if (stream > 1 || reason.StartsWith("capture-incomplete", StringComparison.Ordinal)) _chatIncomplete = true;
+        }
+        Write($"side=raw stream={stream} event={reason}");
+    }
 
     internal void Check(string reason, int? slot = null) =>
         Event($"side=check event={reason} slot={Slot(slot)}");
 
     internal bool ObserveRaw(int stream, int number, string header, JsonElement payload)
     {
+        if (IsChat) return ObserveChatFrame(stream, number, payload);
         var type = EventType(StringProperty(payload, "type"));
         var prefix = $"side=raw stream={stream} n={number} event={type} sse={header}";
         var hasItem = TryProperty(payload, "item", out var item);
@@ -194,7 +205,7 @@ internal sealed class ResponsesStreamTrace : IDisposable
         return false;
     }
 
-    private void Write(string detail) => ModelRequestDiagnosticLog.Event(Category, $"{_scope} {detail}");
+    private void Write(string detail) => ModelRequestDiagnosticLog.Event(IsChat ? "chat-stream" : Category, $"{_scope} {detail}");
 
     internal static string EventType(string? type) => type switch
     {

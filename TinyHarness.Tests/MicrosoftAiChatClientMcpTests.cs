@@ -288,6 +288,58 @@ public class MicrosoftAiChatClientMcpTests
     }
 
 #if DEBUG
+    [TestCase("matching")]
+    [TestCase("late-identity")]
+    [NonParallelizable]
+    public async Task ChatTraceComparesInterleavedArgumentBytesWithoutLoggingPayloads(string variant)
+    {
+        const string arguments = """{"query":"private-query-marker中文"}""";
+        const ChatApiKind api = ChatApiKind.ChatCompletions;
+        using var directory = new TestTempDir();
+        using var mcp = new McpHttpScript();
+        using var fixture = new McpProviderFixture();
+        fixture.AddServer(McpEndpoint, "reference", "search");
+        using var model = new ModelHttpScript(ToolRound(api, ToolName, arguments, true, variant), Answer(api))
+        {
+            ChunkSize = 7
+        };
+        using var http = new HttpClient(model);
+        using var client = CreateModel(http, api);
+        using var host = CreateHost(api, mcp, fixture, client, new McpApprover(), new FakeTool(LocalToolName),
+                                    new ConversationContext());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        ModelRequestDiagnosticLog.ResetForTests();
+        ModelRequestDiagnosticLog.LogDirectoryOverrideForTests = directory.Root;
+        ModelRequestDiagnosticLog.Initialize();
+        try
+        {
+            var run = await host.SubmitTurnAsync("private-prompt-marker", deadline.Token);
+            await ModelRequestDiagnosticLog.FlushForTestsAsync();
+            var path = Directory.GetFiles(directory.Root, "model-request-diagnostic-*.log").Single();
+            var lines = (await File.ReadAllLinesAsync(path, deadline.Token))
+                       .Where(line => line.Contains("|chat-stream|", StringComparison.Ordinal)).ToArray();
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            Assert.That(lines, Has.Some.Contains("event=read-progress"));
+            Assert.That(lines, Has.Some.Contains("event=capture-through-terminal"));
+            Assert.That(lines.Count(line => line.Contains("event=arguments-matched")), Is.EqualTo(2));
+            var summary = lines.Single(line => line.Contains("event=arguments-matched slot=1"));
+            var bytes = Encoding.UTF8.GetByteCount(arguments).ToString();
+            Assert.That(TraceField(summary, "rawBytes"), Is.EqualTo(bytes));
+            Assert.That(TraceField(summary, "sdkBytes"), Is.EqualTo(bytes));
+            Assert.That(TraceField(summary, "rawFragments"), Is.EqualTo("2"));
+            Assert.That(TraceField(summary, "rawNameMs"), Is.Not.Empty);
+            Assert.That(lines, Has.Some.Contains("side=sdk event=tool-delta slot=1"));
+            foreach (var secret in new[] { "private-query-marker", "private-prompt-marker", ToolName, CallId })
+                Assert.That(lines, Has.None.Contains(secret));
+        }
+        finally
+        {
+            await ModelRequestDiagnosticLog.FlushForTestsAsync();
+            ModelRequestDiagnosticLog.ResetForTests();
+            ModelRequestDiagnosticLog.LogDirectoryOverrideForTests = null;
+        }
+    }
+
     [TestCase("matching", "terminal-matched", "capture-through-terminal")]
     [TestCase("missing-done", "done-event-missing", "capture-through-terminal")]
     [TestCase("unmapped-done", "done-event-missing", "capture-through-terminal")]
@@ -401,7 +453,7 @@ public class MicrosoftAiChatClientMcpTests
     internal static MicrosoftAiChatClient CreateModel(HttpClient http, ChatApiKind api)
     {
 #if DEBUG
-        var policy = api == ChatApiKind.ChatCompletions ? null : ResponsesSseDiagnosticPolicy.Instance;
+        var policy = ResponsesSseDiagnosticPolicy.Instance;
         return ModelHttpReplay.CreateClient(http, api, Model, ModelEndpoint, "test-key", policy);
 #else
         return ModelHttpReplay.CreateClient(http, api, Model, ModelEndpoint, "test-key");

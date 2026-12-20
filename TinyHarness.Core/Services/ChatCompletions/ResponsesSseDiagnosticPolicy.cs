@@ -132,6 +132,7 @@ internal sealed class ResponsesSseDiagnosticPolicy : PipelinePolicy
         private readonly ArrayBufferWriter<byte> _data = new();
         private string _header = "missing";
         private int _totalBytes;
+        private int _reads;
         private int _frameBytes;
         private int _frame;
         private bool _firstLine = true;
@@ -163,6 +164,8 @@ internal sealed class ResponsesSseDiagnosticPolicy : PipelinePolicy
                 return;
             }
             _totalBytes += bytes.Length;
+            if (trace.IsChat && (++_reads == 1 || (_reads & (_reads - 1)) == 0))
+                trace.RawStatus(stream, $"read-progress reads={_reads} bytes={_totalBytes} frames={_frame}");
 
             try
             {
@@ -247,6 +250,7 @@ internal sealed class ResponsesSseDiagnosticPolicy : PipelinePolicy
             _frame++;
             if (_data.WrittenSpan.SequenceEqual("[DONE]"u8))
             {
+                _terminalSeen |= trace.IsChat;
                 trace.RawFrameMarker(stream, _frame, _header, "stream-done");
                 return;
             }
