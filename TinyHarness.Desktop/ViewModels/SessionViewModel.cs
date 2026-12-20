@@ -294,6 +294,7 @@ public sealed partial class SessionViewModel : ObservableObject
         }, ShowError);
         InitializeComposer();
         InitializeWorkspaceRepair();
+        InitializeWorkItems();
     }
 
     internal long TraceSession { get; private set; }
@@ -326,10 +327,12 @@ public sealed partial class SessionViewModel : ObservableObject
                 HasUnreadCompletion = false;
                 LeaveResidentHistory();
                 OnModelRequestSelectionChanged(true);
+                UpdateWorkItemAnimations();
             }
             else
             {
                 OnModelRequestSelectionChanged(false);
+                UpdateWorkItemAnimations();
                 CancelViewportLoads();
                 JoinResidentHistory();
             }
@@ -440,7 +443,7 @@ public sealed partial class SessionViewModel : ObservableObject
     internal bool TargetIntentPending { get; private set; }
 
     public ObservableCollection<ConversationItemViewModel> Items { get; } = new ConversationCollection();
-    public ObservableCollection<string>                    WorkItems { get; } = [];
+    public ObservableCollection<WorkItemViewModel>         WorkItems { get; } = [];
     public Task                                            Completion => _completion ?? Task.CompletedTask;
     public IReadOnlyList<ModelChoice>                      ModelOptions { get; init; } = [];
     public AsyncCommand                                    SendCommand { get; }
@@ -1077,6 +1080,7 @@ public sealed partial class SessionViewModel : ObservableObject
                 selection is null ? $"{metadata.Model?.ModelId} · 强度未记录" : SelectionLabel(selection);
         }
 
+        SyncWorkItems(metadata.WorkItems);
         NotifyModelSelection();
     }
 
@@ -1372,9 +1376,7 @@ public sealed partial class SessionViewModel : ObservableObject
             DesktopLifecycleDiagnostics.Record("turn-completed-" + completedRun.Result?.Status);
             RecordActivity();
             Status = completedRun.Result?.Status.ToString() ?? "运行结束";
-            WorkItems.Clear();
-            foreach (var item in _runtime!.Host.Session.WorkItems)
-                WorkItems.Add($"[{item.Status}] {item.DisplayTitle}");
+            SyncWorkItems(_runtime!.Host.Session.WorkItems);
             UpdateNotices();
         }
         catch (Exception exception)
@@ -1943,6 +1945,12 @@ public sealed partial class SessionViewModel : ObservableObject
         }
 
         if (item.Kind != SessionHistoryKind.Tool) return;
+        if (live &&
+            string.Equals(item.ToolName, "work_items", StringComparison.Ordinal) &&
+            _runtime is not null)
+        {
+            SyncWorkItems(_runtime.Host.Session.WorkItems);
+        }
         var key = $"{item.RunId}:{item.InvocationId ?? item.CallId}";
         if (_tools.TryGetValue(key, out var existing))
         {

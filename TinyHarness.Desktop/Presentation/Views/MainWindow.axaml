@@ -40,7 +40,7 @@
             <ContentControl Grid.Column="2" Content="{Binding SelectedSession}">
                 <ContentControl.ContentTemplate>
                     <DataTemplate x:DataType="vm:SessionViewModel">
-                        <Grid RowDefinitions="Auto,*,Auto,Auto,Auto" Margin="0,12,0,0">
+                        <Grid RowDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="0,12,0,0">
                             <!-- 页头只保留标题占位；空白页为「新对话」，正式会话为首条输入摘要。 -->
                             <TextBlock Margin="28,6,28,12" Text="{Binding Title}" Classes="heading" />
                             <!-- 时间线无手动分页按钮：首屏落底，预算内自动补齐；视口快照经命令上报驱动预取。 -->
@@ -60,7 +60,6 @@
                                          由真实历史替换占位后改显示“正在等待响应…”。 -->
                                     <TextBlock Text="{Binding WaitingText}" Classes="caption" Margin="0,4,0,0"
                                                IsVisible="{Binding ShowWaitingText}" />
-                                    <ItemsControl ItemsSource="{Binding WorkItems}" />
                                 </StackPanel>
                             </conversation:BottomFollowScrollViewer>
                             <StackPanel Grid.Row="2" MaxWidth="816" Margin="28,8" Spacing="8">
@@ -303,7 +302,9 @@
                                     </Popup>
                                 </Panel>
                             </Grid>
-                            <conversation:ComposerView Grid.Row="4" MaxWidth="816" Margin="28,0,28,16" />
+                            <!-- 固定悬浮在输入区上方的可折叠任务清单面板，略窄于输入区且不随时间线滚动。 -->
+                            <conversation:WorkItemsPanelView Grid.Row="4" MaxWidth="520" Margin="48,0,48,8" />
+                            <conversation:ComposerView Grid.Row="5" MaxWidth="816" Margin="28,0,28,16" />
                         </Grid>
                     </DataTemplate>
                 </ContentControl.ContentTemplate>

@@ -1832,7 +1832,8 @@ public static class SessionStoreReader
                 RunRevisions = _turns.SelectMany(turn => turn.Runs)
                                      .Select(run => new SessionRunRevision(run.Id, run.ModelSelectionRevision)).ToArray(),
                 ImageInputs       = _imageInputs.ToArray(),
-                ImageObservations = _imageObservations.Values.ToArray()
+                ImageObservations = _imageObservations.Values.ToArray(),
+                WorkItems         = _workItems.Values.ToArray()
             };
         }
 

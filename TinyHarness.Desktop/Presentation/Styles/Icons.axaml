@@ -37,6 +37,10 @@
     <!-- DSH IconChecklistOutlineRegular（16 viewBox、1px）：任务面板头部图标，与
          ToolCallText 的 checklist 行图标同源（同一官方几何，两处各自持有）。 -->
     <StreamGeometry x:Key="Icon.ChecklistOutlineRegular">M3.75,6.25 C4.7165,6.25 5.5,5.4665 5.5,4.5 C5.5,3.5335 4.7165,2.75 3.75,2.75 C2.7835,2.75 2,3.5335 2,4.5 C2,5.4665 2.7835,6.25 3.75,6.25 Z M7.5,4.5 L13.5,4.5 M3.75,13.25 C4.7165,13.25 5.5,12.4665 5.5,11.5 C5.5,10.5335 4.7165,9.75 3.75,9.75 C2.7835,9.75 2,10.5335 2,11.5 C2,12.4665 2.7835,13.25 3.75,13.25 Z M7.5,11.5 L13.5,11.5</StreamGeometry>
+    <!-- 任务清单状态图标（16 viewBox、描边绘制）：已完成带勾空心圆、未开始空心圆、已取消横线圆。 -->
+    <StreamGeometry x:Key="Icon.WorkItemCompleted">M8,2.25 A5.75,5.75 0 1 0 8,13.75 A5.75,5.75 0 1 0 8,2.25 Z M5.5,8.2 L7.2,9.9 L10.7,6.3</StreamGeometry>
+    <StreamGeometry x:Key="Icon.WorkItemPending">M8,2.25 A5.75,5.75 0 1 0 8,13.75 A5.75,5.75 0 1 0 8,2.25 Z</StreamGeometry>
+    <StreamGeometry x:Key="Icon.WorkItemCancelled">M8,2.25 A5.75,5.75 0 1 0 8,13.75 A5.75,5.75 0 1 0 8,2.25 Z M5.5,8 L10.5,8</StreamGeometry>
     <!-- 下拉小箭头（8×4 描边）：各选择器按钮尾部。 -->
     <StreamGeometry x:Key="Icon.DropdownChevron">M0,0 L4,4 L8,0</StreamGeometry>
     <!-- DSH IconFolderCloseRegular：描边关闭文件夹 + 中分隔线（16 viewBox、1px）。 -->

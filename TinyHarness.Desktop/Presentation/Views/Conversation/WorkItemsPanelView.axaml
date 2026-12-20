@@ -1,0 +1,163 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.Conversation.WorkItemsPanelView"
+             x:DataType="vm:SessionViewModel"
+             IsVisible="{Binding HasWorkItems}">
+    <UserControl.Styles>
+        <!-- 2×2 点阵加载动画：顺时针（左上→右上→右下→左下）依次脉冲，仅在 .running 激活时运行。 -->
+        <Style Selector="Ellipse.work-spinner-dot">
+            <Setter Property="Width" Value="3.5" />
+            <Setter Property="Height" Value="3.5" />
+            <Setter Property="Fill" Value="{DynamicResource WorkItemActiveBrush}" />
+            <Setter Property="Opacity" Value="0.28" />
+        </Style>
+        <Style Selector="Ellipse.work-spinner-dot.dot-0.running">
+            <Style.Animations>
+                <Animation Duration="0:0:0.8" Delay="0:0:0" IterationCount="Infinite">
+                    <KeyFrame Cue="0%">
+                        <Setter Property="Opacity" Value="1" />
+                    </KeyFrame>
+                    <KeyFrame Cue="100%">
+                        <Setter Property="Opacity" Value="0.25" />
+                    </KeyFrame>
+                </Animation>
+            </Style.Animations>
+        </Style>
+        <Style Selector="Ellipse.work-spinner-dot.dot-1.running">
+            <Style.Animations>
+                <Animation Duration="0:0:0.8" Delay="0:0:0.2" IterationCount="Infinite">
+                    <KeyFrame Cue="0%">
+                        <Setter Property="Opacity" Value="1" />
+                    </KeyFrame>
+                    <KeyFrame Cue="100%">
+                        <Setter Property="Opacity" Value="0.25" />
+                    </KeyFrame>
+                </Animation>
+            </Style.Animations>
+        </Style>
+        <Style Selector="Ellipse.work-spinner-dot.dot-2.running">
+            <Style.Animations>
+                <Animation Duration="0:0:0.8" Delay="0:0:0.4" IterationCount="Infinite">
+                    <KeyFrame Cue="0%">
+                        <Setter Property="Opacity" Value="1" />
+                    </KeyFrame>
+                    <KeyFrame Cue="100%">
+                        <Setter Property="Opacity" Value="0.25" />
+                    </KeyFrame>
+                </Animation>
+            </Style.Animations>
+        </Style>
+        <Style Selector="Ellipse.work-spinner-dot.dot-3.running">
+            <Style.Animations>
+                <Animation Duration="0:0:0.8" Delay="0:0:0.6" IterationCount="Infinite">
+                    <KeyFrame Cue="0%">
+                        <Setter Property="Opacity" Value="1" />
+                    </KeyFrame>
+                    <KeyFrame Cue="100%">
+                        <Setter Property="Opacity" Value="0.25" />
+                    </KeyFrame>
+                </Animation>
+            </Style.Animations>
+        </Style>
+    </UserControl.Styles>
+    <Border Classes="work-items-panel">
+        <StackPanel Spacing="6">
+            <Button Classes="work-items-header"
+                    Command="{Binding ToggleWorkItemsCommand}"
+                    AutomationProperties.Name="展开或收起任务清单">
+                <Grid ColumnDefinitions="16,*,Auto,16" ColumnSpacing="10">
+                    <Panel Width="16" Height="16" VerticalAlignment="Center">
+                        <Path Classes="work-items-header-icon"
+                              Data="{StaticResource Icon.ChecklistOutlineRegular}"
+                              IsVisible="{Binding ShowWorkItemsHeaderListIcon}" />
+                        <Canvas Width="16" Height="16" IsVisible="{Binding ShowWorkItemsHeaderSpinner}">
+                            <Ellipse Classes="work-spinner-dot dot-0"
+                                     Classes.running="{Binding IsWorkItemsHeaderSpinnerActive}"
+                                     Canvas.Left="3.25" Canvas.Top="3.25" />
+                            <Ellipse Classes="work-spinner-dot dot-1"
+                                     Classes.running="{Binding IsWorkItemsHeaderSpinnerActive}"
+                                     Canvas.Left="9.25" Canvas.Top="3.25" />
+                            <Ellipse Classes="work-spinner-dot dot-2"
+                                     Classes.running="{Binding IsWorkItemsHeaderSpinnerActive}"
+                                     Canvas.Left="9.25" Canvas.Top="9.25" />
+                            <Ellipse Classes="work-spinner-dot dot-3"
+                                     Classes.running="{Binding IsWorkItemsHeaderSpinnerActive}"
+                                     Canvas.Left="3.25" Canvas.Top="9.25" />
+                        </Canvas>
+                        <Path Classes="work-item-icon completed"
+                              Data="{StaticResource Icon.WorkItemCompleted}"
+                              IsVisible="{Binding ShowWorkItemsHeaderCompletedIcon}" />
+                    </Panel>
+                    <TextBlock Grid.Column="1"
+                               Classes="work-items-header-text"
+                               Classes.active="{Binding ShowWorkItemsHeaderSpinner}"
+                               MaxLines="1"
+                               Text="{Binding WorkItemsHeaderText}" />
+                    <TextBlock Grid.Column="2"
+                               Classes="work-items-progress"
+                               Text="{Binding WorkItemsProgressText}" />
+                    <Panel Grid.Column="3" Width="16" Height="16" VerticalAlignment="Center">
+                        <Path Classes="work-items-chevron"
+                              Data="{StaticResource Icon.RowChevronDown}"
+                              IsVisible="{Binding IsWorkItemsExpanded}" />
+                        <Path Classes="work-items-chevron"
+                              Data="{StaticResource Icon.RowChevronUp}"
+                              IsVisible="{Binding !IsWorkItemsExpanded}" />
+                    </Panel>
+                </Grid>
+            </Button>
+
+            <ScrollViewer IsVisible="{Binding IsWorkItemsExpanded}"
+                          MaxHeight="200"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+                <ItemsControl ItemsSource="{Binding WorkItems}" Margin="0,2,0,0">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:WorkItemViewModel">
+                            <Border Classes="work-item-row" ToolTip.ShowDelay="250">
+                                <ToolTip.Tip>
+                                    <TextBlock Text="{Binding ToolTipText}" MaxWidth="420" TextWrapping="Wrap" />
+                                </ToolTip.Tip>
+                                <Grid ColumnDefinitions="16,*" ColumnSpacing="10">
+                                    <Panel Width="16" Height="16" VerticalAlignment="Center">
+                                        <Path Classes="work-item-icon completed"
+                                              Data="{StaticResource Icon.WorkItemCompleted}"
+                                              IsVisible="{Binding IsCompleted}" />
+                                        <Canvas Width="16" Height="16" IsVisible="{Binding IsInProgress}">
+                                            <Ellipse Classes="work-spinner-dot dot-0"
+                                                     Classes.running="{Binding IsAnimating}"
+                                                     Canvas.Left="3.25" Canvas.Top="3.25" />
+                                            <Ellipse Classes="work-spinner-dot dot-1"
+                                                     Classes.running="{Binding IsAnimating}"
+                                                     Canvas.Left="9.25" Canvas.Top="3.25" />
+                                            <Ellipse Classes="work-spinner-dot dot-2"
+                                                     Classes.running="{Binding IsAnimating}"
+                                                     Canvas.Left="9.25" Canvas.Top="9.25" />
+                                            <Ellipse Classes="work-spinner-dot dot-3"
+                                                     Classes.running="{Binding IsAnimating}"
+                                                     Canvas.Left="3.25" Canvas.Top="9.25" />
+                                        </Canvas>
+                                        <Path Classes="work-item-icon pending"
+                                              Data="{StaticResource Icon.WorkItemPending}"
+                                              IsVisible="{Binding IsPending}" />
+                                        <Path Classes="work-item-icon cancelled"
+                                              Data="{StaticResource Icon.WorkItemCancelled}"
+                                              IsVisible="{Binding IsCancelled}" />
+                                    </Panel>
+                                    <TextBlock Grid.Column="1"
+                                               Classes="work-item-title"
+                                               Classes.completed="{Binding IsCompleted}"
+                                               Classes.in-progress="{Binding IsInProgress}"
+                                               Classes.pending="{Binding IsPending}"
+                                               Classes.cancelled="{Binding IsCancelled}"
+                                               Text="{Binding Title}" />
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </StackPanel>
+    </Border>
+</UserControl>

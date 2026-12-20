@@ -33,6 +33,7 @@ internal sealed record SessionCatalogMetadata
     public IReadOnlyList<SessionRunRevision> RunRevisions         { get; init; } = [];
     public IReadOnlyList<KeyValuePair<Guid, SessionImageInputFact>> ImageInputs { get; init; } = [];
     public IReadOnlyList<SessionImageObservation> ImageObservations { get; init; } = [];
+    public IReadOnlyList<SessionWorkItem> WorkItems { get; init; } = [];
 }
 
 /// <summary>

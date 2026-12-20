@@ -178,53 +178,119 @@
         <Setter Property="Foreground" Value="{DynamicResource ComposerTextMutedBrush}" />
     </Style>
 
-    <!-- 任务面板（TodoPanel）：输入框上方的任务清单卡片，形态对齐官方 dock 卡片——
-         与输入卡片同底色和面板圆角、body padding 6px 12px、头部与列表 gap 8px。 -->
-    <Style Selector="Border.todo-panel">
-        <Setter Property="Background" Value="{DynamicResource ComposerBackgroundBrush}" />
-        <Setter Property="CornerRadius" Value="{DynamicResource AppPanelCornerRadius}" />
-        <Setter Property="Padding" Value="12,6" />
+    <!-- 任务清单固定卡片（WorkItemsPanelView）：固定于输入区上方，圆角矩形细边框表面，支持折叠/展开。 -->
+    <Style Selector="Border.work-items-panel">
+        <Setter Property="Background" Value="{DynamicResource WorkItemsPanelBackgroundBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource WorkItemsPanelBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="12" />
+        <Setter Property="Padding" Value="6,8" />
     </Style>
-    <!-- 头部整行可点：透明按钮，悬停不画底（收起态的点击区即整行，对齐官方 header button）。 -->
-    <Style Selector="Button.todo-header">
+    <Style Selector="Button.work-items-header">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="8,3" />
+        <Setter Property="MinHeight" Value="24" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
-    <Style Selector="Button.todo-header:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-        <Setter Property="Background" Value="Transparent" />
+    <Style Selector="Button.work-items-header:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource SessionHoverBrush}" />
     </Style>
-    <Style Selector="Button.todo-header:pressed /template/ ContentPresenter#PART_ContentPresenter">
-        <Setter Property="Background" Value="Transparent" />
+    <Style Selector="Button.work-items-header:pressed /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource SessionSelectedBrush}" />
     </Style>
-    <!-- 头部文案：标题 13px/24px 中量级 primary；进度段 13px/20px tertiary 单行省略。 -->
-    <Style Selector="TextBlock.todo-title">
+    <Style Selector="Path.work-items-header-icon">
+        <Setter Property="Width" Value="16" />
+        <Setter Property="Height" Value="16" />
+        <Setter Property="Stretch" Value="None" />
+        <Setter Property="Stroke" Value="{DynamicResource WorkItemMutedBrush}" />
+        <Setter Property="StrokeThickness" Value="1.1" />
+        <Setter Property="StrokeLineCap" Value="Round" />
+        <Setter Property="StrokeJoin" Value="Round" />
+    </Style>
+    <Style Selector="Path.work-items-chevron">
+        <Setter Property="Width" Value="16" />
+        <Setter Property="Height" Value="16" />
+        <Setter Property="Stretch" Value="None" />
+        <Setter Property="Stroke" Value="{DynamicResource WorkItemMutedBrush}" />
+        <Setter Property="StrokeThickness" Value="1.2" />
+        <Setter Property="StrokeLineCap" Value="Round" />
+        <Setter Property="StrokeJoin" Value="Round" />
+    </Style>
+    <Style Selector="Button.work-items-header:pointerover Path.work-items-chevron">
+        <Setter Property="Stroke" Value="{DynamicResource WorkItemActiveBrush}" />
+    </Style>
+    <Style Selector="TextBlock.work-items-header-text">
         <Setter Property="FontSize" Value="13" />
         <Setter Property="FontWeight" Value="Medium" />
-        <Setter Property="LineHeight" Value="24" />
-        <Setter Property="Foreground" Value="{DynamicResource ComposerTextBrush}" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-    </Style>
-    <Style Selector="TextBlock.todo-progress">
-        <Setter Property="FontSize" Value="13" />
         <Setter Property="LineHeight" Value="20" />
-        <Setter Property="Foreground" Value="{DynamicResource ToolRowLabelBrush}" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-    </Style>
-    <!-- 头部清单图标与箭头：16 空间 1px 线稿原尺寸渲染（同折叠行几何来源）。 -->
-    <Style Selector="Path.todo-icon">
-        <Setter Property="Stretch" Value="None" />
-        <Setter Property="Stroke" Value="{DynamicResource ToolRowLabelBrush}" />
-        <Setter Property="StrokeThickness" Value="1" />
-    </Style>
-    <!-- 条目文字：13px/20px secondary 单行省略（官方 Figma strip 单行口径）。 -->
-    <Style Selector="TextBlock.todo-item-text">
-        <Setter Property="FontSize" Value="13" />
-        <Setter Property="LineHeight" Value="20" />
-        <Setter Property="Foreground" Value="{DynamicResource ToolRowLabelHoverBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemMutedBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
         <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="TextBlock.work-items-header-text.active">
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemActiveBrush}" />
+    </Style>
+    <Style Selector="TextBlock.work-items-progress">
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="LineHeight" Value="20" />
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemMutedBrush}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <!-- 单条任务交互行：Transparent 底色参与整行命中测试，悬停呈现柔和圆角高亮并触发完整 ToolTip。 -->
+    <Style Selector="Border.work-item-row">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="8,4" />
+    </Style>
+    <Style Selector="Border.work-item-row:pointerover">
+        <Setter Property="Background" Value="{DynamicResource SessionHoverBrush}" />
+    </Style>
+    <Style Selector="Path.work-item-icon">
+        <Setter Property="Width" Value="16" />
+        <Setter Property="Height" Value="16" />
+        <Setter Property="Stretch" Value="None" />
+        <Setter Property="Stroke" Value="{DynamicResource WorkItemIconBrush}" />
+        <Setter Property="StrokeThickness" Value="1.15" />
+        <Setter Property="StrokeLineCap" Value="Round" />
+        <Setter Property="StrokeJoin" Value="Round" />
+    </Style>
+    <Style Selector="Path.work-item-icon.completed">
+        <Setter Property="Stroke" Value="{DynamicResource WorkItemIconBrush}" />
+    </Style>
+    <Style Selector="Path.work-item-icon.pending">
+        <Setter Property="Stroke" Value="{DynamicResource WorkItemIconBrush}" />
+    </Style>
+    <Style Selector="Path.work-item-icon.cancelled">
+        <Setter Property="Stroke" Value="{DynamicResource WorkItemMutedBrush}" />
+        <Setter Property="Opacity" Value="0.7" />
+    </Style>
+    <Style Selector="TextBlock.work-item-title">
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="LineHeight" Value="20" />
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemActiveBrush}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="TextBlock.work-item-title.completed">
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemMutedBrush}" />
+    </Style>
+    <Style Selector="TextBlock.work-item-title.in-progress">
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemActiveBrush}" />
+    </Style>
+    <Style Selector="TextBlock.work-item-title.pending">
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemActiveBrush}" />
+    </Style>
+    <Style Selector="TextBlock.work-item-title.cancelled">
+        <Setter Property="Foreground" Value="{DynamicResource WorkItemMutedBrush}" />
+        <Setter Property="TextDecorations" Value="Strikethrough" />
+        <Setter Property="Opacity" Value="0.75" />
     </Style>
 </Styles>

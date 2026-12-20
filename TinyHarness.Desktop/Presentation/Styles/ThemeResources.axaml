@@ -57,6 +57,12 @@
             <SolidColorBrush x:Key="ComposerActionBrush" Color="#679EFE" />
             <!-- 输入框聚焦时的面板描边：中性灰轻微提亮，避免强调色矩形观感。 -->
             <SolidColorBrush x:Key="ComposerFocusRingBrush" Color="#3F3F47" />
+            <!-- 任务清单固定浮卡：略高于画布的中性暗底与细腻边框，弱化已完成项，突出进行中与待办项。 -->
+            <SolidColorBrush x:Key="WorkItemsPanelBackgroundBrush" Color="#212123" />
+            <SolidColorBrush x:Key="WorkItemsPanelBorderBrush" Color="#343438" />
+            <SolidColorBrush x:Key="WorkItemActiveBrush" Color="#F1F1F3" />
+            <SolidColorBrush x:Key="WorkItemMutedBrush" Color="#8E929B" />
+            <SolidColorBrush x:Key="WorkItemIconBrush" Color="#B8BCC4" />
             <!-- 会话列表：选中态 #2D2D2E；悬停取其与底色之间的中性灰 #262627——
                  清晰但不过亮，也不会盖过选中态。 -->
             <SolidColorBrush x:Key="SessionHoverBrush" Color="#262627" />
@@ -179,6 +185,12 @@
             <SolidColorBrush x:Key="ComposerActionBrush" Color="#3964FE" />
             <!-- 输入框聚焦时的面板描边：中性灰加深一档（当前固定 Dark 主题，仅保持完整性）。 -->
             <SolidColorBrush x:Key="ComposerFocusRingBrush" Color="#C7CBD3" />
+            <!-- 任务清单固定浮卡的浅色对应。 -->
+            <SolidColorBrush x:Key="WorkItemsPanelBackgroundBrush" Color="#F8F9FA" />
+            <SolidColorBrush x:Key="WorkItemsPanelBorderBrush" Color="#E2E4E9" />
+            <SolidColorBrush x:Key="WorkItemActiveBrush" Color="#1A1D22" />
+            <SolidColorBrush x:Key="WorkItemMutedBrush" Color="#70757E" />
+            <SolidColorBrush x:Key="WorkItemIconBrush" Color="#5F6672" />
             <!-- 会话列表：nav-item-hover / nav-item-active-accent -->
             <SolidColorBrush x:Key="SessionHoverBrush" Color="#F1F3F5" />
             <SolidColorBrush x:Key="SessionSelectedBrush" Color="#E4EDFD" />
