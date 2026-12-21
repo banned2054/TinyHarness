@@ -1,6 +1,6 @@
 # TinyHarness.NET 计划入口
 
-更新日期：2026-12-17。
+更新日期：2026-12-21。
 
 项目当前处于预览阶段，已发布版本见[更新日志](Docs/CHANGELOG.md)。本页维护当前活动计划、后续方案和文档入口。
 
@@ -12,6 +12,7 @@
 
 ## 后续方案
 
+- [会话存储重构计划](Docs/session-storage-refactor-plan.md)（草案，待评审）。评估以 SQLite 业务库保存会话正文与增量执行事件，保留工具派发前的可靠提交和严格续聊。与 [Desktop M4～M6](Docs/desktop-conversation-rendering-and-paging-plan.md#storage-handoff) 共用长 Run 验收，组内完整浏览可先在旧后端实施。尚未切换存储或迁移用户数据。
 - [用量统计与会话上下文计划](Docs/usage-and-context-plan.md)（草案，未排期）。展示单个会话的上下文占用与累计用量，支持从全局按月、周、日、小时下钻到分钟。建议先统一请求计数，再接入子智能体。
 - [内置子智能体（Subagent）计划](Docs/subagent-plan.md)（草案，未排期）。先支持单个只读调查任务，再支持有并发上限的多任务协作。写入与跨轮恢复单独评审。
 - [MCP 客户端接入计划](Docs/mcp-client-plan.md)（待评审）。让 CLI 和 Desktop 会话调用用户配置的外部 MCP 工具，先完成 Streamable HTTP，再接入本地 stdio。
