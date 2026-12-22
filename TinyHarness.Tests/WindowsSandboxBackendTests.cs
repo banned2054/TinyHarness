@@ -455,6 +455,51 @@ public class WindowsSandboxBackendTests
         };
     }
 
+    /// <summary>
+    ///     <para>拆开 BOM 与多字节字符，确保两条交错的输出流独立选择编码，且仅在流结束时冲刷。</para>
+    ///     <para>Splits BOMs and characters across interleaved streams and checks independent decoding and finalization.</para>
+    /// </summary>
+    [Test]
+    [Platform("Win")]
+    public async Task Execute_InterleavedOutputFramesUseIndependentEncodings()
+    {
+        var (backend, _, _, _, home) = CreateBackend(async (downstream, upstream, end) =>
+        {
+            await RunnerFrameCodec.ReadFrameAsync(downstream, end);
+            await RunnerFrameCodec.WriteFrameAsync(upstream, "spawn_ready", new RunnerSpawnReady { ProcessId = 1 }, end);
+            byte[] output = [.. Encoding.Unicode.Preamble, .. Encoding.Unicode.GetBytes("测试😀")];
+            byte[] error  = [.. Encoding.UTF8.Preamble, .. "错误😀"u8];
+            for (var i = 0; i < Math.Max(output.Length, error.Length); i++)
+            {
+                if (i < output.Length) await SendAsync("stdout", output[i]);
+                if (i < error.Length) await SendAsync("stderr", error[i]);
+            }
+
+            await RunnerFrameCodec.WriteFrameAsync(upstream, "exit", new RunnerExitPayload { ExitCode = 0, TimedOut = false }, end);
+
+            Task SendAsync(string stream, byte value) =>
+                RunnerFrameCodec.WriteFrameAsync(upstream, "output",
+                                                new RunnerOutputPayload
+                                                {
+                                                    Stream     = stream,
+                                                    DataBase64 = Convert.ToBase64String([value])
+                                                }, end);
+        }, slotEnvironmentExtras : new Dictionary<string, string>());
+        using var homeScope = home;
+        var stdout = new RecordingOutputCapture();
+        var stderr = new RecordingOutputCapture();
+        var result = await backend.ExecuteAsync(Plan(home.WorkspaceRoot), stdout, stderr, CancellationToken.None);
+
+        Assert.That(result.ExitCode, Is.Zero);
+        Assert.That(stdout.Content, Is.EqualTo("测试😀"));
+        Assert.That(stderr.Content, Is.EqualTo("错误😀"));
+        foreach (var capture in new[] { stdout, stderr })
+        {
+            Assert.That(capture.Chunks.Last(), Is.Empty);
+            Assert.That(capture.Chunks.Count(string.IsNullOrEmpty), Is.EqualTo(1));
+        }
+    }
+
     [Test]
     public async Task Execute_DecodesUtf8SplitAcrossOutputFrames()
     {
