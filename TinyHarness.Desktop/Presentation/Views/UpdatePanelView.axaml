@@ -1,0 +1,66 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.UpdatePanelView"
+             x:DataType="vm:UpdateDialogViewModel">
+    <!-- 手动检查更新窗口内面板：统一头部、返回按钮与关闭按钮，只在用户触发时联网。 -->
+    <StackPanel Spacing="16" Margin="24,20">
+        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+            <Button x:Name="BackButton" Grid.Column="0" Classes="settings-close-icon"
+                    IsVisible="False" Click="OnBackClick"
+                    VerticalAlignment="Center"
+                    AutomationProperties.Name="返回" ToolTip.Tip="返回">
+                <Path Width="16" Height="16" Stretch="None"
+                      Data="{StaticResource Icon.ArrowLeft}"
+                      Stroke="{Binding $parent[Button].Foreground}"
+                      StrokeThickness="1.4" StrokeLineCap="Round" StrokeJoin="Round"
+                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Button>
+            <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="检查更新" FontSize="16" FontWeight="SemiBold"
+                           Foreground="{DynamicResource PopupForegroundBrush}" />
+                <TextBlock Text="{Binding LocalVersion}" Classes="caption" />
+            </StackPanel>
+            <Button x:Name="CloseButton" Grid.Column="2" Classes="settings-close-icon"
+                    VerticalAlignment="Top" Click="OnCloseClick"
+                    AutomationProperties.Name="关闭" ToolTip.Tip="关闭">
+                <Path Width="16" Height="16" Stretch="None"
+                      Data="{StaticResource Icon.CloseOutline}"
+                      Stroke="{Binding $parent[Button].Foreground}"
+                      StrokeThickness="1.4" StrokeLineCap="Round" StrokeJoin="Round"
+                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Button>
+        </Grid>
+
+        <Border Background="{DynamicResource SettingsGroupBackgroundBrush}"
+                BorderBrush="{DynamicResource SettingsEntryBorderBrush}"
+                BorderThickness="1" CornerRadius="{DynamicResource AppPanelCornerRadius}" Padding="16,12">
+            <StackPanel Spacing="8">
+                <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding IsChecking}">
+                    <Ellipse Width="10" Height="10" Fill="{DynamicResource StatusRunningBrush}"
+                             VerticalAlignment="Center" />
+                    <TextBlock Text="正在检查更新…" Foreground="{DynamicResource PopupForegroundBrush}"
+                               FontSize="13" VerticalAlignment="Center" />
+                </StackPanel>
+                <TextBlock x:Name="MessageText" Text="{Binding Message}" TextWrapping="Wrap" FontSize="13"
+                           Foreground="{DynamicResource PopupForegroundBrush}" />
+                <TextBlock x:Name="CooldownText" Text="{Binding CooldownNotice}" TextWrapping="Wrap"
+                           Classes="caption" IsVisible="{Binding HasCooldownNotice}" />
+            </StackPanel>
+        </Border>
+
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+            <Button x:Name="CheckButton" Classes="settings-primary" Content="{Binding ActionLabel}"
+                    Command="{Binding RetryCommand}" IsEnabled="{Binding CanTriggerCheck}"
+                    AutomationProperties.Name="检查更新" />
+            <Button x:Name="OpenPageButton" Classes="settings-secondary" Content="前往下载"
+                    Command="{Binding OpenPageCommand}" IsVisible="{Binding CanOpenReleasePage}"
+                    AutomationProperties.Name="前往下载页面" />
+            <Button x:Name="OpenReleasesButton" Classes="settings-secondary" Content="前往 GitHub Releases"
+                    Command="{Binding OpenReleasesCommand}" IsVisible="{Binding ShowReleasesFallback}"
+                    AutomationProperties.Name="前往 GitHub Releases" />
+            <Button x:Name="ClosePanelButton" Classes="settings-secondary" Content="关闭"
+                    Click="OnCloseClick" AutomationProperties.Name="关闭" />
+        </WrapPanel>
+    </StackPanel>
+</UserControl>

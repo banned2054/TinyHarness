@@ -1,0 +1,63 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- 统一窗口内面板与许可查看器样式：复用 Settings* 语义画刷、圆角与投影。 -->
+
+    <!-- 统一遮罩层：覆盖标题栏下方的主体区域与 Notice，不覆盖标题栏。 -->
+    <Style Selector="Border.overlay-mask">
+        <Setter Property="Background" Value="#C03B3B3B" />
+    </Style>
+    <!-- 统一面板外框：背景、边框、圆角、投影与裁剪与设置面板保持一致。 -->
+    <Style Selector="Border.overlay-panel">
+        <Setter Property="Background" Value="{DynamicResource SettingsPanelBackgroundBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource SubtleBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{DynamicResource AppPanelCornerRadius}" />
+        <Setter Property="BoxShadow" Value="0 18 48 8 #66000000" />
+        <Setter Property="ClipToBounds" Value="True" />
+    </Style>
+    <!-- 小型面板（关于、检查更新）默认宽度。 -->
+    <Style Selector="Border.overlay-panel.overlay-small">
+        <Setter Property="Width" Value="520" />
+    </Style>
+    <!-- 大型面板（版权声明）默认尺寸；小窗下由 OverlayHostView 按可用空间钳制。 -->
+    <Style Selector="Border.overlay-panel.overlay-large">
+        <Setter Property="Width" Value="900" />
+        <Setter Property="Height" Value="660" />
+    </Style>
+
+    <!-- 文档标签：沿用 settings-nav-item 的胶囊行，收紧高度。 -->
+    <Style Selector="Button.license-tab">
+        <Setter Property="Height" Value="30" />
+        <Setter Property="Padding" Value="12,0" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="CornerRadius" Value="{DynamicResource AppPillCornerRadius}" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Foreground" Value="{DynamicResource PopupMutedForegroundBrush}" />
+        <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="Button.license-tab:pointerover">
+        <Setter Property="Background" Value="{DynamicResource PopupItemHoverBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource PopupForegroundBrush}" />
+    </Style>
+    <Style Selector="Button.license-tab.selected">
+        <Setter Property="Background" Value="{DynamicResource PopupItemSelectedBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource PopupForegroundBrush}" />
+    </Style>
+    <!-- 只读正文：等宽排版，去掉输入框描边与交互观感，仅保留滚动。 -->
+    <Style Selector="TextBox.license-body">
+        <Setter Property="Background" Value="{DynamicResource ChatBackgroundBrush}" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="FontFamily" Value="Consolas, 'Courier New', monospace" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Foreground" Value="{DynamicResource PopupForegroundBrush}" />
+        <Setter Property="SelectionBrush" Value="{DynamicResource AccentFillBrush}" />
+        <Setter Property="SelectionForegroundBrush" Value="{DynamicResource OnAccentBrush}" />
+    </Style>
+    <Style Selector="TextBox.license-body /template/ Border#PART_BorderElement">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+    </Style>
+</Styles>

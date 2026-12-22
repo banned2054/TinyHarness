@@ -1,0 +1,75 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.AboutPanelView"
+             x:DataType="vm:AboutViewModel">
+    <!-- 关于窗口内面板：统一头部与关闭按钮，显示应用名、版本、运行时、系统、架构、许可、仓库与二级面板入口。 -->
+    <StackPanel Spacing="16" Margin="24,20">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                <Panel Width="40" Height="40" VerticalAlignment="Center">
+                    <Ellipse Width="40" Height="40" Fill="{DynamicResource AccentFillBrush}" />
+                    <Path Width="24" Height="24" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"
+                          Data="{StaticResource Icon.ChatOutlineRegular}" Fill="{DynamicResource OnAccentBrush}" />
+                </Panel>
+                <StackPanel VerticalAlignment="Center" Spacing="2">
+                    <TextBlock x:Name="AppNameText" Text="{Binding AppName}" FontSize="18" FontWeight="SemiBold"
+                               Foreground="{DynamicResource PopupForegroundBrush}" />
+                    <TextBlock x:Name="VersionLineText" Text="{Binding Version, StringFormat=版本 {0}}"
+                               Classes="caption" />
+                </StackPanel>
+            </StackPanel>
+            <Button x:Name="CloseButton" Grid.Column="1" Classes="settings-close-icon"
+                    VerticalAlignment="Top" Click="OnCloseClick"
+                    AutomationProperties.Name="关闭" ToolTip.Tip="关闭">
+                <Path Width="16" Height="16" Stretch="None"
+                      Data="{StaticResource Icon.CloseOutline}"
+                      Stroke="{Binding $parent[Button].Foreground}"
+                      StrokeThickness="1.4" StrokeLineCap="Round" StrokeJoin="Round"
+                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Button>
+        </Grid>
+
+        <Border Classes="popup-divider" Margin="0" />
+
+        <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" ColumnSpacing="16" RowSpacing="8">
+            <TextBlock Grid.Row="0" Grid.Column="0" Text=".NET 运行时" Classes="caption" />
+            <SelectableTextBlock x:Name="RuntimeText" Grid.Row="0" Grid.Column="1" Text="{Binding Runtime}"
+                                 Foreground="{DynamicResource PopupForegroundBrush}" FontSize="13"
+                                 TextWrapping="Wrap" />
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="操作系统" Classes="caption" />
+            <SelectableTextBlock x:Name="OperatingSystemText" Grid.Row="1" Grid.Column="1"
+                                 Text="{Binding OperatingSystem}"
+                                 Foreground="{DynamicResource PopupForegroundBrush}" FontSize="13"
+                                 TextWrapping="Wrap" />
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="架构" Classes="caption" />
+            <SelectableTextBlock x:Name="ArchitectureText" Grid.Row="2" Grid.Column="1"
+                                 Text="{Binding Architecture}"
+                                 Foreground="{DynamicResource PopupForegroundBrush}" FontSize="13" />
+            <TextBlock Grid.Row="3" Grid.Column="0" Text="许可" Classes="caption" />
+            <SelectableTextBlock x:Name="LicenseText" Grid.Row="3" Grid.Column="1" Text="{Binding LicenseName}"
+                                 Foreground="{DynamicResource PopupForegroundBrush}" FontSize="13" />
+            <TextBlock Grid.Row="4" Grid.Column="0" Text="GitHub 仓库" Classes="caption" />
+            <Button x:Name="RepositoryButton" Grid.Row="4" Grid.Column="1" Classes="settings-text-action"
+                    Click="OnRepositoryClick" Padding="0" HorizontalAlignment="Left"
+                    AutomationProperties.Name="打开 GitHub 仓库">
+                <TextBlock Text="{Binding RepositoryText}" TextWrapping="Wrap" FontSize="13"
+                           Foreground="{DynamicResource AccentTextBrush}" />
+            </Button>
+        </Grid>
+
+        <Border Classes="popup-divider" Margin="0" />
+
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+            <Button x:Name="ThirdPartyNoticesButton" Classes="settings-secondary" Content="第三方开源声明"
+                    Click="OnThirdPartyNoticesClick" AutomationProperties.Name="第三方开源声明" />
+            <Button x:Name="CheckUpdatesButton" Classes="settings-secondary" Content="检查更新"
+                    Click="OnCheckUpdatesClick" AutomationProperties.Name="检查更新" />
+            <Button x:Name="CopyVersionButton" Classes="settings-secondary" Content="复制版本信息"
+                    Click="OnCopyVersionClick" AutomationProperties.Name="复制版本信息" />
+        </WrapPanel>
+        <TextBlock x:Name="CopyFeedbackText" Text="{Binding CopyFeedback}" Classes="caption"
+                   IsVisible="{Binding HasCopyFeedback}" />
+        <TextBlock x:Name="ErrorText" Classes="settings-error" IsVisible="False" />
+    </StackPanel>
+</UserControl>
