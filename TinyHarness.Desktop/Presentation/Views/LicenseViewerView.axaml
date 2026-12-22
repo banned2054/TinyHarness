@@ -1,0 +1,88 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.LicenseViewerView"
+             x:DataType="vm:LicenseViewerViewModel">
+    <!-- 第三方开源声明查看器：三个文档标签 + 只读正文，Ctrl+F 搜索、匹配导航、复制全文与打开本地文件。 -->
+    <Grid RowDefinitions="Auto,Auto,*,Auto" Background="{DynamicResource ChatBackgroundBrush}">
+        <Border Grid.Row="0" Background="{DynamicResource SidebarBackgroundBrush}" Padding="16,0,12,0"
+                Height="46" BorderBrush="{DynamicResource SubtleBorderBrush}" BorderThickness="0,0,0,1">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="8">
+                <Button x:Name="BackButton" Grid.Column="0" Classes="settings-close-icon"
+                        IsVisible="False" VerticalAlignment="Center" Click="OnBackClick"
+                        AutomationProperties.Name="返回" ToolTip.Tip="返回">
+                    <Path Width="16" Height="16" Stretch="None"
+                          Data="{StaticResource Icon.ArrowLeft}"
+                          Stroke="{Binding $parent[Button].Foreground}"
+                          StrokeThickness="1.4" StrokeLineCap="Round" StrokeJoin="Round"
+                          HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Button>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <Button x:Name="ThirdPartyNoticesTab" Classes="license-tab" Click="OnTabClick" Tag="0"
+                            Content="第三方开源声明" AutomationProperties.Name="第三方开源声明" />
+                    <Button x:Name="NoticeTab" Classes="license-tab" Click="OnTabClick" Tag="1"
+                            Content="NOTICE" AutomationProperties.Name="NOTICE" />
+                    <Button x:Name="LicenseTab" Classes="license-tab" Click="OnTabClick" Tag="2"
+                            Content="许可证" AutomationProperties.Name="许可证" />
+                </StackPanel>
+                <Button x:Name="CloseButton" Grid.Column="3" Classes="settings-close-icon"
+                        VerticalAlignment="Center" Click="OnCloseClick"
+                        AutomationProperties.Name="关闭" ToolTip.Tip="关闭">
+                    <Path Width="16" Height="16" Stretch="None"
+                          Data="{StaticResource Icon.CloseOutline}"
+                          Stroke="{Binding $parent[Button].Foreground}"
+                          StrokeThickness="1.4" StrokeLineCap="Round" StrokeJoin="Round"
+                          HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Button>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto,Auto,Auto" ColumnSpacing="8" Margin="16,10,16,0">
+            <Border Classes="popup-search" Height="32">
+                <Grid ColumnDefinitions="16,*,Auto" ColumnSpacing="8">
+                    <Path Width="16" Height="16" Data="{StaticResource Icon.SearchOutlineRegular}"
+                          Stroke="{DynamicResource PopupMutedForegroundBrush}" StrokeThickness="1.2"
+                          VerticalAlignment="Center" />
+                    <TextBox x:Name="SearchBox" Grid.Column="1" Classes="popup-search" MinHeight="0"
+                             Text="{Binding Query, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                             PlaceholderText="搜索全文 (Ctrl+F)"
+                             AutomationProperties.Name="搜索许可全文" />
+                    <TextBlock x:Name="MatchSummaryText" Grid.Column="2" Text="{Binding MatchSummary}"
+                               Classes="caption" VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+            <Button x:Name="PreviousMatchButton" Grid.Column="1" Classes="settings-secondary" Content="上一个"
+                    Command="{Binding PreviousMatchCommand}" AutomationProperties.Name="上一个匹配项"
+                    Padding="10,4" />
+            <Button x:Name="NextMatchButton" Grid.Column="2" Classes="settings-secondary" Content="下一个"
+                    Command="{Binding NextMatchCommand}" AutomationProperties.Name="下一个匹配项"
+                    Padding="10,4" />
+            <Button x:Name="CopyAllButton" Grid.Column="3" Classes="settings-secondary" Content="复制全文"
+                    Command="{Binding CopyAllCommand}" AutomationProperties.Name="复制全文" Padding="10,4" />
+            <Button x:Name="OpenFileButton" Grid.Column="4" Classes="settings-secondary" Content="打开本地文件"
+                    Command="{Binding OpenFileCommand}" AutomationProperties.Name="打开本地文件" Padding="10,4" />
+        </Grid>
+
+        <Panel Grid.Row="2" Margin="16,10,16,0">
+            <TextBox x:Name="DocumentBody" Classes="license-body"
+                     Text="{Binding CurrentContent, Mode=OneWay}"
+                     IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                     VerticalContentAlignment="Top"
+                     AutomationProperties.Name="{Binding CurrentTitle}" />
+            <StackPanel x:Name="LoadingPanel" IsVisible="{Binding IsLoading}" VerticalAlignment="Center"
+                        HorizontalAlignment="Center" Spacing="8">
+                <TextBlock Text="正在读取许可文档…" Classes="caption" HorizontalAlignment="Center" />
+            </StackPanel>
+            <StackPanel x:Name="ErrorPanel" IsVisible="{Binding HasError}" VerticalAlignment="Center"
+                        HorizontalAlignment="Center" Spacing="8" Margin="24">
+                <TextBlock Text="{Binding Error}" Classes="settings-error" HorizontalAlignment="Center" />
+                <Button Classes="settings-secondary" Content="重试" Click="OnRetryClick" HorizontalAlignment="Center" />
+            </StackPanel>
+        </Panel>
+
+        <Border Grid.Row="3" Padding="16,8" BorderBrush="{DynamicResource SubtleBorderBrush}" BorderThickness="0,1,0,0">
+            <TextBlock x:Name="StatusText" Text="{Binding Status}" Classes="caption" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" />
+        </Border>
+    </Grid>
+</UserControl>
