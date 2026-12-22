@@ -232,6 +232,11 @@ internal static class SidebarPreferencesStore
         if (preferences.Stores.Count > SidebarPreferencesFormat.MaxStores)
             throw InvalidPreferences(filePath, $"The file exceeds its budget of {SidebarPreferencesFormat.MaxStores} stores.");
 
+        if (preferences.PreferredSidebarWidth is { } width &&
+            (double.IsNaN(width) || double.IsInfinity(width) || width <= 0))
+            throw InvalidPreferences(filePath,
+                                     "Field 'preferredSidebarWidth' must be a positive finite number when present.");
+
         var storeDirectories = new HashSet<string>(SidebarPreferencesFormat.DirectoryComparer);
         var totalEntries = format.ValidateIds(preferences.CollapsedCategoryKeys, MaxCollapsedCategoryKeys,
                                               "collapsedCategoryKeys");

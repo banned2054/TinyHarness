@@ -51,6 +51,21 @@ internal sealed record SidebarPreferences
     public IReadOnlyList<string> CollapsedCategoryKeys { get; init; } = [];
 
     /// <summary>
+    ///     <para>侧栏是否处于折叠状态；缺省为展开。</para>
+    ///     <para>Whether the sidebar is collapsed; expanded by default.</para>
+    /// </summary>
+    public bool IsSidebarCollapsed { get; init; } = false;
+
+    /// <summary>
+    ///     <para>用户主动选择的侧栏偏好宽度（DIP）；null 表示尚未调整过，采用默认宽度 280。</para>
+    ///     <para>
+    ///         The user-selected preferred sidebar width in DIPs; null means not yet adjusted and the default
+    ///         width of 280 applies.
+    /// </para>
+    /// </summary>
+    public double? PreferredSidebarWidth { get; init; }
+
+    /// <summary>
     ///     <para>按会话存储目录区分的侧栏状态。</para>
     ///     <para>Sidebar state keyed by session-store directory.</para>
     /// </summary>

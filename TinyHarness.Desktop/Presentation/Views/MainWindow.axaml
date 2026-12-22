@@ -9,7 +9,10 @@
         x:Class="TinyHarness.Desktop.Presentation.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="TinyHarness" Width="1220" Height="820" MinWidth="850" MinHeight="560"
-        Background="{DynamicResource ChatBackgroundBrush}">
+        Background="{DynamicResource SidebarBackgroundBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="36"
+        WindowDecorationsTheme="{StaticResource TitleBarDecorationsTheme}">
     <Window.DataTemplates>
         <DataTemplate DataType="vm:MessageItemViewModel">
             <conversation:MessageView />
@@ -24,20 +27,31 @@
             <conversation:ProcessGroupView />
         </DataTemplate>
     </Window.DataTemplates>
-    <!-- 窗口只负责窗口级布局：侧栏 / 分隔条 / 会话主区域。侧栏可拖拽：GridSplitter 只调整
-         左列固定像素宽，右列保持 1* 吃掉差值，拖拽等量挤压右栏而窗口总宽不变。左列宽度由
-         code-behind clamp 到 [240, min(480, 可用宽 - 560)]（splitter 列不占布局宽度），
-         窗口尺寸变化后同样重新 clamp。 -->
-    <Grid RowDefinitions="*,Auto">
-        <Grid x:Name="ContentGrid">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="280" MinWidth="240" MaxWidth="480" />
-                <ColumnDefinition Width="0" />
-                <ColumnDefinition Width="1*" MinWidth="560" />
-            </Grid.ColumnDefinitions>
-            <sidebar:SidebarView x:Name="Sidebar" Grid.Column="0" />
+    <!-- 窗口级布局：标题栏（36）/ 主体 / 底部 Notice；OverlayHost 覆盖主体与 Notice，不覆盖标题栏。
+         标题栏与侧栏共用 SidebarBackgroundBrush 形成一体化外观；会话画布使用 ChatBackgroundBrush
+         并带独立 Border 与左上圆角，展开侧栏时圆角 8 DIP、折叠时取消圆角。
+         侧栏可拖拽：GridSplitter 只调整左列固定像素宽，右列保持 1* 吃掉差值，拖拽等量挤压右栏而
+         窗口总宽不变。左列宽度由 code-behind clamp 到 [240, min(480, 可用宽 - 560)]，折叠时为 0。 -->
+    <Grid RowDefinitions="36,*,Auto">
+        <views:TitleBarView x:Name="TitleBar" Grid.Row="0" />
+        <Grid x:Name="BodyGrid" Grid.Row="1" RowDefinitions="*,Auto">
+            <Grid x:Name="ContentGrid" Grid.Row="0" IsEnabled="{Binding !IsOverlayOpen}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="280" MinWidth="240" MaxWidth="480" />
+                    <ColumnDefinition Width="0" />
+                    <ColumnDefinition Width="1*" MinWidth="560" />
+                </Grid.ColumnDefinitions>
+                <sidebar:SidebarView x:Name="Sidebar" Grid.Column="0" />
 
-            <ContentControl Grid.Column="2" Content="{Binding SelectedSession}">
+                <!-- 会话画布：独立 Border 形成画布层，展开侧栏时左上角 8 DIP 圆角并带极淡 1px 语义边框，
+                     折叠时取消圆角；不增加右侧与底部外边距，内部内容仍按原最大宽度排版。 -->
+                <Border x:Name="ChatCanvas" Grid.Column="2"
+                        Background="{DynamicResource ChatBackgroundBrush}"
+                        BorderBrush="{DynamicResource ChatCanvasBorderBrush}"
+                        BorderThickness="1,1,0,0"
+                        ClipToBounds="True"
+                        CornerRadius="8,0,0,0">
+                    <ContentControl Content="{Binding SelectedSession}">
                 <ContentControl.ContentTemplate>
                     <DataTemplate x:DataType="vm:SessionViewModel">
                         <Grid RowDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="0,12,0,0">
@@ -308,23 +322,24 @@
                         </Grid>
                     </DataTemplate>
                 </ContentControl.ContentTemplate>
-            </ContentControl>
+                    </ContentControl>
+                </Border>
 
-            <!-- 分隔条：布局列宽 0，左右栏视觉上直接相接；命中区是悬跨分界线的 8px 控件
-                 （左右各 4px，声明在最后以获得最高 z-order）。PreviousAndNext 在
-                 「固定列 + 星号列」组合下只改左列固定宽，拖拽等量挤压右栏而窗口总宽不变。 -->
-            <GridSplitter x:Name="SidebarSplitter" Grid.Column="1"
-                          Classes="sidebar-splitter"
-                          ResizeDirection="Columns"
-                          ResizeBehavior="PreviousAndNext"
-                          Width="8"
-                          HorizontalAlignment="Center" VerticalAlignment="Stretch" />
+                <!-- 分隔条：布局列宽 0，左右栏视觉上直接相接；命中区是悬跨分界线的 8px 控件
+                     （左右各 4px，声明在最后以获得最高 z-order）。PreviousAndNext 在
+                     「固定列 + 星号列」组合下只改左列固定宽，拖拽等量挤压右栏而窗口总宽不变。 -->
+                <GridSplitter x:Name="SidebarSplitter" Grid.Column="1"
+                              Classes="sidebar-splitter"
+                              ResizeDirection="Columns"
+                              ResizeBehavior="PreviousAndNext"
+                              Width="8"
+                              HorizontalAlignment="Center" VerticalAlignment="Stretch" />
+            </Grid>
+            <TextBlock x:Name="NoticeText" Grid.Row="1" Text="{Binding Notice}" Margin="16,4" TextWrapping="Wrap"
+                       Classes="caption" IsEnabled="{Binding !IsOverlayOpen}" />
+            <!-- 统一窗口内面板宿主：覆盖主体与 Notice（不含标题栏）。 -->
+            <views:OverlayHostView x:Name="OverlayHost" Grid.RowSpan="2"
+                                   IsVisible="{Binding IsOverlayOpen}" />
         </Grid>
-        <TextBlock Grid.Row="1" Text="{Binding Notice}" Margin="16,4" TextWrapping="Wrap" Classes="caption" />
-        <!-- 可见性绑在包装层：SettingsPanelView 自带 x:DataType，元素上的数据绑定会按面板 VM 解析。 -->
-        <Border x:Name="SettingsOverlay" Grid.RowSpan="2" IsVisible="{Binding SettingsOpen}">
-            <views:SettingsPanelView DataContext="{Binding Settings}"
-                                     IsVisible="{Binding #SettingsOverlay.IsVisible}" />
-        </Border>
     </Grid>
 </Window>

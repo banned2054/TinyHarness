@@ -10,6 +10,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Runtime;
@@ -126,13 +127,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private bool                     _renamingProject;
     private SessionViewModel?        _selected;
     private long                     _selectionRevision;
-    private bool                     _settingsOpen;
+    private OverlayKind              _activeOverlay;
+    private OverlayKind              _overlayReturnTarget;
+    private AboutViewModel?          _aboutPanel;
+    private LicenseViewerViewModel?  _licensesPanel;
+    private UpdateDialogViewModel?   _updatePanel;
     private Task?                    _shutdown;
     private SidebarPreferences       _sidebarPreferences = new();
     private bool                     _sidebarPreferencesSaveAllowed;
     private bool                     _sidebarSettingsMenuOpen;
     private string?                  _storeDirectory;
     private int                      _storeRevision;
+    private bool                     _isHelpMenuOpen;
     private int                      _summaryRowPumpBusy;
 
     public MainWindowViewModel() : this(new DesktopSessionFactory(), UserConfigStore.DefaultFilePath())
@@ -156,10 +162,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         Settings.General.ArchivedSessionDeletionPromptChanged += OnArchivedSessionDeletionPromptChanged;
         Settings.General.ModelPickerStyleChanged += OnModelPickerStyleChanged;
         Settings.ImageAssistance.ConfigSaved += ApplyImageConfig;
-        Settings.CloseRequested += (_, _) => SettingsOpen = false;
+        Settings.CloseRequested += (_, _) =>
+        {
+            if (_activeOverlay == OverlayKind.Settings) FinishCloseOverlay();
+        };
         NewSessionCommand = new RelayCommand(NewConversation);
+        NewSessionFromTitleBarCommand = new RelayCommand(NewConversationFromTitleBar);
         SelectSessionCommand = new RelayCommand<SessionViewModel>(session => SelectedSession = session);
         ToggleSidebarSettingsMenuCommand = new RelayCommand(ToggleSidebarSettingsMenu);
+        ToggleSidebarCommand = new RelayCommand(ToggleSidebar);
         SelectSessionSidebarModeCommand = new RelayCommand(() => SelectSidebarMode(false));
         SelectProjectSidebarModeCommand = new RelayCommand(() => SelectSidebarMode(true));
         SelectManualProjectOrderCommand = new RelayCommand(() => SelectProjectSort(false));
@@ -202,14 +213,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         CancelProjectDeletionCommand  = new RelayCommand(CancelProjectDeletion);
         OpenSettingsCommand = new RelayCommand(() =>
         {
-            SettingsOpen = !SettingsOpen;
-            if (!SettingsOpen) return;
-            if (SelectedSession is { } session) session.IsModelMenuOpen = false;
+            if (_activeOverlay == OverlayKind.Settings)
+            {
+                CloseOverlay();
+                return;
+            }
+
+            OpenOverlay(OverlayKind.Settings);
             _ = Settings.OpenAsync();
         });
         RefreshCommand = new AsyncCommand(RefreshAsync, exception => Notice = exception.Message);
         InitializeProjectsCommand = new AsyncCommand(InitializeProjectsAsync, exception => Notice = exception.Message);
         CancelInitializationCommand = new RelayCommand(() => _organizeSource?.Cancel());
+        OpenRepositoryCommand = new RelayCommand(OpenRepository);
+        OpenThirdPartyNoticesCommand = new RelayCommand(() => OpenOverlay(OverlayKind.Licenses));
+        OpenAboutCommand = new RelayCommand(() => OpenOverlay(OverlayKind.About));
+        CheckForUpdatesCommand = new RelayCommand(() => OpenOverlay(OverlayKind.Update));
+        NavigateFromAboutToLicensesCommand =
+            new RelayCommand(() => OpenOverlay(OverlayKind.Licenses, OverlayKind.About));
+        NavigateFromAboutToUpdateCommand =
+            new RelayCommand(() => OpenOverlay(OverlayKind.Update, OverlayKind.About));
+        OverlayGoBackCommand = new RelayCommand(GoBackOverlay);
+        CloseOverlayCommand  = new RelayCommand(CloseOverlay);
         SelectedSession = ConversationDraft();
     }
 
@@ -232,6 +257,54 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     public bool IsManualProjectOrder => !_sidebarPreferences.SortProjectsByActivity;
 
+    /// <summary>
+    ///     <para>侧栏是否处于折叠状态；仅影响视图层布局，用户切换侧栏状态或窗口关闭时持久化。</para>
+    ///     <para>
+    ///         Whether the sidebar is collapsed; this only affects view-layer layout and is persisted when the user
+    ///         toggles the sidebar state or when the window closes.
+    ///     </para>
+    /// </summary>
+    public bool IsSidebarCollapsed
+    {
+        get => _sidebarPreferences.IsSidebarCollapsed;
+        private set
+        {
+            if (_sidebarPreferences.IsSidebarCollapsed == value) return;
+            _sidebarPreferences = _sidebarPreferences with { IsSidebarCollapsed = value };
+            OnPropertyChanged();
+            // 折叠与展开切换后，标题栏 ToolTip 与新建对话按钮的可见性由这些派生属性驱动。
+            OnPropertyChanged(nameof(IsSidebarExpanded));
+            OnPropertyChanged(nameof(ToggleSidebarToolTip));
+            OnPropertyChanged(nameof(ToggleSidebarAutomationName));
+        }
+    }
+
+    /// <summary>
+    ///     <para>侧栏当前是否展开；供标题栏新建对话按钮可见性绑定。</para>
+    ///     <para>Whether the sidebar is expanded; bound by the title bar's new-conversation button visibility.</para>
+    /// </summary>
+    public bool IsSidebarExpanded => !IsSidebarCollapsed;
+
+    /// <summary>
+    ///     <para>侧栏折叠按钮 ToolTip，随当前状态切换收起或展开提示。</para>
+    ///     <para>The sidebar toggle tooltip, switching between collapse and expand hints by state.</para>
+    /// </summary>
+    public string ToggleSidebarToolTip => IsSidebarCollapsed ? "展开侧栏 (Ctrl+B)" : "收起侧栏 (Ctrl+B)";
+
+    /// <summary>
+    ///     <para>侧栏折叠按钮的无障碍名称，与 ToolTip 保持同一状态文案。</para>
+    ///     <para>The sidebar toggle button's accessible name, using the same state text as the tooltip.</para>
+    /// </summary>
+    public string ToggleSidebarAutomationName => ToggleSidebarToolTip;
+
+    /// <summary>
+    ///     <para>用户主动选择的侧栏偏好宽度（DIP）；null 表示采用默认宽度。</para>
+    ///     <para>
+    ///         The user's preferred sidebar width in DIPs; null means the default width applies.
+    ///     </para>
+    /// </summary>
+    public double? PreferredSidebarWidth => _sidebarPreferences.PreferredSidebarWidth;
+
     public bool SidebarPreferencesReady { get; private set; }
 
     public bool IsArchiveView { get; private set; }
@@ -245,8 +318,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     public RelayCommand                   NewSessionCommand                { get; }
+
+    /// <summary>
+    ///     <para>标题栏新建对话入口：面板打开时先按正常规则关闭面板，关闭后才新建会话。</para>
+    ///     <para>Title-bar new-conversation entry: closes any active panel first and aborts if it cannot close.</para>
+    /// </summary>
+    public RelayCommand NewSessionFromTitleBarCommand { get; }
     public RelayCommand<SessionViewModel> SelectSessionCommand             { get; }
     public RelayCommand                   ToggleSidebarSettingsMenuCommand { get; }
+
+    /// <summary>
+    ///     <para>折叠或展开侧栏的命令。</para>
+    ///     <para>The command that collapses or expands the sidebar.</para>
+    /// </summary>
+    public RelayCommand ToggleSidebarCommand { get; }
     public RelayCommand                   SelectSessionSidebarModeCommand  { get; }
     public RelayCommand                   SelectProjectSidebarModeCommand  { get; }
     public RelayCommand                   SelectManualProjectOrderCommand  { get; }
@@ -292,6 +377,149 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public AsyncCommand InitializeProjectsCommand   { get; }
     public RelayCommand CancelInitializationCommand { get; }
     public RelayCommand ReturnToFailedDraftCommand  { get; }
+
+    /// <summary>
+    ///     <para>在系统浏览器中打开固定的 TinyHarness GitHub 仓库；失败写入窗口提示，不抛出。</para>
+    ///     <para>
+    ///         Opens the fixed TinyHarness GitHub repository in the system browser; failures go to the window notice
+    ///         and are not thrown.
+    ///     </para>
+    /// </summary>
+    public RelayCommand OpenRepositoryCommand { get; }
+
+    private void OpenRepository()
+    {
+        try
+        {
+            ExternalLinkLauncher.Open(ExternalLinkLauncher.RepositoryUrl);
+        }
+        catch (Exception exception)
+        {
+            Notice = $"无法打开 GitHub 仓库：{exception.Message}";
+        }
+    }
+
+    /// <summary>
+    ///     <para>打开第三方开源声明窗口内面板。</para>
+    ///     <para>Opens the third-party notices in-window panel.</para>
+    /// </summary>
+    public RelayCommand OpenThirdPartyNoticesCommand { get; }
+
+    /// <summary>
+    ///     <para>打开关于窗口内面板。</para>
+    ///     <para>Opens the About in-window panel.</para>
+    /// </summary>
+    public RelayCommand OpenAboutCommand { get; }
+
+    /// <summary>
+    ///     <para>打开手动检查更新窗口内面板；仅在用户主动触发时联网。</para>
+    ///     <para>Opens the manual update-check in-window panel; only user-triggered checks hit the network.</para>
+    /// </summary>
+    public RelayCommand CheckForUpdatesCommand { get; }
+
+    /// <summary>
+    ///     <para>从关于面板进入第三方开源声明，并显示返回按钮。</para>
+    ///     <para>Navigates from the About panel to third-party notices with a back button.</para>
+    /// </summary>
+    public RelayCommand NavigateFromAboutToLicensesCommand { get; }
+
+    /// <summary>
+    ///     <para>从关于面板进入检查更新，并显示返回按钮。</para>
+    ///     <para>Navigates from the About panel to update check with a back button.</para>
+    /// </summary>
+    public RelayCommand NavigateFromAboutToUpdateCommand { get; }
+
+    /// <summary>
+    ///     <para>返回上一级面板；没有上一级时关闭当前面板。</para>
+    ///     <para>Returns to the previous panel, or closes the overlay when there is no return target.</para>
+    /// </summary>
+    public RelayCommand OverlayGoBackCommand { get; }
+
+    /// <summary>
+    ///     <para>关闭当前统一面板体系。</para>
+    ///     <para>Closes the unified overlay host.</para>
+    /// </summary>
+    public RelayCommand CloseOverlayCommand { get; }
+
+    /// <summary>
+    ///     <para>由宿主注入的剪贴板写入回调；未设置时抛出明确错误。</para>
+    ///     <para>Host-supplied clipboard write callback; throws a clear error when unset.</para>
+    /// </summary>
+    internal Func<string, Task>? CopyTextHandler { get; set; }
+
+    /// <summary>
+    ///     <para>由宿主或测试注入的更新检查委托；未设置时读取已保存网络设置并查询 GitHub 发布页。</para>
+    ///     <para>
+    ///         Optional update-check delegate supplied by the host or tests; when unset, reads saved network settings
+    ///         and queries GitHub releases.
+    ///     </para>
+    /// </summary>
+    internal Func<CancellationToken, Task<UpdateCheckResult>>? UpdateCheckOverride { get; set; }
+
+    /// <summary>
+    ///     <para>由宿主或测试注入的可区分主动刷新的更新检查委托；优先级高于 <see cref="UpdateCheckOverride" />。</para>
+    ///     <para>
+    ///         Optional update-check delegate that receives the forceRefresh flag; takes precedence over
+    ///         <see cref="UpdateCheckOverride" />.
+    ///     </para>
+    /// </summary>
+    internal Func<bool, CancellationToken, Task<UpdateCheckResult>>? UpdateCheckWithRefreshOverride { get; set; }
+
+    /// <summary>
+    ///     <para>由测试注入的许可文档加载委托；未设置时从应用目录读取随发布复制的文件。</para>
+    ///     <para>
+    ///         Optional license document loader for tests; when unset, reads the files copied with the release from
+    ///         the application directory.
+    ///     </para>
+    /// </summary>
+    internal Func<CancellationToken, Task<LicenseLoadResult>>? LicenseDocumentLoaderOverride { get; set; }
+
+    /// <summary>
+    ///     <para>当前打开的窗口内面板类型；同一时间最多显示一个面板。</para>
+    ///     <para>The currently active in-window panel; at most one panel is shown at a time.</para>
+    /// </summary>
+    public OverlayKind ActiveOverlay => _activeOverlay;
+
+    /// <summary>
+    ///     <para>当前面板的上一级返回目标；直接从标题栏或侧栏打开时为 None。</para>
+    ///     <para>The return target for the active panel; None when opened directly from the title bar or sidebar.</para>
+    /// </summary>
+    public OverlayKind OverlayReturnTarget => _overlayReturnTarget;
+
+    /// <summary>
+    ///     <para>当前面板是否应显示返回按钮。</para>
+    ///     <para>Whether the active panel should display a back button.</para>
+    /// </summary>
+    public bool HasOverlayReturn => _overlayReturnTarget != OverlayKind.None;
+
+    /// <summary>
+    ///     <para>是否有任意窗口内面板处于打开状态。</para>
+    ///     <para>Whether any in-window panel is currently open.</para>
+    /// </summary>
+    public bool IsOverlayOpen => _activeOverlay != OverlayKind.None;
+
+    public bool IsSettingsOpen => _activeOverlay == OverlayKind.Settings;
+    public bool IsAboutOpen    => _activeOverlay == OverlayKind.About;
+    public bool IsLicensesOpen => _activeOverlay == OverlayKind.Licenses;
+    public bool IsUpdateOpen   => _activeOverlay == OverlayKind.Update;
+
+    public AboutViewModel? AboutPanel
+    {
+        get => _aboutPanel;
+        private set => SetProperty(ref _aboutPanel, value);
+    }
+
+    public LicenseViewerViewModel? LicensesPanel
+    {
+        get => _licensesPanel;
+        private set => SetProperty(ref _licensesPanel, value);
+    }
+
+    public UpdateDialogViewModel? UpdatePanel
+    {
+        get => _updatePanel;
+        private set => SetProperty(ref _updatePanel, value);
+    }
 
     /// <summary>
     ///     <para>当前选中页是否为未发送的空白新对话页；驱动顶部「新对话」按钮的激活态。</para>
@@ -350,10 +578,249 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     public bool HasOrganizeNotice => _organizeNotice.Length > 0;
 
+    /// <summary>
+    ///     <para>设置面板是否打开；映射到统一面板状态 ActiveOverlay，不维护独立布尔值。</para>
+    ///     <para>Whether the settings panel is open; projects ActiveOverlay without a separate boolean flag.</para>
+    /// </summary>
     public bool SettingsOpen
     {
-        get => _settingsOpen;
-        set => SetProperty(ref _settingsOpen, value);
+        get => _activeOverlay == OverlayKind.Settings;
+        set
+        {
+            if (value) OpenOverlay(OverlayKind.Settings);
+            else if (_activeOverlay == OverlayKind.Settings) CloseOverlay();
+        }
+    }
+
+    /// <summary>
+    ///     <para>侧栏折叠按钮在标题栏内，面板打开期间始终保持可用；仅退出流程期间禁用。</para>
+    ///     <para>The sidebar toggle lives in the title bar and stays enabled while panels are open; disabled only during shutdown.</para>
+    /// </summary>
+    public bool IsSidebarToggleEnabled => !_closing;
+
+    /// <summary>
+    ///     <para>标题栏新建对话按钮在面板打开期间保持可用；仅退出流程期间禁用。</para>
+    ///     <para>The title-bar new-conversation button stays enabled while panels are open; disabled only during shutdown.</para>
+    /// </summary>
+    public bool IsNewConversationEnabled => !_closing;
+
+    /// <summary>
+    ///     <para>帮助菜单在面板打开期间仍可用；仅退出流程期间禁用。</para>
+    ///     <para>The help menu stays available while panels are open; disabled only during shutdown.</para>
+    /// </summary>
+    public bool IsHelpMenuEnabled => !_closing;
+
+    /// <summary>
+    ///     <para>打开指定的窗口内面板；重复打开当前面板时复用实例并保留返回状态，切换时统一执行离开清理。</para>
+    ///     <para>
+    ///         Opens the requested in-window panel; re-opening the active panel reuses its instance and preserves the
+    ///         return target, while switching runs unified leave cleanup.
+    ///     </para>
+    /// </summary>
+    public void OpenOverlay(OverlayKind kind, OverlayKind returnTarget = OverlayKind.None)
+    {
+        if (kind == OverlayKind.None)
+        {
+            CloseOverlay();
+            return;
+        }
+
+        if (_closing) return;
+
+        IsHelpMenuOpen            = false;
+        IsSidebarSettingsMenuOpen = false;
+        if (SelectedSession is { } session)
+        {
+            session.IsModelMenuOpen      = false;
+            session.IsWorkspaceMenuOpen  = false;
+            session.IsPermissionMenuOpen = false;
+        }
+
+        // 已处于目标面板时直接复用当前实例与返回导航，避免重复创建 ViewModel 或重复发起异步请求。
+        if (_activeOverlay == kind) return;
+
+        LeaveCurrentOverlay(kind);
+
+        switch (kind)
+        {
+            case OverlayKind.About:
+                AboutPanel ??= new AboutViewModel();
+                break;
+            case OverlayKind.Licenses:
+                LicensesPanel = new LicenseViewerViewModel(
+                    OpenLicenseFileAsync, CopyOverlayTextAsync, LicenseDocumentLoaderOverride);
+                break;
+            case OverlayKind.Update:
+                Func<bool, CancellationToken, Task<UpdateCheckResult>> checkDelegate =
+                    UpdateCheckWithRefreshOverride ??
+                    (UpdateCheckOverride is { } legacyCheck
+                        ? (_, token) => legacyCheck(token)
+                        : CheckWithSavedNetworkAsync);
+                UpdatePanel = new UpdateDialogViewModel(checkDelegate, OpenReleasePage);
+                break;
+        }
+
+        _overlayReturnTarget = returnTarget;
+        _activeOverlay       = kind;
+        NotifyOverlayChanged();
+    }
+
+    private void LeaveCurrentOverlay(OverlayKind? nextKind)
+    {
+        switch (_activeOverlay)
+        {
+            case OverlayKind.Settings:
+                Settings.PrepareClose();
+                break;
+            case OverlayKind.Licenses:
+                LicensesPanel?.CancelLoad();
+                LicensesPanel = null;
+                break;
+            case OverlayKind.Update:
+                UpdatePanel?.Dispose();
+                UpdatePanel = null;
+                break;
+            case OverlayKind.About:
+                if (nextKind is not (OverlayKind.Licenses or OverlayKind.Update))
+                    AboutPanel = null;
+                break;
+        }
+
+        if (nextKind is not (OverlayKind.Licenses or OverlayKind.Update) && nextKind != OverlayKind.About)
+            AboutPanel = null;
+    }
+
+    private void NewConversationFromTitleBar()
+    {
+        if (_closing) return;
+        if (IsOverlayOpen)
+        {
+            CloseOverlay();
+            if (IsOverlayOpen) return;
+        }
+
+        NewConversation();
+    }
+
+    /// <summary>
+    ///     <para>返回上一级面板；没有上一级时关闭整个面板体系。</para>
+    ///     <para>Returns to the previous panel, or closes the overlay host when there is no return target.</para>
+    /// </summary>
+    public void GoBackOverlay()
+    {
+        if (_overlayReturnTarget != OverlayKind.None)
+            OpenOverlay(_overlayReturnTarget);
+        else
+            CloseOverlay();
+    }
+
+    /// <summary>
+    ///     <para>关闭整个面板体系；设置面板走自身 CloseCommand 以保留既有取消/子面板收尾语义。</para>
+    ///     <para>Closes the entire overlay host; settings runs its CloseCommand to preserve existing cleanup semantics.</para>
+    /// </summary>
+    public void CloseOverlay()
+    {
+        if (_activeOverlay == OverlayKind.None) return;
+        if (_activeOverlay == OverlayKind.Settings)
+        {
+            Settings.CloseCommand.Execute(null);
+            return;
+        }
+
+        FinishCloseOverlay();
+    }
+
+    private void FinishCloseOverlay()
+    {
+        if (_activeOverlay == OverlayKind.Settings) Settings.PrepareClose();
+        LicensesPanel?.CancelLoad();
+        LicensesPanel = null;
+        UpdatePanel?.Dispose();
+        UpdatePanel = null;
+        AboutPanel  = null;
+
+        var changed = _activeOverlay != OverlayKind.None || _overlayReturnTarget != OverlayKind.None;
+        _overlayReturnTarget = OverlayKind.None;
+        _activeOverlay       = OverlayKind.None;
+        if (changed) NotifyOverlayChanged();
+    }
+
+    private void NotifyOverlayChanged()
+    {
+        OnPropertyChanged(nameof(ActiveOverlay));
+        OnPropertyChanged(nameof(OverlayReturnTarget));
+        OnPropertyChanged(nameof(HasOverlayReturn));
+        OnPropertyChanged(nameof(IsOverlayOpen));
+        OnPropertyChanged(nameof(IsSettingsOpen));
+        OnPropertyChanged(nameof(IsAboutOpen));
+        OnPropertyChanged(nameof(IsLicensesOpen));
+        OnPropertyChanged(nameof(IsUpdateOpen));
+        OnPropertyChanged(nameof(SettingsOpen));
+    }
+
+    private Task<string> OpenLicenseFileAsync(LicenseDocument document)
+    {
+        try
+        {
+            return Task.Run(() => LicenseFileOpener.RevealInFileManager(document));
+        }
+        catch (Exception exception)
+        {
+            Notice = $"无法打开本地文件：{exception.Message}";
+            return Task.FromResult(string.Empty);
+        }
+    }
+
+    private async Task CopyOverlayTextAsync(string text)
+    {
+        if (CopyTextHandler is not { } handler)
+            throw new InvalidOperationException("无法访问系统剪贴板。");
+        await handler(text);
+    }
+
+    private async Task<UpdateCheckResult> CheckWithSavedNetworkAsync(bool forceRefresh, CancellationToken token)
+    {
+        NetworkSettings networkSettings;
+        try
+        {
+            await Network.EnsureLoadedAsync();
+            networkSettings = Network.SavedNetworkSettings;
+        }
+        catch (Exception exception)
+        {
+            return UpdateCheckResult.Failed($"无法读取已保存的网络设置，已取消更新检查：{exception.Message}");
+        }
+
+        return await GitHubReleaseUpdateChecker.CheckAsync(
+            AppEnvironmentInfo.DisplayVersion, networkSettings, new WindowsCredentialStore(), token, forceRefresh);
+    }
+
+    private void OpenReleasePage(string url)
+    {
+        try
+        {
+            ExternalLinkLauncher.Open(url);
+        }
+        catch (Exception exception)
+        {
+            Notice = $"无法打开发布页：{exception.Message}";
+        }
+    }
+
+    /// <summary>
+    ///     <para>窗口最大化按钮的当前提示文案（最大化或还原）。</para>
+    ///     <para>The current tooltip text of the maximize/restore button.</para>
+    /// </summary>
+    public string MaximizeButtonName => "最大化";
+
+    /// <summary>
+    ///     <para>帮助下拉菜单是否打开；与侧栏状态独立。</para>
+    ///     <para>Whether the help drop-down menu is open; independent of the sidebar state.</para>
+    /// </summary>
+    public bool IsHelpMenuOpen
+    {
+        get => _isHelpMenuOpen;
+        set => SetProperty(ref _isHelpMenuOpen, value);
     }
 
     /// <summary>项目重命名弹窗是否打开（组头菜单打开，浅失焦或取消关闭）。</summary>
@@ -529,6 +996,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task ShutdownAsync()
     {
         _closing = true;
+        OnPropertyChanged(nameof(IsSidebarToggleEnabled));
+        OnPropertyChanged(nameof(IsNewConversationEnabled));
+        OnPropertyChanged(nameof(IsHelpMenuEnabled));
+        // 退出时立即关闭面板并取消在途的更新检查或版权文档加载。
+        FinishCloseOverlay();
         List<Exception> errors = [];
         try
         {
@@ -2459,6 +2931,39 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     /// <summary>
+    ///     <para>切换侧栏折叠状态，关闭依赖侧栏定位的弹出菜单，并保存该偏好。</para>
+    ///     <para>Toggles sidebar collapse, closes popups anchored inside the sidebar, and saves the preference.</para>
+    /// </summary>
+    private void ToggleSidebar()
+    {
+        if (_closing) return;
+        IsSidebarCollapsed = !IsSidebarCollapsed;
+        if (!SidebarPreferencesReady) return;
+        QueueSidebarPreferencesSave(true);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         记录用户主动调整的侧栏宽度（DIP）；仅在用户完成一次拖拽时调用，窗口缩放、最大化、
+    ///         折叠与展开造成的自动宽度变化不会到达此处。
+    ///     </para>
+    ///     <para>
+    ///         Records the sidebar width the user explicitly chose in DIPs; only invoked when the user finishes a
+    ///         drag, so automatic width changes from resizing, maximizing, collapsing and expanding never reach here.
+    ///     </para>
+    /// </summary>
+    public void SetPreferredSidebarWidth(double width)
+    {
+        if (double.IsNaN(width) || double.IsInfinity(width) || width <= 0) return;
+        if (Math.Abs((_sidebarPreferences.PreferredSidebarWidth ?? double.NaN) - width) <= 0.01) return;
+
+        _sidebarPreferences = _sidebarPreferences with { PreferredSidebarWidth = Math.Round(width) };
+        OnPropertyChanged(nameof(PreferredSidebarWidth));
+        if (!SidebarPreferencesReady) return;
+        QueueSidebarPreferencesSave(true);
+    }
+
+    /// <summary>
     ///     <para>选择纯会话或项目分类显示，并保留会话与项目各自的置顶状态。</para>
     ///     <para>Selects flat sessions or project grouping while retaining session and project pin states.</para>
     /// </summary>
@@ -2869,6 +3374,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(IsProjectMode));
         OnPropertyChanged(nameof(IsManualProjectOrder));
         OnPropertyChanged(nameof(SidebarPreferencesReady));
+        OnPropertyChanged(nameof(IsSidebarCollapsed));
+        OnPropertyChanged(nameof(IsSidebarExpanded));
+        OnPropertyChanged(nameof(ToggleSidebarToolTip));
+        OnPropertyChanged(nameof(ToggleSidebarAutomationName));
+        OnPropertyChanged(nameof(PreferredSidebarWidth));
     }
 
     /// <summary>
