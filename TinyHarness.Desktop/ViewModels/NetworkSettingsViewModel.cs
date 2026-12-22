@@ -298,6 +298,22 @@ public sealed class NetworkSettingsViewModel : SettingsSectionViewModel
     /// </summary>
     public Task LoadAsync() => _autoSave.ExecuteAsync(LoadCoreAsync);
 
+    /// <summary>
+    ///     <para>尚未读取可信网络设置时读取一次；已加载时保持当前配置与草稿不变。</para>
+    ///     <para>Loads trusted network settings once when not yet loaded; keeps the current config and drafts otherwise.</para>
+    /// </summary>
+    internal async Task EnsureLoadedAsync()
+    {
+        if (_hasLoaded) return;
+        await LoadAsync();
+    }
+
+    /// <summary>
+    ///     <para>当前已保存的可信网络设置快照；未加载时返回默认系统代理配置。</para>
+    ///     <para>The currently saved trusted network settings snapshot; defaults to the system proxy before loading.</para>
+    /// </summary>
+    internal NetworkSettings SavedNetworkSettings => CurrentNetwork();
+
     private async Task LoadCoreAsync()
     {
         _isUpdating = true;

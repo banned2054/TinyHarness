@@ -45,6 +45,21 @@ public static class ProviderTransportFactory
                                               ICredentialStore? credentials = null) =>
         CreateHttpClient(NetworkRouteResolver.Resolve(settings, providerOverride), credentials);
 
+    /// <summary>
+    ///     <para>
+    ///         创建不跟随重定向、遵循相同网络路由的 HTTP 客户端，供固定目标的只读查询（如更新检查）使用，
+    ///         避免重定向把请求带离预期主机。
+    ///     </para>
+    ///     <para>
+    ///         Creates an HTTP client that does not follow redirects while using the same route rules, for read-only
+    ///         queries against a fixed target (such as update checks) so redirects cannot move requests off the expected
+    ///         host.
+    ///     </para>
+    /// </summary>
+    internal static HttpClient CreateHttpClientWithoutRedirects(NetworkSettings?  settings,
+                                                                ICredentialStore? credentials = null) =>
+        CreateHttpClient(NetworkRouteResolver.Resolve(settings, null), credentials, allowRedirects: false);
+
     private static HttpClient CreateHttpClient(ResolvedNetworkRoute route, ICredentialStore? credentials,
                                                bool limitImageBodies = false, bool allowRedirects = true)
     {
