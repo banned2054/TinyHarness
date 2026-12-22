@@ -712,6 +712,59 @@ public sealed class DesktopBottomFollowTests
         });
     }
 
+    [Test]
+    public void WidthReflowKeepsBottomWhenFollowingAndReadingAnchorWhenManual()
+    {
+        Run(window =>
+        {
+            // 可换行文本列：宽度变化引起高度重排，对应侧栏折叠/展开导致的会话区重排。
+            var items = new StackPanel();
+            for (var index = 0; index < 12; index++)
+                items.Children.Add(new TextBlock
+                {
+                    Text         = $"消息 {index} " + new string('字', 120),
+                    TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+                    Margin       = new Thickness(0, 0, 0, 8)
+                });
+            var viewer = new BottomFollowScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalScrollBarVisibility   = ScrollBarVisibility.Auto,
+                Content                       = items
+            };
+            var host = new Border { Width = 420, Height = 400, Child = viewer };
+            window.Content = host;
+            window.UpdateLayout();
+            Drain();
+
+            Assert.That(Bottom(viewer), Is.GreaterThan(0), "内容应可滚动。");
+            Assert.That(viewer.Offset.Y, Is.EqualTo(Bottom(viewer)).Within(1), "初始加载位于底部。");
+
+            // 侧栏展开 -> 会话区变窄：换行增多，仍处于追底。
+            host.Width = 320;
+            window.UpdateLayout();
+            viewer.UpdateLayout();
+            Drain();
+            Assert.That(viewer.Offset.Y, Is.EqualTo(Bottom(viewer)).Within(1), "列变窄重排后仍追底。");
+
+            // 手动上滚进入阅读，再切到更宽列：阅读锚点保持。
+            Wheel(window, viewer, 20);
+            var anchor = items.Children.OfType<TextBlock>().First(child =>
+            {
+                var y = child.TranslatePoint(default, viewer)?.Y;
+                return y >= 0 && y < viewer.Viewport.Height - 1;
+            });
+            var before = anchor.TranslatePoint(default, viewer)!.Value.Y;
+            host.Width = 560;
+            window.UpdateLayout();
+            viewer.UpdateLayout();
+            Drain();
+            Assert.That(viewer.Offset.Y, Is.LessThan(Bottom(viewer) - 1), "阅读状态不因宽度变化恢复追底。");
+            Assert.That(anchor.TranslatePoint(default, viewer)!.Value.Y, Is.EqualTo(before).Within(2),
+                        "换行重排后当前阅读行保持可见。");
+        });
+    }
+
     // ---------- 辅助 ----------
 
     private sealed class Timeline
