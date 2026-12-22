@@ -32,6 +32,7 @@ internal sealed class ProcessOutputDecoder(IProcessOutputCapture capture, Encodi
     private Decoder?  _decoder;
 
     private Encoding Fallback => _fallback ??= PlatformFallback();
+    private bool MayBeDoubleByte => !_hasWideScalar && !Fallback.IsSingleByte && Fallback.CodePage != Encoding.UTF8.CodePage;
 
     /// <summary>
     ///     <para>消费一个字节块；空块和未完成的字符都不表示流结束。</para>
@@ -125,9 +126,10 @@ internal sealed class ProcessOutputDecoder(IProcessOutputCapture capture, Encodi
 
     /// <summary>
     ///     <para>通常在行末或 12 字节时决定。若非 ASCII 标量均为双字节，且本地编码也支持双字节，
-    ///     ASCII 间隔不提供区分依据，最多延迟一个输出块。已验证的字节不重复扫描。</para>
+    ///     ASCII 间隔不提供区分依据，最多延迟一个输出块。仅在流末残片仍有歧义时严格校验回退编码。</para>
     ///     <para>Normally decides at a line break or 12 bytes. If all non-ASCII scalars still align with legacy
-    ///     double-byte characters, ASCII gaps add no evidence. Hold at most one block, scanning each scalar once.</para>
+    ///     double-byte characters, ASCII gaps add no evidence. Hold at most one block and check the fallback
+    ///     strictly only for an ambiguous incomplete sequence at EOF.</para>
     /// </summary>
     private Encoding? Probe(ReadOnlySpan<byte> bytes, bool final)
     {
@@ -137,7 +139,7 @@ internal sealed class ProcessOutputDecoder(IProcessOutputCapture capture, Encodi
             var status = Rune.DecodeFromUtf8(bytes[_validated..], out var rune, out var consumed);
             if (status == OperationStatus.NeedMoreData)
             {
-                if (final && _validated == 0) return Fallback;
+                if (final && (_validated == 0 || (MayBeDoubleByte && CanDecodeFallback(bytes)))) return Fallback;
                 break;
             }
 
@@ -149,12 +151,30 @@ internal sealed class ProcessOutputDecoder(IProcessOutputCapture capture, Encodi
 
         if (final || bytes.Length == BlockSize) return Encoding.UTF8;
         if (!decide) return null;
-        if (_hasWideScalar || Fallback.IsSingleByte || Fallback.CodePage == Encoding.UTF8.CodePage)
-            return Encoding.UTF8;
+        if (!MayBeDoubleByte) return Encoding.UTF8;
 
         // 例如 CP936 的“目录”与 UTF-8 的“Ŀ¼”字节完全相同，路径、空格和换行都无法消歧。
         if (bytes.Length == _prefix.Length) Array.Resize(ref _prefix, BlockSize);
         return null;
+    }
+
+    /// <summary>
+    ///     <para>确认整段待定字节可由本地编码无替换地解码，不改变共享编码或流式解码器。</para>
+    ///     <para>Checks the entire pending prefix without replacements or changes to the shared encoding or stream decoder.</para>
+    /// </summary>
+    private bool CanDecodeFallback(ReadOnlySpan<byte> bytes)
+    {
+        var strict = (Encoding)Fallback.Clone();
+        strict.DecoderFallback = DecoderFallback.ExceptionFallback;
+        try
+        {
+            _ = strict.GetCharCount(bytes);
+            return true;
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
     }
 
     /// <summary>

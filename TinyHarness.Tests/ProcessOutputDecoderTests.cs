@@ -52,6 +52,34 @@ public class ProcessOutputDecoderTests
     public Task AmbiguousPrefixPreservesValidUtf8(string text) => AssertAllSplitsAsync(Encoding.UTF8.GetBytes(text), text);
 
     /// <summary>
+    ///     <para>在每个位置切成两段。末尾两字节可组成 GBK 字符，若再收到一个字节则组成完整 UTF-8。</para>
+    ///     <para>Splits at every boundary. The last pair completes a GBK character unless another byte completes UTF-8.</para>
+    /// </summary>
+    [TestCase(0)]
+    [TestCase(1)]
+    [TestCase(2)]
+    [TestCase(3)]
+    [TestCase(4)]
+    [TestCase(5)]
+    [TestCase(6)]
+    public async Task AmbiguousTailWaitsForEofOrUtf8Continuation(int split)
+    {
+        byte[] bytes = [0xC4, 0xBF, 0xC2, 0xBC, 0xE4, 0xB8];
+        using var assertions = Assert.EnterMultipleScope();
+        foreach (var continued in new[] { false, true })
+        {
+            var capture = new RecordingOutputCapture();
+            var decoder = new ProcessOutputDecoder(capture, fallbackEncoding : Gbk);
+            await decoder.AppendAsync(bytes.AsMemory(0, split), default);
+            await decoder.AppendAsync(bytes.AsMemory(split), default);
+            Assert.That(capture.Chunks, Is.Empty);
+            if (continued) await decoder.AppendAsync(new byte[] { 0xAD }, default);
+            await decoder.FlushAsync(default);
+            Assert.That(capture.Content, Is.EqualTo(continued ? "Ŀ¼中" : "目录涓"));
+        }
+    }
+
+    /// <summary>
     ///     <para>歧义不能无限延迟输出。硬上限恰好拆开 UTF-8 标量时须保留其未完成部分。</para>
     ///     <para>Ambiguity must not stall output indefinitely. Preserve a scalar split by the hard limit.</para>
     /// </summary>
@@ -138,6 +166,8 @@ public class ProcessOutputDecoderTests
         await AssertAllSplitsAsync([.. Encoding.UTF8.Preamble, 0xB2, 0xE2], "\uFFFD\uFFFD");
         await AssertAllSplitsAsync([.. "😀😀😀"u8, 0xB2, 0xE2], "😀😀😀\uFFFD\uFFFD");
         await AssertAllSplitsAsync([.. "中文"u8, 0xE4], "中文\uFFFD");
+        await AssertAllSplitsAsync([.. "Ŀ¼"u8, 0xE4], "Ŀ¼\uFFFD");
+        await AssertAllSplitsAsync([.. "Ŀ¼"u8, 0xE4, 0xB8], "Ŀ¼\uFFFD", Encoding.UTF8);
         await AssertAllSplitsAsync([0xE4], "\uFFFD", Encoding.UTF8);
     }
 
