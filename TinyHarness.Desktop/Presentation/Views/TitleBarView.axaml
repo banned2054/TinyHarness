@@ -1,0 +1,157 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.TitleBarView"
+             x:DataType="vm:MainWindowViewModel"
+             mc:Ignorable="d" d:DesignWidth="880" d:DesignHeight="36">
+    <!-- 一体化自绘标题栏：与侧栏共用 SidebarBackgroundBrush，无内部分割线。
+         左侧功能按钮为可交互装饰元素（输入按客户区处理，能正常触发 Click 与悬停）；
+         中部为连续拖拽区（映射 HTCAPTION，交给系统拖动、双击最大化/还原与向下拖回）；
+         右侧 caption 按钮映射 HTMINBUTTON/HTMAXBUTTON/HTCLOSE 保留 Windows 11 Snap Layouts，
+         同时挂 Click：自定义窗口装饰下指针按下会被重定向为客户区事件，Click 负责真正执行，
+         系统不会与这里重复动作。 -->
+    <Panel>
+        <Grid ColumnDefinitions="Auto,*,Auto" Background="{DynamicResource SidebarBackgroundBrush}">
+            <StackPanel x:Name="LeadingButtons" Grid.Column="0"
+                        Orientation="Horizontal" VerticalAlignment="Center"
+                        Margin="8,0,0,0" Spacing="2"
+                        WindowDecorationProperties.ElementRole="DecorationsElement"
+                        Background="Transparent">
+                <Button x:Name="ToggleSidebarButton" Classes="titlebar-icon"
+                        Click="OnToggleSidebarClick"
+                        IsEnabled="{Binding IsSidebarToggleEnabled}"
+                        AutomationProperties.Name="{Binding ToggleSidebarAutomationName}"
+                        ToolTip.Tip="{Binding ToggleSidebarToolTip}">
+                    <Path Data="{StaticResource Icon.SidebarPanel}"
+                          Width="16" Height="16" Stretch="None"
+                          Stroke="{DynamicResource DropdownForegroundBrush}" StrokeThickness="1.3"
+                          StrokeLineCap="Round" StrokeJoin="Round" />
+                </Button>
+                <Button x:Name="NewConversationButton" Classes="titlebar-icon"
+                        IsVisible="{Binding IsSidebarCollapsed}"
+                        IsEnabled="{Binding IsNewConversationEnabled}"
+                        Command="{Binding NewSessionFromTitleBarCommand}"
+                        AutomationProperties.Name="新对话"
+                        ToolTip.Tip="新对话">
+                    <Path Data="{StaticResource Icon.NewChatOutlineMedium}"
+                          Width="16" Height="16" Stretch="None"
+                          Stroke="{DynamicResource DropdownForegroundBrush}" StrokeThickness="1.3"
+                          StrokeLineCap="Round" StrokeJoin="Round" />
+                </Button>
+                <Button x:Name="HelpButton" Classes="titlebar-text"
+                        Click="OnHelpButtonClick"
+                        IsEnabled="{Binding IsHelpMenuEnabled}"
+                        AutomationProperties.Name="帮助"
+                        ToolTip.Tip="帮助">
+                    <StackPanel Orientation="Horizontal" Spacing="4">
+                        <TextBlock Text="帮助" VerticalAlignment="Center" />
+                        <Path Data="{StaticResource Icon.DropdownChevron}"
+                              Width="8" Height="4" Stretch="None"
+                              Stroke="{DynamicResource DropdownForegroundBrush}" StrokeThickness="1.5"
+                              VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+
+            <!-- 中部连续拖拽区：ElementRole=TitleBar 映射 HTCAPTION，交给系统处理拖动、双击最大化/还原、
+                 最大化后向下拖回与 Snap。业务按钮在左侧栈内，不与此区域重叠。 -->
+            <Border x:Name="DragRegion" Grid.Column="1"
+                    Background="Transparent"
+                    WindowDecorationProperties.ElementRole="TitleBar" />
+
+            <StackPanel x:Name="CaptionButtons" Grid.Column="2"
+                        Orientation="Horizontal"
+                        VerticalAlignment="Stretch"
+                        WindowDecorationProperties.ElementRole="DecorationsElement"
+                        Background="Transparent">
+                <Button x:Name="MinimizeButton" Classes="caption-button"
+                        Click="OnMinimizeClick"
+                        WindowDecorationProperties.ElementRole="MinimizeButton"
+                        AutomationProperties.Name="最小化"
+                        ToolTip.Tip="最小化">
+                    <Path Data="{StaticResource Icon.CaptionMinimize}"
+                          Width="10" Height="10" Stretch="Uniform" Fill="{DynamicResource DropdownForegroundBrush}" />
+                </Button>
+                <Button x:Name="MaximizeButton" Classes="caption-button"
+                        Click="OnMaximizeClick"
+                        WindowDecorationProperties.ElementRole="MaximizeButton"
+                        AutomationProperties.Name="最大化"
+                        ToolTip.Tip="最大化">
+                    <Path x:Name="MaximizeGlyph" Data="{StaticResource Icon.CaptionMaximize}"
+                          Width="10" Height="10" Stretch="Uniform" Fill="{DynamicResource DropdownForegroundBrush}" />
+                </Button>
+                <Button x:Name="CloseButton" Classes="caption-button caption-close"
+                        Click="OnCloseClick"
+                        WindowDecorationProperties.ElementRole="CloseButton"
+                        AutomationProperties.Name="关闭"
+                        ToolTip.Tip="关闭">
+                    <Path Data="{StaticResource Icon.CaptionClose}"
+                          Width="10" Height="10" Stretch="Uniform" Fill="{DynamicResource DropdownForegroundBrush}" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- 帮助下拉菜单：与通用 popup-surface/popup-item 视觉一致；外点或 Esc 关闭，选中后先关闭再执行。 -->
+        <Popup x:Name="HelpMenuPopup" Classes="dropdown-popup"
+               PlacementTarget="{Binding #HelpButton}"
+               Placement="BottomEdgeAlignedLeft" VerticalOffset="-4"
+               IsOpen="{Binding IsHelpMenuOpen, Mode=TwoWay}"
+               IsLightDismissEnabled="True">
+            <Border Classes="popup-surface" Width="216" Padding="6">
+                <StackPanel x:Name="HelpMenuItems">
+                    <Button x:Name="CheckUpdatesMenuItem" Classes="popup-item"
+                            Click="OnCheckUpdatesClick"
+                            AutomationProperties.Name="检查更新">
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                            <Panel Classes="popup-icon">
+                                <Path Data="{StaticResource Icon.ArrowCircleDownOutline}"
+                                      Stroke="{DynamicResource PopupMutedForegroundBrush}"
+                                      StrokeThickness="1.1" StrokeLineCap="Round" StrokeJoin="Round" />
+                            </Panel>
+                            <TextBlock Grid.Column="1" Text="检查更新…" VerticalAlignment="Center" />
+                        </Grid>
+                    </Button>
+                    <Border Classes="popup-divider" Margin="8,5" />
+                    <Button x:Name="GitHubRepositoryMenuItem" Classes="popup-item"
+                            Click="OnGitHubRepositoryClick"
+                            AutomationProperties.Name="GitHub 仓库">
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                            <Panel Classes="popup-icon">
+                                <Path Data="{StaticResource Icon.GitHubMark}"
+                                      Fill="{DynamicResource PopupMutedForegroundBrush}" />
+                            </Panel>
+                            <TextBlock Grid.Column="1" Text="GitHub 仓库" VerticalAlignment="Center" />
+                        </Grid>
+                    </Button>
+                    <Button x:Name="ThirdPartyNoticesMenuItem" Classes="popup-item"
+                            Click="OnThirdPartyNoticesClick"
+                            AutomationProperties.Name="第三方开源声明">
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                            <Panel Classes="popup-icon">
+                                <Path Data="{StaticResource Icon.DocumentTextOutline}"
+                                      Stroke="{DynamicResource PopupMutedForegroundBrush}"
+                                      StrokeThickness="1.1" StrokeLineCap="Round" StrokeJoin="Round" />
+                            </Panel>
+                            <TextBlock Grid.Column="1" Text="第三方开源声明" VerticalAlignment="Center" />
+                        </Grid>
+                    </Button>
+                    <Border Classes="popup-divider" Margin="8,5" />
+                    <Button x:Name="AboutMenuItem" Classes="popup-item"
+                            Click="OnAboutClick"
+                            AutomationProperties.Name="关于 TinyHarness">
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                            <Panel Classes="popup-icon">
+                                <Path Data="{StaticResource Icon.InfoOutline}"
+                                      Stroke="{DynamicResource PopupMutedForegroundBrush}"
+                                      StrokeThickness="1.1" StrokeLineCap="Round" StrokeJoin="Round" />
+                            </Panel>
+                            <TextBlock Grid.Column="1" Text="关于 TinyHarness" VerticalAlignment="Center" />
+                        </Grid>
+                    </Button>
+                </StackPanel>
+            </Border>
+        </Popup>
+    </Panel>
+</UserControl>

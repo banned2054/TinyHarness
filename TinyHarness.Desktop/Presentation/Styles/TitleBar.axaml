@@ -1,0 +1,134 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- 一体化标题栏样式：与侧栏共用 SidebarBackgroundBrush，无额外分割线。
+         左侧功能图标按钮与帮助文字按钮采用透明底、轻圆柱悬停；右侧 caption 按钮
+         沿用系统关闭按钮的红色悬停观感。 -->
+
+    <!-- 左侧功能图标按钮：34×28 命中区，圆角 4，常态透明融入标题栏底色。 -->
+    <Style Selector="Button.titlebar-icon">
+        <Setter Property="Width" Value="34" />
+        <Setter Property="Height" Value="28" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="4" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource DropdownForegroundBrush}" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate>
+                    <Border x:Name="PART_Surface"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style Selector="Button.titlebar-icon:pointerover /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SidebarIconHoverBrush}" />
+    </Style>
+    <Style Selector="Button.titlebar-icon:pressed /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SessionSelectedBrush}" />
+    </Style>
+    <Style Selector="Button.titlebar-icon:focus-visible /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SidebarIconHoverBrush}" />
+    </Style>
+    <Style Selector="Button.titlebar-icon:disabled">
+        <Setter Property="Opacity" Value="0.4" />
+    </Style>
+
+    <!-- 帮助文字按钮：35×28，左侧文字「帮助」右侧下拉箭头。 -->
+    <Style Selector="Button.titlebar-text">
+        <Setter Property="Height" Value="28" />
+        <Setter Property="Padding" Value="8,0" />
+        <Setter Property="CornerRadius" Value="4" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource DropdownForegroundBrush}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate>
+                    <Border x:Name="PART_Surface"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style Selector="Button.titlebar-text:pointerover /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SidebarIconHoverBrush}" />
+    </Style>
+    <Style Selector="Button.titlebar-text:pressed /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SessionSelectedBrush}" />
+    </Style>
+    <Style Selector="Button.titlebar-text:focus-visible /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SidebarIconHoverBrush}" />
+    </Style>
+    <Style Selector="Button.titlebar-text:disabled">
+        <Setter Property="Opacity" Value="0.4" />
+    </Style>
+
+    <!-- 右侧 caption 按钮：标准 46×36 命中格（Windows 11 标准），关闭按钮红色悬停。 -->
+    <Style Selector="Button.caption-button">
+        <Setter Property="Width" Value="46" />
+        <Setter Property="Height" Value="36" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate>
+                    <Border x:Name="PART_Surface"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style Selector="Button.caption-button:pointerover /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SidebarIconHoverBrush}" />
+    </Style>
+    <Style Selector="Button.caption-button:pressed /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SessionSelectedBrush}" />
+    </Style>
+    <Style Selector="Button.caption-button:focus-visible /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource SidebarIconHoverBrush}" />
+    </Style>
+    <Style Selector="Button.caption-button.caption-close:pointerover /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource TitleBarCloseHoverBrush}" />
+    </Style>
+    <Style Selector="Button.caption-button.caption-close:pressed /template/ Border#PART_Surface">
+        <Setter Property="Background" Value="{DynamicResource TitleBarClosePressedBrush}" />
+    </Style>
+    <Style Selector="Button.caption-button:disabled">
+        <Setter Property="Opacity" Value="0.4" />
+    </Style>
+</Styles>

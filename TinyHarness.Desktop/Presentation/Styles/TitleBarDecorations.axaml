@@ -1,0 +1,30 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:templates="using:Avalonia.Markup.Xaml.Templates">
+    <!--
+      窗口装饰主题覆盖：保留 ExtendClientAreaToDecorationsHint 带来的原生窗口样式
+      （WS_CAPTION/WS_THICKFRAME、Windows 11 圆角/阴影、Snap Layouts 与边缘缩放），
+      但标题栏与窗口控制按钮全部由应用自绘。此处的 WindowDrawnDecorations 模板只放
+      占位背景与拖拽区，不包含系统标题文字和系统按钮，避免出现两套控制按钮。
+      WindowDecorationProperties.ElementRole 仍按控件角色参与 Win32 命中测试。
+    -->
+
+    <!-- 窗口装饰内容：提供空白的 Underlay/Overlay，全部视觉交给应用自绘标题栏。 -->
+    <templates:WindowDrawnDecorationsTemplate x:Key="TitleBar.DecorationsTemplate">
+        <WindowDrawnDecorationsContent>
+            <WindowDrawnDecorationsContent.Underlay>
+                <Panel IsHitTestVisible="False" Background="Transparent" />
+            </WindowDrawnDecorationsContent.Underlay>
+            <WindowDrawnDecorationsContent.Overlay>
+                <Panel IsHitTestVisible="False" Background="Transparent" />
+            </WindowDrawnDecorationsContent.Overlay>
+        </WindowDrawnDecorationsContent>
+    </templates:WindowDrawnDecorationsTemplate>
+
+    <ControlTheme x:Key="TitleBarDecorationsTheme" TargetType="WindowDrawnDecorations">
+        <Setter Property="DefaultTitleBarHeight" Value="36" />
+        <Setter Property="DefaultFrameThickness" Value="0" />
+        <Setter Property="DefaultShadowThickness" Value="0" />
+        <Setter Property="Template" Value="{StaticResource TitleBar.DecorationsTemplate}" />
+    </ControlTheme>
+</ResourceDictionary>

@@ -16,6 +16,8 @@
         <StyleInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/Composer.axaml" />
         <StyleInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/Settings.axaml" />
         <StyleInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/Dropdowns.axaml" />
+        <StyleInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/TitleBar.axaml" />
+        <StyleInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/AboutAndUpdate.axaml" />
     </Application.Styles>
     <Application.Resources>
         <ResourceDictionary>
@@ -23,6 +25,7 @@
                 <ResourceInclude Source="avares://LiveMarkdown.Avalonia/Defaults.axaml" />
                 <ResourceInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/ThemeResources.axaml" />
                 <ResourceInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/Icons.axaml" />
+                <ResourceInclude Source="avares://TinyHarness.Desktop/Presentation/Styles/TitleBarDecorations.axaml" />
             </ResourceDictionary.MergedDictionaries>
         </ResourceDictionary>
     </Application.Resources>
