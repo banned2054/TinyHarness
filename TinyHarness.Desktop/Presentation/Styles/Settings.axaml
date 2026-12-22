@@ -1,20 +1,10 @@
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- 应用内设置面板样式：居中 modal 壳、左导航、通用行、供应商/模型卡与弹层下拉。
+    <!-- 应用内设置面板样式：左导航、通用行、供应商/模型卡与弹层下拉；
+         遮罩与面板外框统一由 OverlayHostView 的 overlay-mask / overlay-panel 承担。
          颜色一律引用 ThemeResources.axaml 的语义资源（Popup*/Composer*/Session*/Settings* 系列复用
          既有层级语义，SettingsPanelBackgroundBrush 承担面板独立表面，SettingsEntry* 承担条目卡片）。 -->
 
-    <!-- 遮罩：约 24% 黑，点击关闭由视图 code-behind 承担。 -->
-    <Style Selector="Border.settings-mask">
-        <Setter Property="Background" Value="#C03B3B3B" />
-    </Style>
-    <!-- 面板表面：共享面板圆角、柔和投影、裁剪内容。 -->
-    <Style Selector="Border.settings-panel">
-        <Setter Property="Background" Value="{DynamicResource SettingsPanelBackgroundBrush}" />
-        <Setter Property="CornerRadius" Value="{DynamicResource AppPanelCornerRadius}" />
-        <Setter Property="BoxShadow" Value="0 18 48 8 #66000000" />
-        <Setter Property="ClipToBounds" Value="True" />
-    </Style>
     <!-- 删除确认消息框：复用侧栏项目删除面板的紧凑尺寸（340×内容高），仅补居中定位。 -->
     <Style Selector="Border.settings-confirm-dialog">
         <Setter Property="Width" Value="340" />
@@ -231,10 +221,12 @@
         <Setter Property="BorderBrush" Value="{DynamicResource PopupDangerHoverBrush}" />
         <Setter Property="Foreground" Value="{DynamicResource DangerTextBrush}" />
     </Style>
-    <!-- 头部关闭图标按钮：28×28。 -->
+    <!-- 头部关闭图标按钮：28×28。显式设置 MinWidth/MinHeight 避免 Fluent 默认模板改变命中区与图标居中性。 -->
     <Style Selector="Button.settings-close-icon">
         <Setter Property="Width" Value="28" />
         <Setter Property="Height" Value="28" />
+        <Setter Property="MinWidth" Value="28" />
+        <Setter Property="MinHeight" Value="28" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="CornerRadius" Value="{DynamicResource AppPillCornerRadius}" />
         <Setter Property="BorderThickness" Value="0" />
@@ -242,6 +234,9 @@
         <Setter Property="Foreground" Value="{DynamicResource PopupMutedForegroundBrush}" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Button.settings-close-icon:pointerover">
+        <Setter Property="Foreground" Value="{DynamicResource PopupForegroundBrush}" />
     </Style>
     <Style Selector="Button.settings-close-icon:pointerover /template/ ContentPresenter#PART_ContentPresenter">
         <Setter Property="Background" Value="{DynamicResource PopupItemHoverBrush}" />

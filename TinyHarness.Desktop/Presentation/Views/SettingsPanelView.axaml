@@ -5,16 +5,9 @@
              x:Class="TinyHarness.Desktop.Presentation.Views.SettingsPanelView"
              x:DataType="vm:SettingsPanelViewModel"
              Focusable="True">
-    <!-- 应用内居中设置面板（覆盖层，非 Popup）：透明遮罩点击关闭 + 居中 800×700 面板
-         （小窗经 code-behind 钳制 MaxWidth/MaxHeight = 宿主 - 48）。左导航 188px 固定分区
-         （通用/模型/网络/Windows 沙箱），右内容列 header（标题、配置入口与关闭）与滚动内容区。Esc 关闭、
-         打开即聚焦面板根，均由 code-behind 承担；关闭请求经 VM 事件交宿主收起面板。 -->
-    <Grid>
-        <Border Classes="settings-mask" PointerPressed="OnMaskPointerPressed" />
-
-        <Border x:Name="PanelRoot" Classes="settings-panel" Width="800" Height="700"
-                HorizontalAlignment="Center" VerticalAlignment="Center" Focusable="True">
-            <Grid>
+    <!-- 设置面板内容：左导航 188px 固定分区（通用/模型/网络/Windows 沙箱），右内容列 header 与滚动内容区。
+         外层遮罩、居中外框、尺寸钳制与 Esc 统一由 OverlayHostView 承担。 -->
+    <Grid x:Name="PanelRoot" Focusable="True">
                 <Grid ColumnDefinitions="188,*" IsEnabled="{Binding Catalog.IsSettingsContentEnabled}">
 
                     <!-- 左导航：标题「设置」+ 分区列表（纯文字行，无图标）。 -->
@@ -230,7 +223,5 @@
                         </StackPanel>
                     </Border>
                 </Grid>
-            </Grid>
-        </Border>
     </Grid>
 </UserControl>

@@ -86,12 +86,8 @@ public sealed class SettingsPanelViewModel : ObservableObject
         };
         foreach (var section in Sections) section.SelectCommand = new RelayCommand(() => SelectSection(section));
         ActiveSection = General;
-        CloseCommand = new RelayCommand(() =>
-        {
-            Catalog.Editor?.CloseModelPicker();
-            Network.CancelProxyEditCommand.Execute(null);
-            CloseRequested?.Invoke(this, EventArgs.Empty);
-        });
+        // 关闭清理统一由宿主 FinishCloseOverlay / LeaveCurrentOverlay 执行一次，避免重复调用 PrepareClose。
+        CloseCommand = new RelayCommand(() => CloseRequested?.Invoke(this, EventArgs.Empty));
         RetryCommand = new AsyncCommand(() => OpenAsync(), ShowError);
         DismissCommand = new RelayCommand(() =>
         {
@@ -203,6 +199,22 @@ public sealed class SettingsPanelViewModel : ObservableObject
 
         Catalog.Editor?.CloseModelPicker();
         ActiveSection = section;
+    }
+
+    /// <summary>
+    ///     <para>清理设置面板的临时编辑状态（模型选择弹层与代理编辑），不触发关闭事件，供宿主切换面板时复用。</para>
+    ///     <para>
+    ///         Cleans up transient editing state (model picker and proxy edit) without raising CloseRequested, so the
+    ///         host can reuse it when switching panels.
+    ///     </para>
+    /// </summary>
+    internal int PrepareCloseCount { get; private set; }
+
+    internal void PrepareClose()
+    {
+        PrepareCloseCount++;
+        Catalog.Editor?.CloseModelPicker();
+        Network.CancelProxyEditCommand.Execute(null);
     }
 
     private void ShowError(Exception exception)

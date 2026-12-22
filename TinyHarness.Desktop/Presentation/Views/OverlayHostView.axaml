@@ -1,0 +1,55 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             xmlns:views="using:TinyHarness.Desktop.Presentation.Views"
+             x:Class="TinyHarness.Desktop.Presentation.Views.OverlayHostView"
+             x:DataType="vm:MainWindowViewModel"
+             Focusable="True"
+             KeyboardNavigation.TabNavigation="Cycle">
+    <!-- 统一窗口内面板宿主：单层遮罩覆盖标题栏下方的主体区域与 Notice；
+         所有面板相对整个主体区域居中，不受侧栏展开/折叠影响；同一时间只显示一个面板。 -->
+    <Grid x:Name="HostRoot">
+        <Border x:Name="OverlayMask" Classes="overlay-mask"
+                PointerPressed="OnMaskPointerPressed"
+                PointerWheelChanged="OnMaskPointerWheelChanged" />
+
+        <Panel x:Name="PanelContainer" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <Border x:Name="SettingsFrame" Classes="overlay-panel"
+                    Width="800" Height="700"
+                    IsVisible="{Binding IsSettingsOpen}"
+                    Focusable="True">
+                <views:SettingsPanelView x:Name="SettingsPanel"
+                                         DataContext="{Binding Settings}"
+                                         IsVisible="{Binding #SettingsFrame.IsVisible}" />
+            </Border>
+
+            <Border x:Name="AboutFrame" Classes="overlay-panel overlay-small"
+                    IsVisible="{Binding IsAboutOpen}"
+                    Focusable="True">
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <views:AboutPanelView x:Name="AboutPanel"
+                                          DataContext="{Binding AboutPanel}"
+                                          IsVisible="{Binding #AboutFrame.IsVisible}" />
+                </ScrollViewer>
+            </Border>
+
+            <Border x:Name="LicensesFrame" Classes="overlay-panel overlay-large"
+                    IsVisible="{Binding IsLicensesOpen}"
+                    Focusable="True">
+                <views:LicenseViewerView x:Name="LicensesPanel"
+                                         DataContext="{Binding LicensesPanel}"
+                                         IsVisible="{Binding #LicensesFrame.IsVisible}" />
+            </Border>
+
+            <Border x:Name="UpdateFrame" Classes="overlay-panel overlay-small"
+                    IsVisible="{Binding IsUpdateOpen}"
+                    Focusable="True">
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <views:UpdatePanelView x:Name="UpdatePanel"
+                                           DataContext="{Binding UpdatePanel}"
+                                           IsVisible="{Binding #UpdateFrame.IsVisible}" />
+                </ScrollViewer>
+            </Border>
+        </Panel>
+    </Grid>
+</UserControl>

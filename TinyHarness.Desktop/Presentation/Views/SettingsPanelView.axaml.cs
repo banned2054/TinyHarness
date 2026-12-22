@@ -9,27 +9,22 @@ namespace TinyHarness.Desktop.Presentation.Views;
 
 /// <summary>
 ///     <para>
-///         设置面板视图的界面行为：遮罩点击关闭、Esc 关闭、打开时聚焦面板根，以及随宿主
-///         尺寸把面板 MaxWidth/MaxHeight 钳制为宿主 − 48（小窗不溢出）。业务状态与命令在
-///         <see cref="SettingsPanelViewModel" />；关闭请求经 CloseRequested 交宿主收起面板。
+///         设置面板视图的界面行为：子面板（模型选择与删除确认）遮罩点击关闭与焦点管理。
+///         外层遮罩、居中外框、尺寸钳制与面板级 Esc 由 <see cref="OverlayHostView" /> 承担。
 ///     </para>
 ///     <para>
-///         Presentation behavior of the settings panel: mask click to close, Esc to close, focusing the
-///         panel root when shown, and clamping MaxWidth/MaxHeight to host − 48 so small windows do not
-///         overflow. State and commands live in <see cref="SettingsPanelViewModel" />; the close request
-///         reaches the host through CloseRequested.
+///         Presentation behavior of the settings panel: mask dismissal and focus management for its child dialogs.
+///         The outer mask, centered frame, size clamping, and panel-level Escape are owned by
+///         <see cref="OverlayHostView" />.
 ///     </para>
 /// </summary>
 public partial class SettingsPanelView : UserControl
 {
-    private const double                    PanelMargin    = 48;
-    private const double                    MinClampedSize = 240;
-    private       CatalogSettingsViewModel? _catalog;
+    private CatalogSettingsViewModel? _catalog;
 
     public SettingsPanelView()
     {
         InitializeComponent();
-        SizeChanged += OnSizeChanged;
     }
 
     /// <summary>
@@ -71,36 +66,10 @@ public partial class SettingsPanelView : UserControl
     {
         base.OnPropertyChanged(e);
         if (e.Property == IsVisibleProperty && e.NewValue is true)
-            Dispatcher.UIThread.Post(() => PanelRoot.Focus(), DispatcherPriority.Input);
-    }
-
-    /// <summary>
-    ///     <para>覆盖层自身随宿主布局变化：钳制面板最大尺寸，小窗口下居中面板不溢出。</para>
-    ///     <para>Clamps panel dimensions as the host layout changes to keep the panel within small windows.</para>
-    /// </summary>
-    private void OnSizeChanged(object? sender, SizeChangedEventArgs e)
-    {
-        PanelRoot.MaxWidth  = Math.Max(MinClampedSize, e.NewSize.Width  - PanelMargin);
-        PanelRoot.MaxHeight = Math.Max(MinClampedSize, e.NewSize.Height - PanelMargin);
-    }
-
-    /// <summary>
-    ///     <para>Esc 优先关闭模型选择，下一次才关闭设置；焦点在输入控件内时同样生效。</para>
-    ///     <para>Escape dismisses model selection before settings, including when focus is inside an input.</para>
-    /// </summary>
-    protected override void OnKeyDown(KeyEventArgs e)
-    {
-        if (e.Key == Key.Escape && DataContext is SettingsPanelViewModel viewModel)
-        {
-            e.Handled = true;
-            if (viewModel.Catalog.IsDeleteConfirmationOpen)
-                viewModel.Catalog.CancelDeleteConfirmationCommand.Execute(null);
-            else
-                viewModel.DismissCommand.Execute(null);
-            return;
-        }
-
-        base.OnKeyDown(e);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsVisible && IsEffectivelyVisible) PanelRoot.Focus();
+            }, DispatcherPriority.Input);
     }
 
     /// <summary>
