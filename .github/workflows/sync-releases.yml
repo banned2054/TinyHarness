@@ -1,0 +1,254 @@
+name: Sync Update Manifest
+
+on:
+    workflow_call:
+        inputs:
+            trigger:
+                description: Sync trigger source ("release" or "manual")
+                required: true
+                type: string
+            action:
+                description: GitHub release action when trigger is "release"
+                required: false
+                default: ""
+                type: string
+            tag:
+                description: GitHub release tag when trigger is "release"
+                required: false
+                default: ""
+                type: string
+        secrets:
+            TINYHARNESS_UPDATE_SYNC_SECRET:
+                description: Bearer secret for Banned.API TinyHarness update sync
+                required: false
+    workflow_dispatch:
+    release:
+        # published 由 release.yml 在 upload-release-assets 成功后通过 workflow_call 调用，避免并行或过早同步。
+        types: [edited, deleted, unpublished, prereleased, released]
+
+permissions: {}
+
+jobs:
+    sync:
+        name: Notify Banned.API version sync
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        concurrency:
+            group: tinyharness-update-sync
+            cancel-in-progress: false
+        env:
+            SYNC_URL: https://api.banned.top/v1/internal/tinyharness/sync
+            SYNC_SECRET: ${{ secrets.TINYHARNESS_UPDATE_SYNC_SECRET }}
+            EVENT_NAME: ${{ github.event_name }}
+            INPUT_TRIGGER: ${{ inputs.trigger }}
+            INPUT_ACTION: ${{ inputs.action }}
+            INPUT_TAG: ${{ inputs.tag }}
+            RELEASE_ACTION: ${{ github.event.action }}
+            RELEASE_TAG: ${{ github.event.release.tag_name }}
+        steps:
+            - name: Send sync notification
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  # Reusable workflow 中 github.event_name 仍是调用方的事件名（例如 release），因此优先依据显式 inputs 判断来源。
+                  is_manual_dispatch="false"
+                  if [ -n "${INPUT_TRIGGER}" ]; then
+                    trigger="${INPUT_TRIGGER}"
+                    action="${INPUT_ACTION}"
+                    tag="${INPUT_TAG}"
+                  elif [ "${EVENT_NAME}" = "release" ]; then
+                    trigger="release"
+                    action="${RELEASE_ACTION}"
+                    tag="${RELEASE_TAG}"
+                  elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+                    trigger="manual"
+                    action=""
+                    tag=""
+                    is_manual_dispatch="true"
+                  else
+                    echo "::error::Unsupported workflow event: ${EVENT_NAME}" >&2
+                    exit 1
+                  fi
+
+                  if [ -z "${SYNC_SECRET}" ]; then
+                    if [ "${is_manual_dispatch}" = "true" ]; then
+                      echo "::error::TINYHARNESS_UPDATE_SYNC_SECRET is not configured." >&2
+                      exit 1
+                    fi
+                    echo "::warning::TINYHARNESS_UPDATE_SYNC_SECRET is not configured; skipping update manifest sync."
+                    exit 0
+                  fi
+
+                  if [ "${trigger}" = "release" ]; then
+                    if [ -z "${action}" ] || [ -z "${tag}" ]; then
+                      echo "::error::Release sync requires both action and tag." >&2
+                      exit 1
+                    fi
+                    payload="$(jq -cn --arg trigger "${trigger}" --arg action "${action}" --arg tag "${tag}" \
+                      '{trigger: $trigger, action: $action, tag: $tag}')"
+                  elif [ "${trigger}" = "manual" ]; then
+                    payload="$(jq -cn --arg trigger "${trigger}" '{trigger: $trigger}')"
+                  else
+                    echo "::error::Unsupported sync trigger: ${trigger}" >&2
+                    exit 1
+                  fi
+
+                  body_file="$(mktemp)"
+                  headers_file="$(mktemp)"
+                  trap 'rm -f "${body_file}" "${headers_file}"' EXIT
+
+                  is_retryable_curl_exit() {
+                    case "$1" in
+                      5|6|7|18|28|35|52|55|56|92) return 0 ;;
+                      *) return 1 ;;
+                    esac
+                  }
+
+                  is_retryable_http_status() {
+                    # 429/502/503/504 属于典型临时故障；sync 为幂等且已串行化，纳入 500 覆盖 Worker/KV 瞬时异常。
+                    case "$1" in
+                      429|500|502|503|504) return 0 ;;
+                      *) return 1 ;;
+                    esac
+                  }
+
+                  default_backoff_seconds() {
+                    case "$1" in
+                      1) echo 5 ;;
+                      2) echo 15 ;;
+                      *) echo 30 ;;
+                    esac
+                  }
+
+                  parse_retry_after() {
+                    local file="$1"
+                    local now_epoch="$2"
+                    local raw=""
+
+                    raw="$(awk '
+                      tolower($0) ~ /^retry-after:/ {
+                        sub(/^[^:]*:[ \t]*/, "")
+                        sub(/\r$/, "")
+                        sub(/[ \t]+$/, "")
+                        val = $0
+                      }
+                      END { if (val != "") print val }
+                    ' "${file}")"
+
+                    if [ -z "${raw}" ]; then
+                      return 1
+                    fi
+
+                    if [[ "${raw}" =~ ^[0-9]+$ ]]; then
+                      echo $((10#${raw}))
+                      return 0
+                    fi
+
+                    local target_epoch=""
+                    if target_epoch="$(date -u -d "${raw}" +%s 2>/dev/null)"; then
+                      local delta=$((target_epoch - now_epoch))
+                      if [ "${delta}" -lt 0 ]; then
+                        echo 0
+                      else
+                        echo "${delta}"
+                      fi
+                      return 0
+                    fi
+
+                    return 1
+                  }
+
+                  max_attempts=4
+                  connect_timeout=10
+                  request_timeout=30
+                  max_total_wait=120
+                  max_total_elapsed=240
+                  total_wait=0
+                  start_epoch="$(date -u +%s)"
+
+                  attempt=1
+                  while [ "${attempt}" -le "${max_attempts}" ]; do
+                    : > "${body_file}"
+                    : > "${headers_file}"
+
+                    curl_exit=0
+                    http_code=""
+                    # 不启用 --location，避免重定向导致 Authorization 头跨域外泄。
+                    if http_code="$(curl --silent --show-error \
+                      --connect-timeout "${connect_timeout}" \
+                      --max-time "${request_timeout}" \
+                      --dump-header "${headers_file}" \
+                      --output "${body_file}" \
+                      --write-out '%{http_code}' \
+                      --request POST \
+                      --header "Authorization: Bearer ${SYNC_SECRET}" \
+                      --header "Content-Type: application/json" \
+                      --header "Accept: application/json" \
+                      --data "${payload}" \
+                      "${SYNC_URL}")"; then
+                      curl_exit=0
+                    else
+                      curl_exit=$?
+                    fi
+
+                    if [ "${curl_exit}" -eq 0 ] && [[ "${http_code}" =~ ^[0-9]{3}$ ]] && [ "${http_code}" -ge 200 ] && [ "${http_code}" -lt 300 ]; then
+                      echo "Banned.API sync succeeded (trigger=${trigger}, action=${action:-n/a}, HTTP ${http_code}, attempt ${attempt}/${max_attempts})."
+                      exit 0
+                    fi
+
+                    retryable="false"
+                    reason=""
+                    if [ "${curl_exit}" -ne 0 ]; then
+                      reason="curl exit ${curl_exit}"
+                      if is_retryable_curl_exit "${curl_exit}"; then
+                        retryable="true"
+                      fi
+                    else
+                      reason="HTTP ${http_code:-unknown}"
+                      if [[ "${http_code}" =~ ^[0-9]{3}$ ]] && is_retryable_http_status "${http_code}"; then
+                        retryable="true"
+                      fi
+                    fi
+
+                    snippet=""
+                    if [ -s "${body_file}" ]; then
+                      snippet="$(head -c 500 "${body_file}" | tr '\r\n' ' ')"
+                    fi
+
+                    if [ "${retryable}" != "true" ]; then
+                      echo "::error::Banned.API sync failed without retry (${reason}, attempt ${attempt}/${max_attempts}): ${snippet}" >&2
+                      exit 1
+                    fi
+
+                    if [ "${attempt}" -ge "${max_attempts}" ]; then
+                      echo "::error::Banned.API sync failed after ${max_attempts} attempts (${reason}, total wait ${total_wait}s): ${snippet}" >&2
+                      exit 1
+                    fi
+
+                    now_epoch="$(date -u +%s)"
+                    delay=""
+                    delay_source="backoff"
+                    if [ "${curl_exit}" -eq 0 ] && delay="$(parse_retry_after "${headers_file}" "${now_epoch}")"; then
+                      delay_source="Retry-After"
+                      if [ "${delay}" -lt 1 ]; then
+                        delay=1
+                      fi
+                    else
+                      delay="$(default_backoff_seconds "${attempt}")"
+                    fi
+
+                    remaining_wait=$((max_total_wait - total_wait))
+                    elapsed=$((now_epoch - start_epoch))
+                    remaining_elapsed=$((max_total_elapsed - elapsed))
+
+                    if [ "${delay}" -gt "${remaining_wait}" ] || [ "${delay}" -gt "${remaining_elapsed}" ]; then
+                      echo "::error::Banned.API sync aborted because ${delay_source} delay (${delay}s) exceeds remaining budget (wait=${remaining_wait}s, elapsed=${remaining_elapsed}s, last=${reason}, attempt ${attempt}/${max_attempts}): ${snippet}" >&2
+                      exit 1
+                    fi
+
+                    echo "::warning::Banned.API sync attempt ${attempt}/${max_attempts} failed (${reason}); retrying in ${delay}s (${delay_source})."
+                    sleep "${delay}"
+                    total_wait=$((total_wait + delay))
+                    attempt=$((attempt + 1))
+                  done

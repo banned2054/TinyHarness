@@ -363,3 +363,15 @@ jobs:
                     exit 1
                   fi
                   gh release upload "$RELEASE_TAG" "$CLI_PACKAGE_NAME.zip" "$DESKTOP_PACKAGE_NAME.zip" SHA256SUMS.txt --repo "$GH_REPO"
+
+    notify-update-sync:
+        name: Notify Banned.API update manifest sync
+        needs: upload-release-assets
+        if: ${{ success() && github.event_name == 'release' && github.event.action == 'published' && startsWith(github.event.release.tag_name, 'v') }}
+        uses: ./.github/workflows/sync-releases.yml
+        with:
+            trigger: release
+            action: published
+            tag: ${{ github.event.release.tag_name }}
+        secrets:
+            TINYHARNESS_UPDATE_SYNC_SECRET: ${{ secrets.TINYHARNESS_UPDATE_SYNC_SECRET }}
