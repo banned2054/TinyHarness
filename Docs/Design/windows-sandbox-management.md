@@ -1,8 +1,6 @@
 # Windows 沙箱管理与验收边界
 
-> 已完成实现的文档归档（2026-10-24）。保留设计、使用边界和相关证据供维护时查阅；归档不撤销仍有效的协议、安全、权限和 NativeAOT 约束，也不代表对后续修改的授权。当前开发范围以[活动计划](../../PLAN.md)和实际源码为准。
-
-本文维护 `sandbox` 命令、目录授权、网络模式与验收工具的当前说明。各轮工程、M11、PriceLab 和网络专项结果已迁至[验收归档](windows-sandbox-verification.md)，接入职责见[Windows 沙箱接入说明](windows-sandbox-integration-guide.md)。
+组件职责与协议边界见[Windows 沙箱接入说明](windows-sandbox-integration-guide.md)。
 
 组件源码来自 [banned2054/codex](https://github.com/banned2054/codex)，即 TinyHarness 使用的 [OpenAI Codex](https://github.com/openai/codex) fork。日常 setup／runner 从该 fork 单独构建，TinyHarness 的 .NET 发布不包含 Rust 组件构建或自动下载。
 
@@ -32,7 +30,7 @@ helper 接收并验证管道请求后，身份校验、树检查及 ACL 操作�
 
 普通 ACL refresh 只传递当前存在的 `.git`、`.agents`、`.codex`、`.aws` deny-write 目标，保留缺失即跳过的语义，避免 helper 为缺失目标创建目录；策略身份版本现为 4（包含目标环境及 TCP 环回模式）。refresh 成功后另行只读检查有效写根的既有子项继承，发现缺口时在加载凭据、启动 runner 和目标命令之前阻断，返回包含写根、失败路径、缺失 ACE 掩码及管理访问探测的结构化问题，由各宿主映射修复入口，不在通用异常中硬编码 CLI `/trust`，不自动 UAC 或重试。CLI 继续使用已有 `/trust` 流程；Desktop 在会话空闲后提供精确范围确认的目录权限修复入口，普通权限足够时先普通准备、不足时另行确认提权，完成后复查且不重放命令。项目登记与 Desktop 的「允许修改」均不等于 ACL 就绪。此授权修复只覆盖当前工作区，附加写根的异常需单独诊断。refresh 失败包含 cwd、setup、home 和日志位置，不能把失败等同于完全没有 ACL 副作用。
 
-目录授权、继承修复与 PriceLab 的各轮工程和实机结果见[验收归档](windows-sandbox-verification.md#工作区目录授权与继承修复)。不同版本的通过、失败和未复测范围分别保留，不能据离线测试扩大真实权限结论。
+离线测试不能证明真实目录授权与继承修复有效。
 
 ### sandbox status（严格只读）
 
@@ -86,7 +84,7 @@ tinyharness sandbox verify [--yes] [--case <name>[,<name>...]] [--workspace <pat
 
 组仍为 TinyHarnessUsers；读写根和元数据保护契约不因网络选项扩大。新模式拒绝旧 helper/marker；provisioning 在提权前检查已有 marker 和凭据的模式/账户，Rust helper 在开始修改前也检查。同模式不同 home 仍共享该模式账户及密码，不能把这一设计解释为每个 home 独立账户。Rust 库和注册服务入口保持严格模式，本选项只支持现有 Legacy setup/runner 接入；没有安装服务。
 
-策略身份版本为 4，绑定模式和相应 setup 版本；界面显示 `network: external-blocked, tcp-loopback: allowed (host services included), udp: blocked`。当前网络探针覆盖及限制见下一节；旧工具覆盖范围见验收归档。
+策略身份版本为 4，绑定模式和相应 setup 版本；界面显示 `network: external-blocked, tcp-loopback: allowed (host services included), udp: blocked`。当前网络探针覆盖及限制见下一节。
 
 目标环境保留显式白名单，APPDATA/LOCALAPPDATA 分别位于声明 tempRoot 的 AppData/Roaming、AppData/Local，DOTNET_CLI_HOME 指向 tempRoot；ProgramFiles、ProgramFiles(x86)、ProgramData 仅从系统白名单复制。可信 extras 可覆盖，knownSecrets 最后移除。路径解析的离线回归不等于真实 NuGet/PriceLab 已通过。
 
@@ -106,8 +104,8 @@ tinyharness sandbox verify [--yes] [--case <name>[,<name>...]] [--workspace <pat
 
 地址不可用、IPv6 不支持、固定端口占用、宿主没有匹配 ACK 均记 INDETERMINATE，不停系统服务、不接管已有服务、不改系统 DNS，不退到高端口宣称 DNS 已验证。探针异常、非零退出、错误 nonce、无效/缺字段/截断 JSON、协议失败及 Harness 外层超时均不计为隔离成功。探针内部 3 秒等待单独报告；UDP 发送但没有匹配回应，只有宿主前后对照成功且监听健康时才满足该路径的阻断观测。
 
-CLI 确认页说明监听范围；每目标在绑定前显示地址和请求端口（0=随机），绑定后、通信前显示实际端口。明确地址仍可能触发防火墙提示，用户选择可能保存规则；工具不自动创建/删除 Firewall/WFP 规则，不要求开放公用网络。普通 refresh 会准备验收目录 ACL，可能保存当前工作区 capability 映射，报告写入现有 home 的 `.sandbox`。历史应用规则创建与清理见[验收归档](windows-sandbox-verification.md)；历史清理授权不延续到新复验。
+CLI 确认页说明监听范围；每目标在绑定前显示地址和请求端口（0=随机），绑定后、通信前显示实际端口。明确地址仍可能触发防火墙提示，用户选择可能保存规则；工具不自动创建/删除 Firewall/WFP 规则，不要求开放公用网络。普通 refresh 会准备验收目录 ACL，可能保存当前工作区 capability 映射，报告写入现有 home 的 `.sandbox`。新的复验和规则清理须单独授权。
 
-## 历史验收
+## 隔离探针前提
 
-[M11、目录授权和网络专项记录](windows-sandbox-verification.md)分别保存各轮通过、失败、跳过、实机目标与未验证范围；不能把旧矩阵与后续专项相加，或把本机结果外推为全面隔离保证。
+真实 CLI 负向隔离测试须显式启用并指定独立的绝对路径。默认临时目录和共享目录可能残留沙箱组或 capability 的允许 ACE。若探针根 DACL（含继承）已有沙箱账户、组或 capability SID 的允许 ACE，应记为 `Inconclusive`。不能合并不同环境的验收结果推断全面隔离。

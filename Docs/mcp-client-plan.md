@@ -2,7 +2,7 @@
 
 2026-12-11 · 待评审
 
-TinyHarness 作为 MCP host，连接用户配置的外部 MCP server，把选定的工具声明提供给 AI，并在用户批准后代为调用。首个交付切片覆盖 CLI `run`、CLI `chat` 和 Desktop 的 Streamable HTTP 工具调用。本地 stdio 紧随其后，单独验收进程启动和回收。现有 `tinyharness mcp` 提供只读 `ask_glm` worker，本计划的实施范围限于客户端。 [CLI 服务端入口](../TinyHarness.Cli/Program.cs) · [M9 记录](Archive/m9-demo.md)
+TinyHarness 作为 MCP host，连接用户配置的外部 MCP server，把选定的工具声明提供给 AI，并在用户批准后代为调用。首个交付切片覆盖 CLI `run`、CLI `chat` 和 Desktop 的 Streamable HTTP 工具调用。本地 stdio 紧随其后，单独验收进程启动和回收。现有 `tinyharness mcp` 提供只读 `ask_glm` worker，本计划的实施范围限于客户端。 [CLI 服务端入口](../TinyHarness.Cli/Program.cs)
 
 ## SDK 选择
 
@@ -48,7 +48,7 @@ TinyHarness 作为 MCP host，连接用户配置的外部 MCP server，把选定
 外部调用实现现有 `ITool` 协议。Prepare 纯本地校验并冻结 server、目标地址、原始工具名、参数、连接和目录修订。Authorize 走 `PermissionEngine` 和既有审批事件，Execute 复核并消费绑定本次派发的一次性凭据，再发送 `tools/call`。模型供应商、MCP server 与描述文本均不能替用户批准。
 
 - 新增独立的外部调用能力，归入非只读操作，明确要求**单次人工确认**，包括「帮我批准」模式。现有未知能力默认可以申请更长 Grant，需显式收紧这条路由，把人审路由与持久命令规则的差异审查分开。执行时确认具备有效权限引擎、工作区守卫和派发凭据。常设网络信任、Shell 命令规则、已有 Grant 和服务端的 `readOnlyHint` 均不产生 MCP 授权。HTTP 按宿主发起的外部服务调用展示，服务端操作受其自身权限约束。 [权限引擎](../TinyHarness.Core/Services/Permissions/PermissionEngine.cs) · [授权范围](../TinyHarness.Core/Models/Permissions/GrantScope.cs) · [审批路由](../TinyHarness.Core/Services/Permissions/AiRoutedApprovalProvider.cs) · [工具接口](../TinyHarness.Core/Services/Tools/ITool.cs)
-- 审批卡显示目的地、原始工具名、本次发送的参数及可能的外部副作用。显示使用现有脱敏和转义，并显式标记隐藏内容。值无法安全、完整说明且会影响用户判断时拒绝派发，避免用户批准被截断的请求。日志记录调用标识、目的地、审批和结局，凭据、HTTP 头及完整异常报文不得进入模型、日志或会话。模型输出与 MCP 结果仍按仓库现有会话持久化和出站脱敏边界处理。无可用人工审批通道时返回审批不可用，适用于重定向标准输入的 CLI 调用。 [本地正文与各出口脱敏](Archive/session-persistence-design.md#44-按用途和出口处理脱敏)
+- 审批卡显示目的地、原始工具名、本次发送的参数及可能的外部副作用。显示使用现有脱敏和转义，并显式标记隐藏内容。值无法安全、完整说明且会影响用户判断时拒绝派发，避免用户批准被截断的请求。日志记录调用标识、目的地、审批和结局，凭据、HTTP 头及完整异常报文不得进入模型、日志或会话。模型输出与 MCP 结果仍按仓库现有会话持久化和出站脱敏边界处理。无可用人工审批通道时返回审批不可用，适用于重定向标准输入的 CLI 调用。 [本地正文与各出口脱敏](Design/session-persistence-design.md#44-按用途和出口处理脱敏)
 - 文本块与 `structuredContent` 转为有界的 `ToolResult.Content`，保留有效 JSON 或给出清楚的超限说明。只报告未支持的图片、音频、资源链接或嵌入内容类型，不自动读取链接，不把 server instructions 当作系统指令。分别限制解析前的传输响应与模型可见结果，并复用 Agent 现有工具次数、时长和上下文预算。 [SDK 工具结果](https://csharp.sdk.modelcontextprotocol.io/v2/api/ModelContextProtocol.Protocol.CallToolResult.html)
 - 区分审批拒绝或确认未发送、server 返回 `isError` 的失败、以及已派发后因超时、断线、取消或响应超限而无法确认结果。服务端报错也可能已经产生副作用。对结果未知的调用，沿现有执行不完整、意图记录与 `NeedsInspection` 路径处理，并让提示指向对应外部服务。不得自动重发 `tools/call`。SDK 可能用 GET 恢复响应流，探针要用对端计数区分取回结果与重发工具调用，并验证超时适用于整个调用。 [SDK HTTP 传输源码](https://raw.githubusercontent.com/modelcontextprotocol/csharp-sdk/v2.4.1/src/ModelContextProtocol.Core/Client/StreamableHttpClientSessionTransport.cs) · [Agent 循环](../TinyHarness.Core/Services/Agent/AgentLoop.cs) · [会话中断结算](../TinyHarness.Core/Services/Session/ChatSessionHost.cs)
 
@@ -62,4 +62,4 @@ TinyHarness 作为 MCP host，连接用户配置的外部 MCP server，把选定
 
 阶段 2 还需覆盖坏 schema、工具名冲突、目录和响应分页限额、配置保存往返、旧会话恢复及日志脱敏。对部分初始化、凭据缺失、超时和断线用对端记录核对零派发或一次派发，并检查未知结果阻断。回归现有 worker 的离线握手／工具清单。默认验证只使用本机测试服务与脚本模型，复用现有测试用目录、离线 smoke 和产物管理。真实远端、模型和 Desktop 界面验收分别记录，另行授权后再做。 [发布与离线验收](Guides/releasing.md)
 
-阶段 3 的启动审批独立于工作区信任和后续工具调用审批。SDK 的 `StdioClientTransport` 会直接启动进程，并默认继承环境，因此要先完成宿主的启动审批。启动为用户配置的绝对可执行路径和参数数组，绑定审核过的程序身份、固定工作目录和最小环境白名单。审批展示所用后端与 OS 隔离状态。先验证现有执行后端能否在现行权限契约下提供双向 stdio 与进程树所有权，再决定采用 SDK 自带启动或接管传输。验收通过后才交付 stdio，后端不可用时跳过该 server。启动及连接由 Run 持有，模型调用不能更换命令、环境或工作目录。 [SDK stdio 源码](https://raw.githubusercontent.com/modelcontextprotocol/csharp-sdk/v2.4.1/src/ModelContextProtocol.Core/Client/StdioClientTransport.cs) · [现行权限契约](Archive/permission-architecture-plan.md#permission-product-contract)
+阶段 3 的启动审批独立于工作区信任和后续工具调用审批。SDK 的 `StdioClientTransport` 会直接启动进程，并默认继承环境，因此要先完成宿主的启动审批。启动为用户配置的绝对可执行路径和参数数组，绑定审核过的程序身份、固定工作目录和最小环境白名单。审批展示所用后端与 OS 隔离状态。先验证现有执行后端能否在现行权限契约下提供双向 stdio 与进程树所有权，再决定采用 SDK 自带启动或接管传输。验收通过后才交付 stdio，后端不可用时跳过该 server。启动及连接由 Run 持有，模型调用不能更换命令、环境或工作目录。 [SDK stdio 源码](https://raw.githubusercontent.com/modelcontextprotocol/csharp-sdk/v2.4.1/src/ModelContextProtocol.Core/Client/StdioClientTransport.cs) · [现行权限契约](Guides/permission-modes.md)

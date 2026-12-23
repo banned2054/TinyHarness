@@ -1,9 +1,5 @@
 # Windows 沙箱接入说明
 
-> 已完成实现的文档归档（2026-10-24）。保留设计、使用边界和相关证据供维护时查阅；归档不撤销仍有效的协议、安全、权限和 NativeAOT 约束，也不代表对后续修改的授权。当前开发范围以[活动计划](../../PLAN.md)和实际源码为准。
-
-文档整理：2026-10-24。本文说明现行接入职责和查阅入口；早期可行性研究、协议模板、C# 片段与源码行号完整保留在[历史接入方案](windows-sandbox-dotnet-integration.md)。
-
 ## 组件与职责
 
 TinyHarness 的 C# Runtime 直接编排 TinyHarness 独立命名空间的 Codex fork 组件，不通过 Codex CLI、Agent、Node Host 或新增 Rust shim 执行命令。
@@ -31,11 +27,8 @@ ShellTool 的不可变准备计划、PermissionEngine 审批与进程后端仍�
 | --- | --- |
 | 用户组件路径、home、严格／TCP 环回模式及版本匹配 | [沙箱管理](windows-sandbox-management.md) |
 | 分发组件的固定源码、构建命令和 ZIP 清单 | [打包与发布](../Guides/releasing.md#构建来源与验证) |
-| 早期 setup 参数、Runner v6 帧及权限 JSON 模板 | [历史协议参考](windows-sandbox-dotnet-integration.md#6-命令-runner-管道协议规范v6)；仅适用于记录中的版本基线 |
-| 早期本机构建命令、产物与源码索引 | [历史构建记录](windows-sandbox-dotnet-integration.md#构建产物已在本机构建验证) |
-| M11、目录授权、TCP 环回与新网络探针的实际结果 | [验收归档](windows-sandbox-verification.md) |
 
-使用协议示例前必须核对实际 fork 与 C# 实现，不能把占位 SID、桌面名、局部编排片段当作完整生产链路。当前命令、网络模式及版本以沙箱管理说明和实际源码为准；早期的“尚未接入”不作为当前结论。
+协议参数须与实际 fork 和 C# 实现核对。占位 SID、桌面名和局部编排示例不能直接用于生产。
 
 ## 清理与验证
 

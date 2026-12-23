@@ -48,7 +48,7 @@ CLI 按包内说明与 [README 使用指南](../README.md#-使用说明) 配置�
 
 解压目录应位于工作区和全部沙箱写根之外。沙箱示例仅用于合并 `settings.windowsSandbox`，其中两个组件路径需替换成用户机器上的真实绝对路径；不能覆盖整份用户配置。Desktop 的 DLL 必须保留在原相对位置；CLI 的 DLL 同样必须与 `TinyHarness.exe` 同目录。Desktop 用户如需显式初始化或验收沙箱，另用 CLI 包执行相应命令。
 
-解压不启用沙箱，不自动初始化或修改机器。用户选择沙箱后自行核对 `sandbox status`、明确执行 `sandbox provision` 并确认 UAC。严格模式和 TCP 环回模式的选择及副作用见[沙箱管理](../Archive/windows-sandbox-management.md)。
+解压不启用沙箱，不自动初始化或修改机器。用户选择沙箱后自行核对 `sandbox status`、明确执行 `sandbox provision` 并确认 UAC。严格模式和 TCP 环回模式的选择及副作用见[沙箱管理](../Design/windows-sandbox-management.md)。
 
 ## Release 附件上传
 

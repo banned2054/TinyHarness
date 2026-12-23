@@ -28,7 +28,7 @@ namespace TinyHarness.Tests;
 ///         测试 Ignore，默认 dotnet test 不触机器沙箱、不写探针目录、不联网。启用后探针根
 ///         必须经 TINYHARNESS_REAL_SANDBOX_PROBE 显式提供绝对路径，不设 %TEMP% 等默认值——
 ///         默认/共享目录有沙箱组与 capability ACE 残留的实机 ACL 污染记录
-///         （Docs/Archive/windows-sandbox-verification.md）；外网代理经
+///         （Docs/Design/windows-sandbox-management.md#隔离探针前提）；外网代理经
 ///         TINYHARNESS_REAL_SANDBOX_PROXY 参数化（默认 http://127.0.0.1:7890）。
 ///         负向隔离探针（断言沙箱身份不可执行/不可写宿主内容的用例）运行前校验探针根 ACL
 ///         前提：DACL（含继承）已含沙箱账户/组或 capability SID 的允许 ACE 时视为历史污染
@@ -50,7 +50,7 @@ namespace TinyHarness.Tests;
 ///         directory, and performs no networking. When enabled, the probe root must be supplied
 ///         explicitly as an absolute path via TINYHARNESS_REAL_SANDBOX_PROBE — no %TEMP%-style default,
 ///         because default and shared directories carry an on-machine record of residual sandbox-group
-///         and capability ACE pollution (Docs/Archive/windows-sandbox-verification.md); the external
+///         and capability ACE pollution (Docs/Design/windows-sandbox-management.md#隔离探针前提); the external
 ///         proxy is parameterized through TINYHARNESS_REAL_SANDBOX_PROXY (default http://127.0.0.1:7890).
 ///         Before a negative isolation probe (a case asserting the sandbox identity must not execute or
 ///         write host content), the probe-root ACL precondition is checked: an allow ACE — explicit or
@@ -217,7 +217,7 @@ public class CliProductionEntryRealSandboxTests
     ///         类级环境门禁：未显式 opt-in 时每条测试 Ignore（默认 dotnet test 不触真实沙箱、
     ///         不写探针目录、不联网）。门禁开启后返回探针根；探针根必须显式提供绝对路径，
     ///         缺失一律 Ignore 而非回退 %TEMP%——默认/共享目录有沙箱组与 capability ACE 残留
-    ///         的历史 ACL 污染记录（Docs/Archive/windows-sandbox-verification.md 的实机 ACL 核对）。
+    ///         的历史 ACL 污染记录（Docs/Design/windows-sandbox-management.md#隔离探针前提）。
     ///     </para>
     ///     <para>
     ///         The class-level environment gate: without explicit opt-in every test here ignores
@@ -225,8 +225,8 @@ public class CliProductionEntryRealSandboxTests
     ///         performs no networking). When enabled, returns the probe root, which must be given
     ///         explicitly as an absolute path — a missing value ignores rather than falling back to
     ///         %TEMP%: default and shared directories have a history of residual sandbox-group and
-    ///         capability ACE pollution (the on-machine ACL audit in
-    ///         Docs/Archive/windows-sandbox-verification.md).
+    ///         capability ACE pollution (see
+    ///         Docs/Design/windows-sandbox-management.md#隔离探针前提).
     ///     </para>
     /// </summary>
     private static string GateRealSandboxRun()

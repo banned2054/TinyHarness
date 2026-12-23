@@ -64,7 +64,7 @@ Default tests and `smoke` use simulated models without a real provider or the Wi
 
 ### Windows sandbox components
 
-TinyHarness uses setup and runner executables from its [Codex fork](https://github.com/banned2054/codex) (bundled under `sandbox\` in each release ZIP or [built from source](Docs/Archive/windows-sandbox-dotnet-integration.md#构建产物已在本机构建验证)). Leave `settings.windowsSandbox.setupExecutablePath` and `runnerExecutablePath` blank to use each installation's bundled components (or set explicit absolute paths to override for both CLI and Desktop), then run `tinyharness sandbox provision` (requires elevation and modifies machine accounts, ACLs, and firewall rules; see the [sandbox guide](Docs/Archive/windows-sandbox-management.md)).
+TinyHarness uses setup and runner executables from its [Codex fork](https://github.com/banned2054/codex) (bundled under `sandbox\` in each release ZIP or [built from source](Docs/Guides/releasing.md#构建来源与验证)). Leave `settings.windowsSandbox.setupExecutablePath` and `runnerExecutablePath` blank to use each installation's bundled components (or set explicit absolute paths to override for both CLI and Desktop), then run `tinyharness sandbox provision` (requires elevation and modifies machine accounts, ACLs, and firewall rules; see the [sandbox guide](Docs/Design/windows-sandbox-management.md)).
 
 ## 📖 Usage
 
@@ -101,9 +101,9 @@ tinyharness session show <session-id>
 tinyharness chat --session <session-id>
 ```
 
-Sessions default to `%LOCALAPPDATA%\tinyharness\sessions` (override with `settings.sessionStoreDirectory` or `TINYHARNESS_SESSION_STORE_DIR`). Older binaries may refuse logs from newer versions; session-store migration is explicit—close older clients and back up first (`tinyharness help session`, [backup & restore](Docs/Archive/session-storage-plan.md#54-备份恢复与回退)).
+Sessions default to `%LOCALAPPDATA%\tinyharness\sessions` (override with `settings.sessionStoreDirectory` or `TINYHARNESS_SESSION_STORE_DIR`). Older binaries may refuse logs from newer versions; session-store migration is explicit—close older clients and back up first (`tinyharness help session`, [backup & restore](Docs/Design/session-persistence-design.md#store-authority)).
 
-Additional CLI groups (`provider`, `model`, `auth`, `config`, `mcp`, `sandbox`, `rules`) are documented under `tinyharness help <command>`. See [budgets](Docs/Archive/task-control-design.md) and [project `AGENTS.md` rules](Docs/Archive/project-instructions-design.md) for defaults and scoping.
+Additional CLI groups (`provider`, `model`, `auth`, `config`, `mcp`, `sandbox`, `rules`) are documented under `tinyharness help <command>`. See [budgets](Docs/Design/task-control-design.md) and [project `AGENTS.md` rules](Docs/Design/project-instructions-design.md) for defaults and scoping.
 
 In the current source, CLI `run`, `chat`, and Desktop read MCP servers from `settings.mcpServers` in the trusted `user-config.json`. Enable each server and list its original tool names in `allowedTools`. Streamable HTTP uses `"transport": "streamableHttp"`, `url`, and an optional `bearerTokenEnvironmentVariable`. The `tinyharness mcp` command serves the read-only `ask_glm` worker.
 
@@ -142,7 +142,7 @@ For stdio on Windows, merge this example into your user config and substitute yo
 ## 📚 Documentation
 
 - [Documentation index](Docs/README.md#documentation), [changelog](Docs/CHANGELOG.md), and [code style](Docs/code-style.md).
-- [Active plans](PLAN.md), [archived designs and validation](Docs/Archive/README.md), and [historical plan](Docs/Archive/PAST_PLAN.md).
+- [Active plans](PLAN.md) and [design documents](Docs/Design/).
 - [Permissions](Docs/Guides/permission-modes.md), [release packaging](Docs/Guides/releasing.md), and [third-party notices](Docs/Guides/third-party-notices.md).
 - [Repository rules](AGENTS.md), [Apache-2.0 license](LICENSE), [NOTICE](NOTICE), and [third-party licenses](THIRD-PARTY-LICENSES.txt).
 

@@ -64,7 +64,7 @@ dotnet run --project TinyHarness.Cli -- smoke --config tinyharness.json
 
 ### Windows 沙箱组件
 
-沙箱使用本项目 [Codex fork](https://github.com/banned2054/codex) 的 setup 和 runner（随发布包放在各自安装目录的 `sandbox\` 下，也可[从源码构建](Archive/windows-sandbox-dotnet-integration.md#构建产物已在本机构建验证)）。`settings.windowsSandbox` 中的 `setupExecutablePath` 和 `runnerExecutablePath` 留空时默认使用当前安装包自带组件（源码运行或需覆盖时可填写绝对路径），然后运行 `tinyharness sandbox provision`（需提权，会修改机器账户、ACL 和防火墙规则；详见[沙箱管理说明](Archive/windows-sandbox-management.md)）。
+沙箱使用本项目 [Codex fork](https://github.com/banned2054/codex) 的 setup 和 runner（随发布包放在各自安装目录的 `sandbox\` 下）。`settings.windowsSandbox` 中的 `setupExecutablePath` 和 `runnerExecutablePath` 留空时默认使用当前安装包自带组件（源码运行或需覆盖时可填写绝对路径），然后运行 `tinyharness sandbox provision`（需提权，会修改机器账户、ACL 和防火墙规则；详见[沙箱管理说明](Design/windows-sandbox-management.md)）。
 
 ## 📖 使用说明
 
@@ -101,9 +101,9 @@ tinyharness session show <session-id>
 tinyharness chat --session <session-id>
 ```
 
-会话默认保存在 `%LOCALAPPDATA%\tinyharness\sessions`（可用 `settings.sessionStoreDirectory` 或 `TINYHARNESS_SESSION_STORE_DIR` 覆盖）。旧版程序可能无法打开新版日志；会话存储迁移需手动触发，迁移前请关闭旧版并备份（见 `tinyharness help session` 及[备份、恢复与回退](Archive/session-storage-plan.md#54-备份恢复与回退)）。
+会话默认保存在 `%LOCALAPPDATA%\tinyharness\sessions`（可用 `settings.sessionStoreDirectory` 或 `TINYHARNESS_SESSION_STORE_DIR` 覆盖）。旧版程序可能无法打开新版日志；会话存储迁移需手动触发，迁移前请关闭旧版并备份（见 `tinyharness help session` 和[备份与恢复](Design/session-persistence-design.md#store-authority)）。
 
-其余子命令组（`provider`、`model`、`auth`、`config`、`mcp`、`sandbox`、`rules`）见 `tinyharness help <命令>`。默认运行预算与 `AGENTS.md` 作用域规则见[运行预算](Archive/task-control-design.md)和[项目规则](Archive/project-instructions-design.md)。
+其余子命令组（`provider`、`model`、`auth`、`config`、`mcp`、`sandbox`、`rules`）见 `tinyharness help <命令>`。默认运行预算与 `AGENTS.md` 作用域规则见[运行预算](Design/task-control-design.md)和[项目规则](Design/project-instructions-design.md)。
 
 当前源码中，CLI `run`、`chat` 和 Desktop 从可信用户配置 `user-config.json` 的 `settings.mcpServers` 读取 MCP 服务。用 `enabled` 启用服务，在 `allowedTools` 中填写原始工具名。Streamable HTTP 使用 `"transport": "streamableHttp"`、`url` 和可选的 `bearerTokenEnvironmentVariable`。`tinyharness mcp` 提供只读 `ask_glm` worker。
 
@@ -129,7 +129,7 @@ Windows 本地 stdio 使用 `"transport": "stdio"`，在 `command` 和 `workingD
 | 位置 | 内容 |
 | --- | --- |
 | 当前计划和排期 | [PLAN.md](../PLAN.md) |
-| [Archive](Archive/README.md) | [历史总计划](Archive/PAST_PLAN.md)、设计与验收记录 |
+| Design | [沙箱管理](Design/windows-sandbox-management.md)、[沙箱接入](Design/windows-sandbox-integration-guide.md)、[会话持久化](Design/session-persistence-design.md)、[项目规则](Design/project-instructions-design.md)、[系统提示词](Design/system-prompt-design.md)、[上下文压缩](Design/context-compaction-design.md)、[任务控制](Design/task-control-design.md)、[会话列表索引](Design/session-list-index-design.md) |
 | Guides | [权限与审批](Guides/permission-modes.md)、[打包与发布](Guides/releasing.md)、[第三方声明](Guides/third-party-notices.md) |
 | [Templates](Templates/README.md) | 跨项目代码风格模板 |
 

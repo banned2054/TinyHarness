@@ -34,7 +34,7 @@
 3. [SessionLogRunRecorder](../TinyHarness.Core/Services/Persistence/SessionLogRunRecorder.cs) 在同批写入审计与工具历史。终态历史参与恢复，审计字段有脱敏。简单删除 history、用日志文本反推执行状态或把审计当作协议原文都会丢失语义。
 4. [Desktop M4](desktop-conversation-rendering-and-paging-plan.md#storage-handoff) 已有主时间线双向窗口。单组达到 400 项或 4 MiB 后，未挂载项仍可能进入去重集合。活动 Run 收尾从组尾裁剪，冷开从尾页向前读，两条路径可能留下不同范围。切换数据库不会自动修复这一点。
 
-本计划不重做模型压缩算法、Agent 循环策略、Token 异常是否中断的决策、审批策略或标题栏。模型请求的存储契约与 [用量统计计划](usage-and-context-plan.md) 共用，统计页面另行实施。保留 [现有持久化契约](Archive/session-persistence-design.md) 中的协议完整性、权限、审计和内容保护要求。
+本计划不重做模型压缩算法、Agent 循环策略、Token 异常是否中断的决策、审批策略或标题栏。模型请求的存储契约与 [用量统计计划](usage-and-context-plan.md) 共用，统计页面另行实施。保留 [现有持久化契约](Design/session-persistence-design.md) 中的协议完整性、权限、审计和内容保护要求。
 
 <a id="model"></a>
 ## 2. 数据归属与逻辑模型
@@ -157,7 +157,7 @@
 <a id="migration"></a>
 ## 7. 旧会话、迁移、备份与回退
 
-沿用 [存储治理与删除优化](Archive/session-storage-plan.md) 的租约、身份和显式迁移约束。现有 [SessionStoreAuthority](../TinyHarness.Core/Services/Persistence/SessionStoreAuthority.cs) 的完成标记只证明组织数据的原迁移状态。新增独立的会话内容格式版本和切换状态，不得以库文件存在、schema 可打开或旧迁移已完成推断正文已经迁入。
+沿用 [存储治理与删除优化](Design/session-persistence-design.md#store-authority) 的租约、身份和显式迁移约束。现有 [SessionStoreAuthority](../TinyHarness.Core/Services/Persistence/SessionStoreAuthority.cs) 的完成标记只证明组织数据的原迁移状态。新增独立的会话内容格式版本和切换状态，不得以库文件存在、schema 可打开或旧迁移已完成推断正文已经迁入。
 
 | 来源 | 处理方式 |
 | --- | --- |

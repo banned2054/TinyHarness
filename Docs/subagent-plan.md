@@ -11,7 +11,7 @@
 ## 现有边界
 
 - Desktop 已有[工具名称](../TinyHarness.Desktop/Utils/ToolCallLabels.cs)和[显示分类](../TinyHarness.Desktop/Utils/ToolCallText.cs)。本次源码检索仅找到这两处名称映射，不能据此认定已支持委派或模型枚举。
-- 沿用[历史路线决定](Archive/PAST_PLAN.md)，将委派放在 TinyHarness 运行时内部。现有只读 `ask_glm` 服务和 [MCP 客户端](mcp-client-plan.md)独立维护。使用子智能体无需配置外部 MCP 服务。
+- 将委派放在 TinyHarness 运行时内部。现有只读 `ask_glm` 服务和 [MCP 客户端](mcp-client-plan.md)独立维护。使用子智能体无需配置外部 MCP 服务。
 - 开工时先核对 [AgentLoop](../TinyHarness.Core/Services/Agent/AgentLoop.cs) 的实例状态、停止语义和工具调度，以及 [ToolRegistry](../TinyHarness.Core/Services/Tools/ToolRegistry.cs) 的注册范围。优先复用现有循环和两套模型协议适配，子任务独立持有消息、循环状态和工具集合。不得重入正在运行的父循环或再次打开父会话写入器。
 
 ## S1 单个只读子任务
