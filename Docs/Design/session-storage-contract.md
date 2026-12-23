@@ -1,420 +1,539 @@
-# 会话存储语义契约（R1-A）
+# 会话存储统一契约（R1）
 
-> 状态：R1-A **已完成并通过独立 Review**（R1 整体已完成）。
-> 本文仅覆盖 **R1-A（身份、事件、状态机、事务边界及旧记录映射）**，作为后续 R1-B、R1-C、R2 共用的语义依据。
-> 本文**没有**修改生产存储行为、**没有**建立真实 SQLite 会话正文后端、**没有**迁移真实用户数据；R1-B（[R1-B 存储持久化与保护契约](session-storage-r1b-contract.md)）与 R1-C（[R1-C 双后端契约对照](session-storage-r1c-contract.md)）均已完成并通过独立 Review，R2 及后续阶段均尚未实施。
+> 状态：**R1 已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的唯一契约依据。
+> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2～R6 尚未实施**，尚未建立真实 SQLite 会话正文后端，未修改生产存储行为，未迁移用户数据。
 
----
-
-## 0. 文档约定与三态区分
-
-本文对每项关键语义严格区分三类内容：
-
-1. **当前 JSONL 实现（Current JSONL）**：经源码与现有测试核实的生产行为（`tinyharness.session-log/1`）。
-2. **目标契约（Target Contract）**：后续 JSONL 参考适配器、SQLite 新存储、迁移及恢复逻辑必须共同遵守的业务语义。
-3. **差异与处理阶段（Gap & Stage）**：当前实现与目标契约的明确差异、保留原因及后续解决阶段（R1-C / R2 / R3 / R5）。
-
-文末第 8 节单列**待主审查 Agent 决策事项**，不将未决项表述为已冻结契约。
+- [1. 身份模型、顺序与提交幂等](#1-身份模型顺序与提交幂等) · [2. 不可变事实、工具状态机与事务 A/B](#2-不可变事实工具状态机与事务-ab) · [3. SQLite Schema v3、正文共享与附件](#3-sqlite-schema-v3正文共享与附件)
+- [4. 查询窗口、游标与行版本一致性](#4-查询窗口游标与行版本一致性) · [5. 版本、备份切换、错误分类与旧客户端保护](#5-版本备份切换错误分类与旧客户端保护)
+- [6. 旧 JSONL 兼容与转换规则](#6-旧-jsonl-兼容与转换规则) · [7. 已确认的核心设计决策](#7-已确认的核心设计决策) · [8. 共用契约测试入口与验证边界](#8-共用契约测试入口与验证边界)
 
 ---
 
-## 1. 身份模型
+## 0. 文档约定
 
-### 1.1 核心原则（硬约束）
+本文对每项关键语义严格区分三层含义：
+
+1. **当前生产 JSONL（Current JSONL）**：经 `TinyHarness.Core` / `TinyHarness.Desktop` 源码与基线测试核实的现行行为（`tinyharness.session-log/1`）。
+2. **目标契约（Target Contract）**：JSONL 参考适配器、未来 SQLite 新存储、迁移与恢复逻辑必须共同遵守的冻结语义。
+3. **验证与实施边界（Scope & Verification）**：明确区分已验证契约、差异处理阶段与尚需 R2～R6 在真实环境验证的行为。
+
+---
+
+<a id="1-身份模型顺序与提交幂等"></a>
+## 1. 身份模型、顺序与提交幂等
+
+### 1.1 核心身份原则（硬约束）
 
 1. **工具调用稳定身份**：必须由 `(SessionId, RunId, InvocationId)` 联合确定。
 2. **协议 `CallId` 语义隔离**：`CallId`（provider raw call ID）仅保留模型协议配对语义，**不得**直接替代存储内部调用身份。
-3. **合法作用域内允许 `CallId` 复用**：同一会话内，不同 Turn、不同 Run，甚至同一 Run 内不同 assistant 工具轮次，均允许模型重复发出相同的 `CallId`（源码证据：`AgentLoop.ValidateCallIds` 仅校验单个 assistant 轮次内 `CallId` 唯一；测试证据：`SessionJournalFaultTests.ReusedRawCallIdAcrossRounds_KeepsAppearanceOrderIncludingPreparationFailure`）。
+3. **合法作用域内允许 `CallId` 复用**：同一会话内，不同 Turn、不同 Run，甚至同一 Run 内不同 assistant 工具轮次，均允许模型重复发出相同的 `CallId`（`AgentLoop.ValidateCallIds` 仅校验单个 assistant 轮次内 `CallId` 唯一）。
 4. **禁止派生伪身份**：`ToolName`、参数内容、时间戳、UI 显示位置均**不能**单独作为工具调用的稳定身份。
 5. **三类身份严格分离**：
    - **存储内部身份**：`SessionId`、`TurnId`、`RunId`、`InvocationId`、`CommitId`、`EventId`。
    - **协议身份**：协议消息序号（`ProtocolIndex`）、协议 `CallId`、`AssistantTextItem.MessageId`、`PersistedReasoning.ItemId`。
-   - **UI 展示身份**：`DisplayEntryId`（工具调用从准备/执行/结果到最终展示必须关联回同一 `InvocationId` 与同一 `DisplayEntryId`）。
+   - **UI 展示身份**：`DisplayEntryId`（工具调用从准备、意图、结算到最终展示必须关联回同一 `InvocationId` 与同一 `DisplayEntryId`）。
 6. **全链路关联**：工具调用从声明、准备、授权、执行意图、结算到展示历史，必须通过 `(SessionId, RunId, InvocationId)` 关联回同一调用与同一展示项。
 7. **禁止伪造身份掩盖旧记录歧义**：迁移或读取缺失 `InvocationId` 的旧记录时，**不得**通过重新生成随机 ID 掩盖多候选或单侧冲突。
 
 ### 1.2 十二类逻辑对象身份契约表
 
-| 逻辑对象 | 身份来源与形态 | 唯一性作用域 | 创建时机 | 允许为空 | 可修改 | 重开/续聊/压缩/迁移后稳定性 | 旧记录缺失身份处理 | 身份冲突拒绝条件 | 源码与测试依据 |
+| 逻辑对象 | 身份来源与形态 | 唯一性作用域 | 创建时机 | 允许为空 | 可修改 | 重开/续聊/压缩/迁移后稳定性 | 旧记录缺失身份处理 | 身份冲突拒绝条件 | 源码依据 |
 | --- | --- | --- | --- | :---: | :---: | --- | --- | --- | --- |
 | **Storage** | 规范化目录根路径 + 业务库实例身份（`SessionStoreAuthority`） | 本机存储目录 | Storage 初始化 / 迁移建立 | 否 | 否（目录迁移需显式流程） | 跨重开/续聊/压缩稳定；迁移前后以独立版本与身份核对 | 旧目录无业务库身份时按未迁移旧模式处理 | 目录身份不匹配、链接越界或标记冲突时拒绝打开 | `SessionStoreAuthority.cs`、`SessionStorePaths.EnsureStoreLeaf` |
-| **Session** | 32 位小写十六进制 `SessionId`（`Guid.NewGuid().ToString("N")`） | Storage 内唯一 | 会话创建（`ChatSessionHost`） | 否 | 否 | 永久稳定；压缩/重开/迁移不变 | 缺失或非 32 位十六进制直接拒绝 | 文件名与 `identity.id` 或批次 `sessionId` 不符、重复 `identity`、命中已删除墓碑时拒绝 | `SessionStoreWriter` ctor、`SessionLogScanner.ValidateBatch`、`SessionStoreReader.ReadAsync` |
-| **Turn** | 32 位十六进制 `TurnId` | Session 内唯一 | 提交新用户回合（`ChatSessionHost.SubmitTurnCoreAsync`） | 否 | 否 | 永久稳定 | 旧记录 `turn.id` 缺失或空直接拒绝 | 同一 Session 内重复 `TurnId`，或 `run`/`history`/`user-input` 引用未知 `TurnId` 时拒绝 | `SessionTurn.cs`、`ProjectionBuilder.Apply` (`case "turn"`) |
-| **Run** | 32 位十六进制 `RunId` | Session 内唯一（且归属单一 `TurnId`） | 创建回合执行尝试（`SessionRun`） | 否 | 否 | 永久稳定 | 旧记录 `run.id` 缺失直接拒绝 | 同一 Turn 重复 `RunId`、跨 Turn 复用 `RunId`、`ModelSelectionRevision` 变化、已结束 Run 再次 Finish 时拒绝 | `SessionRun.cs`、`ProjectionBuilder.Apply` (`case "run"`) |
-| **协议消息及内容部分** | 消息：`ProtocolIndex`（Session 内 0-based 连续递增）+ 目标契约稳定 `MessageId`；内容部分：消息内 `PartIndex` + 可选协议 `MessageId`/`ItemId` | Session 内 `ProtocolIndex`/`MessageId` 唯一；消息内 `PartIndex` 唯一 | 追加 canonical 消息并可靠提交 | 协议可选字段（`AssistantTextItem.MessageId`、`Reasoning.ItemId`）允许为空；存储 `MessageId`/`ProtocolIndex` 不可空 | 不可修改（仅允许不完整尾部在严格边界处整体回退，不得就地改写已提交完整边界） | 压缩不删除或重排原始消息；重开/续聊/迁移保持 `ProtocolIndex` 与原文/opaque 哈希稳定 | 旧 JSONL 无独立 `MessageId`，迁移时按 `(SessionId, ProtocolIndex)` 确定性派生，不随机生成 | 角色非法、`TextItems` 拼接不等于 `Content`、opaque SHA-256 失配、历史中段不完整工具组、压缩区间拆分工具组时拒绝 | `PersistedMessage.ValidateTextItems`、`PersistedReasoning.ComputeOpaqueHash`、`SessionResume.Restore`、`SessionResumeProtocolBaselineTests` |
-| **Tool invocation** | 联合键 `(SessionId, RunId, InvocationId)`；现行生成格式：助手调用 `call-{seq:D8}`，宿主 MCP 图片预读 `host-image-{guid:N}` | `(SessionId, RunId)` 内 `InvocationId` 唯一 | Assistant 工具轮声明（`AgentLoop.BeginRound` / `SessionLogRunRecorder.RecordAssistantAsync`）或宿主 MCP 预读准备（`AgentLoop.RegisterImageAsync`） | 新契约不可为空；旧 JSONL 遗留记录可能为 `null` | 身份与工具名/能力/副作用属性不可修改；仅执行生命周期与结算状态按状态机推进 | 永久稳定；压缩不销毁执行事实 | 见 §7.1（O2 规则）：仅在双侧均缺且同 Run 内 `CallId` 唯一时允许兼容关联，**保留 `InvocationId=null`**，不伪造随机 ID | 同 Run 重复 `InvocationId`、跨 Run 误用、同一 `InvocationId` 绑定不同 `CallId`/`ToolName`/`Capability`/`SideEffects` 时拒绝 | `ToolCallRecord.cs`、`SessionLogRunRecorder.cs`、`ProjectionBuilder.ReconcileRun`、`SessionResumeProtocolBaselineTests.LegacyMissingInvocationId_RestorationBehavior` |
-| **Tool execution event** | `(SessionId, CommitPosition, EventIndex)` + 稳定 `EventId`（目标契约） | Session 内全局唯一 | 工具生命周期事实提交（准备、授权、意图、未启动、结果等） | 否 | 不可修改（严格追加） | 永久稳定 | 旧 JSONL 由 `record.id = "{sessionId}:{seq:D20}:{idx:D4}"` 映射到确定性来源位置 | 重复 `EventId`、引用不存在的 `InvocationId`、非法状态转换时拒绝 | `SessionStoreWriter.RecordId`、`SessionLogRunRecorder.cs`、本轮 `ToolExecutionStateMachineTests` |
-| **展示历史项** | 稳定 `DisplayEntryId`（当前 JSONL 普通项为 `record.id`，含图用户输入为 `{sessionId}:image-input:{imageInputId:N}`；目标契约对工具项统一绑定同一 `DisplayEntryId`） | Session 内唯一 | 历史展示条目首次可靠提交（或未绑定含图输入的只读投影） | 否 | 身份不可修改；工具项的展示状态随同一 `InvocationId` 结算更新，不分裂为多条终态行 | 重开、分页、压缩、迁移后稳定 | 旧 `history.id` 缺失或与 `record.id` 不符直接拒绝 | `history.sessionId`/`id`/`sequence` 与外层批次不符、工具重复终态历史项、未绑定图片历史项时拒绝 | `SessionHistoryItem.cs`、`SessionHistoryItem.ImageInputDisplayId`、`ProjectionBuilder.ApplyHistory` |
-| **提交批次** | `CommitId`（目标契约由调用方提供稳定幂等键）+ Session 内单调 `CommitPosition`（当前 JSONL 为 `Sequence` 与 `BatchId = "{sessionId}:{seq:D20}"`） | Session 内 `CommitId` 与 `CommitPosition` 均唯一 | 每次可靠提交边界 | 否 | 不可修改 | 永久稳定 | 旧 JSONL 以 `BatchId` 作为源 `CommitId`，`Sequence` 作为 `CommitPosition` | 序号断层/倒退/重复、相同 `CommitId` 但归属或载荷内容不同时拒绝 | `SessionLogBatch.cs`、`SessionLogScanner.ValidateBatch`、本轮 `CommitIdempotencyAndConflictTests` |
-| **检查确认记录** | `AcknowledgementId`（目标契约）+ 绑定的 `AcknowledgedThroughCommitPosition` 与 `AcknowledgedUtc` | Session 内 `AcknowledgementId` 唯一；确认覆盖范围按 `AcknowledgedThroughCommitPosition` 锚定 | 用户显式调用 `AcknowledgeInspectionAsync` 并可靠提交 | 否（确认存在时位置必填） | 不可修改（只追加新确认记录，不改写旧确认） | 重开、续聊、压缩后保持有效，直至更高 `CommitPosition` 出现新的 `UnknownResult` | 旧 JSONL 无独立 ID 与位置字段，仅存 `session-state.inspectionAcknowledgedUtc`，迁移时以该 `session-state` 所在批次 `Sequence` 派生 `AcknowledgedThroughCommitPosition` | 确认位置 `<= 0` 或大于当前已提交最大 `CommitPosition`、或企图篡改历史 `UnknownResult` 为 `ConfirmedResult` 时拒绝 | `ChatSessionHost.AcknowledgeInspectionAsync`、`ProjectionBuilder.Apply` (`case "session-state"`)、本轮 `InspectionAcknowledgementTests` |
-| **压缩检查点** | `CheckpointId`（目标契约）+ 连续序号 + 绑定的 `FoldStartMessageIndex` / `FoldEndMessageIndex` / `ModelSelectionRevision` | Session 内唯一 | 上下文压缩成功并可靠提交（`compaction-checkpoint`） | 否 | 不可修改（多次压缩只追加新检查点，旧检查点保留为历史演进记录） | 永久稳定；压缩不删除原始历史消息 | 旧 `compaction-checkpoint` 按所在批次 `Sequence` 派生确定性 `CheckpointId`；旧七字段 `checkpoint` 直接拒绝 | `schema != tinyharness.compaction/1`、引用未知 `ModelSelectionRevision`、折叠边界拆分工具组、保留原话角色或文本不匹配时拒绝 | `SessionLogCheckpoint`、`SessionLogScanner.ValidatePayload`、`ConversationContext.Restore`、`SessionResumeProtocolBaselineTests` |
-| **附件及外部正文引用** | 图片输入 `InputId` (`Guid`) + 单图 `AttachmentId` (`Guid`) + 内容 `Sha256`；图片观察 `ObservationId` (`Guid`) + `Key` | `InputId` 在 Session 内唯一；`AttachmentId` 在 Input/Session 内唯一；`ObservationId` 在 Session 内唯一 | 用户提交图片输入（先落原件再提交 `user-input` + 源记录）；观察创建于预读/按需观察 | 否 | 原件内容与 `Sha256` 不可修改；观察记录仅允许从 `Unknown`/`Unread` 推进至终态（同 ID） | 跨重开/续聊/压缩稳定；迁移保留 `InputId`/`AttachmentId`/`Sha256` 与 `ObservationId` 归属 | 缺失 `user-input` 与 `turn`/`run-amendment` 紧邻绑定时拒绝 | 重复 `InputId`、`Sha256` 不符、观察引用未知 Run 或未进入 canonical 的图片、观察从非 `Unknown` 覆盖或改变 `Key`/`RunId`/`ToolCallId`/`McpInvocationId` 时拒绝 | `SessionImageInputFact.cs`、`SessionImageObservation.cs`、`SessionStoreWriter.SaveImagesAsync`、`ProjectionBuilder.Apply` |
+| **Session** | 32 位小写十六进制 `SessionId`（`Guid.NewGuid().ToString("N")`） | Storage 内唯一 | 会话创建（`ChatSessionHost`） | 否 | 否 | 永久稳定；压缩/重开/迁移不变 | 缺失或非 32 位十六进制直接拒绝 | 文件名与 `identity.id` 或批次 `sessionId` 不符、重复 `identity`、命中已删除墓碑时拒绝 | `SessionStoreWriter`、`SessionLogScanner.ValidateBatch`、`SessionStoreReader.ReadAsync` |
+| **Turn** | 32 位十六进制 `TurnId` | Session 内唯一 | 提交新用户回合（`ChatSessionHost.SubmitTurnCoreAsync`） | 否 | 否 | 永久稳定 | 旧记录 `turn.id` 缺失或空直接拒绝 | 同一 Session 内重复 `TurnId`，或 `run`/`history`/`user-input` 引用未知 `TurnId` 时拒绝 | `SessionTurn.cs`、`ProjectionBuilder.Apply` |
+| **Run** | 32 位十六进制 `RunId` | Session 内唯一（且归属单一 `TurnId`） | 创建回合执行尝试（`SessionRun`） | 否 | 否 | 永久稳定 | 旧记录 `run.id` 缺失直接拒绝 | 同一 Turn 重复 `RunId`、跨 Turn 复用 `RunId`、`ModelSelectionRevision` 变化、已结束 Run 再次 Finish 时拒绝 | `SessionRun.cs`、`ProjectionBuilder.Apply` |
+| **协议消息及内容部分** | 消息：`ProtocolIndex`（Session 内 0-based 连续递增）+ 稳定 `MessageId`；内容部分：消息内 `PartIndex` + 可选协议 `MessageId`/`ItemId` | Session 内 `ProtocolIndex`/`MessageId` 唯一；消息内 `PartIndex` 唯一 | 追加 canonical 消息并可靠提交 | 协议可选字段允许为空；存储 `MessageId`/`ProtocolIndex` 不可空 | 不可修改（仅允许不完整尾部在严格边界处整体回退，不得就地改写已提交完整边界） | 压缩不删除或重排原始消息；重开/续聊/迁移保持 `ProtocolIndex` 与原文/opaque 哈希稳定 | 旧 JSONL 无独立 `MessageId`，按 `"{sessionId}:msg:{protocolIndex:D10}"` 确定性派生 | 角色非法、`TextItems` 拼接不等于 `Content`、opaque SHA-256 失配、历史中段不完整工具组、压缩区间拆分工具组时拒绝 | `PersistedMessage.ValidateTextItems`、`PersistedReasoning.ComputeOpaqueHash`、`SessionResume.Restore` |
+| **Tool invocation** | 联合键 `(SessionId, RunId, InvocationId)`；现行格式：助手调用 `call-{seq:D8}`，宿主 MCP 预读 `host-image-{guid:N}` | `(SessionId, RunId)` 内 `InvocationId` 唯一 | Assistant 工具轮声明或宿主 MCP 预读准备 | 新契约不可为空；旧 JSONL 遗留记录可能为 `null` | 身份与工具名/能力/副作用属性不可修改；仅生命周期与结算状态按状态机推进 | 永久稳定；压缩不销毁执行事实 | 见 [§6.3](#63-旧-invocationid-缺失o2-系列规则)：双侧均缺且同 Run `CallId` 唯一时允许兼容关联，保留 `InvocationId=null`，不伪造随机 ID | 同 Run 重复 `InvocationId`、跨 Run 误用、同一 `InvocationId` 绑定不同 `CallId`/`ToolName`/`Capability`/`SideEffects` 时拒绝 | `ToolCallRecord.cs`、`SessionLogRunRecorder.cs`、`ProjectionBuilder.ReconcileRun` |
+| **Tool execution event** | `(SessionId, CommitPosition, EventIndex)` + 稳定 `EventId` | Session 内全局唯一 | 工具生命周期事实提交（准备、授权、意图、未启动、结果等） | 否 | 不可修改（严格追加） | 永久稳定 | 旧 JSONL 由 `record.id = "{sessionId}:{seq:D20}:{idx:D4}"` 映射到确定性来源位置 | 重复 `EventId`、引用不存在的 `InvocationId`、非法状态转换时拒绝 | `SessionStoreWriter.RecordId`、`SessionLogRunRecorder.cs` |
+| **展示历史项** | 稳定 `DisplayEntryId`（旧 JSONL 普通项为 `record.id`，含图用户输入为 `{sessionId}:image-input:{imageInputId:N}`；目标契约工具项统一绑定同一 `DisplayEntryId`） | Session 内唯一 | 历史展示条目首次可靠提交（或未绑定含图输入的只读投影） | 否 | 身份不可修改；工具项的展示状态随同一 `InvocationId` 原地更新，不分裂为多条终态行 | 重开、分页、压缩、迁移后稳定 | 旧 `history.id` 缺失或与 `record.id` 不符直接拒绝 | `history.sessionId`/`id`/`sequence` 与外层批次不符、工具重复终态历史项、未绑定图片历史项时拒绝 | `SessionHistoryItem.cs`、`ProjectionBuilder.ApplyHistory` |
+| **提交批次** | `CommitId`（调用方稳定幂等键）+ Session 内单调 `CommitPosition`（旧 JSONL 为 `Sequence` 与 `BatchId = "{sessionId}:{seq:D20}"`） | Session 内 `CommitId` 与 `CommitPosition` 均唯一 | 每次可靠提交边界 | 否 | 不可修改 | 永久稳定 | 旧 JSONL 以 `BatchId` 作源 `CommitId`，`Sequence` 作 `CommitPosition` | 序号断层/倒退/重复、相同 `CommitId` 但归属或载荷内容不同时拒绝 | `SessionLogBatch.cs`、`SessionLogScanner.ValidateBatch` |
+| **检查确认记录** | `AcknowledgementId` + 绑定的 `AcknowledgedThroughCommitPosition` 与 `AcknowledgedUtc` | Session 内 `AcknowledgementId` 唯一；覆盖范围按 `AcknowledgedThroughCommitPosition` 锚定 | 用户显式调用 `AcknowledgeInspectionAsync` 并可靠提交 | 否（确认存在时位置必填） | 不可修改（只追加新确认记录，不改写旧确认） | 重开、续聊、压缩后保持有效，直至更高 `CommitPosition` 出现新的 `UnknownResult` | 旧 JSONL 仅存 `session-state.inspectionAcknowledgedUtc`，迁移时以该批次 `Sequence` 派生 `AcknowledgedThroughCommitPosition` | 确认位置 `<= 0` 或大于当前已提交最大 `CommitPosition`、或企图篡改历史 `UnknownResult` 为 `ConfirmedResult` 时拒绝 | `ChatSessionHost.AcknowledgeInspectionAsync`、`ProjectionBuilder.Apply` |
+| **压缩检查点** | `CheckpointId` + 连续序号 + `FoldStartMessageIndex` / `FoldEndMessageIndex` / `ModelSelectionRevision` | Session 内唯一 | 上下文压缩成功并可靠提交（`compaction-checkpoint`） | 否 | 不可修改（多次压缩只追加新检查点，旧检查点保留为历史演进记录） | 永久稳定；压缩不删除原始历史消息 | 旧 `compaction-checkpoint` 按所在批次 `Sequence` 派生确定性 `CheckpointId`；旧七字段 `checkpoint` 直接拒绝 | `schema != tinyharness.compaction/1`、引用未知 `ModelSelectionRevision`、折叠边界拆分工具组、保留原话角色或文本不匹配时拒绝 | `SessionLogCheckpoint`、`SessionLogScanner.ValidatePayload`、`ConversationContext.Restore` |
+| **附件及外部正文引用** | 图片输入 `InputId` (`Guid`) + 单图 `AttachmentId` (`Guid`) + 内容 `Sha256`；图片观察 `ObservationId` (`Guid`) + `Key` | `InputId`、`AttachmentId`、`ObservationId` 均在 Session 内唯一 | 用户提交图片输入（先落原件再提交 `user-input` + 源记录）；观察创建于预读/按需观察 | 否 | 原件内容与 `Sha256` 不可修改；观察记录仅允许从 `Unknown`/`Unread` 推进至终态（同 ID） | 跨重开/续聊/压缩稳定；迁移保留 `InputId`/`AttachmentId`/`Sha256` 与 `ObservationId` 归属 | 缺失 `user-input` 与 `turn`/`run-amendment` 紧邻绑定时拒绝 | 重复 `InputId`、`Sha256` 不符、观察引用未知 Run 或未进入 canonical 的图片、观察从非 `Unknown` 覆盖或改变 `Key`/`RunId`/`ToolCallId`/`McpInvocationId` 时拒绝 | `SessionImageInputFact.cs`、`SessionImageObservation.cs`、`SessionStoreWriter.SaveImagesAsync` |
 
 ### 1.3 当前 JSONL 与目标契约的身份差异
 
 | 维度 | 当前 JSONL 行为 | 目标契约 | 差异与处理阶段 |
 | --- | --- | --- | --- |
-| 协议消息身份 | 仅靠数组下标，无持久化 `MessageId` | 稳定 `MessageId` + 连续 `ProtocolIndex` | R1-B 冻结字段，R2/R5 按 `(SessionId, ProtocolIndex)` 确定性映射 |
-| 提交幂等键 | `BatchId` 由 writer 按 `Sequence` 生成，不支持调用方重入同一 `CommitId` | 调用方携带稳定 `CommitId`，支持幂等重读与冲突拒绝 | R1-B 定义持久化键，R2 在 SQLite 事务中落地 |
-| 检查确认身份 | `session-state` 仅持久化 `InspectionAcknowledgedUtc`；`_acknowledgedThroughSequence` 仅在读取时内存派生 | 独立确认事实，显式持久化 `AcknowledgementId` 与 `AcknowledgedThroughCommitPosition` | R1-B/R2 落地显式字段，R5 迁移时由 `session-state` 批次序号派生 |
-| 展示条目与工具调用关联 | `history` 条目在结算时写入，单条 `history` 对应工具终态；运行中流式状态在内存 | 同一 `InvocationId` 绑定唯一稳定 `DisplayEntryId`，准备/意图/结算均归并到同一展示项 | R1-B/R3/R4 统一展示项关联契约 |
+| 协议消息身份 | 仅靠数组下标，无持久化 `MessageId` | 稳定 `MessageId` + 连续 `ProtocolIndex` | R2/R5 按 `"{sessionId}:msg:{protocolIndex:D10}"` 确定性映射 |
+| 提交幂等键 | `BatchId` 由 writer 按 `Sequence` 生成，不支持调用方重入同一 `CommitId` | 调用方携带稳定 `CommitId`，支持幂等重读与冲突拒绝 | R2 在 SQLite 事务中落地 |
+| 检查确认身份 | `session-state` 仅持久化 `InspectionAcknowledgedUtc`；`_acknowledgedThroughSequence` 仅在读取时内存派生 | 独立确认事实，显式持久化 `AcknowledgementId` 与 `AcknowledgedThroughCommitPosition` | R2 落地显式字段，R5 迁移时由 `session-state` 批次序号派生 |
+| 展示条目与工具调用关联 | `history` 条目在结算时写入，单条 `history` 对应工具终态；运行中流式状态在内存 | 同一 `InvocationId` 绑定唯一稳定 `DisplayEntryId`，准备/意图/结算均归并到同一展示项 | R2/R3/R4 统一展示项关联契约 |
 
----
-
-## 2. 顺序与提交身份
-
-### 2.1 八类顺序冻结与允许差异
+### 1.4 八类权威顺序与允许差异
 
 > **核心禁令**：**不得**依靠墙钟时间戳（`WrittenUtc`/`StartedUtc`）、数据库未指定 `ORDER BY` 的默认返回顺序、文件系统枚举顺序或工具实际完成顺序来推导协议顺序或恢复阻断范围。
 
-| 顺序维度 | 权威排序键 | 允许与其他顺序存在的差异 | 源码与契约依据 |
+| 顺序维度 | 权威排序键 | 允许与其他顺序存在的差异 | 源码依据 |
 | --- | --- | --- | --- |
 | 1. Session 内提交批次顺序 | 单调递增 `CommitPosition`（从 1 开始连续递增；旧 JSONL 对应 `Sequence`） | 与墙钟 `WrittenUtc` 可能存在时钟回拨或同毫秒并列，**必须以 `CommitPosition` 为准** | `SessionLogScanner.ValidateBatch` |
 | 2. 批次内事件顺序 | `(CommitPosition, EventIndex)`（0-based 连续递增） | 同一事务内原子生效，但批内顺序决定强耦合记录的校验顺序（如 `user-input → turn`、`project-instructions → history`） | `SessionLogScanner.ValidatePayload` |
-| 3. Turn 与 Run 顺序 | Session 内 `TurnOrder`（首次提交顺序）；Turn 内 `RunOrder`（首次提交顺序） | 允许一个 Turn 包含多个 Run（重试/重跑）；Run 之间不按 `FinishedUtc` 排序 | `ChatSession.Turns`、`SessionTurn.Runs` |
+| 3. Turn 与 Run 顺序 | Session 内 `TurnOrder`（首次提交顺序）；Turn 内 `RunOrder`（首次提交顺序） | 允许一个 Turn 包含多个 Run；Run 之间不按 `FinishedUtc` 排序 | `ChatSession.Turns`、`SessionTurn.Runs` |
 | 4. 协议消息顺序 | Session 内 `ProtocolIndex`（0-based 连续递增） | 仅在完整协议边界推进；**不等于** `CommitPosition`（控制记录、意图提交、审计与展示提交均消耗 `CommitPosition` 但不增加 `ProtocolIndex`） | `ConversationContext.Messages`、`ChatHistoryInvariants.LastCompleteBoundary` |
 | 5. 工具声明及轮内顺序 | Run 内 `DeclarationOrdinal`（即 `InvocationId` 顺序）+ 轮内 `RoundIndex` | 代表模型在 assistant 消息中声明的原始顺序，协议配对以此为准 | `AgentLoop.BeginRound`、`SessionLogRunRecorder.RecordAssistantAsync` |
-| 6. 工具实际完成顺序 | 各调用结算事实的 `(CommitPosition, EventIndex)` | 当前 `AgentLoop` 顺序派发；目标契约**允许**未来或并发只读工具的实际完成顺序不同于声明顺序，且**不得**据此重排协议声明顺序 | 本轮多工具契约测试 |
-| 7. UI 历史显示顺序 | 稳定 `DisplayPosition`（首次可靠展示位置）与 `LastSettledCommitPosition` | 工具条目按首次出现位置固定显示行，结算更新其状态而不移动行位置；与协议顺序可能不同（例如纯展示的 `project-instructions` 历史、未进入协议的补充输入排队或宿主 MCP 预读） | `SessionHistoryItem`、计划 §2.2 / §5.1 |
-| 8. 检查确认生效位置 | `AcknowledgedThroughCommitPosition` | 仅覆盖 `CommitPosition <= AcknowledgedThroughCommitPosition` 的未知事实；**绝不**用墙钟时间比较 | `ProjectionBuilder` (`_acknowledgedThroughSequence`)、本轮 `InspectionAcknowledgementTests` |
+| 6. 工具实际完成顺序 | 各调用结算事实的 `(CommitPosition, EventIndex)` | 目标契约允许并发只读工具的实际完成顺序不同于声明顺序，且**不得**据此重排协议声明顺序 | 契约要求 |
+| 7. UI 历史显示顺序 | 稳定 `DisplayPosition`（首次可靠展示位置）与 `LastSettledCommitPosition` | 工具条目按首次出现位置固定显示行，结算更新其状态而不移动行位置；与协议顺序可不同（如纯展示 `project-instructions` 或宿主 MCP 预读） | `SessionHistoryItem` |
+| 8. 检查确认生效位置 | `AcknowledgedThroughCommitPosition` | 仅覆盖 `CommitPosition <= AcknowledgedThroughCommitPosition` 的未知事实；**绝不**用墙钟时间比较 | `ProjectionBuilder` |
 
-### 2.2 提交身份、幂等与冲突处理
+### 1.5 提交身份、幂等、冲突与三类重试
 
 1. **稳定 `CommitId`**：每次逻辑提交在进入存储层前由调用方分配唯一且稳定的 `CommitId`（非空字符串，Session 内唯一）。
-2. **单调提交位置 `CommitPosition`**：存储层在排他写边界内为新提交分配 `LastCommittedPosition + 1`（首批次为 `1`）；批内每个事件按数组下标分配 `EventIndex = 0..K-1`。
-3. **可靠提交边界**：一个批次内的全部事件与对应状态投影更新必须在**同一原子事务**内生效；未提交或中断的批次不得有任意部分事件泄露到恢复结果或投影中。
-4. **提交内容等价判定**：当请求携带的 `CommitId` 在目标 Session 中已存在时，必须逐项比对：
-   - 归属身份：`SessionId`、`ExpectedParentPosition`（若适用）；
-   - 逻辑载荷：批次内事件的精确数量、顺序、事件类型及全部业务字段（忽略非语义性的重试调用时间，但保留原始已提交的 `CommitPosition` 与 `WrittenUtc`）。
-5. **同一提交重复请求行为**：
-   - **完全等价（Idempotent Replay）**：直接返回原已提交的 `CommitReceipt`（含原 `CommitPosition`），**不追加**新事件，**不递增** `CommitPosition`，**不重复**触发状态变更。
-   - **归属不同或内容不同（Commit Conflict）**：**明确拒绝**并报告冲突错误（`CommitIdConflict`），保持已有状态完全不变，禁止静默忽略或覆盖。
-6. **提交响应丢失后的重开核对**：
-   - 当写入端在落盘/提交阶段发生 I/O 异常、超时或确认丢失时，当前写入器进入不确定/停写态（类似现有 JSONL `_poisoned`），禁止继续盲目追加。
-   - 重开会话后，以稳定 `CommitId` 查询已提交事实：若 `CommitId` 已存在且内容匹配，则确认该事务已生效；若不存在，则确认该事务未生效（按可靠前缀恢复）。
-7. **旧 JSONL `Sequence` 与新 `CommitPosition` 映射**：
-   - `tinyharness.session-log/1` 的 `batch.Sequence`（1-based 连续整数）直接一一映射为源 `CommitPosition`；`batch.BatchId`（`"{sessionId}:{sequence:D20}"`）映射为源 `CommitId`；批内 `recordIndex` 映射为 `EventIndex`。
-
-### 2.3 三类重试的严格区分
+2. **单调 `CommitPosition`**：存储层在排他写边界内为新提交分配 `LastCommittedPosition + 1`（首批次为 `1`）；批内事件按数组下标分配 `EventIndex = 0..K-1`。
+3. **原子边界**：一个批次内的全部事件与对应状态投影更新必须在**同一原子事务**内生效；未提交或中断的批次不得泄露任意部分事件。
+4. **重复 `CommitId` 判定**：
+   - **完全等价（Idempotent Replay）**：归属身份（`SessionId` 及适用的 `ExpectedParentPosition`）与全部逻辑载荷（事件数量、顺序、类型、业务字段，忽略重试调用时间）一致时，返回原 `CommitReceipt`（含原 `CommitPosition`），不追加事件、不递增位置、不重复状态跃迁。
+   - **归属或载荷不同（Commit Conflict）**：明确拒绝（`CommitIdConflict`），保持已有状态完全不变，禁止静默忽略或覆盖。
+5. **提交响应丢失后的核对**：写入阶段出现 I/O 异常、超时或确认丢失时，当前写入器进入毒化停写态，禁止继续盲目追加；重开后按稳定 `CommitId` 只读核对事务是否已生效。
+6. **旧 JSONL 映射**：`batch.Sequence` → 源 `CommitPosition`，`batch.BatchId` → 源 `CommitId`，批内 `recordIndex` → `EventIndex`。
 
 | 操作类型 | 定义 | 允许条件 | 严禁行为 |
 | --- | --- | --- | --- |
 | **重试读取 / 查询提交结果** | 在响应丢失或瞬态读锁后，按 `CommitId` 或 `CommitPosition` 重新查询存储状态 | 始终允许（只读、无副作用） | 不得凭缓存猜测结果 |
-| **重试数据库提交** | 在明确确认写入尚未生效、且持同一 `CommitId` 时重试提交事务（如 SQLite `SQLITE_BUSY` 锁竞争） | 仅限于幂等提交且能保证冲突检测；事务 A/B 提交失败后仍须受上层毒化/停止策略约束 | 不得更换 `CommitId` 重试导致重复事实；不得在未知写入结果时跳过核对继续追加后续批次 |
-| **重新执行外部工具** | 再次调用外部工具或产生工作区/网络副作用 | **禁止由存储层或恢复层自动触发**；只能由用户或模型在新回合重新发起并重新经过 Prepare / Authorize / 事务 A | **任何情况下不得因数据库重试、锁超时或恢复重开而自动重放副作用工具** |
+| **重试数据库提交** | 在明确确认写入尚未生效、且持同一 `CommitId` 时重试提交事务（如 `SQLITE_BUSY`） | 仅限于幂等提交且具备冲突检测；事务 A/B 失败后仍受上层停写策略约束 | 不得更换 `CommitId` 重试；不得在未知结果时跳过核对继续追加后续批次 |
+| **重新执行外部工具** | 再次调用外部工具或产生工作区/网络副作用 | **禁止由存储层或恢复层自动触发**；只能由用户或模型在新回合重新发起并经过 Prepare / Authorize / 事务 A | **任何情况下不得因数据库重试、锁超时或恢复重开而自动重放副作用工具** |
 
 ---
 
-## 3. 不可变事实与当前状态投影
+<a id="2-不可变事实工具状态机与事务-ab"></a>
+## 2. 不可变事实、工具状态机与事务 A/B
 
-### 3.1 最小必要增量事实集合
+### 2.1 最小必要增量事实集合与防洗白不变量
 
-依据当前源码调用链，去除按次重写的累计 `ToolCalls[]` 数组，定义以下最小增量事实集。每类事实明确其独立性、事务归属与派生边界：
+去除按次重写的累计 `PersistedRun.ToolCalls[]` 数组，定义 13 类最小增量事实：
 
 | 事实类别 | 独立事件 / 同事务附属事实 | 关键不可变字段 | 对应现有源码路径 |
 | --- | --- | --- | --- |
 | **1. Session 建立** | 独立事件（首批次 `CommitPosition=1`） | `SessionId`, `WorkspaceRoot`, `InitialModel`, `CreatedUtc`, 初始归属（若未迁移） | `SessionLogIdentity` |
 | **2. Turn 建立** | 独立事件（含图时同批紧邻附属 `UserInputImageFact`） | `TurnId`, `UserInput`, `CreatedUtc`, `ImageInputId?` | `SessionLogTurn`、`SessionImageInputFact` |
-| **3. Run 建立与结束** | 独立事件：`RunStarted` / `RunFinished`（**不含累计 `ToolCalls[]`**） | 开始：`TurnId`, `RunId`, `ModelSelectionRevision`, `StartedUtc`；结束：`Status`, `FinalMessageRef?`, `Error(脱敏)?`, `Steps`, `ToolExecutions`, `InputTokens?`, `OutputTokens?`, `Budget?`, `FinishedUtc` | `SessionRun`、`PersistedRun`（拆离 `ToolCalls[]`） |
-| **4. 工具调用声明** | 独立事件（每调用一条，可同轮批量提交） | `TurnId`, `RunId`, `InvocationId`, `CallId`, `RoundIndex`, `ToolName`, `ArgumentsRef`, `DisplayEntryId` | `AgentLoop.BeginRound`、`SessionLogRunRecorder.RecordAssistantAsync` |
-| **5. 工具准备与授权证据** | 独立过程事实事件：`ToolPrepared` / `ToolAuthorized`（审批拒绝时与 `ToolKnownNotStarted` 同批提交） | `InvocationId`, `Capability`, `SideEffects`, `Summary`, `TargetPaths`, `ExecutionPolicy`, `PermissionDecision`, `ApprovalOutcome`, `ExternalCallTarget?` | `SessionLogRunRecorder.RecordPreparedAsync` / `RecordPermissionAsync`、`PermissionGrantEventRecord` |
-| **6. 可靠执行意图（事务 A）** | 独立事件 `ToolExecutionIntentCommitted`（同批附属：协议完整边界锚点；MCP 图片预读同批附属 `ImageObservationIntent`） | `TurnId`, `RunId`, `InvocationId`, `CallId`, `ToolName`, `Capability`, `SideEffects=true`, `CompleteProtocolBoundary`, `PendingInspectionReason` | `ChatSessionHost.CheckpointExecutionAsync`、`RunMcpImageObservation.RecordIntentAsync` |
-| **7. 已知未启动** | 独立事件 `ToolKnownNotStarted`（同批附属：展示关联、审计摘要；MCP 预读附属观察终态） | `InvocationId`, `NotStartedReason`, `PreparationError?`, `Approval?`, `ProtocolToolMessage?` | `SessionLogRunRecorder.RecordNotStartedAsync`、`AgentLoop.SettleDeferredCallsAsync` |
-| **8. 已确认结果（事务 B）** | 独立事件 `ToolConfirmedResult`（同批附属：逐文件补丁确认状态、展示关联、审计摘要） | `InvocationId`, `Succeeded` (`true`/`false`), `ExitCode?`, `TimedOut`, `OutputTruncated`, `ResultContentRef`, `StdoutRef?`, `StderrRef?`, `PatchChanges[]`（全部为 `confirmed`） | `SessionLogRunRecorder.RecordResultAsync`、`ApplyPatchTool` |
-| **9. 未知或不完整结果（事务 B）** | 独立事件 `ToolUnknownResult`（同批附属：逐文件补丁状态、不完整原因、展示关联、检查阻断原因） | `InvocationId`, `Succeeded?`, `ExecutionIncomplete`, `OutputIncomplete`, `OutputWarning?`, `PatchChanges[]`（含 `unknown`）, `Reason` | `SessionLogRunRecorder.RecordResultAsync`、`AgentLoop` (`ToolExecutionCanceledException` / `ExecutionIncomplete`) |
-| **10. 检查确认** | 独立事件 `InspectionAcknowledged` | `AcknowledgementId`, `AcknowledgedThroughCommitPosition`, `AcknowledgedUtc`, `CoveredInvocationKeys[]` | `ChatSessionHost.AcknowledgeInspectionAsync` |
-| **11. 协议消息与完整边界推进** | 独立事件 `ProtocolMessageAppended` + 同批附属 `CompleteProtocolBoundaryAdvanced`（仅完整配对边界推进） | `ProtocolIndex`, `MessageId`, `Role`, `ContentRef`, `TextItems[]`, `ToolCalls[]`, `ToolCallId?`, `Reasoning[]`（含 `OpaqueHash`）, `ImageInputId?` | `SessionLogMessage`、`CompleteContextSnapshot()` |
-| **12. 展示历史关联** | 同事务附属事实 `DisplayEntryLinked`（User/Process/Final/ProjectInstructions 为独立展示项；Tool 复用声明时的 `DisplayEntryId`） | `DisplayEntryId`, `Kind`, `TurnId`, `RunId?`, `InvocationId?`, `ContentRef`, `DisplayPosition` | `SessionHistoryItem` |
-| **13. 压缩检查点与控制变化** | 独立事件：`CompactionCheckpointCreated` / `CompactionCheckpointInvalidated`；控制事实：`ModelSelectionChanged`、`PermissionSelectionChanged`、`PermissionMigrated`、`ProjectInstructionsApplied` / `ScopesTracked`、`RunAmendmentAccepted` / `Applied`、`WorkItemUpdated`、`SessionTitleUpdated`、`ImageObservationRecorded` | 各控制记录按现有强类型 schema 保留完整修订链与版本引用 | `SessionStoreWriter.ValidateControlRecord`、`ProjectionBuilder.Apply` |
+| **3. Run 建立与结束** | `RunStarted` / `RunFinished`（**不含累计 `ToolCalls[]`**） | 开始：`TurnId`, `RunId`, `ModelSelectionRevision`, `StartedUtc`；结束：`Status`, `FinalMessageRef?`, `Error(脱敏)?`, `Steps`, `ToolExecutions`, `InputTokens?`, `OutputTokens?`, `Budget?`, `FinishedUtc` | `SessionRun`、`PersistedRun` |
+| **4. 工具调用声明** | 独立事件（可同轮批量提交） | `TurnId`, `RunId`, `InvocationId`, `CallId`, `RoundIndex`, `ToolName`, `ArgumentsRef`, `DisplayEntryId` | `AgentLoop.BeginRound`、`SessionLogRunRecorder.RecordAssistantAsync` |
+| **5. 工具准备与授权证据** | `ToolPrepared` / `ToolAuthorized`（审批拒绝时与 `ToolKnownNotStarted` 同批提交） | `InvocationId`, `Capability`, `SideEffects`, `Summary`, `TargetPaths`, `ExecutionPolicy`, `PermissionDecision`, `ApprovalOutcome`, `ExternalCallTarget?` | `SessionLogRunRecorder.RecordPreparedAsync` / `RecordPermissionAsync`、`PermissionGrantEventRecord` |
+| **6. 可靠执行意图（事务 A）** | `ToolExecutionIntentCommitted`（同批附属：协议完整边界锚点；MCP 图片预读同批附属 `ImageObservationIntent`） | `TurnId`, `RunId`, `InvocationId`, `CallId`, `ToolName`, `Capability`, `SideEffects=true`, `CompleteProtocolBoundary`, `PendingInspectionReason` | `ChatSessionHost.CheckpointExecutionAsync`、`RunMcpImageObservation.RecordIntentAsync` |
+| **7. 已知未启动** | `ToolKnownNotStarted`（同批附属：展示关联、审计摘要；MCP 预读附属观察终态） | `InvocationId`, `NotStartedReason`, `PreparationError?`, `Approval?`, `ProtocolToolMessage?` | `SessionLogRunRecorder.RecordNotStartedAsync`、`AgentLoop.SettleDeferredCallsAsync` |
+| **8. 已确认结果（事务 B）** | `ToolConfirmedResult`（同批附属：逐文件补丁确认状态、展示关联、审计摘要） | `InvocationId`, `Succeeded` (`true`/`false`), `ExitCode?`, `TimedOut`, `OutputTruncated`, `ResultContentRef`, `StdoutRef?`, `StderrRef?`, `PatchChanges[]`（全部为 `confirmed`） | `SessionLogRunRecorder.RecordResultAsync`、`ApplyPatchTool` |
+| **9. 未知或不完整结果（事务 B）** | `ToolUnknownResult`（同批附属：逐文件补丁状态、不完整原因、展示关联、检查阻断原因） | `InvocationId`, `Succeeded?`, `ExecutionIncomplete`, `OutputIncomplete`, `OutputWarning?`, `PatchChanges[]`（含 `unknown`）, `Reason` | `SessionLogRunRecorder.RecordResultAsync`、`AgentLoop` |
+| **10. 检查确认** | `InspectionAcknowledged` | `AcknowledgementId`, `AcknowledgedThroughCommitPosition`, `AcknowledgedUtc`, `CoveredInvocationKeys[]` | `ChatSessionHost.AcknowledgeInspectionAsync` |
+| **11. 协议消息与完整边界推进** | `ProtocolMessageAppended` + 同批附属 `CompleteProtocolBoundaryAdvanced`（仅完整配对边界推进） | `ProtocolIndex`, `MessageId`, `Role`, `ContentRef`, `TextItems[]`, `ToolCalls[]`, `ToolCallId?`, `Reasoning[]`（含 `OpaqueHash`）, `ImageInputId?` | `SessionLogMessage`、`CompleteContextSnapshot()` |
+| **12. 展示历史关联** | 同事务附属 `DisplayEntryLinked`（Tool 复用声明时的 `DisplayEntryId`） | `DisplayEntryId`, `Kind`, `TurnId`, `RunId?`, `InvocationId?`, `ContentRef`, `DisplayPosition` | `SessionHistoryItem` |
+| **13. 压缩检查点与控制变化** | `CompactionCheckpointCreated` / `Invalidated`；控制事实（模型/权限选择、权限迁移、项目指令、补充输入、工作项、标题、图片观察、审计） | 按现有强类型 schema 保留完整修订链与版本引用 | `SessionStoreWriter.ValidateControlRecord`、`ProjectionBuilder.Apply` |
 
-### 3.2 不可变事实 vs 可更新投影与防洗白规则
+**权威与防洗白不变量**：
+- 上述 13 类已提交事实严格只追加、永不就地改写或删除；`tool_call` 当前投影、未确认未知集合、`CompleteProtocolBoundary`、`SessionSummary` 与侧栏索引仅为同事务派生视图。
+- 禁止累计快照伪装成事件；任意合法前缀下，增量维护的当前投影必须与从零重放所有有效事件的结果逐字段一致。
+- 若投影与原始事件矛盾，视为数据损坏并拒绝不安全续聊；重建投影必须执行完整状态机、身份、意图与终态冲突校验，绝不能通过清空投影重建将损坏事实洗成合法状态。
 
-| 分类 | 成员 | 可变性 | 丢失/损坏处理 |
-| --- | --- | --- | --- |
-| **不可丢失原始证据（Append-Only）** | 上述 13 类已提交事实、原始协议正文、opaque 载荷与哈希、工具参数/输出/补丁原文、执行意图、检查确认记录 | **严格只追加，永不就地改写或删除** | 任何篡改、缺失、断序或语义矛盾必须拒绝安全恢复 |
-| **可更新当前状态投影（Derived Current State）** | `tool_call` 当前状态视图、当前 `UnacknowledgedUnknownCalls` 集合、当前 `CompleteProtocolBoundary`、当前 `SessionSummary`、侧栏列表索引 | 随有效事件在**同一事务内**同步更新，或由有效事件确定性重建 | 仅作为读加速与运行时视图，不具备高于原始事件的权威 |
+### 2.2 工具执行五维正交状态机
 
-**关键不变量**：
-1. **禁止累计快照伪装成事件**：新增一次工具调用时，仅追加该调用的增量事实，**不得**重新持久化此前全部 `ToolCalls`；禁止把旧 `PersistedRun.ToolCalls[]` 直接改名为事件。
-2. **投影与事件一致性**：任意合法前缀下，增量维护的当前状态投影必须与从零重放所有有效事件重建的结果**逐字段一致**。
-3. **投影与事件矛盾处理**：若检测到持久化投影与原始事件流不一致，视为存储损坏/数据不一致，**拒绝不安全续聊**并报告诊断错误，不得静默用投影覆盖事件或静默忽略矛盾。
-4. **防止损坏事实被重建洗白**：重建投影必须执行完整的状态机校验、身份校验、意图存在性校验与终态冲突校验；包含非法转换、缺失意图、损坏批次或未提交半批的事实流在重建阶段即被拒绝，绝不能通过“清空投影并重建”把错误数据洗成合法状态。
+每个工具调用由以下五个独立维度共同刻画（禁止压缩为单一枚举或布尔）：
 
----
-
-## 4. 工具执行状态机
-
-### 4.1 正交语义维度（禁止压缩为单一枚举或布尔）
-
-每个工具调用在任意时刻由以下五个独立维度共同刻画：
-
-| 维度 | 类型 / 取值域 | 语义说明 |
+| 维度 | 取值域 | 语义说明 |
 | --- | --- | --- |
-| 1. **执行生命周期（Lifecycle）** | `Declared` → `Prepared` → `Authorized` → `IntentCommitted` → `Settled`（或直接从 `Declared`/`Prepared`/`Authorized` 进入 `Settled`） | 记录调用在执行管线中实际经历过的最高过程阶段 |
-| 2. **持久化结果状态（Outcome）** | `Pending` \| `KnownNotStarted` \| `ConfirmedResult` \| `UnknownResult` \| `Corrupted` | 恢复与安全判定的核心结果状态；`IntentCommitted` 阶段初始即为 `UnknownResult` |
-| 3. **业务执行成功与否（BusinessSucceeded）** | `bool?`（`true` / `false` / `null`） | 工具业务层面是否成功。`KnownNotStarted` 必为 `null`；`ConfirmedResult` 可为 `true` 或 `false`（如文件不存在）；`UnknownResult` 可为 `null` 或 `false`（如部分补丁失败且状态未知） |
-| 4. **是否需要人工检查（RequiresInspection）** | `bool`（按调用计算，并汇总到会话未确认集合） | 仅当 `SideEffects == true` 且 `Outcome == UnknownResult` 且该调用的未知事实 `CommitPosition > AcknowledgedThroughCommitPosition` 时为 `true`（以及无 `ToolCallId` 的未解决宿主 MCP 图片预读观察） |
-| 5. **恢复与派发资格（Session Eligibility）** | `CanStrictResume` (`bool`)、`CanDispatchSideEffects` (`bool`)、`CanContinueRound` (`bool`) | 严格续聊允许在 `RequiresInspection == true` 时恢复会话但**阻断非只读派发**；一旦出现 `Corrupted`（数据不一致），直接拒绝安全恢复（`CanStrictResume = false`） |
+| 1. **执行生命周期（Lifecycle）** | `Declared` → `Prepared` → `Authorized` → `IntentCommitted` → `Settled` | 记录调用实际经历过的最高过程阶段 |
+| 2. **持久化结果状态（Outcome）** | `Pending` \| `KnownNotStarted` \| `ConfirmedResult` \| `UnknownResult` \| `Corrupted` | 恢复与安全判定的核心结果状态；`IntentCommitted` 初始即为 `UnknownResult` |
+| 3. **业务执行成功与否（BusinessSucceeded）** | `bool?`（`true` / `false` / `null`） | `KnownNotStarted` 必为 `null`；`ConfirmedResult` 可为 `true`/`false`；`UnknownResult` 可为 `null`/`false` |
+| 4. **是否需要人工检查（RequiresInspection）** | `bool` | 当 `SideEffects == true` 且 `Outcome == UnknownResult` 且未知事实 `CommitPosition > AcknowledgedThroughCommitPosition` 时为 `true`（含无 `ToolCallId` 的未解决宿主 MCP 预读观察） |
+| 5. **恢复与派发资格（Session Eligibility）** | `CanStrictResume`、`CanDispatchSideEffects`、`CanContinueRound` | `RequiresInspection == true` 时允许恢复会话但阻断非只读派发；出现 `Corrupted` 直接拒绝安全恢复（`CanStrictResume = false`） |
 
-> **能力契约约束**：
-> - 副作用属性**严禁**仅根据 `ToolName` 猜测，必须依据规范化 `Capability`（源码：`ToolCapabilities.IsReadOnly`：`filesystem.list`、`filesystem.search`、`filesystem.read`、`session.work`、`permission.rules.read` 为只读；其余一切包括 `mcp.call`、未知字符串与 `null` 均按非只读/可能产生副作用处理）。
-> - 只读工具不要求经过副作用执行意图（事务 A），可直接从 `Authorized`/`Prepared` 结算为 `ConfirmedResult` 或 `KnownNotStarted`（测试依据：`SessionJournalFaultTests.ReadOnlyTerminalHistoryBeforeFinalRun_RestoresWithoutExecutionIntent`）。
-> - 特殊工具（如 `apply_patch`/`edit_file` 的逐文件状态、MCP 图片预读的独立 `image-observation` 意图与终态）须遵守各自的附加事实契约。
+> **能力契约**：副作用属性严禁仅凭 `ToolName` 猜测，必须依据规范化 `Capability`（`ToolCapabilities.IsReadOnly`：`filesystem.list`、`filesystem.search`、`filesystem.read`、`session.work`、`permission.rules.read` 为只读；其余一切包括 `mcp.call`、未知字符串与 `null` 均按非只读处理）。只读工具不要求事务 A，可直接从 `Authorized`/`Prepared` 结算为 `ConfirmedResult` 或 `KnownNotStarted`。
 
-### 4.2 状态转换表
-
-说明：`SE` = `SideEffects == true`；`RO` = `SideEffects == false`（已确认只读能力）；`TxA` = 事务 A；`TxB` = 事务 B；`AckPos` = 当前 `AcknowledgedThroughCommitPosition`。
+**状态转换表**（`SE` = `SideEffects == true`；`RO` = `SideEffects == false`；`TxA` = 事务 A；`TxB` = 事务 B；`AckPos` = 当前 `AcknowledgedThroughCommitPosition`）：
 
 | # | 当前事实与状态 | 输入事件 | 身份与能力前提 | 必须持久化的事实 | 事务边界 | 转换后状态 `(Lifecycle, Outcome, Succeeded)` | 允许派发 | 需要检查 | 允许严格续聊 | 允许后续工具 | 非法转换失败行为 |
 | --- | --- | --- | --- | --- | --- | --- | :---: | :---: | :---: | :---: | --- |
-| T1 | 无记录 | `ToolDeclared` | `(Session, Run, InvocationId)` 唯一；`CallId`/`ToolName` 非空 | 声明事实 + `DisplayEntryId` | 轮次声明批 | `(Declared, Pending, null)` | 否 | 否 | 是（尾部未配对需回退） | 否（需先准备） | 重复 `InvocationId` → 拒绝（`DuplicateInvocation`） |
-| T2 | `(Declared, Pending)` | `ToolPrepared` | 同 `InvocationId`/`CallId`/`ToolName`；`Capability` 非空，按 `ToolCapabilities.IsReadOnly` 确定 `SideEffects` | 准备事实（能力、摘要、目标路径、策略） | 准备批（事务外） | `(Prepared, Pending, null)` | 否（仍需授权） | 否 | 是（不推断已执行、不自动派发） | 否 | `InvocationId` 不存在或已终态或改名 → 拒绝 |
-| T3 | `(Declared, Pending)` | `ToolPreparationFailed` | 同 `InvocationId`；`PreparationError` 非空 | `ToolKnownNotStarted`（含 `PreparationError`）+ 展示项 | 结算批 | `(Settled, KnownNotStarted, null)` | 否 | 否 | 是 | 视整轮规则（现行准备失败整轮不执行） | 已进意图或已终态 → 拒绝 |
-| T4 | `(Prepared, Pending)` | `ToolAuthorized(Allow)` | 同 `InvocationId`/`Capability` | 授权审计事实（不保存可执行 grant） | 授权批（事务外） | `(Authorized, Pending, null)` | RO 可派发；SE 需先 TxA | 否 | 是（恢复不复活授权、不自动派发） | 是（等待派发） | 未准备或已终态或能力冲突 → 拒绝 |
-| T5 | `(Prepared, Pending)` | `ToolAuthorized(Deny)` | 同 `InvocationId`；拒绝原因非空 | 授权拒绝审计 + `ToolKnownNotStarted` + 展示项 | 结算批 | `(Settled, KnownNotStarted, null)` | 否 | 否 | 是 | 是（同轮其余获批工具可继续） | 已进意图或已终态 → 拒绝 |
-| T6 | `(Authorized, Pending)` 或 `(Prepared, Pending)` | `ToolExecutionIntentCommitted` | `SE == true`（或特殊能力）；同 `InvocationId`/`CallId`/`ToolName`/`Capability` | `ToolExecutionIntentCommitted` + 初始 `UnknownResult` + `PendingInspectionReason` + 完整协议边界（+ MCP 观察意图） | **事务 A（原子）** | `(IntentCommitted, UnknownResult, null)` | **是（TxA 确认后）** | **是** | 是（但阻断非只读） | 当前调用派发中 | TxA 失败 → **禁止派发**；身份/能力不符或已终态 → 拒绝 |
-| T7 | `(Declared\|Prepared\|Authorized, Pending)` | `ToolKnownNotStarted`（取消/预算/规则变更/补充输入） | 明确 `NotStartedReason` 非空；未经过派发 | `ToolKnownNotStarted` + 原因 + 展示项 | 结算批 | `(Settled, KnownNotStarted, null)` | 否 | 否 | 是 | 按中止原因决定 | `NotStartedReason` 为空或已有执行结果 → 拒绝 |
-| T8 | `(IntentCommitted, UnknownResult)` | `ToolKnownNotStarted`（**D2：意图后、派发前取消/守卫拦截**） | 具备确定未派发证据（如 `ConfirmedNotDispatched` / `ToolStarted` 前取消）且 `NotStartedReason` 非空 | `ToolKnownNotStarted` + 原因 + 清除本调用检查阻断 + 展示项（+ MCP 观察 `NotDispatched`） | **事务 B（原子）** | `(Settled, KnownNotStarted, null)` | 否 | 否（仅针对本调用） | 是 | 取消时后续工具亦须结算为 `KnownNotStarted` | 缺少明确未启动原因或已有执行结果 → 拒绝 |
-| T9 | `(IntentCommitted, UnknownResult)` [SE] 或 `(Authorized\|Prepared, Pending)` [RO] | `ToolConfirmedResult(Succeeded=true)` | `SE` 必须已过 TxA；`RO` 无需 TxA；`ExecutionIncomplete=false` 且无 `unknown` 补丁 | `ToolConfirmedResult` + 正文/补丁 + 展示项 + 审计（+ MCP 观察终态） | **事务 B（原子）** | `(Settled, ConfirmedResult, true)` | 否 | 否 | 是 | 是 | `SE` 缺少 TxA → **拒绝（`MissingExecutionIntent`）**；能力未知/null 且无 TxA → 拒绝 |
-| T10 | `(IntentCommitted, UnknownResult)` [SE] 或 `(Authorized\|Prepared, Pending)` [RO] | `ToolConfirmedResult(Succeeded=false)` | 同 T9；失败但结果明确（无不完整执行/未知补丁） | `ToolConfirmedResult(Succeeded=false)` + 明确错误/退出码 + 展示项 + 审计 | **事务 B（原子）** | `(Settled, ConfirmedResult, false)` | 否 | 否 | 是 | 是 | `SE` 缺少 TxA → 拒绝；含未知补丁却标 Confirmed → 拒绝 |
-| T11 | `(IntentCommitted, UnknownResult)` | `ToolUnknownResult`（执行不完整 / 取消中断 / 部分补丁未知 / 临时清理失败） | 已过 TxA；保留不完整原因或未知补丁列表 | `ToolUnknownResult` + 部分输出/补丁状态 + 保持检查阻断 + 展示项 + 审计 | **事务 B（原子）** | `(Settled, UnknownResult, false\|null)` | 否 | **是** | 是（但阻断非只读） | **否（立即停止同轮后续派发，剩余调用结为 `KnownNotStarted`）** | 试图降级为 `ConfirmedResult` 或 `KnownNotStarted` → 拒绝 |
-| T12 | `(Settled, X, S)` | 重复提交**完全一致**的同一 `CommitId` | 相同 `CommitId`、相同归属与相同载荷 | 无（幂等返回原收据） | 幂等核对 | 不变 `(Settled, X, S)` | 否 | 不变 | 不变 | 不变 | 不同 `CommitId` 重复写终态 → **拒绝（`DuplicateTerminalEvent`）** |
-| T13 | `(Settled, X, S)` | 任何不同终态 / 降级 / 改名 / 改能力 / 旧累计快照回退 | — | 无（事务拒绝） | 拒绝 | `Corrupted` / 抛出冲突异常，**不改变既有投影** | 否 | 拒绝恢复 | **否** | **否** | 严格拒绝，禁止 last-write-wins |
-| T14 | 任意含 `UnknownResult`（且 `CommitPos <= AckPos`） | `InspectionAcknowledged(AckPos)` | `1 <= AckPos <= CurrentCommitPosition` | `InspectionAcknowledged` 记录 | 独立控制事务 | 历史调用仍保持 `UnknownResult`（不改写为 `ConfirmedResult`）；仅解除 `<= AckPos` 的阻断 | 新回合非只读恢复允许 | 否（若无 `> AckPos` 的未知项） | 是 | 是 | `AckPos <= 0` 或 `AckPos > CurrentCommitPosition` → 拒绝 |
-| T15 | 已确认（`AckPos`）后 | 新调用提交 `ToolExecutionIntentCommitted` 或 `ToolUnknownResult`（`CommitPos > AckPos`） | 新 `InvocationId` | 新意图/未知事实 | 事务 A / B | 新调用 `RequiresInspection = true`，会话重新进入检查阻断 | 新回合非只读再次阻断 | **是（再次阻断）** | 是（但阻断非只读） | 按 T6/T11 规则 | 不得沿用旧 `AckPos` 放行新未知调用 |
+| T1 | 无记录 | `ToolDeclared` | `(Session, Run, InvocationId)` 唯一；`CallId`/`ToolName` 非空 | 声明事实 + `DisplayEntryId` | 轮次声明批 | `(Declared, Pending, null)` | 否 | 否 | 是（尾部未配对需回退） | 否（需先准备） | 重复 `InvocationId` → 拒绝 |
+| T2 | `(Declared, Pending)` | `ToolPrepared` | 同 `InvocationId`/`CallId`/`ToolName`；`Capability` 非空 | 准备事实（能力、摘要、目标路径、策略） | 准备批（事务外） | `(Prepared, Pending, null)` | 否 | 否 | 是（不推断已执行/不自动派发） | 否 | 缺失、已终态或改名 → 拒绝 |
+| T3 | `(Declared, Pending)` | `ToolPreparationFailed` | 同 `InvocationId`；`PreparationError` 非空 | `ToolKnownNotStarted` + 展示项 | 结算批 | `(Settled, KnownNotStarted, null)` | 否 | 否 | 是 | 准备失败整轮不执行 | 已进意图或已终态 → 拒绝 |
+| T4 | `(Prepared, Pending)` | `ToolAuthorized(Allow)` | 同 `InvocationId`/`Capability` | 授权审计事实（不存可执行 grant） | 授权批（事务外） | `(Authorized, Pending, null)` | RO 可派发；SE 需先 TxA | 否 | 是（不复活授权/不自动派发） | 是 | 未准备、已终态或能力冲突 → 拒绝 |
+| T5 | `(Prepared, Pending)` | `ToolAuthorized(Deny)` | 同 `InvocationId`；拒绝原因非空 | 授权拒绝审计 + `ToolKnownNotStarted` + 展示项 | 结算批 | `(Settled, KnownNotStarted, null)` | 否 | 否 | 是 | 同轮其余获批工具可继续 | 已进意图或已终态 → 拒绝 |
+| T6 | `(Authorized\|Prepared, Pending)` | `ToolExecutionIntentCommitted` | `SE == true`（或特殊能力）；同身份与能力 | `ToolExecutionIntentCommitted` + 初始 `UnknownResult` + `PendingInspectionReason` + 完整协议边界（+ MCP 观察意图） | **事务 A（原子）** | `(IntentCommitted, UnknownResult, null)` | **是（TxA 确认后）** | **是** | 是（阻断非只读） | 当前调用派发中 | TxA 失败 → **禁止派发**；身份/能力不符或已终态 → 拒绝 |
+| T7 | `(Declared\|Prepared\|Authorized, Pending)` | `ToolKnownNotStarted` | 明确 `NotStartedReason` 非空；未经过派发 | `ToolKnownNotStarted` + 原因 + 展示项 | 结算批 | `(Settled, KnownNotStarted, null)` | 否 | 否 | 是 | 按中止原因决定 | 原因为空或已有结果 → 拒绝 |
+| T8 | `(IntentCommitted, UnknownResult)` | `ToolKnownNotStarted`（意图后派发前取消/拦截） | 确定未派发证据且 `NotStartedReason` 非空 | `ToolKnownNotStarted` + 清除本调用检查阻断 + 展示项（+ MCP 观察 `NotDispatched`） | **事务 B（原子）** | `(Settled, KnownNotStarted, null)` | 否 | 否（仅本调用） | 是 | 取消时剩余调用均结为 `KnownNotStarted` | 缺未启动原因或已有结果 → 拒绝 |
+| T9 | `(IntentCommitted, UnknownResult)` [SE] 或 `(Authorized\|Prepared, Pending)` [RO] | `ToolConfirmedResult(Succeeded=true)` | `SE` 必须已过 TxA；`RO` 无需 TxA；`ExecutionIncomplete=false` 且无 `unknown` 补丁 | `ToolConfirmedResult` + 正文/补丁 + 展示项 + 审计（+ MCP 观察终态） | **事务 B（原子）** | `(Settled, ConfirmedResult, true)` | 否 | 否 | 是 | 是 | `SE` 或未知能力缺 TxA → 拒绝（`MissingExecutionIntent`） |
+| T10 | 同 T9 | `ToolConfirmedResult(Succeeded=false)` | 同 T9；失败但结果明确（无不完整执行/未知补丁） | `ToolConfirmedResult(Succeeded=false)` + 错误/退出码 + 展示项 + 审计 | **事务 B（原子）** | `(Settled, ConfirmedResult, false)` | 否 | 否 | 是 | 是 | `SE` 缺 TxA 或含未知补丁标 Confirmed → 拒绝 |
+| T11 | `(IntentCommitted, UnknownResult)` | `ToolUnknownResult`（执行不完整/中断/部分补丁未知/清理失败） | 已过 TxA；保留不完整原因或未知补丁列表 | `ToolUnknownResult` + 部分输出/补丁状态 + 保持阻断 + 展示项 + 审计 | **事务 B（原子）** | `(Settled, UnknownResult, false\|null)` | 否 | **是** | 是（阻断非只读） | **否（立即停止同轮后续派发，剩余结为 `KnownNotStarted`）** | 试图降级为 `ConfirmedResult` 或 `KnownNotStarted` → 拒绝 |
+| T12 | `(Settled, X, S)` | 重复提交完全一致的同一 `CommitId` | 同 `CommitId`、归属与载荷 | 无（幂等返回原收据） | 幂等核对 | 不变 | 否 | 不变 | 不变 | 不变 | 不同 `CommitId` 重复写终态 → 拒绝 |
+| T13 | `(Settled, X, S)` | 任何不同终态 / 降级 / 改名 / 改能力 / 旧快照回退 | — | 无（事务拒绝） | 拒绝 | `Corrupted` / 抛出冲突，不改既有投影 | 否 | 拒绝恢复 | **否** | **否** | 严格拒绝，禁止 last-write-wins |
+| T14 | 含 `UnknownResult`（`CommitPos <= AckPos`） | `InspectionAcknowledged(AckPos)` | `1 <= AckPos <= CurrentCommitPosition` | `InspectionAcknowledged` 记录 | 独立控制事务 | 历史调用仍保持 `UnknownResult`；仅解除 `<= AckPos` 阻断 | 新回合非只读恢复允许 | 否（若无 `> AckPos` 未知项） | 是 | 是 | `AckPos <= 0` 或越界 → 拒绝 |
+| T15 | 已确认（`AckPos`）后 | 新调用提交 `ToolExecutionIntentCommitted` 或 `ToolUnknownResult`（`CommitPos > AckPos`） | 新 `InvocationId` | 新意图/未知事实 | 事务 A / B | 新调用 `RequiresInspection = true`，会话重新阻断 | 再次阻断 | **是** | 是（阻断非只读） | 按 T6/T11 规则 | 不得沿用旧 `AckPos` 放行新未知调用 |
 
-### 4.3 必须保留的语义细则
+**核心语义细则**：
+- **结构化授权**：审批结论使用结构化枚举（`NotRequired` / `PolicyAutoAllowed` / `ExplicitlyAllowed` / `ExplicitlyDenied`），严禁仅凭任意非空审批字符串放行已拒绝调用的事务 A 或作为 `KnownNotStarted` 依据。
+- **`UnknownResult` 不可无证据降级**：事务 A 已提交而缺可信结算时必须保持 `UnknownResult` 与阻断，不得自动降级或重放。
+- **`KnownNotStarted` 必须有确定依据**：不得仅因“无结果”、“异常”、“缺完成事件”或“用户取消”推断为 `KnownNotStarted`。
+- **`ConfirmedResult` 与 `Succeeded` 独立**：明确业务失败（`Succeeded=false`）属于 `ConfirmedResult` 不阻断检查；反之，`ExecutionIncomplete=true` 或任意 `PatchChange.UnknownState` 即使有输出也必须保持 `UnknownResult` 并阻断检查。
+- **终态冲突禁止 Last-Write-Wins**：不同 `CommitId` 重复终态、不同终态覆盖、旧快照回退/遗漏、`InvocationId`/`CallId`/工具名/能力冲突、副作用缺意图、孤立 `history` 终态均严格拒绝。
 
-1. **准备与审批（A1 / B，已确认决策）**：
-   - 仅有准备记录（`tool.prepared`）或仅有审批记录（`tool.permission`）：**不证明已经执行**，**不证明一定没有执行**，**不等同于可靠执行意图**，恢复时**不得**自动派发或复活授权，也**不得**自动推断为 `KnownNotStarted`。
-   - **已冻结口径**：悬空准备与审批记录保留为审计与过程事实，**默认不额外增加 UI 提示**；且旧 Run 中残留的悬空 `Prepared`/`Authorized` 记录不得永久阻塞后续独立合法 Run 推进完整协议边界。
-   - **结构化授权语义**：审批结论使用结构化枚举（`NotRequired` / `PolicyAutoAllowed` / `ExplicitlyAllowed` / `ExplicitlyDenied`），不要求所有工具均经人工审批，且严禁仅凭任意非空审批字符串（如 `"Allow once"`）作为 `KnownNotStarted` 依据或放行已拒绝调用的事务 A。
-2. **`UnknownResult` 不可无证据降级**：
-   - 只要可靠副作用意图（事务 A）已提交而缺少可信结算，恢复状态必须保持 `UnknownResult` 与检查阻断，不得因 Run 结束、取消、重开或后续快照覆盖而自动降级，不得自动重放。
-3. **`KnownNotStarted` 必须有确定依据**：
-   - 仅当存在明确未启动证据（准备失败、审批拒绝、规则变化延期、预算超限拦截、取消于派发前/D2、工具返回 `ConfirmedNotDispatched`）且携带非空 `NotStartedReason`/`PreparationError`/`Approval` 时成立。
-   - 不得仅因“没有结果”、“出现异常”、“缺少完成事件”或“用户取消”就推断为 `KnownNotStarted`。
-4. **`ConfirmedResult` 与 `Succeeded` 独立**：
-   - `Succeeded = false`（例如 `read_file` 目标不存在、命令明确退出码非 0 且完整结束）属于 `ConfirmedResult`，不触发检查阻断（测试依据：`SessionResumeProtocolBaselineTests.ApplyHistory_ConfirmedResultFailure_RestoresWithoutBlockingInspection`）。
-   - 存在返回内容（`result.Content` 非空）不代表结果明确：只要 `ExecutionIncomplete == true` 或 `PatchChanges` 含任意 `PatchChange.UnknownState`（如临时文件清理失败或替换失败 `0x80070498`），结果必须保持 `UnknownResult` 并触发检查阻断（测试依据：`SessionJournalFaultTests.CancelDuringTempCleanupFailure_RemainsUnknownAndBlocksInspection`、`ReturnExecutionIncomplete1176InThreeToolRound_PreservesFirstToolPairsThirdAndBlocksInspection`）。
-5. **终态冲突处理（禁止 Last-Write-Wins）**：
-   - 同一 `CommitId` 重复提交完全一致终态 → 幂等返回；
-   - 不同 `CommitId` 对同一 `InvocationId` 重复提交终态（即使值相同）→ 拒绝；
-   - 同一 `InvocationId` 出现不同终态（如 `ConfirmedResult` → `UnknownResult` 或 `KnownNotStarted` ↔ `ConfirmedResult`）→ 拒绝；
-   - 已确认终态后出现旧累计快照试图回退或遗漏已完成调用 → 拒绝；
-   - `InvocationId` 与 `CallId` 映射冲突 → 拒绝；
-   - 工具名、能力或副作用属性冲突 → 拒绝；
-   - 副作用调用或未知能力调用缺失必需意图 → 拒绝；
-   - 仅有 `history` 终态但缺少对应 `Turn`/`Run`（或对副作用缺少意图事实）→ 拒绝。
+**检查确认及再次阻断（8 类必覆场景）**：
+1. 单未知调用：绑定 `AckPos >= unknown.CommitPos`，解除阻断但保留 `UnknownResult`。
+2. 多未知调用：单次确认覆盖所有 `CommitPos <= AckPos` 的未知调用。
+3. 确认后重开：按 `AckPos` 计算未确认集合为空，不重复阻断。
+4. 确认后新未知调用：新调用 `CommitPos > AckPos` 立即再次阻断（含显式 `InspectionAcknowledgedUtc=null` 伴随新 `PendingInspectionReason` 或新 Run 预读未知图片观察）。
+5. 多轮确认：只追加且 `AckPos_2 > AckPos_1`，仅覆盖至最新 `AckPos_2`。
+6. 旧确认重复读取：幂等回放或 `AckPos_old <= CurrentAckPos` 不扩展、不回退。
+7. 顺序冲突：严禁用墙钟时间替代 `CommitPosition`；禁止确认声明覆盖尚未发生的提交。
+8. 非法/越界位置：`AckPos <= 0`、`AckPos > LatestCommitPosition` 或 `AckPos < PreviousAckPos` 一律拒绝。
 
-### 4.4 检查确认及再次阻断（8 类必覆场景）
+### 2.3 事务 A / B、多工具轮次与故障切点
 
-| 场景 | 目标契约行为 | 当前 JSONL 对比 |
-| --- | --- | --- |
-| 1. 单个未知调用 | 确认记录绑定 `AckPos >= unknown.CommitPos`；解除阻断，调用历史仍为 `UnknownResult` | 一致（但 JSONL 仅存 `InspectionAcknowledgedUtc`） |
-| 2. 多个未知调用 | 单次确认覆盖所有 `CommitPos <= AckPos` 的未知调用；全部历史均保持 `UnknownResult` | 一致 |
-| 3. 确认后重新打开 | 重开后按 `AckPos` 计算未确认集合为空，不重复阻断 | 一致（`AcknowledgementSurvivesRestartAndNewUnknownResultInvalidatesIt`） |
-| 4. 确认后出现新的未知调用 | 新调用 `CommitPos > AckPos`，未确认集合非空，立即**再次阻断** | 一致 |
-| 5. 多轮确认 | 每次确认追加新记录且 `AckPos_2 > AckPos_1`，仅覆盖至最新 `AckPos_2` | JSONL 用新 `session-state` 覆盖时间戳，无显式位置链 |
-| 6. 旧确认记录重复读取 | 幂等回放或遇到 `AckPos_old <= CurrentAckPos` 不扩展覆盖范围、不回退 `CurrentAckPos` | JSONL 顺序扫描遇到旧时间戳可能误清当前集合（若乱序）；新契约按单调 `CommitPosition` 禁止乱序 |
-| 7. 确认与新未知事件的顺序冲突 | 确认仅覆盖 `< AckPos`（含同批明确声明覆盖的更早事件）；任何在确认之后提交（`CommitPos > AckPos`）的未知事件不受该确认豁免；若确认记录企图声明覆盖尚未发生的事件则拒绝 | 新契约通过显式 `AcknowledgedThroughCommitPosition` 彻底消除墙钟精度/乱序冲突（特别是现有 `SessionResume` 对 MCP 预读使用 `run.StartedUtc > acknowledged` 的时间戳比较风险） |
-| 8. 非法或越界的确认位置 | `AckPos <= 0`、`AckPos > LatestCommitPosition` 或 `AckPos < PreviousAckPos` 一律拒绝 | JSONL 无显式位置字段，无法校验越界位置 |
+#### 事务 A（派发前可靠提交）
+- **适用对象**：所有非只读工具调用（含 `mcp.call` 与未知能力）及宿主 MCP 图片预读；只读工具不要求事务 A。
+- **原子事实**：调用身份 `(SessionId, TurnId, RunId, InvocationId)` 与 `CallId`、工具名/能力/`SideEffects=true`、执行意图标记、初始 `UnknownResult`、`PendingInspectionReason`、最后完整协议边界（对应 `CompleteContextSnapshot()`：截断到 `ChatHistoryInvariants.LastCompleteBoundary`，不提前暴露未配对工具组、不补造 Run 终态），以及 MCP 图片调用的 `image-observation(Unknown)` 原子意图。
+- **门禁硬约束**：事务 A 未获存储可靠确认前，**严禁派发工具**（外部执行次数为 `0`）；若事务 A 命中已有 `CommitId`（幂等重放）或调用已进 `IntentCommitted`/`Settled`，绝不重新派发。
+- **协议完整边界与单活动 Run**：
+  - 状态机维护已验证完整切点集合 `VerifiedCompleteProtocolBoundaries`（仅在 `System`、`User`、无工具 `Assistant` 或开放工具组全部 `Tool` 配齐时登记）；普通边界推进与事务 A 共用同一切点校验（禁止负数、回退、越界或落入工具组内部）。
+  - 同一 Session 同一时刻最多一个活动 Run；禁止跨 Run 追加协议消息或仅凭 `RunId` 切换清除未配对协议尾部。
+  - 仅在显式恢复（`SessionRecoveredEvent`）且目标等于最近已验证完整边界时脱离悬空活动 Run（不补造 Run 终态）并回退未配对协议尾部，同时完整保留旧 Run 事实、`UnknownResult` 与阻断；已结束/已脱离 Run 禁止再追加业务事件。
 
----
+#### 事务外执行
+- 等待用户审批、模型请求与网络 I/O、外部工具实际执行、权限版本复核、项目指令复查与派发前取消检查，均**必须在数据库事务外执行**。
+- 数据库事务无法回滚外部副作用，系统不承诺对外部系统恰好执行一次，而是承诺**先有意图门禁、执行后可靠结算、未知时保守阻断且绝不自动重放**。
 
-## 5. 事务 A / B 与故障恢复边界
+#### 事务 B（结果结算）
+- **原子事实**：调用身份、终态类型与 `Succeeded`/`NotStartedReason`、执行完整性与逐文件 `PatchChanges[]`、当前投影更新、复用原 `DisplayEntryId` 的展示关联、脱敏审计、阻断变化、整轮配齐时的完整协议边界推进，以及 MCP 图片 `image-observation` 终态。
+- **取消独立性**：工具返回结果后，事务 B 必须使用独立于运行取消的 `CancellationToken.None` 提交。
+- **失败处理**：立即停止同轮后续派发（剩余结为 `KnownNotStarted`），报告 `PersistenceWarning` 且不向 UI 宣告已保存，绝不重放已执行工具；重开按已落盘事实恢复（事务 B 未生效则保留事务 A 的 `UnknownResult` 阻断）。
 
-### 5.1 事务 A：派发前可靠提交
+#### 多工具轮次与 Run 收尾（10 类场景）
+1. **同轮多只读**：均无需事务 A，各自独立结算，整轮配齐后推进协议边界。
+2. **同轮多副作用**：逐个经事务 A→执行→事务 B，任一失败/未知立即停止后续派发，剩余结为 `KnownNotStarted` 并补齐配对后推进边界。
+3. **混合工具（只读 + 副作用）**：严格按各自 `Capability` 决定是否走事务 A。
+4. **完成顺序 ≠ 声明顺序**：事件按实际完成顺序落盘，协议与 UI 按声明身份关联，不破坏协议配对。
+5. **部分完成 + 未知 + 剩余未启动**：保留已完成 `ConfirmedResult`、未知 `UnknownResult` 阻断，剩余逐个结为 `KnownNotStarted` 并补齐协议消息。
+6. **整轮取消**：派发前取消全部 `KnownNotStarted`；派发中取消保留当前调用真实状态，后续结为 `KnownNotStarted`。
+7. **工具全结算后、协议提交前中断**：各调用终态保留、不重放；尾部未配对协议回退至上一完整边界。
+8. **轮次提交后、Run 收尾前中断**：保留已推进的完整边界，Run 保持 `Status = null`（不补造终态）。
+9. **Run 收尾重复提交**：同 `CommitId` 且等价 → 幂等；不同 `CommitId` 重复结束 → 拒绝。
+10. **Run 收尾与既有终态矛盾**：禁止覆盖、降级、改名或遗漏既有工具终态，直接拒绝恢复。
 
-- **适用对象**：所有非只读工具调用（`!ToolCapabilities.IsReadOnly(capability)`，含 `mcp.call` 及未知能力）；以及宿主 MCP 图片预读（`AgentLoop.RegisterImageAsync`）。只读工具不要求事务 A。
-- **必须原子保存的事实**：
-  1. 调用稳定身份 `(SessionId, TurnId, RunId, InvocationId)` 与协议 `CallId`；
-  2. 工具名、规范化 `Capability` 与 `SideEffects = true`；
-  3. 可靠执行意图标记（`ExecutionIntent`）；
-  4. 初始结果状态 `UnknownResult`；
-  5. 检查阻断原因（`PendingInspectionReason`）及先前确认的有效范围不被新意图延伸；
-  6. 最后完整协议边界（对应当前 `ChatSessionHost.CompleteContextSnapshot()`）；
-  7. 特殊工具附加事实：对于 MCP 图片预读与按需 MCP 图片调用，目标契约要求其 `image-observation`（`Status = Unknown`）与工具意图在**同一事务 A** 中原子提交。
-- **`CompleteContextSnapshot()` 现有语义核实**（`TinyHarness.Core/Services/Session/ChatSessionHost.Control.cs`）：
-  - 调用 `ChatHistoryInvariants.LastCompleteBoundary(_context.Messages)` 截断到最后一个完整工具配对边界，确保当前尚未完成配对的 assistant `tool_calls` 及其部分 `tool` 消息**不会**提前进入已提交的可续聊 canonical 上下文；
-  - 仅保留该完整边界之前的 `ProjectInstructionRecords` 与当前有效 `CompactionState`；
-  - 不为活动 Run 补造终态（`Status = null`、`FinishedUtc = null`）。
-- **门禁硬约束**：事务 A 未获得存储层可靠确认时，**严格禁止派发工具**（外部执行次数必须为 `0`）。
-- **当前 JSONL 与目标契约差异（MCP 图片预读，已确认决策）**：
-  - 当前 JSONL（`AgentLoop.McpImages.cs`）：先调用 `_executionCheckpoint(...)` 提交一次 JSONL 批次（`run` + `session-state(executionIntent=true)`），再单独调用 `images.RecordIntentAsync(...)` 追加第二个批次（`image-observation(Unknown)`）。若两批之间崩溃，已由第一批的 `UnknownResult` 兜底阻断，但 `image-observation` 仍停留在 `Unread`。
-  - **已冻结阶段分工**：**R1 冻结原子性契约**（MCP 图片调用的事务 A 必须原子包含 `image-observation` 未知意图），**R2 在隔离 SQLite 中验证**，**R3 接入生产路径**；R1/R2 期间保持旧 JSONL 生产写入路径零改动。
-- **协议完整边界与单活动 Run 统一约束**：
-  - **具体完整切点验证**：状态机维护已验证完整协议切点集合 `VerifiedCompleteProtocolBoundaries`（按消息数量计量，初始含 `0`；仅在 `System`、`User`、无工具调用的 `Assistant` 或开放工具组全部 `Tool` 配齐时登记新切点，工具组内部位置永不登记）。普通协议推进（`ProtocolBoundaryAdvancedEvent`）与事务 A（`ToolExecutionIntentCommittedEvent`）**共用同一切点验证规则**：禁止负数、禁止回退、禁止超过 `DerivedCompleteProtocolBoundary`、且**目标边界必须属于已验证完整切点集合**；已完成或后续新增的轮次不会使更早工具组内部的非法切点变成合法边界。
-  - **单活动 Run 与显式恢复边界**：与生产 `ChatSessionHost._activeRuns` 一致，同一 Session 同一时刻最多允许一个活动 Run（`ActiveRunId`），禁止并发启动第二个活动 Run。
-  - **禁止仅凭 `RunId` 切换清除未完成协议组**：`ProtocolMessageAppendedEvent` 仅允许当前活动 Run 追加，禁止跨 Run 提交 `Tool` 配对消息，也不得仅因 `RunId` 变化自动回退未完成协议尾部。
-  - **显式恢复（`SessionRecoveredEvent`）**：仅当存在显式恢复边界事实（崩溃重开脱离悬空活动 Run，或前序 Run 已终止但遗留未配对协议尾部）且恢复目标精确等于最近已验证完整边界 `DerivedCompleteProtocolBoundary` 时，才允许脱离悬空 Run（不补造 Run 终态）并回退未配对协议尾部。恢复严格保留旧 Run 全部原始事实、工具身份、`UnknownResult` 与检查阻断，不将悬空 `Prepared`/`Authorized` 升级为已执行或 `KnownNotStarted`，也不允许通过启动新 Run、切换 `RunId` 或追加消息解除检查阻断。
-  - 已结束或已脱离的 Run 禁止再追加新的工具声明、准备、授权、意图、结算、协议消息或边界推进，仅保留 Session 级检查确认、只读查询与相同 `CommitId` 的幂等重试；旧 Run 悬空 `Prepared`/`Authorized` 过程事实保留为审计事实且在合法恢复后不阻塞后续独立 Run。
-  - **提交幂等与派发许可分离**：事务 A 命中已有 `CommitId`（`WasIdempotentReplay == true`）或调用已处于 `IntentCommitted`/`Settled` 时，绝不重新派发外部工具；派发前必须核对已持久化的 `(SessionId, TurnId, RunId, InvocationId, CallId, ToolName, Capability, SideEffects)`、授权状态、Run 活动态与既有未确认 `UnknownResult` 阻断。
+#### 故障切点矩阵（F1～F13）
 
-### 5.2 事务外执行
+> 严格区分三类故障层次：**模拟中断**（进程存活、可执行受控 `finally`）、**真实进程终止（SIGKILL）**（无 `finally`，依赖事务边界与 OS 页缓存）与**真实断电**（涉设备写缓冲与元数据落盘，需在 R6 独立验证）。
 
-以下操作**必须**在数据库事务之外执行，**严禁**持有数据库写事务或长读事务：
-- 等待用户审批或暂停恢复；
-- 模型请求与网络 I/O；
-- 外部工具实际执行（文件写入、补丁、Shell 进程、MCP HTTP/stdio 调用）；
-- 权限版本复核（`PermissionCompositionGuard`）；
-- 项目指令重新检查（`CheckToolRoundAsync` / `RecheckBeforeDispatchAsync` / `EnsureFinalDispatchAsync`）；
-- 派发前取消检查。
-
-> **外部副作用声明**：数据库事务**无法**回滚外部工具已经产生的文件系统、进程或远程服务副作用；系统**不承诺**对外部系统恰好执行一次（Exactly-Once）。系统承诺的是：**先有意图门禁、执行后有可靠结算、未知时保守阻断且绝不自动重放**。
-
-### 5.3 事务 B：结果结算
-
-- **必须原子保存的事实**：
-  1. 调用身份 `(SessionId, TurnId, RunId, InvocationId)`；
-  2. 终态类型（`ConfirmedResult` / `KnownNotStarted` / `UnknownResult`）、业务成功与否 `Succeeded` 或未启动原因 `NotStartedReason`；
-  3. 执行完整性标记（`ExecutionIncomplete` / `OutputIncomplete` / `OutputWarning`）及逐文件补丁状态（`PatchChanges[]`）；
-  4. 当前状态投影同步更新；
-  5. 展示项关联（复用同一 `DisplayEntryId`）；
-  6. 脱敏审计摘要；
-  7. 检查阻断状态变化（`ConfirmedResult` / `KnownNotStarted` 移除该调用的未确认阻断；`UnknownResult` 保持阻断）；
-  8. 满足条件时的完整协议边界推进（仅当整轮全部调用均已配对且有效时推进，单工具未结束整轮时不推进完整边界）；
-  9. 特殊工具附加事实：MCP 图片调用的 `image-observation` 终态（目标契约与事务 B 同事务提交）。
-- **取消独立性**：工具执行已返回结果后，事务 B 的可靠提交**不得**使用原运行的 `CancellationToken`（源码已遵循：`AgentLoop.cs` 中 `_recorder.RecordResultAsync(..., CancellationToken.None)`、`RecordNotStartedAsync(..., CancellationToken.None)`），防止已发生的文件修改因用户刚刚取消而丢失确认事实。
-- **事务 B 失败时的强制行为**：
-  1. 立即停止同轮后续一切不安全派发（剩余调用标记为 `KnownNotStarted`）；
-  2. 不得向 UI 宣告该结果已可靠保存（必须报告 `PersistenceWarning`）；
-  3. 不得因提交失败而重放已执行工具；
-  4. 重开后严格按磁盘上已可靠提交的事实恢复（若事务 B 未生效，事务 A 的 `UnknownResult` 保留并阻断检查）。
-
-### 5.4 多工具轮次与 Run 收尾（10 类场景）
-
-| 场景 | 目标契约语义 | 协议边界推进 |
-| --- | --- | --- |
-| 1. 同轮多个只读工具 | 均无需事务 A；各自独立记录终态；全部配对后推进协议边界 | 整轮配对完成后推进 |
-| 2. 同轮多个副作用工具 | 逐个（或按派发前门禁）提交事务 A，再执行与事务 B；任一失败/未知即停止后续派发 | 仅当全部调用（含剩余 `KnownNotStarted`）均已配对后推进 |
-| 3. 混合工具（只读 + 副作用） | 按各自 `Capability` 决定是否需要事务 A；不因同轮存在副作用而强制只读走事务 A，也不因存在只读而豁免副作用 | 整轮配对完成后推进 |
-| 4. 实际完成顺序 ≠ 声明顺序 | 事件按实际完成顺序落盘；协议 `tool` 消息与 UI/恢复核对按声明身份关联，不因完成乱序破坏协议配对 | 全部调用结算完毕后按声明/协议契约推进 |
-| 5. 部分完成 + 一个未知 + 剩余未启动 | 已完成保持 `ConfirmedResult`，未知保持 `UnknownResult` 并阻断检查，剩余逐个结算为 `KnownNotStarted` 并补齐协议消息（参考 `CancelSecondToolWithTempCleanupFailureInThreeToolRound`） | 补齐全部配对后推进，避免整组回退丢失已确认结果 |
-| 6. 整轮取消（派发前/派发中） | 派发前取消全部为 `KnownNotStarted`；派发中取消保留当前调用真实状态（`ConfirmedResult` 或 `UnknownResult`），后续未派发调用结为 `KnownNotStarted` | 补齐配对后推进；若崩溃未及补齐则尾部回退至上一完整边界 |
-| 7. 最后一个工具结算后、协议提交前中断 | 每个调用已有可靠终态；协议边界尚未推进；重开后不重放已完成工具，尾部未配对协议回退（或由完整工具终态确认无未知副作用） | 停留在上一已提交完整协议边界 |
-| 8. 轮次完整提交后、Run 收尾前中断 | 协议边界已推进至完整配对处；Run 保持未结束（`Status = null`），恢复端**不补造** Run 终态 | 停留在已提交完整协议边界 |
-| 9. Run 收尾重复提交 | 同 `CommitId` 且等价内容 → 幂等；不同 `CommitId` 重复结束已终态 Run → 拒绝 | 不变 |
-| 10. Run 收尾与既有终态矛盾 | Run 汇总不得覆盖、降级、改名或遗漏此前任何工具终态证据；出现矛盾直接拒绝恢复 | 拒绝 |
-
-### 5.5 故障切点矩阵（扩充 R0 §8 A～O）
-
-> **故障层次区分**：
-> - **模拟中断（In-Process Fault / Cancellation）**：进程存活，可受控执行 `finally` 结算与异常注入（如 `InjectWriteFault`、`CancellationToken`）。
-> - **真实进程终止（Process Kill / SIGKILL）**：进程立即消失，无 `finally` 执行，依赖已完成的事务提交边界与 OS 页缓存。
-> - **真实断电（Power Loss / Device Fault）**：除进程终止外，还涉及存储设备写缓冲与文件系统元数据落盘；普通 flush/WAL 提交语义需在 R6 独立验证，本文不把模拟中断等同于真实断电证明。
-
-| 切点 | 故障类型 | 可靠事实集合 | 模拟外部执行次数 | 恢复状态 | 未确认调用集合 | 可续聊协议边界 | 允许继续执行（当前 Run） | 允许 DB 提交重试 | 允许重新派发工具 | 要求人工检查 |
+| 切点 | 故障类型 | 可靠事实集合 | 外部执行次数 | 恢复状态 | 未确认集合 | 可续聊边界 | 继续当前 Run | 允许 DB 重试 | 允许重派工具 | 要求检查 |
 | --- | --- | --- | :---: | --- | --- | --- | :---: | :---: | :---: | :---: |
-| F1. 准备后中断 | 模拟取消 / 进程终止 | `Declared` + `Prepared`（若已写） | 0 | 模拟取消结算为 `KnownNotStarted`；进程终止保留 `Pending`（不推断已执行） | 空 | 上一完整边界（或补齐未启动后当前边界） | 否 | 否（无需） | 否（新回合可重新决策） | 否（若协议尾部无缺失记录） |
-| F2. 审批通过后、事务 A 前中断 | 模拟取消 / 进程终止 | `Prepared` + `Authorized(Allow)` | 0 | 授权不复活；模拟取消结为 `KnownNotStarted`；进程终止保留 `Pending` | 空 | 上一完整边界 | 否 | 否 | 否（不自动派发） | 否 |
-| F3. 事务 A 开始前（守卫/指令/预算拦截） | 模拟拦截 | `KnownNotStarted`（含拦截原因） | 0 | `KnownNotStarted` | 空 | 补齐未启动后推进 | 否（按拦截策略结束或重申） | 否 | 否 | 否 |
-| F4. 事务 A 提交失败（未落盘） | I/O 失败 / 空间满 | 无意图事实 | **0** | `KnownNotStarted`（模拟路径）或上一可靠前缀 | 空 | 上一完整边界 | **否（立即停止）** | 仅限未毒化前的明确幂等锁冲突；写入失败后停止 | **否** | 否 |
-| F5. 事务 A 已持久化但响应丢失 | 确认丢失 / 进程终止 | **已含意图 + `UnknownResult`** | **0**（本进程未收到确认，严禁派发） | `UnknownResult`（保守阻断） | `{inv}` | 上一完整边界 | **否（writer 毒化停止）** | **先重开按 `CommitId` 核对，不得换 ID 重写** | **否** | **是**（重开保守阻断，除非后续人工确认） |
-| F6. 事务 A 成功后、派发前取消（D2） | 模拟取消 | 事务 A 意图 → 事务 B `KnownNotStarted` | **0** | `KnownNotStarted` | 空 | 补齐未启动后推进 | 否（Run 取消） | 否 | 否 | 否 |
-| F7. 工具执行期间中断 | 模拟取消 / 进程终止 | 仅事务 A 意图（或模拟取消写 `UnknownResult`） | **1** | `UnknownResult` | `{inv}` | 上一完整边界（或模拟取消补齐后边界） | 否 | 否 | **绝对禁止** | **是** |
-| F8. 外部工具已返回、事务 B 尚未提交 | 进程终止 / 断电 | 仅事务 A 意图（`UnknownResult`） | **1** | `UnknownResult` | `{inv}` | 上一完整边界 | 否 | 否 | **绝对禁止** | **是** |
-| F9. 事务 B 提交失败（未落盘） | I/O 失败 | 仅事务 A 意图（`UnknownResult`） | **1** | `UnknownResult`（重开后） | `{inv}` | 上一完整边界（内存可临时配对但磁盘未推进） | **否（立即停止后续工具）** | 仅限可证明未提交的瞬态锁冲突；失败后停止 | **绝对禁止** | **是** |
-| F10. 事务 B 已持久化但响应丢失 | 确认丢失 / 进程终止 | **已含事务 B 终态** | **1** | 重开按 `CommitId` 核对：恢复为事务 B 实际终态（`ConfirmedResult` 或 `UnknownResult`） | 若终态为 `ConfirmedResult` 则为空；否则 `{inv}` | 按磁盘已提交前缀 | **否（writer 毒化停止）** | **重开只读核对 `CommitId`** | **绝对禁止** | 视事务 B 实际终态而定 |
-| F11. 协议完整边界提交前 / 后中断 | 进程终止 | 前：仅有各调用终态；后：含完整协议消息与边界 | 1（已完成） | 前：尾部未配对协议回退，已确认工具不重放；后：完整边界直接可续聊 | 视各调用终态 | 前：上一完整边界；后：新完整边界 | 否 | 否 | **绝对禁止** | 仅当存在未确认 `UnknownResult` |
-| F12. Run 收尾前 / 后中断 | 进程终止 | 前：Run `Status=null`；后：Run 含终态 | 1（已完成） | 前：Run 保持未结束（不补造终态）；后：完整终态 | 视各调用终态 | 已提交完整边界 | 否 | 否 | **绝对禁止** | 仅当存在未确认 `UnknownResult` |
-| F13. 检查确认提交前 / 后中断 | 进程终止 / I/O 失败 | 前：无确认记录；后：含 `InspectionAcknowledged(AckPos)` | 0 | 前：仍阻断；后：解除 `<= AckPos` 阻断，不改写历史 `UnknownResult` | 前：非空；后：空（若无更新未知项） | 不变 | 否 | 前失败保持阻断，用户可重试确认 | 否 | 前：**是**；后：否 |
+| F1. 准备后中断 | 模拟取消 / 进程终止 | `Declared` + `Prepared` | 0 | 模拟取消→`KnownNotStarted`；进程终止→`Pending` | 空 | 上一完整边界（或补齐后当前边界） | 否 | 否 | 否 | 否 |
+| F2. 审批后、TxA 前中断 | 模拟取消 / 进程终止 | `Prepared` + `Authorized` | 0 | 授权不复活；模拟取消→`KnownNotStarted`；进程终止→`Pending` | 空 | 上一完整边界 | 否 | 否 | 否 | 否 |
+| F3. TxA 前拦截 | 守卫/指令/预算拦截 | `KnownNotStarted` | 0 | `KnownNotStarted` | 空 | 补齐未启动后推进 | 否 | 否 | 否 | 否 |
+| F4. TxA 提交失败 | I/O 失败 / 空间满 | 无意图事实 | **0** | `KnownNotStarted` 或上一可靠前缀 | 空 | 上一完整边界 | **否** | 仅未毒化前幂等锁冲突 | **否** | 否 |
+| F5. TxA 已落盘但响应丢失 | 确认丢失 / 进程终止 | **已含意图 + `UnknownResult`** | **0**（未获确认严禁派发） | `UnknownResult`（保守阻断） | `{inv}` | 上一完整边界 | **否（毒化停写）** | **重开按 `CommitId` 核对** | **否** | **是** |
+| F6. TxA 后、派发前取消（D2） | 模拟取消 | TxA 意图 → TxB `KnownNotStarted` | **0** | `KnownNotStarted` | 空 | 补齐未启动后推进 | 否 | 否 | 否 | 否 |
+| F7. 工具执行中中断 | 模拟取消 / 进程终止 | TxA 意图（或取消写 `UnknownResult`） | **1** | `UnknownResult` | `{inv}` | 上一完整边界（或补齐后） | 否 | 否 | **绝对禁止** | **是** |
+| F8. 工具已返回、TxB 未提交 | 进程终止 / 断电 | 仅 TxA 意图（`UnknownResult`） | **1** | `UnknownResult` | `{inv}` | 上一完整边界 | 否 | 否 | **绝对禁止** | **是** |
+| F9. TxB 提交失败 | I/O 失败 | 仅 TxA 意图（`UnknownResult`） | **1** | `UnknownResult`（重开后） | `{inv}` | 上一完整边界 | **否（停后续）** | 仅可证明未提交瞬态锁冲突 | **绝对禁止** | **是** |
+| F10. TxB 已落盘但响应丢失 | 确认丢失 / 进程终止 | **已含 TxB 终态** | **1** | 重开按 `CommitId` 核对恢复实际终态 | 若 `ConfirmedResult` 则空，否则 `{inv}` | 按磁盘已提交前缀 | **否（毒化停写）** | **重开只读核对 `CommitId`** | **绝对禁止** | 视实际终态 |
+| F11. 协议边界提交前/后中断 | 进程终止 | 前：仅有各调用终态；后：含完整协议消息与边界 | 1 | 前：回退未配对尾部、不重放；后：直接可续聊 | 视各调用终态 | 前：上一边界；后：新边界 | 否 | 否 | **绝对禁止** | 视未确认未知 |
+| F12. Run 收尾前/后中断 | 进程终止 | 前：`Status=null`；后：含终态 | 1 | 前：保持未结束（不补造）；后：完整终态 | 视各调用终态 | 已提交完整边界 | 否 | 否 | **绝对禁止** | 视未确认未知 |
+| F13. 检查确认提交前/后中断 | 进程终止 / I/O 失败 | 前：无确认；后：含 `InspectionAcknowledged` | 0 | 前：仍阻断；后：解除 `<= AckPos` 阻断，不改写 `UnknownResult` | 前：非空；后：空（若无新未知） | 不变 | 否 | 前失败可重试确认 | 否 | 前：**是**；后：否 |
 
 ---
 
-## 6. 旧 JSONL 记录转换规则（`tinyharness.session-log/1`）
+<a id="3-sqlite-schema-v3正文共享与附件"></a>
+## 3. SQLite Schema v3、正文共享与附件
 
-### 6.1 全部 22 种旧记录逐项映射表
+### 3.1 Schema v3 架构决策与连接约束
 
-本表核对自 `SessionLogScanner.ValidatePayload` 与 `SessionStoreReader.ProjectionBuilder.Apply`：
+1. **复用单业务库（v2 → v3）**：在既有 `session-store.db`（v1/v2 共 10 张组织与墓碑表）上通过单一原子迁移升级至 `schema_version = 3`，增量扩展 **19 张新表**（共 29 张表），**不修改、不 DROP 任何 v1/v2 表及其约束**。
+2. **合并无独立生命周期对象**：`session_summary` 作为 `session` 同事务投影列；权限与审计事件归入 `session_control_event`；逐文件补丁归入 `tool_patch_file`。
+3. **零累计复制**：`session_run` 严禁保存累计 `tool_calls` 数组；每次工具推进仅追加 1 行 `tool_call_event` 并同事务更新 `tool_call` 当前投影与 `row_version`。
+4. **连接与耐久性强制要求**：沿用 `SessionSqlite`（`Pooling=false`、Windows `win32-longpath` VFS）、`PRAGMA foreign_keys = ON`、`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = FULL`、`PRAGMA busy_timeout = 5000`。
+5. **列表缓存隔离**：`session-index.db` 继续作为可重建派生列表缓存保留，禁止写入唯一业务事实。
 
-| # | 旧 `kind` | 旧关键字段与关联身份 | 目标事实 | 可直接迁移字段 | 可可靠派生字段 | 必须保留的原始证据 | 缺失字段处理 | 矛盾记录处理 | 明确拒绝条件 | 对应契约测试 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `identity` | `id`, `workspaceRoot`, `model`, `createdUtc` | `SessionCreated` | 全部 4 字段 | 源 `CommitPosition=1` | 初始模型身份与工作区根 | 任一必填缺失即拒绝 | 重复或 `seq != 1` 拒绝 | `id != sessionId`、`model == null`、`seq != 1` | `LegacyJsonlConversionTests` |
-| 2 | `model-selection` | `revision`, `previousRevision`, `model`, `continuationEpoch`, `messageBoundary`, `reasoningStartMessageIndex` | `ModelSelectionChanged` | 全字段 | `/1` 旧记录由前驱链推导 `previousRevision` | 协议边界与模型版本链 | `revision`/`model` 缺失拒绝 | 修订不连续、前驱不匹配、边界位于不完整工具组 | 非法边界或修订断层 | `SessionResumeProtocolBaselineTests` |
-| 3 | `permission-selection` | `schema` (`/1` 或 `/2`), `revision`, `mode`/`approvalMode` | `PermissionSelectionChanged` | 全字段（区分 `/1` 与 `/2`） | 共享修订链尾 | 原始 schema 与修订号 | 未知 `schema` 拒绝 | 修订不连续（`!= latest + 1`） | 未知 schema 或断序 | `PermissionSelectionPersistenceTests` |
-| 4 | `permission-migration` | `revision` | `PermissionMigrated` | 全字段 | — | 迁移完成证据 | 缺失 `revision` 拒绝 | 超过 1 条或 `revision` 不等于链尾/链尾+1 | 重复迁移或修订失配 | `PermissionSelectionPersistenceTests` |
-| 5 | `permission-grant-event` | 脱敏 `targets`, `reason`, 授权事件类型 | `PermissionGrantAudited` | 全字段 | — | 追加型审计证据（不重建授权） | 校验失败拒绝 | — | payload 非法 | `GrantEventAuditTests` |
-| 6 | `user-input` | `turnId`, `amendmentId?`, `modelEpoch`, `input` (`id`, `attachments[]`) | `UserImageInputRecorded` | 全字段 + 附件引用与 `Sha256` | — | 原图引用与校验和 | 缺图或字段非法拒绝 | 重复 `input.id`、未紧邻位于 `turn`/`run-amendment` 之前、`modelEpoch` 不符 | 非紧邻绑定、文本不匹配、重复 `input.id` | `SessionLogScanner`、`Multimodal*Tests` |
-| 7 | `image-observation` | `id`, `runId`, `toolCallId?`, `mcpInvocationId?`, `key`, `images[]`, `status`, `output` | `ImageObservationRecorded` | 全字段 | — | 来源图片引用、状态与有界输出 | 必填缺失拒绝 | 引用未知 Run/未入 canonical 的图、从非 `Unknown` 覆盖或改变不可变身份字段 | 身份篡改或来源无效 | `ProjectionBuilder.Apply` |
-| 8 | `turn` | `id`, `userInput`, `createdUtc`, `imageInputId?` | `TurnCreated` | 全字段 | Turn 顺序号 | 用户输入原文 | `id`/`userInput` 缺失拒绝 | 重复 `turn.id`、含 `imageInputId` 但前一条非 `user-input` | 重复 `TurnId` 或未绑定图片 | `LegacyJsonlConversionTests` |
-| 9 | `run` | `turnId`, `run` (`id`, `status`, `toolCalls[]`, `budget`, ...) | `RunStarted` + **增量 `Tool*` 变化** + `RunFinished` | Run 元数据、状态、统计、预算 | 由前后累计 `ToolCalls[]` 差分提取首次出现与状态变化（见 §6.2） | 每次真实状态变化与 Run 终态 | 引用未知 `turnId` 拒绝 | `ModelSelectionRevision` 变化、重复 `InvocationId`、与已有终态冲突、遗漏已完成调用 | 见 §6.2 全部拒绝条件 | `LegacyJsonlConversionTests` |
-| 10 | `message` | `message` (`role`, `content`, `textItems`, `toolCalls`, `toolCallId`, `reasoning`) | `ProtocolMessageAppended` | 全部协议字段（保留原文与 `OpaqueHash`） | `ProtocolIndex`、确定性 `MessageId` | 原始正文、`TextItems`、`ProtectedData`、`OpaqueHash` | `message == null` 或未知角色拒绝 | `TextItems` 与 `Content` 不符、非 assistant 携带 `TextItems` | 角色非法、`TextItems` 失配、`OpaqueHash` 失配 | `SessionResumeProtocolBaselineTests` |
-| 11 | `run-amendment` | `id`, `turnId`, `runId`, `text`, `displayText`, `canonicalMessageIndex?`, `imageInputId?` | `RunAmendmentAccepted` / `RunAmendmentApplied` | 全字段 | — | 原文与生效消息下标 | 必填缺失拒绝 | 未接受即应用、重复应用、内容被改写、绑定消息不匹配或不在完整工具边界 | 上述任一冲突 | `SessionRunControlTests` |
-| 12 | `work-item` | `id`, `revision`, `sourceTurnId`, `updatedRunId`, `evidenceMessageIndexes[]` | `WorkItemUpdated` | 全字段 | — | 修订链与工具证据下标 | 必填缺失拒绝 | `revision` 不连续、初始非 1、超过 128 项、引用未知 Turn/Run/非 Tool 消息 | 上述任一冲突 | `SessionWorkItemTests` |
-| 13 | `project-instructions` | `schema`, `action` (`rules-applied`/`scopes-tracked`), `revision`, `previousRevision`, `canonicalMessageIndex?`, `snapshot` | `ProjectInstructionsRecorded` | 全字段 | `scopes-tracked` 复用上一修订文档列表 | 规则快照、内容哈希、探测目录与渲染绑定 | 字段/哈希缺失拒绝 | `rules-applied` 缺紧邻 `history`、修订链断、消息内容不等于渲染结果、位于不完整工具组 | 上述任一冲突 | `ProjectInstructionPersistenceTests` |
-| 14 | `checkpoint` | 旧七字段结构化压缩检查点 | **明确拒绝（不迁移）** | — | — | 保留原文件不改写 | — | — | **无条件拒绝** | `SessionLogScanner` |
-| 15 | `compaction-checkpoint` | `state` (`schema=tinyharness.compaction/1`, `summary`, `retainedUserMessages[]`), `hasState`, `foldStartMessageIndex`, `foldEndMessageIndex`, `modelSelectionRevision?` | `CompactionCheckpointCreated` | 全字段 | 确定性 `CheckpointId` | 摘要、保留原话下标与内容、折叠区间 | `hasState=true` 但缺 `state`/非当前 schema 拒绝 | 引用未知 `modelSelectionRevision`、折叠边界拆工具组、保留原话角色/正文不符 | 上述任一冲突 | `SessionResumeProtocolBaselineTests` |
-| 16 | `session-state` | `inspectionAcknowledgedUtc?`, `pendingInspectionReason?`, `executionIntent` | `InspectionAcknowledged` / 意图批次锚点 / 阻断原因 | `InspectionAcknowledgedUtc`, `PendingInspectionReason`, `ExecutionIntent` | `AcknowledgedThroughCommitPosition = batch.Sequence` | 确认时间与阻断原因 | 字段类型不符拒绝 | `executionIntent=true` 批次含非空确认时间（由恢复逻辑清空确认） | 类型非法 | `InspectionAcknowledgementTests` |
-| 17 | `project-binding` | `schema`, `projectId` (32 hex) | 复用 `session-store.db` 归属 | `projectId` | — | 一次性归属事实 | 字段缺失/多余拒绝 | 已有归属或已标记无项目时重复绑定 | 重复或冲突归属 | `SessionProjectBindingTests` |
-| 18 | `project-assignment` | `schema`, `state="no-project"` | 复用 `session-store.db` 归属 | `NoProject` | — | 明确无项目事实 | 字段非法拒绝 | 已有项目或重复声明无项目 | 重复或冲突归属 | `SessionProjectBindingTests` |
-| 19 | `project-unassignment` | `schema`, `projectId` | 复用 `session-store.db` 归属 | 解除项目归属 → `NoProject` | — | 解除归属证据 | 字段非法拒绝 | 当前未绑定或 `projectId` 不匹配 | 不匹配的解除归属 | `SessionProjectUnbinderTests` |
-| 20 | `session-title` | `name?`, 待生成标记 | `SessionTitleUpdated` | 全字段 | 最后一条非空名称胜出 | 标题演进事实 | 校验失败拒绝 | 待生成标记不得清除已保存非空名称 | payload 非法 | `SessionTitleTests` |
-| 21 | `audit` | `runId`, `timestampUtc`, `kind`, 脱敏字段 | 独立审计事件（禁用于恢复原文） | 全字段 | — | 脱敏审计轨迹（`tool.prepared` / `tool.permission` / `model.request` / `model_usage` 等） | `runId`/`kind` 缺失拒绝 | — | 必填字段缺失 | `ChatSessionPersistenceTests` |
-| 22 | `history` | `id`, `sequence`, `sessionId`, `turnId`, `runId?`, `kind`, 正文/工具字段/`patchChanges` | `DisplayEntryLinked` + 工具终态对账事实 | 全字段（含工具原文、`Stdout`/`Stderr`、`PatchChanges`、3 条未启动的空 UI 结果） | 展示位置顺序 | 本地原文、工具终态与逐文件补丁状态 | 工具项缺失 `runId`/`callId`/`state` 拒绝 | 重复终态、副作用缺意图、与 `run` 冲突、未知/非法 `state` | 见 §6.2 与 §6.3 | `SessionJournalFaultTests`、`LegacyJsonlConversionTests` |
+### 3.2 v3 新增 19 张表清单与权威边界
 
+| 表名 | 职责 | 权威 / 投影 |
+| --- | --- | --- |
+| `content_blob` | 会话内同源可复用正文（UTF-8 原文、字节长、SHA-256、`source_scope`、`source_owner_id`，外键归属 `session`） | **权威事实**（只追加） |
+| `session` | 会话身份、执行根、初始模型、当前提交上界、完整协议边界、当前确认上界、标题与轻量摘要投影 | 身份与边界为**权威**；标题/计数为**同事务投影** |
+| `commit_batch` | 提交批次账本：`commit_id` 幂等键、单调 `commit_position`、`payload_sha256`、来源映射 | **权威事实**（只追加） |
+| `batch_event_slot` | 统一批内事件槽：PK `(session_id, commit_position, event_index)`、`UNIQUE(session_id, event_id)`、`event_table` 绑定与 `event_index < event_count` 触发器 | **权威事实**（只追加） |
+| `session_image_input` | 会话图片输入事实根：PK `(session_id, input_id)`，作为 turn/message/timeline/attachment 统一外键目标 | **权威事实**（只追加） |
+| `session_turn` | 用户回合身份、顺序、用户原文引用、可选图片输入引用 | **权威事实**（只追加） |
+| `session_run` | Run 生命周期、起止状态、模型选择版本、最终回复引用、预算与错误（**不含工具数组**） | **权威事实**（终态只写一次） |
+| `protocol_message` | 规范化协议消息头：`message_id`、`protocol_index`、角色、工具调用 ID、图片输入引用、完整边界归属 | **权威事实**（仅允许显式恢复回退未配对尾部） |
+| `protocol_message_part` | 消息内有序分段：正文引用、`textItems`（含 `phase`/`protocol_message_id`）、推理文本、`opaque` 载荷与 `opaque_sha256`、工具参数引用 | **权威事实**（只追加） |
+| `tool_call` | 工具调用当前投影：PK `(session_id, run_id, invocation_id)`、协议 `call_id`、声明序、`capability`、`side_effects`、五维状态、`display_entry_id`、`row_version` | **同事务当前投影**（可由 `tool_call_event` 重建校验） |
+| `tool_call_event` | 工具调用不可变增量事件流：声明、准备、授权、事务 A 意图、未启动、确认结果、未知结果 | **权威事实**（只追加） |
+| `tool_patch_file` | `apply_patch` / 补丁工具逐文件结果：路径、操作、diff 引用、`confirmed`/`unknown` 状态 | **权威事实**（随事务 B） |
+| `inspection_acknowledgement` | 检查确认不可变记录：`acknowledgement_id`、`acknowledged_through_commit_position`、`acknowledged_utc` | **权威事实**（只追加） |
+| `model_request` | 单次可观测模型请求（主请求/摘要/辅助视觉/子任务/重试）：起止时间、模型、协议、原始 usage、可信度与预算估算分列 | **权威事实**（只追加） |
+| `context_checkpoint` | 上下文压缩检查点：`checkpoint_id`、连续序号、`[fold_start, fold_end)`、摘要引用、适用模型版本、有效/失效状态 | **权威事实**（只追加） |
+| `context_checkpoint_retained_span` | 检查点保留原话引用：`message_id`、`protocol_index`、截取单位（`utf16_code_unit`/`utf8_byte`）、起止偏移与原文 SHA-256 | **权威事实**（随检查点） |
+| `timeline_entry` | 主时间线与长 Run 窗口定位表：`display_entry_id`、首次位置 `(first_commit_position, first_event_index)`、`last_settled_commit_position`、`row_version`、种类、摘要、正文引用及不可派生字段 | 不可派生展示事实为**权威**；其余为**同事务投影** |
+| `session_attachment` | 会话级外部图片原件元数据：`input_id`、`attachment_id`、相对路径、MIME、`byte_length`、`sha256`、状态（`active`/`missing`/`deleted`） | **权威事实** |
+| `session_control_event` | 会话级版本化控制与审计事实：模型/权限选择、权限迁移、项目指令、补充输入、工作项、图片观察、脱敏审计与授权审计 | **权威事实**（只追加） |
+
+### 3.3 核心身份持久化、外键、索引与约束分工
+
+- **核心身份持久化**：
+  - `protocol_message`：PK `(session_id, message_id)` + `UNIQUE(session_id, protocol_index)` + `CHECK(protocol_index >= 0)`；旧 JSONL 确定性派生 `"{sessionId}:msg:{protocolIndex:D10}"`。
+  - `commit_batch`：PK `(session_id, commit_position)` + `UNIQUE(session_id, commit_id)` + `CHECK(commit_position >= 1)`。
+  - `tool_call`：PK `(session_id, run_id, invocation_id)`；`call_id` 非空不设全局 UNIQUE；O2-1 双侧缺失保留 `legacy_missing_invocation_id = 1` + 确定性占位键 `legacy-call:{call_id}`（`invocation_id_is_synthetic = 1`），读出还原 `InvocationId = null`。
+  - `timeline_entry`：PK `(session_id, display_entry_id)` + `UNIQUE(session_id, first_commit_position, first_event_index)`；工具结算仅更新 `last_settled_commit_position` 与 `row_version`。
+  - `inspection_acknowledgement`：PK `(session_id, acknowledgement_id)` + FK `(session_id, acknowledged_through_commit_position)` → `commit_batch`。
+- **跨层外键与墓碑删除**：`session_turn` → `session`、`session_run` → `session_turn`、`tool_call` → `session_run`、`tool_call_event` → `tool_call` + `commit_batch`、`timeline_entry` → `session_turn` + 可空复合 FK `session_run`；**全部使用 `ON DELETE RESTRICT`（禁止 `ON DELETE CASCADE`）**；永久删除遵循 `session_tombstone` 两阶段协议（`pending` → 持锁清理原件与业务行 → `deleted` 永久保留），触发器 `trg_session_reject_tombstoned_insert` 与 `trg_commit_batch_reject_tombstoned_insert` 彻底阻断复活与续写。
+- **首批 7 个必需索引**（正文列 `content_blob.body_text` 绝不进入覆盖索引）：
+  - `ix_timeline_session_pos` ON `timeline_entry(session_id, first_commit_position, first_event_index)`
+  - `ix_timeline_session_run_pos` ON `timeline_entry(session_id, run_id, first_commit_position, first_event_index) WHERE run_id IS NOT NULL`
+  - `ux_timeline_tool_invocation` ON `timeline_entry(session_id, run_id, invocation_id) WHERE invocation_id IS NOT NULL`
+  - `ix_protocol_message_session_idx` ON `protocol_message(session_id, protocol_index)`
+  - `ix_tool_call_unsettled_unknown` ON `tool_call(session_id, outcome, last_outcome_commit_position) WHERE side_effects = 1 AND outcome = 'UnknownResult'`
+  - `ix_model_request_ended` ON `model_request(ended_utc, request_id)` 与 `ix_model_request_session` ON `model_request(session_id, started_utc, request_id)`
+- **SQL vs 事务/应用层约束分工**：
+  - **SQL `CHECK` / `PK` / `UNIQUE` / `FK`**：32 位 hex ID、64 位 hex SHA-256、枚举域、跨层归属、`tool_call` ↔ `timeline_entry` 四列复合外键 `(session_id, run_id, invocation_id, display_entry_id)` 一致性。
+  - **SQL Triggers（20 个）**：禁止对只追加表执行 `UPDATE`；禁止改写全主键、不可变身份与事件槽绑定；强制五类权威事件表与 `batch_event_slot` 四列外键/表类型/`event_id` 精确 1:1 匹配；阻断墓碑会话插入与提交。
+  - **事务层（`BEGIN IMMEDIATE` 内）**：先查墓碑与 `(session_id, commit_id)`；对**新提交与幂等重放**均在同事务内执行 `batch_event_slot` 连续性（`0..event_count-1`）及槽位与五类权威事件表的**双向 1:1 完整性核对**（① 每个槽位在目标权威表中精确匹配 1 行，支持单批多条 `protocol_message`；② 五类权威表在该批次内无任何未登记槽位的额外事实行）；`CommitId` 幂等重放经 `payload_sha256` 校验等价后直接返回原收据且**不重复执行 `writeEvents` 回调**，载荷或归属冲突一律拒绝；正式提交入口 `CommitBatchIdempotently` 在新提交与幂等重放中均严禁接受 `session_lifecycle` 占位槽（仅限测试准备辅助 `SeedTestLifecycleBatch` 及其自身重放使用）；同时校验 `CommitPosition` 连续性、单活动 Run、五维状态机与完整协议边界切点。
+  - **应用层**：外部附件文件存在性、无重解析点、魔数、字节长与 SHA-256 核验。
+
+### 3.4 正文共享与外部附件归属
+
+#### 正文共享四条硬约束
+1. **允许同源复用**：同一 `(session_id, source_scope, source_owner_id)` 内，协议与展示表达同一正文且 UTF-8 字节完全一致时共享 `content_id`。
+2. **禁止跨域按字符串合并**：严禁仅凭文本或 SHA-256 相等跨调用、跨会话、跨权限域或跨语义角色合并。
+3. **保留全部原始差异**：严格区分 `NULL`、`""` 与空白；保留原始换行（`\r\n`/`\n`）与字节；保留 R0 基线 3 条未启动调用的协议说明（`tool_protocol_result`）与 UI 空结果（`NULL`）差异。
+4. **单向保真边界**：严禁从 Markdown 渲染稿、截断预览或脱敏 `audit` 摘要反推模型协议输入。
+
+#### 十一类正文来源矩阵
+
+| 正文类型 | `source_scope` | 归属所有者 `source_owner_id` | 共享与隔离边界 |
+| --- | --- | --- | --- |
+| 用户原始输入 | `user_input` | `turn_id` 或 `amendment_id` | 同回合协议 `User` 与 `timeline_entry(user)` 可共享 |
+| Assistant `process` / `final` 正文 | `assistant_text` | `(run_id, message_id, part_index)` | 同分段协议 `TextItem` 与展示行可共享，保留 `phase` |
+| Assistant 可读思考 | `assistant_reasoning` | `(run_id, message_id, part_index)` | 同分段可读推理与折叠思考可共享，与 `opaque` 隔离 |
+| 协议专用项 / `opaque` | `protocol_opaque` | `(run_id, message_id, part_index)` | **仅限协议恢复（禁止共享给 UI/审计）**，带 `opaque_sha256` |
+| 工具参数原始 JSON | `tool_arguments` | `(run_id, invocation_id)` | 同调用协议声明、工具事实与展示卡可共享 |
+| 模型可见工具结果 | `tool_protocol_result` | `(run_id, invocation_id)` | 仅当与同调用 UI 结果字节完全一致时共享 |
+| UI 工具结果 | `tool_ui_result` | `(run_id, invocation_id)` | 同上，否则独立保存或 `NULL` |
+| 结构化 `stdout` / `stderr` | `tool_stdout` / `tool_stderr` | `(run_id, invocation_id)` | 仅该调用展示与详情读取 |
+| Patch 逐文件 diff | `tool_patch_diff` | `(run_id, invocation_id, file_index)` | 独立绑定逐文件 `confirmed`/`unknown` 状态 |
+| 审计摘要 | `audit_summary` | `(run_id, audit_event_id)` | **仅限审计（禁止共享给协议/原文）** |
+| 压缩检查点摘要 | `compaction_summary` | `checkpoint_id` | 仅该检查点（`retained_span` 直接引用原消息，不复制原文） |
+
+#### 不可由协议推导的展示事实（必须独立持久化）
+1. 首次展示位置 `(first_commit_position, first_event_index)` 与 `display_entry_id`。
+2. `process` vs `final` 的明确展示分类。
+3. 未启动调用的空 UI 结果及 `not_started_reason`、`preparation_error`、`approval`、`execution_policy`、`summary`、`target_paths`、脱敏 MCP 元数据。
+4. 工具结构化 `stdout`/`stderr`、`exit_code`、`timed_out`、`output_truncated`/`output_incomplete`/`output_warning`。
+5. `apply_patch` 逐文件 `path`/`operation`/`diff` 与 `confirmed`/`unknown` 状态。
+6. 纯展示历史项（如 `project-instructions` `rules-applied`）及图片输入关联 `display_entry_id`。
+
+#### 附件归属与一致性（冻结选型）
+- **外部不可变文件**：图片原件不入 SQLite BLOB，在 `session_attachment` 保存元数据；新内容权威模式下存放于隔离目录 `<store>/content-v2/images/<sessionId>/<attachmentId>.original`（与旧 `<store>/<sessionId>.images/` 物理分离）。
+- **写入与回滚**：先 `.pending` → `WriteThrough` → 原子重命名 `.original`，再在 SQLite 事务内提交 `session_attachment` + `user-input`；DB 事务失败则回滚删除本次新建原件；落盘后提交前崩溃产生的孤立文件不得自动暴露给会话，仅持 store 租约且无活动写者时显式回收。
+- **读取与缺失**：校验存在性、无重解析点、`byte_length`、魔数与 SHA-256；缺失或损坏返回 `AttachmentMissingOrDamaged`，不静默跳过，不阻断同会话纯文本只读浏览，严格续聊需该图时显式失败。
+- **图片观察（`image-observation`）**：输出有界（`<= 4096` 字符），直接随 `session_control_event` 落库，保留对原图 `(input_id, attachment_id, sha256)` 的引用。
+
+---
+
+<a id="4-查询窗口游标与行版本一致性"></a>
+## 4. 查询窗口、游标与行版本一致性
+
+### 4.1 强类型游标（`TimelineCursor`）
+
+游标为不透明逻辑令牌（禁止暴露或解析物理文件偏移），必须绑定 9 个字段：
+`StoreIdentity`、`SessionId`、`SelectionGeneration`、`StoreEpoch`（迁移/恢复/重建时递增）、`SnapshotUpperCommitPosition`、`Scope`（`MainTimeline` \| `RunInternal(RunId)`）、`AnchorPosition = (CommitPosition, EventIndex)`、`AnchorDisplayEntryId`、`AnchorRowVersion`。
+
+### 4.2 七类读取契约
+
+| 操作 | 端点语义 | 顺序 | 预算与复杂度边界 |
+| --- | --- | --- | --- |
+| `SelectTail`（选择会话尾窗） | `pos <= SnapshotUpperCommitPosition`，含尾行 | 始终正序 | 返回元数据、最新状态、快照上界与有界尾窗；**不触发全正文物化或严格续聊恢复** |
+| `ReadEarlier(cursor)` | 严格排除 `AnchorPosition`（`pos < Anchor`） | 始终正序 | 受 `maxItems` 与统一 UTF-8 `maxBodyBytes` 双重预算约束；单条超 `maxBodyBytes` 时返回可定位占位行（`BodyText = null` 且 `IsBodyOmittedDueToBudget = true`，与真实缺失 `null` 区分）并记入 `OversizedItems(DisplayEntryId, ActualUtf8Bytes, BudgetBytes)` 以保证游标前进；空时 `HasEarlier = false` |
+| `ReadLater(cursor)` | 严格排除 `AnchorPosition`（`Anchor < pos <= SnapshotUpper`） | 始终正序 | 同上；空时 `HasLater = false` |
+| `ReadAroundKey(scope, displayEntryId, ...)` | 包含目标键，以目标行为中心向两侧**严格连续**扩展 | 始终正序 | 遵守统一 UTF-8 `maxBodyBytes`：绝不突破总预算，绝不跳过中间普通行制造窗口内部缺口，范围内超限单项按 `IsBodyOmittedDueToBudget = true` + `OversizedItems` 处理；目标缺失、已删除、`snapshotUpper` 越界或 `selectionGeneration` 过期一律抛出 `StorageContractException(StaleOrInvalidCursor)` |
+| `ReadRunWindow` / `DescribeRunSegments` | 仅限该 `RunId`，支持 `Tail`/`Earlier`/`Later`/`AroundKey` 及轻量分段 `RunSegmentDescriptor` | 始终正序 | 覆盖范围与主时间线完全独立；按分段位置键直达，禁止逐页扫描 |
+| `ReadBodiesBatch(ids, maxSingleItemBytes)` | 精确按 ID 批量读取 | 对齐请求或正序 | 单条超限隔离至 `OversizedItems(DisplayEntryId, ActualUtf8Bytes, BudgetBytes)`，**不阻断同批其余行**；超限项经 `ReadItemBodySlice(displayEntryId, charOffset, maxChars)` 受限切片读取（禁止从 UTF-16 低代理项起切，代理对边界要求 `maxChars >= 2` 以保证前向推进） |
+| `ReadTurnCopy(turnId, runId, throughPosition, ...)` | 目标 `RunId`（缺时回退 `TurnId`）内 `FirstPosition <= throughPosition` 可见 `process`/`final`，按 `DisplayEntryId` 去重合并 `UnflushedReplySegment` | 按首次展示位置正序 | 不依赖 UI 挂载；排除纯思考（空白正文 `process`）与工具；取消返回 `null`；超 8 MiB（`MaxTurnCopyBytes`）抛出 `StorageContractException(BudgetExceeded)`，**剪贴板保持不变由上层 Desktop UI 调用方负责** |
+
+- **SQLite 复杂度**：尾部、前后邻接、围绕键与长 Run 分段定位均须命中 `ix_timeline_session_pos` / `ix_timeline_session_run_pos`（`O(log N + K)`），禁止全表扫描或 `OFFSET` 深页扫描。
+
+### 4.3 原地可变记录的行版本一致性协议
+
+工具项首次声明固定 `FirstPosition`，后续在更高 `CommitPosition` 原地结算更新。冻结协议如下：
+1. **单调版本**：每条 `timeline_entry` 与 `tool_call` 维护 `LastSettledCommitPosition` 与单调递增 `RowVersion`（初始 `1`，每次结算 `+1`）；同位置同内容幂等重放不递增 `RowVersion`，同位置冲突或终态降级抛出 `TerminalStateConflict`。
+2. **跨快照结算披露与重定位**：若窗口读取到 `LastSettledCommitPosition > SnapshotUpperCommitPosition`，`TimelineWindowResult` 如实返回当前 `RowVersion` 与 `LastSettledCommitPosition` 并置位 `ContainsPostSnapshotSettlements = true` 及 `PostSnapshotSettledEntryIds`；若 `requireStrictRowVersion = true` 且 `cursor.AnchorRowVersion` 不匹配，抛出 `StorageContractException(StaleOrInvalidCursor)`，由调用方按稳定 `DisplayEntryId` 经 `ReadAroundKey` 重定位。
+3. **历史补读 vs 实时增量合并（`ReconcileEntry`）**：假定外层已绑定同一 Store/Session，合并前校验完整不可变归属（`DisplayEntryId`、`FirstPosition`、`Kind`、`TurnId`、`RunId`、`InvocationId`，不符抛 `ConflictingToolIdentity`）；拒绝 `RowVersion` 与 `LastSettledCommitPosition` 方向矛盾的记录（抛 `TerminalStateConflict`）；严格以较高 `RowVersion` 胜出，禁止更高版本降级或翻转已确认终态（`ConfirmedResult` / `KnownNotStarted`），且绝不用旧版本正文回填新版本行；**同版本且同 `LastSettledCommitPosition`** 下校验 `ToolOutcome` 与 `Summary` 一致，区分 `IsBodyOmittedDueToBudget`（预算省略）与真实 `null`（缺失），**双向保留已加载正文**（已加载覆盖预算省略），若双方均为已加载正文但内容不同则抛 `TerminalStateConflict`。历史补读不消费实时流。
+4. **旧游标拒绝条件**：`StoreIdentity` / `SessionId` / `StoreEpoch` / `SelectionGeneration` 不匹配、会话命中 `session_tombstone`、`SnapshotUpperCommitPosition > CurrentStoreCommitPosition`、`AnchorPosition` 超出上界或与行不符、锚定行跨 Run 作用域或已不存在时，一律抛出 `StorageContractException(StaleOrInvalidCursor)`。
+
+---
+
+<a id="5-版本备份切换错误分类与旧客户端保护"></a>
+## 5. 版本、备份切换、错误分类与旧客户端保护
+
+### 5.1 独立版本、标记与状态转换矩阵
+
+| 概念 | 位置 | 值 / 约束 |
+| --- | --- | --- |
+| `StoreIdentity` | `store_meta('store_identity')` + 外部标记 | 32 位小写 hex，防替换/冒充 |
+| `SqliteSchemaVersion` | `store_meta('schema_version')` | 当前生产 `2`，目标 `3` |
+| `SessionContentFormatVersion` | `store_meta('content_format_version')` | 目标 `1`（独立于 DDL 版本） |
+| `OrganizationMigrationState` / `Id` | `session-store-migration.json`（v1/v2）+ `store_meta('migration_id')` | v1 为生产现行（三批次 `switched` + `sourceFingerprint`）；v2 保留 v1 全量事实并新增 `upgradedForContentMigrationId` 与 `upgradedUtcMs`（S7 强制 v2 阻断 G1，S2 禁止 v2） |
+| `ContentMigrationState` / `Id` | `session-content-authority.json`（`tinyharness.session-content-authority/1`）+ `store_meta('content_migration_id')` | 与 `OrganizationMigrationId` 独立，分别交叉核对，不要求相等 |
+| `DbInternalCutoverState` | `store_meta('content_cutover_state')` | `None` / `Importing` / `Switching` / `Completed` |
+| `BackupFormatVersion` | `backup-manifest.json`（`tinyharness.session-store-backup/2`） | 区分 `OrganizationOnly`（S2）、`AuthoritativeRestorable`（S7）与 `FaultPreservationSnapshot`（S3～S5） |
+
+> 严禁仅凭 `session-store.db` 存在、`schema_version == 3` 或组织迁移完成推断正文已迁入；新协议 JSON 标记统一严格 UTF-8、camelCase、禁止未知/重复字段与错误类型（NativeAOT 源生成序列化）。
+
+| 状态组合 | Org 标记 | Content 外部标记 | DB 内部态 | 正常读 | 正常写 | 显式迁移/续作 | 备份用途 | 回退旧源 |
+| --- | --- | --- | --- | :---: | :---: | :---: | --- | --- |
+| **S1. 纯旧格式** | 缺失 | 缺失 | 无库 | 旧路径 | 旧路径 | 先组织后正文 | — | — |
+| **S2. 组织已迁、正文仍在 JSONL** | `Completed`(v1) | 缺失 | `None`(v2/v3) | 组织库 + JSONL | 组织库 + JSONL | 显式正文导入 | 仅 `OrganizationOnly`（不含旧 JSONL/图片，禁作完整会话恢复） | 组织不可回退 |
+| **S3. 正文导入中** | `Completed`(v1) | `Importing` | `None`(启动切点)/`Importing` | **拒绝** | **拒绝** | 断点续作 | 仅 `FaultPreservationSnapshot`（禁作正常权威恢复） | 切换前且旧源未变可撤销 |
+| **S4. 切换进行中** | `Completed`(v1) | `Switching` | `Importing`/`Switching` | **拒绝** | **拒绝** | 复核完成切换 | 仅 `FaultPreservationSnapshot` | 核验无新写可撤销 |
+| **S5. 库已完成、外标未完成（C3）** | `Completed`(v1/v2) | `Switching` | `Completed` | **拒绝** | **拒绝** | 补写匹配外标 | 仅 `FaultPreservationSnapshot` | 需显式核验 |
+| **S6. 外标已完成、库未完成/缺失（C4）** | `Completed` | `Completed` | `!= Completed`/丢库 | **拒绝** | **拒绝** | **禁重导旧源** | **仅限匹配权威备份恢复** | 需独立旧备份与授权 |
+| **S7. 正常新权威（已切换）** | `Completed`(v2) | `Completed` | `Completed` | **仅新库** | **仅新库** | 已完成 | `AuthoritativeRestorable` | **无论 `PostCutoverWriteCount` 为何值**，禁直接撤销；须先完整备份新库并在明确授权下经旧备份回退 |
+| **S8. 已切换但旧源漂移** | `Completed`(v2) | `Completed` | `Completed` | 读新库 + **报警** | 按策略报警/阻断（禁合并/双写） | 拒绝覆盖 | 允许 | 人工介入 |
+| **S9. 损坏 / 身份不符 / 未知版本 / 无外标仅库 Importing** | 任意 | `Damaged`/不符/未知/缺失 | 任意 | **拒绝** | **拒绝** | **拒绝** | 仅诊断 | 拒绝自动回退 |
+
+**数据库与外部标记故障切点（C1～C5）**：
+- **C1**：写外标 `Switching` 失败（DB=`Importing`, 标=`Importing`）→ 停在 S3，可续作或撤销。
+- **C2**：外标已写 `Switching`、DB 未提交 `Completed` → 停在 S4 阻断生产，重跑迁移复核源指纹后推进。
+- **C3**：DB 已提交 `Completed`、外标仍 `Switching` → 停在 S5 阻断生产，核对身份后补写外标 `Completed`。
+- **C4**：外标 `Completed`、DB 缺失/替换/非 `Completed` → 进入 S6/S9，禁重导旧 JSONL，仅允许匹配权威备份恢复。
+- **C5**：切换后有新写入要求回退 → 严禁删标记回退；先完整备份新库并披露丢失范围，仅在单独授权下经迁移前旧格式备份恢复。
+
+### 5.2 完整备份 v2 与可分享导出边界
+
+- **完整备份必含内容**：① 经 SQLite **在线备份 API**（`SqliteConnection.BackupDatabase`）生成的 `session-store.db`（覆盖 WAL，禁直接复制活动主库）；② 全部活跃 `attachments/<sid>/<aid>.original`；③ 标记快照副本；④ `backup-manifest.json`（含 `BackupKind`、独立迁移 ID、标记与库 SHA-256、附件清单）。
+- **分类校验与隔离验证**：默认恢复入口 `VerifyForRestore` **仅接受 `AuthoritativeRestorable`（S7）**，按实际库与标记重判（即使篡改清单 `BackupKind` 也拒绝 S2/S3～S5）；S2/S3～S5 须经显式 `VerifyForPurpose` 核验且迁移前仍须独立保全旧 JSONL 与旧 `.images/`。备份后必须在隔离目录核验 `integrity_check`、`foreign_key_check`、身份版本与全部附件 SHA-256。
+- **恢复前提与长路径**：持租约、停读写、先保全 `pre-restore-<unixms>` 并隔离旧 `-wal`/`-shm`；路径预算计入最长临时后缀与 `win32-longpath` 前缀；永不自动删除原始旧文件或用户备份，仅清理可重建的 `session-index.db`。
+- **完整备份 vs 可分享导出**：完整备份含原文与 `opaque` 不可脱敏，仅用于受信任灾难恢复；可分享导出必须走 [持久化设计 §4.4](session-persistence-design.md#44-按用途和出口处理脱敏) 脱敏出口并排除 `opaque`，明确标注不可用于严格续聊或业务库恢复。
+
+### 5.3 17 类存储错误分类与决策矩阵
+
+| 错误类别 | 典型底层原因 | 允许重试 | 允许继续读 | 允许继续写 | 强制动作 |
+| --- | --- | :---: | :---: | :---: | --- |
+| `LockConflictOrBusy` | `SQLITE_BUSY`/`SQLITE_LOCKED`/文件锁冲突 | 有界（同 `CommitId` 且未进不确定态） | 视锁释放 | 仅幂等重试 | 耗尽上报，不关锁 |
+| `ReadOnly` | `SQLITE_READONLY`/只读卷 | 否 | 是（若一致） | **否** | 上报只读介质 |
+| `DiskFull` | `SQLITE_FULL`/`ERROR_DISK_FULL` | 否 | 是（若未损） | **否** | writer 停写并上报 |
+| `PathTooLong` | `PathTooLongException`/超路径预算 | 否 | 否（该路径） | **否** | 上报（含临时后缀预算） |
+| `AccessDenied` | `SQLITE_PERM`/`SQLITE_AUTH`/权限不足 | 否 | 否 | **否** | 上报权限不足 |
+| `IoFailure` | `SQLITE_IOERR`/`SQLITE_CANTOPEN`/`IOException` | 读可显式重试；写否 | 视状态 | **否** | 写失败转 `UncertainCommitOutcome` |
+| `BudgetExceeded` | 整轮复制超 8 MiB / 页或单项超预算 | 否 | 是 | 是 | 返回明确超限或分段切片，不归为 I/O |
+| `DataCorruption` | `SQLITE_CORRUPT`/外键残缺/投影事件矛盾 | **否** | **否** | **否** | 显式检查与备份恢复，禁清空建空库 |
+| `UnsupportedVersion` | `schema_version > 3`/未知格式或标记版本 | **否** | **否** | **否** | 提示升级，禁降级改写 |
+| `IdentityOrOwnershipConflict` | `StoreIdentity`/归属/`CommitId` 冲突/`SQLITE_CONSTRAINT` | **否** | 视范围 | **否** | 拒绝冲突写入 |
+| `InconsistentMigrationState` | 切点 C2～C4 / S6 / S9 / 内外标记矛盾 | **否** | **否** | **否** | 显式续作或备份恢复，禁退旧源 |
+| `AttachmentMissingOrDamaged` | 原图缺失/大小/魔数/SHA-256 失配 | **否** | 纯文本可读；含图续聊**否** | 不覆盖原引用 | 显式报告，不静默跳过 |
+| `StaleOrInvalidCursor` | 游标代次/身份/`StoreEpoch`/行版本过期/已删除 | 否（原游标） | 是（重建游标） | — | 按稳定键重定位或放弃已删会话 |
+| `UncertainCommitOutcome` | 提交超时/I/O 中断/响应丢失 | **禁盲目重提** | 仅只读核对 | **否（毒化停写）** | 重开按 `CommitId` 核对，绝不重放外部工具 |
+| `CancelledBeforeExecution` | 调用前已取消 | 调用方决定 | 是 | 是 | 正常返回取消，不毒化 writer |
+| `CancelledDuringExecution` | SQL/I/O 中途取消 | **禁假定已回滚** | 仅只读核对 | **否（先核对）** | 按 `UncertainCommitOutcome` 先核对 `CommitId` |
+| `CancelledAfterCommit` | 提交成功后返回前取消 | 不重试（已生效） | 是 | 是 | 返回已提交事实，不误报回滚 |
+
+> **全局禁令**：所有错误路径禁止静默降级、回退旧 JSONL、清空业务库重建、关闭锁或降低 `synchronous=FULL`；必须保留原始错误码与上下文（不含凭据）。
+
+### 5.4 旧客户端误写保护方案（G0 / G1 多层防护）
+
+- **威胁模型**：**G1**（当前组织迁移感知客户端，仅认 `schema_version <= 2` 与 `migration/1`，若仍留 `migration/1` + live `.session.jsonl` 可能绕过业务库直接追加旧日志）；**G0**（更早期客户端，完全不认新标记与业务库，直接读写 `.session.jsonl` / `.images/` / 旧 JSON）。
+- **四项协同机制**：
+  1. **传统锁预检（G0 + G1）**：迁移预检除 `session-store-migration.lock` 外，逐个独占探测 `<store>/<sessionId>.lock`；被占用立即中止；切换前复核全部旧源指纹。
+  2. **协议阻断 G1**：库升至 `schema_version = 3`（G1 `SessionStoreDatabase` 判 `Unsupported`）且切换完成将 `session-store-migration.json` 升至 `tinyharness.session-store-migration/2`（G1 `SessionStoreAuthority` 判 `Blocked`，`SessionStoreWriter` 写前即拒）。
+  3. **物理路径隔离（G0 + G1）**：已迁移 `.session.jsonl` 移至 `<store>/.legacy-jsonl-archive/<migrationId>/`（保留不删）；新图片原件存 `<store>/content-v2/images/<sid>/<aid>.original`，旧图片目录归档至 `.legacy-jsonl-archive/<migrationId>/images/`。
+  4. **旧根漂移检测（发现 G0 重建）**：切换完成时在 `session-content-authority.json` 记录 `LegacyRootSnapshot`；后续打开/核对扫描旧根模式，发现 G0 重建 `.session.jsonl` / `.images` / 旧 JSON 即报 `LegacySourceModifiedAfterCutover`（S8），**绝不合并、双写或自动删除**。
+
+---
+
+<a id="6-旧-jsonl-兼容与转换规则"></a>
+## 6. 旧 JSONL 兼容与转换规则
+
+### 6.1 全部 22 种旧 `kind` 逐项映射矩阵
+
+核对自 `SessionLogScanner.ValidatePayload` 与 `SessionStoreReader.ProjectionBuilder.Apply`（任何未知必需 `kind` 均双端明确拒绝）：
+
+| # | 旧 `kind` | 目标事实 | 直接迁移 / 派生 / 保留规则 | 明确拒绝条件 |
+| --- | --- | --- | --- | --- |
+| 1 | `identity` | `SessionCreated` | 迁移 `id`/`workspaceRoot`/`model`/`createdUtc`，源 `CommitPosition=1` | 缺失必填、`id != sessionId`、`seq != 1`、重复 |
+| 2 | `model-selection` | `ModelSelectionChanged` | 全字段迁移；`/1` 由前驱链推 `previousRevision` | 修订断层、前驱不符、边界落入不完整工具组 |
+| 3 | `permission-selection` | `PermissionSelectionChanged` | 区分 `/1` 与 `/2` 迁移，保留修订链 | 未知 `schema` 或修订不连续 |
+| 4 | `permission-migration` | `PermissionMigrated` | 全字段迁移，保留迁移证据 | 缺 `revision`、重复超过 1 条、修订失配 |
+| 5 | `permission-grant-event` | `PermissionGrantAudited` | 仅保留脱敏授权审计（不重建授权） | payload 非法 |
+| 6 | `user-input` | `UserImageInputRecorded` | 迁移附件引用与 `Sha256` | 缺图、重复 `input.id`、非紧邻位于 `turn`/`run-amendment` 前、文本/`modelEpoch` 不符 |
+| 7 | `image-observation` | `ImageObservationRecorded` | 迁移来源引用、状态与有界输出；无 `ToolCallId` 且 `Unknown` 须参与检查阻断 | 引用未知 Run/未入 canonical 图、从非 `Unknown` 覆盖、篡改不可变身份 |
+| 8 | `turn` | `TurnCreated` | 迁移 `id`/`userInput`/`createdUtc`/`imageInputId?`，派生 `TurnOrder` | 缺必填、重复 `TurnId`、含 `imageInputId` 但前一条非 `user-input` |
+| 9 | `run` | `RunStarted` + **增量 `Tool*`** + `RunFinished` | 迁移 Run 元数据/终态/预算；累计 `ToolCalls[]` 按 [§6.2](#62-累计-run-快照到增量事实的转换规则) 差分 | 未知 `turnId`、`ModelSelectionRevision` 变化、重复/冲突 `InvocationId`、终态回退/遗漏 |
+| 10 | `message` | `ProtocolMessageAppended` | 迁移原文、`TextItems`、`ProtectedData`、`OpaqueHash`；派生 `ProtocolIndex`/`MessageId` | 未知角色、`TextItems` 拼接失配、非 assistant 含 `TextItems`、`OpaqueHash` 失配 |
+| 11 | `run-amendment` | `RunAmendmentAccepted` / `Applied` | 全字段迁移，保留顺序与生效下标 | 未接受即应用、重复应用、内容改写、绑定消息不符或非完整边界 |
+| 12 | `work-item` | `WorkItemUpdated` | 全字段迁移，保留修订链与工具证据下标 | 修订断层、初值非 1、超 128 项、引用未知 Turn/Run/非 Tool 消息 |
+| 13 | `project-instructions` | `ProjectInstructionsRecorded` | 迁移规则快照/哈希；`scopes-tracked` 继承上一修订文档列表 | `rules-applied` 缺紧邻 `history`、修订链断、渲染失配、位于不完整工具组 |
+| 14 | `checkpoint` | **不迁移（拒绝）** | 旧七字段结构化检查点，保留原文件不改写 | **无条件拒绝** |
+| 15 | `compaction-checkpoint` | `CompactionCheckpointCreated` | 全字段迁移（支持多检查点演进），派生 `CheckpointId` | 缺 `state`/非 `tinyharness.compaction/1`、未知 `modelSelectionRevision`、拆工具组、保留原话角色或正文失配 |
+| 16 | `session-state` | `InspectionAcknowledged` / 意图锚点 / 阻断原因 | `AcknowledgedThroughCommitPosition = batch.Sequence`；区分显式 `null` 确认伴随新阻断原因 | 字段类型非法 |
+| 17 | `project-binding` | 复用业务库归属 | 迁移 `projectId`（32 hex） | 已有归属或已标记无项目时重复绑定 |
+| 18 | `project-assignment` | 复用业务库归属 | 迁移 `state="no-project"` | 已有项目或重复声明无项目 |
+| 19 | `project-unassignment` | 复用业务库归属 | 解除 `projectId` → `NoProject` | 当前未绑定或 `projectId` 不匹配 |
+| 20 | `session-title` | `SessionTitleUpdated` | 最后一条非空名称胜出；待生成标记不清除已保存非空名称 | payload 非法 |
+| 21 | `audit` | 独立审计事件 | 保留脱敏审计（禁用于恢复原文）；`model.request` 与 `model_usage` 仅双向唯一非空证据才合并去重，按 `(Sequence, RecordIndex)` 幂等且拒绝冲突，保留 308/309 异常 | `runId`/`kind` 缺失 |
+| 22 | `history` | `DisplayEntryLinked` + 工具终态对账 | 迁移正文、`Stdout`/`Stderr`、`PatchChanges`、3 条未启动空 UI 结果；不代替协议 | 工具项缺必填、重复终态、副作用缺意图、与 `run` 冲突、未知 `state` |
+
+<a id="62-累计-run-快照到增量事实的转换规则"></a>
 ### 6.2 累计 Run 快照到增量事实的转换规则
 
-旧 JSONL 中同一活动 Run 会多次追加完整的 `PersistedRun.ToolCalls[]` 累计数组。转换（及未来迁移）**禁止**将每份累计快照中的全部调用重复发射为新事件，必须按以下确定性差分规则执行：
+- **线性差分**：首次出现发 1 条增量；已存在且全部语义字段不变发 **0 条**；合法状态变化（仅允许 `UnknownResult → ConfirmedResult / KnownNotStarted`）发 1 条；整份重复快照发 **0 条**。
+- **严格拒绝**：旧快照将已确认/未启动回退为 `UnknownResult` 或遗漏已完成调用；同 `InvocationId` 改变 `CallId`/`ToolName`/`Capability`/`SideEffects`；重排既有调用声明顺序（见 [§7](#7-已确认的核心设计决策)）；与既有 `history` 终态矛盾；未知状态字符串、无充分证据的 `KnownNotStarted` 或同状态附属冲突；中段任意损坏/截断与严格恢复中的无换行尾行。
+- **原子暂存**：单次快照或 `history` 转换在单 Run 暂存副本上通过全部验证后才原子替换。
+- **三类旧 JSONL 意图信号**（核对自 `SessionStoreWriter.CommitCoreAsync`）：
+  1. `ExplicitBatchIntent`：本批显式携带 `session-state(executionIntent=true)` 且 `snapshot.Status is null`；
+  2. `SameRunDeduplicatedIntent`：同未结束 Run 内连续两次 `CommitExecutionIntentAsync` 时，第 2 批因 `lastSessionState == state` 省略重复 `session-state`（跨 Run、Run 结束、重开及普通 `CommitAsync` 均重置，不会混淆）；
+  3. `None`：普通提交或已结束 Run 快照不证明事务 A，后续副作用结算一律按 `MissingExecutionIntent` 拒绝。
 
-| 场景 | 判定条件 | 转换结果 |
+<a id="63-旧-invocationid-缺失o2-系列规则"></a>
+### 6.3 旧 `InvocationId` 缺失（O2 系列规则）
+
+| 场景 | 旧 JSONL 实际行为 | 目标契约规则 |
 | --- | --- | --- |
-| 1. 首次出现的调用 | 当前 Run 状态表中尚无该调用身份 | 仅发射 1 条增量事件（`UnknownResult` + `SideEffects` 发射 `ToolExecutionIntentCommitted`；其余按初始状态发射声明/初始事实） |
-| 2. 已存在且未变化的调用 | 身份已存在且全部语义字段（`CallId`, `ToolName`, `Capability`, `SideEffects`, `State`, `NotStartedReason`, `PreparationError`, `Approval`）与已记录投影完全一致 | **0 条新事件**（跳过重复前缀，确保增量事件数与调用数呈线性关系，不随快照次数 $O(N^2)$ 膨胀） |
-| 3. 合法状态变化 | 如 `UnknownResult` → `ConfirmedResult` 或 `UnknownResult` → `KnownNotStarted`（携带 `NotStartedReason`） | 仅发射 1 条对应状态跃迁增量事件 |
-| 4. 重复快照 | 整份 `run` 快照与前一份完全等价（无新调用、无状态变化、无 Run 终态变化） | **0 条新事件** |
-| 5. 旧快照回退 | 后续 `run` 快照将已处于 `ConfirmedResult` 或 `KnownNotStarted` 的调用回退为 `UnknownResult`，或遗漏此前已确认的调用 | **明确拒绝**（`TerminalStateDowngrade` / `OmittedCompletedInvocation`） |
-| 6. 内容变化但身份相同 | 同一 `InvocationId` 的 `CallId`、`ToolName`、`Capability` 或 `SideEffects` 发生变化 | **明确拒绝**（`ConflictingToolIdentity`） |
-| 7. 工具顺序变化 | 后续 `run` 快照重排既有 `InvocationId` 的声明顺序 | **默认严格拒绝**（`ToolOrderChanged`，已确认决策：除非后续发现确切历史格式与生产源码证据证明存在合法重排路径，否则不增加放宽规则） |
-| 8. 已确认状态被旧快照覆盖 | 已有 `history` 终态事实后，后续 `run` 快照携带矛盾终态 | **明确拒绝**（禁止 last-write-wins） |
-| 9. 记录缺失或截断 | 关键字段缺失、空批次、序号断层 | **明确拒绝** |
-| 10. 不完整尾批 vs 已损坏中间批 | 末尾半行（无 `\n`）在只读历史浏览可报告可靠前缀警告，但在严格恢复/迁移中按 strict 边界拒绝；中间任意批次损坏/截断一律无条件拒绝 | 严格区分尾批与中间损坏，不跳过中间损坏继续处理 |
-
-**旧 JSONL 意图证据判定规则（源码核对 `SessionLogStore.cs` `SessionStoreWriter.CommitCoreAsync`）**：
-- **明确批次意图（`ExplicitBatchIntent`）**：本批次显式携带 `session-state(executionIntent=true)` 且 `snapshot.Status is null`（未结束 Run），为本快照新出现的 `SideEffects && UnknownResult` 调用确立可靠意图。
-- **同未结束 Run 去重意图兼容例外（`SameRunDeduplicatedIntent`，已由真实旧 JSONL 写入器离线实测证实）**：源码 `ChatSessionHost.CheckpointExecutionAsync` 将 `PendingInspectionReason` 固定格式化为 `"run '{run.Id}' may have started side-effect tools..."`，`SessionStoreWriter.CommitCoreAsync` 仅在 `lastSessionState != state` 时写 `session-state`；同未结束 Run 内连续两次 `CommitExecutionIntentAsync`（中间仅穿插 `AppendRecordsAsync` 写入 `audit`/`history`）时，第 1 笔意图批含 `run + session-state(executionIntent=true)`，第 2 笔意图批仅含 `run` 而省略重复 `session-state`。跨 Run、Run 结束或 `SeedFromSnapshot` 重开均重置该状态，普通 `CommitAsync`（`executionIntent=false`）必写 `session-state(executionIntent=false)` 不会与去重意图混淆。实测证据见 `R1ARound2RegressionTests.P2_2_RealLegacyJsonlTwoSideEffectCalls_ProvesDeduplicatedIntentBatchAndIndependentReplay`。
-- **无意图快照（`None`）**：普通 `CommitAsync` 或已结束 Run 快照即使携带 `UnknownResult` 也**不**证明事务 A 已提交，后续副作用结算一律按 `MissingExecutionIntent` 拒绝。
-- **旧快照转换失败原子性与严格白名单**：单次快照或 history 转换在单 Run 暂存副本上完成全部验证后才原子替换；仅允许 `UnknownResult → ConfirmedResult / KnownNotStarted`，拒绝未知状态字符串、无充分证据的 `KnownNotStarted` 及同状态下的附属事实冲突。
-
-### 6.3 旧 `InvocationId` 缺失（O2 系列与 O2-4 冻结决策）
-
-| 场景 | 旧 JSONL `SessionStoreReader` 实际行为 | R1-A 新契约目标行为 | 差异说明 |
-| --- | --- | --- | --- |
-| **O2-1**：双侧缺失 `InvocationId`，同 Run 内 `CallId` 唯一（只读） | 按 `CallId` 关联恢复，保留 `InvocationId = null`（不伪造） | 允许在**同 `(SessionId, TurnId, RunId)` 作用域**内按唯一 `CallId` 建立兼容关联，保留 `InvocationId = null`（不伪造随机 ID），同时严格校验 `ToolName`、`Capability`、`SideEffects` 及意图要求 | 语义一致，新契约显式强化能力与意图复核 |
-| **O2-2**：双侧缺失 `InvocationId`，同 Run 内 `CallId` 重复 | 抛出 `duplicate terminal history` 拒绝 | **明确拒绝**（`AmbiguousLegacyCorrelation`） | 一致 |
-| **O2-3**：双侧缺失 `InvocationId`，脱敏后 `CallId` 同为 `[REDACTED]` | 抛出 `duplicate terminal history` 拒绝 | **明确拒绝**（`AmbiguousLegacyCorrelation`）；即使单条 `[REDACTED]` 且存在多候选亦拒绝 | 一致 |
-| **O2-4a / O2-4b（已冻结决策）**：单侧缺失 `InvocationId`（Run 保留 / history 缺失，或反之） | **存在生产缺陷**（`SessionLogStore.cs` `ApplyHistory`）：`FindIndex` 回退到 `CallId`，**跳过** `else if (item.InvocationId is not null && calls[callIndex].InvocationId is not null)` 分支，导致工具名/能力一致性校验与 `requiresIntent` 意图校验被绕过 | **已冻结规则**：仅允许**只读调用**在同一合法作用域内，经唯一 `CallId` 匹配及 `ToolName`、`Capability`、`SideEffects` 与必要证据完整复核后关联，保留已有 `InvocationId` 并记录兼容告警；多候选、身份矛盾或证据不足一律拒绝；**不放宽副作用调用的迁移要求（副作用单侧缺失一律拒绝）** | **核心差异**：旧后端放行了单侧缺失时的能力冲突与无意图副作用；新契约严格收紧 |
-| **O2-5**：两侧均有 `InvocationId` 但不一致 | 若 `CallId` 相同则可能走 `callIndex < 0`（副作用拒、只读误增重复项）或匹配错误 | **明确拒绝**（`InvocationIdMismatch`） | 新契约严格拒绝 |
-| **O2-6**：身份匹配但工具名或能力不一致 | 双侧有 `InvocationId` 时拒绝；单侧缺失时**漏检** | 无论是否单侧缺失，**一律明确拒绝**（`ConflictingToolIdentity`） | 修复旧后端单侧漏检 |
-| **O2-7**：不同 Turn / Run 复用相同协议 `CallId` | 合法（`UnknownCallKey` 包含 `turnId` 与 `runId`） | 合法；**严禁跨 Run 猜测关联** | 一致 |
+| **O2-1** 双侧缺失 `InvocationId`，同 Run `CallId` 唯一（只读） | 按 `CallId` 关联，保留 `InvocationId=null` | 同 `(SessionId, TurnId, RunId)` 内按唯一 `CallId` 关联，保留 `InvocationId=null`（不伪造随机 ID），并强校验 `ToolName`/`Capability`/`SideEffects` |
+| **O2-2 / O2-3** 双侧缺失且 `CallId` 重复或同为 `[REDACTED]` | 抛出 `duplicate terminal history` | 明确拒绝（`AmbiguousLegacyCorrelation`）；单条 `[REDACTED]` 多候选亦拒绝 |
+| **O2-4** 单侧缺失 `InvocationId` | 旧实现存在绕过能力与意图校验的缺陷 | **已冻结**：仅允许**只读调用**在同作用域经唯一 `CallId` 及能力/身份完整复核后关联并记录告警；多候选、身份矛盾或证据不足一律拒绝；**副作用单侧缺失一律拒绝** |
+| **O2-5 / O2-6** 两侧 `InvocationId` 不一致，或工具名/能力冲突 | 单侧缺失时漏检 | 无论是否缺失，一律明确拒绝（`InvocationIdMismatch` / `ConflictingToolIdentity`） |
+| **O2-7** 不同 Turn / Run 复用 `CallId` | 合法 | 合法；严禁跨 Run 猜测关联；缺失与真实 `InvocationId` 使用强类型命名空间隔离键防止同字串碰撞 |
 
 ---
 
-## 7. R1-A 可执行契约测试架构与验证依据
+<a id="7-已确认的核心设计决策"></a>
+## 7. 已确认的核心设计决策
 
-本轮在 `TinyHarness.Tests/SessionStorage/Contracts/` 下建立后端无关的契约模型、纯内存参考状态机（仅用于表达和验证契约本身，不作为生产存储实现）及独立预期场景测试，同时通过真实 `SessionStoreWriter`/`SessionStoreReader`/`SessionResume` 建立旧 JSONL 行为锚点：
+以下四项核心设计决策已在 R1 独立 Review 中正式冻结，后续 R2～R5 必须严格遵守：
 
-- `StorageContractModels.cs`：后端无关的身份、提交批次、增量事实、结构化 `ToolAuthorizationStatus`、`LegacyIntentSignal`、五维正交工具投影、事件深冻结与恢复视图定义。
-- `ReferenceContractStateMachine.cs`：小型、确定性的纯内存参考状态机（仅测试侧），实现提交深冻结与幂等/冲突校验、工具状态机、统一协议完整边界验证、已结束 Run 约束、MCP 图片观察意图约束、检查确认位置范围及从有效事件重建投影的一致性校验。
-- `LegacyRunSnapshotConverter.cs`：旧累计 `PersistedRun.ToolCalls[]` 快照与 `SessionHistoryItem` 到 R1-A 增量事实的确定性转换器（单 Run 暂存副本原子回滚、显式意图证据校验、严格状态白名单与 O2 规则）。
-- `ContractToolExecutionDriver.cs`：最小、确定性的测试侧事务 A/B 执行驱动（模型层故障验证），具备真实可调用的模拟工具派发入口与按调用计数。
-- `ToolExecutionStateMachineTests.cs`、`CommitIdempotencyAndConflictTests.cs`、`InspectionAcknowledgementTests.cs`、`LegacyJsonlConversionTests.cs`、`R1AReviewRegressionTests.cs`：覆盖上述全部正反向契约场景与旧 JSONL 差异锚点。
-
----
-
-## 8. 阶段边界与主审查 Agent 已确认的设计决策
-
-### 8.1 阶段边界
-
-- **R1-A（已完成，通过独立 Review）**：冻结身份、顺序、提交幂等、增量事实、工具状态机、事务 A/B、检查确认范围及旧累计快照/O2 转换语义。
-- **R1-B（已完成，通过独立 Review，详见 [R1-B 存储持久化与保护契约](session-storage-r1b-contract.md)）**：SQLite 逻辑表结构与字段、正文共享与附件归属、查询窗口与游标、版本与备份协议、存储错误分类、旧客户端误写保护。
-- **R1-C（已完成，通过独立 Review，详见 [R1-C 双后端契约对照](session-storage-r1c-contract.md)）**：双后端共用契约测试统一执行入口、JSONL 参考适配器、全量旧记录兼容矩阵、双协议及历史查询完整对照。
-- **R2（尚未实施）**：真实 SQLite schema、SQL 事务/约束、WAL/checkpoint、跨会话写竞争与性能空间实测（尚无真实 SQLite 正文后端）。
-- **R3 及以后（尚未实施）**：生产 Core 接入、Desktop 读取切换、真实用户迁移与运维。
-
-### 8.2 主审查 Agent 已确认的四项 R1-A 设计决策
-
-1. **O2-4 单侧缺失 `InvocationId`**：允许**只读调用**在同一合法作用域内，经过唯一 `CallId` 匹配、`ToolName`/`Capability`/`SideEffects` 及必要证据完整复核后关联，保留已有 `InvocationId` 并记录兼容告警；存在多候选、身份矛盾或证据不足时拒绝；**不自动放宽副作用工具的迁移要求**。
+1. **O2-4 单侧缺失 `InvocationId`**：允许**只读调用**在同一合法作用域内，经唯一 `CallId` 匹配、`ToolName`/`Capability`/`SideEffects` 及必要证据完整复核后关联，保留已有 `InvocationId` 并记录兼容告警；多候选、身份矛盾或证据不足时拒绝；**不自动放宽副作用工具的迁移要求**。
 2. **悬空准备及审批记录（A1 / B）**：保留为审计和过程事实，**默认不额外增加 UI 提示**；不得恢复授权、自动派发或自动推断为 `KnownNotStarted`，也不得阻塞后续独立合法 Run 推进协议边界。
-3. **MCP 图片事务合并**：**R1 冻结原子性契约，R2 使用隔离 SQLite 验证，R3 接入生产路径**；R1/R2 保持旧 JSONL 生产写入路径不变。
+3. **MCP 图片事务合并**：**R1 冻结原子性契约，R2 使用隔离 SQLite 验证，R3 接入生产路径**；R1/R2 期间保持旧 JSONL 生产写入路径不变。
 4. **旧 Run 快照工具顺序重排**：**默认严格拒绝**；除非后续发现确切历史格式及生产源码证据证明存在合法重排路径，否则不增加放宽规则。
+
+---
+
+<a id="8-共用契约测试入口与验证边界"></a>
+## 8. 共用契约测试入口与验证边界
+
+### 8.1 三层隔离测试架构（供 R2 SQLite 直接接入）
+
+契约测试位于 `TinyHarness.Tests/SessionStorage/Contracts/`，未来 R2 真实 SQLite 后端直接实现 `IContractStorageParticipant` 接入同一套场景与逐字段深度比较器：
+
+1. **原始来源层（`RawJournalSource` / `RawJournalSourceLoader`）**：直接读取磁盘顺序 `.session.jsonl` 批次，参照 `SessionLogScanner` 校验信封、会话/批次/记录身份、连续序号、中段损坏与无换行尾行。
+2. **参与者 1（`LegacyJsonlReferenceParticipant`）**：经由生产 `SessionStoreReader`、`SessionStoreWriter`、`SessionResume.Restore`、`SessionHistoryReader` 与 `SessionHistoryCatalog` 观察，分离严格续聊有效边界（`EffectiveCanonicalMessages`）与历史浏览。
+3. **参与者 2（`TargetContractMappingParticipant`）**：仅从 `RawJournalSource` 独立映射目标契约事实（零抄袭生产输出、零伪造旧证据：诚实迁移工具投影保留可空 `BusinessSucceeded`/失败正文/补丁/缺失 `InvocationId`，显式证据场景由五维状态机与 `ContractToolExecutionDriver` 驱动）。
+4. **逐字段深度比较器（`DualBackendEquivalenceComparator`）**：逐字段比对原始与有效协议消息（含工具参数原文、`TextItems.Phase`、脱敏受保护推理）、有序 `Amendments`、选择链、规则、观察、补丁，并用六类明确归类取代全局豁免：
+   - `MustBeEquivalent` · `DeterministicDerived` · `LegacyLimitation` · `TargetAddition` · `ExplicitlyRejected` · `CannotReliablyInfer`。
+
+### 8.2 可执行契约与测试文件指针
+
+| 模块 | 文件位置（均位于 `TinyHarness.Tests/SessionStorage/Contracts/`） | 覆盖主题 |
+| --- | --- | --- |
+| 语义与状态机模型 | `StorageContractModels.cs`、`ReferenceContractStateMachine.cs`、`LegacyRunSnapshotConverter.cs`、`ContractToolExecutionDriver.cs` | 身份、提交幂等、五维状态机、事务 A/B、检查确认、累计快照与 O2 转换 |
+| 语义契约测试 | `ToolExecutionStateMachineTests.cs`、`CommitIdempotencyAndConflictTests.cs`、`InspectionAcknowledgementTests.cs`、`LegacyJsonlConversionTests.cs`、`R1AReviewRegressionTests.cs` | 状态跃迁、故障切点、幂等冲突、确认范围与旧转换正反例 |
+| 持久化与保护契约及测试 | `R1BSchemaContract.Ddl.cs`、`R1BSchemaContract.cs`、`R1BContentAndAttachmentContract.cs`、`R1BQueryWindowContract.cs`、`R1BMarkerProtocolContract.cs`、`R1BStorageErrorAndAuthorityContract.cs`、`R1BVersionBackupAndProtectionContract.cs` 及对应 `*Tests.cs` | 真实 SQLite v2→v3 升级/约束/20 触发器/WAL 在线备份、正文共享与附件、查询游标与 `RowVersion`、标记/备份 v2、17 类错误、真实 G1 阻断与 G0 漂移检测 |
+| 双后端共用入口与对照测试 | `R1CDualBackendContractHarness.cs`、`R1CTargetContractMappingParticipant.cs`、`R1CTargetContractMappingParticipant.Helpers.cs`、`R1CDualBackendEquivalenceComparator.cs`、`R1CLegacy22KindsCompatibilityTests.cs`、`R1CToolMatrixAndFaultContractTests.cs`、`R1CHistoryQueryParityTests.cs`、`R1CDualProtocolCompactionAndUsageTests.cs` | 22 种旧记录、预读图片阻断、工具矩阵与故障回退、历史分页/长 Run/整轮复制、双协议×压缩 4 组合三路径（A/B/C）canonical 与 HTTP JSON 等价、压缩与用量独立对账 |
+
+### 8.3 验证边界声明（如实记录）
+
+- **已验证（R1 验收范围）**：
+  - 真实 `Microsoft.Data.Sqlite` v2→v3 DDL/外键/20 触发器/WAL 在线备份，以及 **长 Run 内部窗口索引（`ix_timeline_session_run_pos`）的 `EXPLAIN QUERY PLAN` 命中验证**（其余核心查询的 `EXPLAIN QUERY PLAN` 移交 R2-C）；
+  - 真实生产 `SessionStoreMigration`/`SessionStoreDatabase`/`SessionStoreAuthority` 阻断与 G0 漂移检测；
+  - JSONL 参考参与者与独立目标映射参与者的 22 种旧记录、工具矩阵、历史查询、双协议×压缩 4 组合三路径（本地 SSE HTTP 已于普通宿主完整验证）与用量对账（独立验收共 265 项通过：134 契约 + 17 协议基线于普通宿主通过，114 恢复与历史回归于沙箱通过）。
+- **验证条件与引用边界**：
+  - **本地 SSE HTTP 运行环境条件**：`ThreePathEquivalence_*` 与 `SessionResumeProtocolBaselineTests.NextRequest_*` 依赖 `HttpListener.Start()`（仅本地环回端口，无网络外发）；受限沙箱因系统句柄限制报 `ErrorCode: 6`，需在普通宿主运行并已在普通宿主验收通过。
+  - **R0 规模行为证据引用**：Desktop 旧单组 400 项 / 4 MiB 截断与 Catalog 50,000 条硬上限行为继续引用 R0 `DesktopLongRunReachabilityBaselineTests` 与 `SessionStorageBaselineBenchmarkTests.CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange` 实证。
+- **尚未验证（移交 R2～R6）**：
+  1. **真实 SQLite 会话正文后端读写、其余核心查询 `EXPLAIN QUERY PLAN`（除已验证的 `ix_timeline_session_run_pos` 外）、跨会话写竞争、WAL 峰值与 checkpoint 耗时**（移交 R2-A～R2-D）。
+  2. **真实历史旧版本二进制程序并发误写、真实 Desktop GUI 滚动帧率/锚点、真实断电/SIGKILL、真实模型与真实用户迁移**（移交 R4～R6）。
