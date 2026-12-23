@@ -4,7 +4,7 @@
 
 ## 当前活动计划
 
-- [会话存储重构计划](Docs/session-storage-refactor-plan.md)的 R0（事实与基线，[R0 基线报告](Docs/Design/session-storage-baseline.md)）与 **R1（契约与状态机冻结）** 均已完成并通过独立 Review，包括 **R1-A**（[R1-A 存储语义契约](Docs/Design/session-storage-contract.md)）、**R1-B**（[R1-B 存储持久化与保护契约](Docs/Design/session-storage-r1b-contract.md)）与 **R1-C**（[R1-C 双后端契约对照](Docs/Design/session-storage-r1c-contract.md)）。**R2～R6 尚未实施**，尚未建立真实 SQLite 会话正文后端，尚未修改生产存储行为，尚未迁移用户数据。
+- [会话存储重构计划](Docs/session-storage-refactor-plan.md)的 **R0**（[R0 基线报告](Docs/Design/session-storage-baseline.md)）与 **R1**（[会话存储统一契约](Docs/Design/session-storage-contract.md)）均已完成并通过独立 Review。**R2（已拆分为 R2-A～R2-D 四个阶段，按序独立 Review）及 R3～R6 均尚未实施**；尚未建立真实 SQLite 会话正文后端，尚未修改生产存储行为，尚未迁移用户数据。
 
 - [Desktop 会话时间线](Docs/desktop-conversation-rendering-and-paging-plan.md)已实施至 M4。保留 Core 既有失败和 Desktop 跳过项的验收边界。Windows 真机窗口切换、触控板惯性仍待验证，M5／M6 按 §3.5、§3.6 实测决定。
 
