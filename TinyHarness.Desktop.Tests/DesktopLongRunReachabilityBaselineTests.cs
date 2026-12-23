@@ -720,6 +720,379 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         return expected;
     }
 
+    [TestCase(2_399)]
+    [TestCase(2_400)]
+    [TestCase(2_401)]
+    [Explicit("Opt-in R0 Desktop scale boundary: 2,399 / 2,400 / 2,401 main timeline records.")]
+    public async Task MainTimelineRecordBoundary_2399_2400_2401_ReconcilesWindowAndRecovery(int totalRecords)
+    {
+        var tempRoot = CreateTempRoot("th-r0-desk-2400");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = $"d{totalRecords:x31}";
+            // 24 个 Run（顶层仅 24 项 << 600，每组约 100 项 << 400），独立触发 2,400 条主时间线记录边界。
+            var expectedIds = await SeedMultiRunProcessRecordsAsync(storeRoot, sessionId, runCount: 24, totalRecords);
+
+            var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+            Assert.That(catalog.EntryCount, Is.EqualTo(totalRecords));
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            await LoadPageAsync(page);
+
+            var initialMountedCount = CollectMountedRecordIds(page, expectedIds).Count;
+            var initialResident     = page.ResidentRecordCount;
+            var initialTopLevel     = page.Items.Count;
+            var initialWindowed     = page.IsWindowedHistory;
+            var initialHasEarlier   = page.HasEarlierHistory;
+            var initialHasLater     = page.HasLaterHistory;
+
+            // 尝试向头部与尾部双向补读，验证是否存在可恢复路径与不可达范围。
+            var seenIds = new HashSet<string>(CollectMountedRecordIds(page, expectedIds), StringComparer.Ordinal);
+            for (var step = 0; step < 30 && page.HasEarlierHistory; step++)
+            {
+                page.UpdateViewport(new TimelineViewport(600, 0, 50_000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                seenIds.UnionWith(CollectMountedRecordIds(page, expectedIds));
+            }
+            var afterEarlierHasEarlier = page.HasEarlierHistory;
+            var afterEarlierHasLater   = page.HasLaterHistory;
+
+            for (var step = 0; step < 30 && page.HasLaterHistory; step++)
+            {
+                page.UpdateViewport(new TimelineViewport(600, 49_400, 50_000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                seenIds.UnionWith(CollectMountedRecordIds(page, expectedIds));
+            }
+
+            var missing = Enumerable.Range(1, totalRecords).Where(pos => !seenIds.Contains(expectedIds[pos - 1])).ToList();
+
+            TestContext.Out.WriteLine(
+                $"MainTimeline2400Boundary {totalRecords}: persisted={totalRecords}, catalog={catalog.EntryCount}, " +
+                $"initialWindowed={initialWindowed}, initialMounted={initialMountedCount}, initialResident={initialResident}, " +
+                $"initialTopLevel={initialTopLevel}, initialHasEarlier={initialHasEarlier}, initialHasLater={initialHasLater}, " +
+                $"afterEarlier=(hasEarlier:{afterEarlierHasEarlier}, hasLater:{afterEarlierHasLater}), " +
+                $"finalHasLater={page.HasLaterHistory}, totalReachable={seenIds.Count}/{totalRecords}, " +
+                $"unreachableCount={missing.Count}, unreachableRanges={FormatRanges(missing)}");
+
+            // 注意：MountedRecordCount 对每个 ProcessGroupItemViewModel 额外计入 +1（组头本身），
+            // 因此 24 个 Run 的 2,399 / 2,400 条记录总计 2,423 / 2,424 > 2,400，会在补齐后触发单组淘汰；
+            // 而 2,401 条在首屏即超过 FullTimelineRecords(2,400)，直接进入尾窗模式（仅挂载尾页 200 条）。
+            Assert.That(initialResident, Is.LessThanOrEqualTo(2_400));
+            Assert.That(missing.Count, Is.EqualTo(0), "All records around 2,400 boundary must be recoverable via bidirectional paging.");
+            if (totalRecords > 2_400)
+            {
+                Assert.That(initialWindowed, Is.True);
+                Assert.That(initialHasEarlier, Is.True);
+                Assert.That(initialMountedCount, Is.LessThanOrEqualTo(SessionHistoryReader.MaxPageItems));
+            }
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    [TestCase(599)]
+    [TestCase(600)]
+    [TestCase(601)]
+    [Explicit("Opt-in R0 Desktop scale boundary: 599 / 600 / 601 top-level items.")]
+    public async Task MainWindowTopLevelBoundary_599_600_601_ReconcilesEvictionAndRecovery(int totalTopLevel)
+    {
+        var tempRoot = CreateTempRoot("th-r0-desk-600");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = $"e{totalTopLevel:x31}";
+            var expectedIds = await SeedTopLevelFinalMessagesAsync(storeRoot, sessionId, totalTopLevel, bodyBytesPerItem: 32);
+
+            var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+            Assert.That(catalog.EntryCount, Is.EqualTo(totalTopLevel));
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            await LoadPageAsync(page);
+
+            var initialMountedCount = CollectMountedRecordIds(page, expectedIds).Count;
+            var initialTopLevel     = page.Items.Count;
+            var initialResident     = page.ResidentRecordCount;
+            var initialWindowed     = page.IsWindowedHistory;
+            var initialHasEarlier   = page.HasEarlierHistory;
+            var initialHasLater     = page.HasLaterHistory;
+            var evictedInitially    = initialMountedCount < totalTopLevel;
+
+            var seenIds = new HashSet<string>(CollectMountedRecordIds(page, expectedIds), StringComparer.Ordinal);
+            for (var step = 0; step < 15 && page.HasEarlierHistory; step++)
+            {
+                page.UpdateViewport(new TimelineViewport(600, 0, 50_000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                seenIds.UnionWith(CollectMountedRecordIds(page, expectedIds));
+            }
+            for (var step = 0; step < 15 && page.HasLaterHistory; step++)
+            {
+                page.UpdateViewport(new TimelineViewport(600, 49_400, 50_000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                seenIds.UnionWith(CollectMountedRecordIds(page, expectedIds));
+            }
+
+            var missing = Enumerable.Range(1, totalTopLevel).Where(pos => !seenIds.Contains(expectedIds[pos - 1])).ToList();
+
+            TestContext.Out.WriteLine(
+                $"TopLevel600Boundary {totalTopLevel}: persisted={totalTopLevel}, catalog={catalog.EntryCount}, " +
+                $"initialWindowed={initialWindowed}, initialMounted={initialMountedCount}, initialTopLevel={initialTopLevel}, " +
+                $"initialResident={initialResident}, evicted={evictedInitially}, initialHasEarlier={initialHasEarlier}, " +
+                $"initialHasLater={initialHasLater}, totalReachable={seenIds.Count}/{totalTopLevel}, " +
+                $"unreachableCount={missing.Count}, unreachableRanges={FormatRanges(missing)}");
+
+            // 注意：SessionViewModel.Items 含 1 项非历史占位/系统顶层项，因此 599 条 Final 消息对应 600 个顶层项不淘汰，
+            // 600 条与 601 条分别达到 601 / 602 > 600 触发顶层项淘汰；被淘汰项均可通过双向补读完全恢复。
+            Assert.That(initialTopLevel, Is.LessThanOrEqualTo(600));
+            Assert.That(missing.Count, Is.EqualTo(0), "All top-level items around 600 boundary must be recoverable.");
+            if (totalTopLevel <= 599)
+            {
+                Assert.That(initialMountedCount, Is.EqualTo(totalTopLevel));
+                Assert.That(evictedInitially, Is.False);
+            }
+            else
+            {
+                Assert.That(evictedInitially, Is.True);
+            }
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    [TestCase(32L * 1024 * 1024 - 1)]
+    [TestCase(32L * 1024 * 1024)]
+    [TestCase(32L * 1024 * 1024 + 1)]
+    [Explicit("Opt-in R0 Desktop scale boundary: 32 MiB - 1 / 32 MiB / 32 MiB + 1 main window body bytes.")]
+    public async Task MainWindowBodyBytesBoundary_32MiB_ReconcilesEvictionAndRecovery(long targetTotalBytes)
+    {
+        var tempRoot = CreateTempRoot("th-r0-desk-32m");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = $"f{targetTotalBytes:x31}";
+            const int totalItems = 64; // 每条约 512 KiB，64 顶层项 << 600 且不进过程组（无 4 MiB 组上限干扰）。
+            var (expectedIds, actualSeededBytes) = await SeedTopLevelExactBytesAsync(storeRoot, sessionId, totalItems, targetTotalBytes);
+            Assert.That(actualSeededBytes, Is.EqualTo(targetTotalBytes));
+
+            var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+            Assert.That(catalog.EntryCount, Is.EqualTo(totalItems));
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            await LoadPageAsync(page);
+
+            var initialMountedCount = CollectMountedRecordIds(page, expectedIds).Count;
+            var initialTopLevel     = page.Items.Count;
+            var initialResident     = page.ResidentRecordCount;
+            var initialBodyBytes    = page.ResidentBodyBytes;
+            var initialHasEarlier   = page.HasEarlierHistory;
+            var initialHasLater     = page.HasLaterHistory;
+            var evictedInitially    = initialMountedCount < totalItems;
+
+            var seenIds = new HashSet<string>(CollectMountedRecordIds(page, expectedIds), StringComparer.Ordinal);
+            for (var step = 0; step < 15 && page.HasEarlierHistory; step++)
+            {
+                page.UpdateViewport(new TimelineViewport(600, 0, 50_000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                seenIds.UnionWith(CollectMountedRecordIds(page, expectedIds));
+            }
+            for (var step = 0; step < 15 && page.HasLaterHistory; step++)
+            {
+                page.UpdateViewport(new TimelineViewport(600, 49_400, 50_000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                seenIds.UnionWith(CollectMountedRecordIds(page, expectedIds));
+            }
+
+            var missing = Enumerable.Range(1, totalItems).Where(pos => !seenIds.Contains(expectedIds[pos - 1])).ToList();
+
+            TestContext.Out.WriteLine(
+                $"MainWindow32MiBBoundary target={targetTotalBytes}: persisted={totalItems}, catalog={catalog.EntryCount}, " +
+                $"initialMounted={initialMountedCount}, initialTopLevel={initialTopLevel}, initialResident={initialResident}, " +
+                $"initialBodyBytes={initialBodyBytes}, evicted={evictedInitially}, initialHasEarlier={initialHasEarlier}, " +
+                $"initialHasLater={initialHasLater}, totalReachable={seenIds.Count}/{totalItems}, " +
+                $"unreachableCount={missing.Count}, unreachableRanges={FormatRanges(missing)}");
+
+            Assert.That(missing.Count, Is.EqualTo(0), "All items around 32 MiB boundary must be recoverable.");
+            if (targetTotalBytes <= 32L * 1024 * 1024)
+            {
+                Assert.That(initialMountedCount, Is.EqualTo(totalItems));
+                Assert.That(initialBodyBytes, Is.EqualTo(targetTotalBytes));
+                Assert.That(evictedInitially, Is.False);
+            }
+            else
+            {
+                Assert.That(initialBodyBytes, Is.LessThanOrEqualTo(32L * 1024 * 1024));
+                Assert.That(evictedInitially, Is.True);
+            }
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    private static List<string> CollectMountedRecordIds(SessionViewModel page, IReadOnlyList<string> knownIds)
+    {
+        var known = knownIds.ToHashSet(StringComparer.Ordinal);
+        var found = new List<string>();
+        foreach (var item in page.Items)
+        {
+            if (item is MessageItemViewModel msg && known.Contains(msg.Id))
+            {
+                found.Add(msg.Id);
+            }
+            else if (item is ProcessGroupItemViewModel group)
+            {
+                foreach (var child in group.Items)
+                {
+                    if (child is MessageItemViewModel childMsg && known.Contains(childMsg.Id))
+                        found.Add(childMsg.Id);
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private static async Task<List<string>> SeedMultiRunProcessRecordsAsync(
+        string storeRoot, string sessionId, int runCount, int totalRecords)
+    {
+        var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("R0 Desktop 2400 boundary test."));
+        for (var r = 1; r <= runCount; r++)
+        {
+            var turn = new SessionTurn($"turn-{r}", $"Turn {r}", FixedUtc);
+            var run  = new SessionRun($"run-{r}", sessionId, turn.Id, FixedUtc);
+            session.AddTurn(turn);
+            turn.AddRun(run);
+        }
+
+        var ids = new List<string>(totalRecords);
+        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        await writer.CommitAsync(session, context, CancellationToken.None);
+
+        var perRun = totalRecords / runCount;
+        var rem    = totalRecords % runCount;
+        var seq    = 0;
+        for (var r = 1; r <= runCount; r++)
+        {
+            var count = perRun + (r <= rem ? 1 : 0);
+            var batch = new SessionLogRecord[count];
+            for (var i = 0; i < count; i++)
+            {
+                seq++;
+                var item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = $"turn-{r}", RunId = $"run-{r}",
+                    Kind = SessionHistoryKind.Process, Text = $"r{r}-step-{seq}"
+                };
+                batch[i] = new SessionLogRecord(string.Empty, "history",
+                    JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+            }
+
+            var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+            foreach (var rec in appended) ids.Add(rec.Id);
+        }
+
+        return ids;
+    }
+
+    private static async Task<List<string>> SeedTopLevelFinalMessagesAsync(
+        string storeRoot, string sessionId, int totalItems, int bodyBytesPerItem)
+    {
+        var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("R0 Desktop 600 top-level boundary test."));
+        var turn = new SessionTurn("turn-1", "Top-level boundary", FixedUtc);
+        var run  = new SessionRun("run-1", sessionId, turn.Id, FixedUtc);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+
+        var pad = new string('f', bodyBytesPerItem);
+        var ids = new List<string>(totalItems);
+        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        await writer.CommitAsync(session, context, CancellationToken.None);
+
+        const int batchSize = 200;
+        for (var start = 1; start <= totalItems; start += batchSize)
+        {
+            var count = Math.Min(batchSize, totalItems - start + 1);
+            var batch = new SessionLogRecord[count];
+            for (var i = 0; i < count; i++)
+            {
+                var ordinal = start + i;
+                var item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                    Kind = SessionHistoryKind.Final, Text = $"reply-{ordinal}:{pad}"
+                };
+                batch[i] = new SessionLogRecord(string.Empty, "history",
+                    JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+            }
+
+            var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+            foreach (var rec in appended) ids.Add(rec.Id);
+        }
+
+        return ids;
+    }
+
+    private static async Task<(List<string> Ids, long ActualTotalBytes)> SeedTopLevelExactBytesAsync(
+        string storeRoot, string sessionId, int totalItems, long targetTotalBytes)
+    {
+        var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("R0 Desktop 32 MiB boundary test."));
+        var turn = new SessionTurn("turn-1", "32 MiB boundary", FixedUtc);
+        var run  = new SessionRun("run-1", sessionId, turn.Id, FixedUtc);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+
+        var perItem = targetTotalBytes / totalItems;
+        var rem     = targetTotalBytes % totalItems;
+        var ids     = new List<string>(totalItems);
+        var totalUtf8 = 0L;
+
+        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        await writer.CommitAsync(session, context, CancellationToken.None);
+
+        // 每批 4 条（~2 MiB << 8 MiB 单批上限），避免命中批次体积上限。
+        const int batchSize = 4;
+        for (var start = 0; start < totalItems; start += batchSize)
+        {
+            var count = Math.Min(batchSize, totalItems - start);
+            var batch = new SessionLogRecord[count];
+            for (var i = 0; i < count; i++)
+            {
+                var index   = start + i;
+                var desired = perItem + (index < rem ? 1 : 0);
+                var text    = index == 0 && desired >= 3
+                    ? "中" + new string('b', (int)desired - 3)
+                    : new string('b', (int)desired);
+                var item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                    Kind = SessionHistoryKind.Final, Text = text
+                };
+                totalUtf8 += ComputeResidentBytes(item);
+                batch[i] = new SessionLogRecord(string.Empty, "history",
+                    JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+            }
+
+            var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+            foreach (var rec in appended) ids.Add(rec.Id);
+        }
+
+        return (ids, totalUtf8);
+    }
+
     private static void TryDelete(string path)
     {
         if (!Directory.Exists(path)) return;
