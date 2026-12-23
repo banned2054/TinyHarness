@@ -131,6 +131,31 @@ public class ShellToolTests
         TestAssert.DoesNotContain("\\\"a b\\\"", result.Stdout, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     <para>让 cmd 原样转发无 BOM 字节，分别验证直接启动与解释器路径的双流输出。</para>
+    ///     <para>Passes BOM-less bytes through cmd to check both pipes for direct and shell launches.</para>
+    /// </summary>
+    [Platform("Win")]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Execute_BomlessUtf8OnBothHostPipes(bool direct)
+    {
+        using var dir = new TestTempDir();
+        const string output = "[TH-CHECK] 中文测试 | 你好，世界！ | ABC 123";
+        const string error  = "错误信息😀";
+        dir.WriteBytes("output.txt", Encoding.UTF8.GetBytes(output));
+        dir.WriteBytes("error.txt", Encoding.UTF8.GetBytes(error));
+        const string command = "type output.txt & type error.txt 1>&2";
+        var tool = new ShellTool(dir.Workspace, artifactRoot : dir.CreateDirectory("artifacts"));
+        var call = direct ? Call("cmd.exe", ["/d", "/c", command]) : ShellCall("cmd", command);
+
+        var result = await tool.ExecuteAsync(tool.Prepare(call), CancellationToken.None);
+
+        Assert.That(result.Succeeded, Is.True, result.Content);
+        Assert.That(result.Stdout, Is.EqualTo(output));
+        Assert.That(result.Stderr, Is.EqualTo(error));
+    }
+
     [Test]
     public async Task Execute_WindowsPowerShellPreservesChineseStdoutAndStderr()
     {

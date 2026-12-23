@@ -55,6 +55,7 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
                  timeoutSource.Token);
         using var        captureSource = new CancellationTokenSource();
         ProcessExecution processExecution;
+        ProcessStartInfo startInfo;
         FileStream?      verifiedExecutableLock = null;
         SafeFileHandle?  verifiedDirectoryLock  = null;
         SafeFileHandle?  verifiedWorkspaceLock  = null;
@@ -121,7 +122,7 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
                 }
             }
 
-            var startInfo = BuildStartInfo(execution, binding);
+            startInfo = BuildStartInfo(execution, binding);
             // 同步复核与参数准备期间可能收到取消，必须在真正启动前再检查调用方的令牌。
             cancellationToken.ThrowIfCancellationRequested();
             processExecution = ProcessExecution.Start(startInfo, execution.RawCmdCommand);
@@ -146,8 +147,11 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
         using (processExecution)
         {
             var processTask = processExecution.Process.WaitForExitAsync(CancellationToken.None);
-            var stdoutTask  = PumpAsync(processExecution.StandardOutput, stdoutCapture, captureSource.Token);
-            var stderrTask  = PumpAsync(processExecution.StandardError, stderrCapture, captureSource.Token);
+            // 两个 reader 尚未读取过；只消费底层字节，避免默认代码页先行转换。
+            var stdoutTask = PumpAsync(processExecution.StandardOutput.BaseStream, startInfo.StandardOutputEncoding,
+                                       stdoutCapture, captureSource.Token);
+            var stderrTask = PumpAsync(processExecution.StandardError.BaseStream, startInfo.StandardErrorEncoding,
+                                       stderrCapture, captureSource.Token);
             var allTasks    = new[] { processTask, stdoutTask, stderrTask };
             var timedOut    = false;
             try
@@ -232,24 +236,23 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
     ///     </para>
     /// </summary>
     /// <remarks>
-    ///     <para>块大小固定为 4096 字符，以满足跨块秘密脱敏的约束；空块触发尾部冲刷。</para>
-    ///     <para>
-    ///         The fixed 4096-character chunk size satisfies cross-chunk secret-redaction constraints;
-    ///         an empty chunk triggers the final flush.
-    ///     </para>
+    ///     <para>先排空字节解码器，再以唯一的空字符块冲刷跨块脱敏尾部。</para>
+    ///     <para>Flushes the byte decoder before the single empty character block that completes redaction.</para>
     /// </remarks>
     private static async Task PumpAsync(
-        StreamReader reader, IProcessOutputCapture capture, CancellationToken cancellationToken)
+        Stream stream, Encoding? encoding, IProcessOutputCapture capture, CancellationToken cancellationToken)
     {
-        var buffer = new char[4096];
+        var decoder = new ProcessOutputDecoder(capture, encoding);
+        var buffer  = new byte[4096];
         while (true)
         {
-            var read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+            var read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
             if (read == 0) break;
 
-            await capture.AppendAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            await decoder.AppendAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
         }
 
+        await decoder.FlushAsync(cancellationToken).ConfigureAwait(false);
         await capture.AppendAsync(ReadOnlyMemory<char>.Empty, cancellationToken).ConfigureAwait(false);
     }
 

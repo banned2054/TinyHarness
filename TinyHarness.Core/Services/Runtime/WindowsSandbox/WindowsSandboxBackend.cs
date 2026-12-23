@@ -2310,12 +2310,12 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         output 经 base64 与跨帧 UTF-8 增量解码送入捕获器。
+    ///         output 经 base64 还原后，按流跨帧增量解码送入捕获器。
     ///         循环不受用户 token 取消，以便排空终态；exit、流关闭或 Dispose 结束读取。
     ///         握手前失败使握手任务失败，握手后缺失 exit 或协议损坏记录无退出码的失败终态。
     ///     </para>
     ///     <para>
-    ///         Output is base64-decoded and incrementally UTF-8-decoded across frames into captures.
+    ///         Output is base64-decoded and incrementally decoded per stream across frames into captures.
     ///         User cancellation does not cancel the loop, allowing terminal draining;
     ///         exit, stream closure, or Dispose ends reading.
     ///         Pre-handshake failures fault the handshake task;
@@ -2332,17 +2332,16 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         private readonly TaskCompletionSource<RunnerHandshake> _handshake =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private readonly IProcessOutputCapture _stderrCapture;
-        private readonly Decoder               _stderrDecoder = Encoding.UTF8.GetDecoder();
-        private readonly IProcessOutputCapture _stdoutCapture;
-        private readonly Decoder               _stdoutDecoder = Encoding.UTF8.GetDecoder();
+        private readonly ProcessOutputDecoder _stderrDecoder;
+        private readonly ProcessOutputDecoder _stdoutDecoder;
         private          bool                  _exitCompleted;
         private          bool                  _handshakeCompleted;
 
-        private RunnerSession(IProcessOutputCapture stdoutCapture, IProcessOutputCapture stderrCapture)
+        private RunnerSession(IProcessOutputCapture stdoutCapture, IProcessOutputCapture stderrCapture, bool useUtf8Console)
         {
-            _stdoutCapture = stdoutCapture;
-            _stderrCapture = stderrCapture;
+            var encoding = useUtf8Console ? Encoding.UTF8 : null;
+            _stdoutDecoder = new ProcessOutputDecoder(stdoutCapture, encoding);
+            _stderrDecoder = new ProcessOutputDecoder(stderrCapture, encoding);
         }
 
         public Task<RunnerHandshake> HandshakeTask => _handshake.Task;
@@ -2366,15 +2365,15 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         public static RunnerSession Start(SandboxRunnerConnection connection, IProcessOutputCapture stdoutCapture,
                                           IProcessOutputCapture   stderrCapture, bool useUtf8Console)
         {
-            var session = new RunnerSession(stdoutCapture, stderrCapture);
+            var session = new RunnerSession(stdoutCapture, stderrCapture, useUtf8Console);
             session.ReadTask = session.ReadFramesAsync(connection.Upstream, useUtf8Console);
             return session;
         }
 
         /// <summary>
-        ///     <para>冲刷两条流的 UTF-8 解码尾部，将剩余字符送入对应捕获器。</para>
+        ///     <para>冲刷两条流的解码尾部，将剩余字符送入对应捕获器。</para>
         ///     <para>
-        ///         Flushes the UTF-8 decoder tails of both streams
+        ///         Flushes the decoder tails of both streams
         ///         into their corresponding captures.
         ///     </para>
         /// </summary>
@@ -2387,18 +2386,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
         /// </remarks>
         public async Task FlushDecodersAsync()
         {
-            await FlushDecoderAsync(_stdoutDecoder, _stdoutCapture).ConfigureAwait(false);
-            await FlushDecoderAsync(_stderrDecoder, _stderrCapture).ConfigureAwait(false);
-        }
-
-        private static async Task FlushDecoderAsync(Decoder decoder, IProcessOutputCapture capture)
-        {
-            // 空输入的最终 flush 只可能为尾部不完整序列产生替换符。
-            var characters = new char[Encoding.UTF8.GetMaxCharCount(0)];
-            var decoded    = decoder.GetChars(ReadOnlySpan<byte>.Empty, characters, true);
-            if (decoded > 0)
-                await capture.AppendAsync(characters.AsMemory(0, decoded), CancellationToken.None)
-                             .ConfigureAwait(false);
+            await _stdoutDecoder.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            await _stderrDecoder.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
 
         private async Task ReadFramesAsync(Stream upstream, bool useUtf8Console)
@@ -2520,13 +2509,8 @@ public sealed class WindowsSandboxBackend : IProcessExecutionBackend, IWorkspace
 
             if (bytes.Length == 0) return;
 
-            var decoder    = output.Stream == "stderr" ? _stderrDecoder : _stdoutDecoder;
-            var capture    = output.Stream == "stderr" ? _stderrCapture : _stdoutCapture;
-            var characters = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
-            var decoded    = decoder.GetChars(bytes, characters, false);
-            if (decoded > 0)
-                await capture.AppendAsync(characters.AsMemory(0, decoded), CancellationToken.None)
-                             .ConfigureAwait(false);
+            var decoder = output.Stream == "stderr" ? _stderrDecoder : _stdoutDecoder;
+            await decoder.AppendAsync(bytes, CancellationToken.None).ConfigureAwait(false);
         }
     }
 }
