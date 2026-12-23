@@ -163,6 +163,603 @@ public sealed class SessionStorageBaselineBenchmarkTests
         Assert.That(multi500.CumulativeToolEntries, Is.LessThan(single500.CumulativeToolEntries));
     }
 
+    [Test]
+    public async Task TailWindow_Vs_ForwardFirstPage_ReconcilesExactIdsAndOrder()
+    {
+        using var dir = new TestTempDir();
+        var storeRoot = Path.Combine(dir.Root, "sessions");
+        var sessionId = "00000000000000000000000000000260";
+
+        // 260 条持久化历史（>200），保证正向第一页（1..200）与尾窗（61..260）有明确区分。
+        var manifest = await GenerateLongRunAsync(
+            storeRoot,
+            sessionId,
+            processCount: 120,
+            totalCalls: 140,
+            notStartedCount: 1,
+            editCount: 2,
+            writeCount: 1,
+            editWriteStartDisplayPos: 210);
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.EntryCount, Is.EqualTo(manifest.Entries.Count));
+
+        var forwardPage = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
+        var tailWindow = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes),
+            CancellationToken.None);
+
+        AssertForwardPageAndTailWindow(manifest, forwardPage, tailWindow);
+        Assert.That(forwardPage.Items[0].Id, Is.Not.EqualTo(tailWindow.Items[0].Id));
+        Assert.That(forwardPage.Items[^1].Id, Is.Not.EqualTo(tailWindow.Items[^1].Id));
+    }
+
+    [Test]
+    public void TotalLogSizeLimitClassifier_DistinguishesLogLimitFromOtherErrors()
+    {
+        var logLimit = new SessionStoreException(
+            $"Session log would exceed {SessionStoreWriter.MaxLogBytes:N0} bytes; no data was appended.");
+        var batchLimit = new SessionStoreException(
+            $"Session batch exceeds {SessionStoreWriter.MaxSnapshotBytes:N0} bytes; no data was appended.");
+        var wrappedLogLimit = new SessionStoreException(logLimit.Message, new IOException("disk full"));
+        var unrelatedStore = new SessionStoreException("Session 'abc' is already open by another writer.");
+        var ioError = new IOException("I/O error");
+
+        Assert.That(IsTotalLogSizeLimitException(logLimit), Is.True);
+        Assert.That(IsTotalLogSizeLimitException(batchLimit), Is.False);
+        Assert.That(IsTotalLogSizeLimitException(wrappedLogLimit), Is.False);
+        Assert.That(IsTotalLogSizeLimitException(unrelatedStore), Is.False);
+        Assert.That(IsTotalLogSizeLimitException(ioError), Is.False);
+    }
+
+    [Test]
+    [Explicit("Opt-in R0 8-cell growth matrix with staged timing and 256 MiB limit probe.")]
+    public async Task GrowthMatrix_8Combinations_SingleAndMulti_MeasuresStagesAndValidatesLimit()
+    {
+        var specs = new (string Mode, int Runs, int CallsPerRun)[]
+        {
+            ("Single", 1, 250),
+            ("Single", 1, 500),
+            ("Single", 1, 1_000),
+            ("Single", 1, 2_000),
+            ("Multi", 5, 50),
+            ("Multi", 10, 50),
+            ("Multi", 20, 50),
+            ("Multi", 40, 50)
+        };
+
+        var rows = new List<MatrixRow>();
+        foreach (var (mode, runs, perRun) in specs)
+            rows.Add(await MeasureMatrixCellAsync(mode, runs, perRun));
+
+        TestContext.Out.WriteLine("| Mode | Runs | RequestedCalls | SucceededCalls | FailedCall | SucceededBatches | RunRecords | CumulativeEntries | FileBytes | FileMiB | RemainingBytes | Status |");
+        TestContext.Out.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |");
+        foreach (var r in rows)
+        {
+            var failedCol = r.FailedCallOrdinal?.ToString() ?? "-";
+            TestContext.Out.WriteLine(
+                $"| {r.Mode} | {r.Runs} | {r.RequestedCalls} | {r.SucceededCalls} | {failedCol} | {r.SucceededBatches} | {r.RunRecords} | {r.CumulativeEntries} | {r.FileBytes} | {r.FileBytes / (1024.0 * 1024.0):F2} | {r.RemainingBytes} | {r.Status} |");
+        }
+
+        TestContext.Out.WriteLine();
+        TestContext.Out.WriteLine("| Dataset | InitialCommitMs | BuildMs | CopyMs | CommitTotalMs | FailedCommitMs | UnclassifiedMs | WriteTotalMs | CommitRatio | CatalogMs | ReadMs |");
+        TestContext.Out.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        foreach (var r in rows)
+        {
+            var ratio = r.WriteTotalMs > 0 ? r.CommitTotalMs / r.WriteTotalMs * 100.0 : 0.0;
+            TestContext.Out.WriteLine(
+                $"| {r.Mode}({r.Runs}x{r.CallsPerRun}) | {r.InitialCommitMs:F3} | {r.BuildMs:F3} | {r.CopyMs:F3} | {r.CommitTotalMs:F2} | {r.FailedCommitMs:F3} | {r.UnclassifiedMs:F2} | {r.WriteTotalMs:F2} | {ratio:F2}% | {r.CatalogMs:F2} | {r.ReadMs:F2} |");
+        }
+
+        TestContext.Out.WriteLine();
+        TestContext.Out.WriteLine("| Dataset | SucceededCallCommits | MedianMs | P95Ms | MaxMs | First10PctMeanMs | Last10PctMeanMs |");
+        TestContext.Out.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+        foreach (var r in rows)
+        {
+            TestContext.Out.WriteLine(
+                $"| {r.Mode}({r.Runs}x{r.CallsPerRun}) | {r.CommitCount} | {r.CommitMedianMs:F3} | {r.CommitP95Ms:F3} | {r.CommitMaxMs:F3} | {r.First10MeanMs:F3} | {r.Last10MeanMs:F3} |");
+        }
+
+        foreach (var r in rows)
+        {
+            var isExpectedCapacityCell = r.Mode == "Single" && r.RequestedCalls == 2_000;
+            if (isExpectedCapacityCell)
+            {
+                // 反向约束：在当前固定生成规则与旧 JSONL 256 MiB 上限下，Single(1x2000) 必须真实触发总量限制，
+                // 且不硬编码具体失败序号（如 1363/1364），仅断言生产容量不变量与可靠前缀一致性。
+                Assert.That(r.HitTotalLogLimit, Is.True,
+                            "Single(1x2000) must trigger the 256 MiB total log size limit under current JSONL write amplification.");
+                TestContext.Out.WriteLine();
+                TestContext.Out.WriteLine(
+                    $"CapacityLimitDetail: Dataset={r.Mode}({r.Runs}x{r.CallsPerRun}), " +
+                    $"RequestedCalls={r.RequestedCalls}, SucceededCalls={r.SucceededCalls}, " +
+                    $"FailedCallOrdinal={r.FailedCallOrdinal}, SucceededBatches={r.SucceededBatches} (1 initial + {r.SucceededCalls} tool calls), " +
+                    $"FileBytes={r.FileBytes}, LimitBytes={r.LimitBytes}, RemainingBytes={r.RemainingBytes}, " +
+                    $"Classification={r.ExceptionClassification}, Reason=\"{r.ExceptionReason}\"");
+                Assert.That(r.SucceededCalls, Is.GreaterThan(0).And.LessThan(r.RequestedCalls));
+                Assert.That(r.FailedCallOrdinal, Is.EqualTo(r.SucceededCalls + 1));
+                Assert.That(r.SucceededBatches, Is.EqualTo(r.SucceededCalls + 1));
+                Assert.That(r.FileBytes, Is.LessThanOrEqualTo(r.LimitBytes));
+                Assert.That(r.RemainingBytes, Is.EqualTo(r.LimitBytes - r.FileBytes));
+            }
+            else
+            {
+                // 其余 7 组不得触发容量限制或任何异常。
+                Assert.That(r.HitTotalLogLimit, Is.False,
+                            $"Dataset {r.Mode}({r.Runs}x{r.CallsPerRun}) must not hit the 256 MiB total log size limit.");
+                Assert.That(r.Status, Is.EqualTo("OK"));
+                Assert.That(r.SucceededCalls, Is.EqualTo(r.RequestedCalls));
+                Assert.That(r.FailedCallOrdinal, Is.Null);
+                Assert.That(r.SucceededBatches, Is.EqualTo(r.RequestedCalls + 1));
+            }
+
+            var expectedEntries = r.Mode == "Single"
+                ? (long)r.SucceededCalls * (r.SucceededCalls + 1) / 2
+                : (long)r.Runs * r.CallsPerRun * (r.CallsPerRun + 1) / 2;
+            Assert.That(r.CumulativeEntries, Is.EqualTo(expectedEntries));
+        }
+    }
+
+    [Test]
+    [Explicit("Opt-in R0 repeat warm-read benchmark (30 iterations each, nearest-rank P95, real tail window).")]
+    public async Task RepresentativeSamples_RepeatWarmReads_AndReportsPercentiles()
+    {
+        const int repeats = 30;
+        var readOnlyCases = new (string Name, int Runs, int CallsPerRun)[]
+        {
+            ("Single(500)", 1, 500),
+            ("Single(1000)", 1, 1_000),
+            ("Multi(10x50)", 10, 50)
+        };
+
+        TestContext.Out.WriteLine("| Dataset | Operation | Samples | MedianMs | MinMs | MaxMs | P95Ms | Cache |");
+        TestContext.Out.WriteLine("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |");
+
+        foreach (var (name, runs, callsPerRun) in readOnlyCases)
+        {
+            using var dir = new TestTempDir();
+            var storeRoot = Path.Combine(dir.Root, "sessions");
+            var sessionId = Guid.NewGuid().ToString("N");
+            await GenerateReadOnlySessionAsync(storeRoot, sessionId, runs, callsPerRun);
+
+            // 预热一次，后续 30 次均为同进程已预热热读取。
+            var warmCatalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+            TestAssert.NotNull(warmCatalog);
+            Assert.That(warmCatalog!.EntryCount, Is.EqualTo(0), "Read-only tool snapshot dataset has 0 history entries.");
+            _ = await SessionStoreReader.ReadAsync(storeRoot, sessionId, CancellationToken.None);
+
+            var catalogSamples = new List<double>(repeats);
+            var readSamples    = new List<double>(repeats);
+            for (var i = 0; i < repeats; i++)
+            {
+                var c0 = Stopwatch.GetTimestamp();
+                var catalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+                catalogSamples.Add(Stopwatch.GetElapsedTime(c0).TotalMilliseconds);
+                TestAssert.NotNull(catalog);
+
+                var r0 = Stopwatch.GetTimestamp();
+                var restored = await SessionStoreReader.ReadAsync(storeRoot, sessionId, CancellationToken.None);
+                readSamples.Add(Stopwatch.GetElapsedTime(r0).TotalMilliseconds);
+                TestAssert.NotNull(restored);
+            }
+
+            WriteStatRow(name, "Catalog.LoadAsync", repeats, ComputeStats(catalogSamples));
+            WriteStatRow(name, "SessionStoreReader.ReadAsync", repeats, ComputeStats(readSamples));
+        }
+
+        // RealLongRun874：使用真实 874 条持久化历史，严格区分正向第一页与真实尾窗。
+        using (var dir = new TestTempDir())
+        {
+            var storeRoot = Path.Combine(dir.Root, "sessions");
+            var sessionId = "00000000000000000000000000000874";
+            var manifest  = await GenerateLongRunAsync(storeRoot, sessionId, 402, 472, 3, 38, 8, 401);
+            var tailReq   = new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                                     SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes);
+
+            // 预热并逐 ID 校验正向第一页与真实尾窗契约（确认非空、有序、归属一致且完全不相交）。
+            var verifyCatalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+            TestAssert.NotNull(verifyCatalog);
+            Assert.That(verifyCatalog!.EntryCount, Is.EqualTo(874));
+            var verifyForward = await verifyCatalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
+            var verifyTail    = await verifyCatalog.ReadWindowAsync(tailReq, CancellationToken.None);
+            AssertForwardPageAndTailWindow(manifest, verifyForward, verifyTail);
+            var forwardIds = verifyForward.Items.Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+            var tailIds    = verifyTail.Items.Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+            Assert.That(forwardIds.Overlaps(tailIds), Is.False, "Forward page 1 (1..200) and tail window (675..874) must be disjoint.");
+            _ = await SessionStoreReader.ReadAsync(storeRoot, sessionId, CancellationToken.None);
+
+            var loadSamples            = new List<double>(repeats); // A. Catalog.LoadAsync
+            var firstForwardSamples    = new List<double>(repeats); // B. 首次读取正向第一页（独立新目录）
+            var firstTailSamples       = new List<double>(repeats); // C. 首次读取尾窗（独立新目录）
+            var loadPlusTailSamples    = new List<double>(repeats); // D. Catalog.LoadAsync + TailWindow
+            var repeatTailSamples      = new List<double>(repeats); // E. 已加载目录上的重复尾窗读取
+            var readerSamples          = new List<double>(repeats); // F. SessionStoreReader.ReadAsync
+
+            for (var i = 0; i < repeats; i++)
+            {
+                // B: 在全新加载的目录上测量首次读取正向第一页（不把 LoadAsync 计入 B）。
+                var catForForward = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+                var b0 = Stopwatch.GetTimestamp();
+                var fwd = await catForForward!.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
+                firstForwardSamples.Add(Stopwatch.GetElapsedTime(b0).TotalMilliseconds);
+                Assert.That(fwd.Items.Count, Is.EqualTo(200));
+                Assert.That(fwd.Items[0].Id, Is.EqualTo(manifest.Entries[0].Id));
+
+                // A, C, D: 在全新加载的目录上分别测量 LoadAsync、首次 TailWindow 与两者合计。
+                var a0 = Stopwatch.GetTimestamp();
+                var catForTail = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+                var aMs = Stopwatch.GetElapsedTime(a0).TotalMilliseconds;
+
+                var c0 = Stopwatch.GetTimestamp();
+                var tail = await catForTail!.ReadWindowAsync(tailReq, CancellationToken.None);
+                var cMs = Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
+                var dMs = Stopwatch.GetElapsedTime(a0).TotalMilliseconds;
+
+                Assert.That(tail.Items.Count, Is.EqualTo(200));
+                Assert.That(tail.Items[^1].Id, Is.EqualTo(manifest.Entries[^1].Id));
+                loadSamples.Add(aMs);
+                firstTailSamples.Add(cMs);
+                loadPlusTailSamples.Add(dMs);
+
+                // F: SessionStoreReader.ReadAsync
+                var f0 = Stopwatch.GetTimestamp();
+                var restored = await SessionStoreReader.ReadAsync(storeRoot, sessionId, CancellationToken.None);
+                readerSamples.Add(Stopwatch.GetElapsedTime(f0).TotalMilliseconds);
+                TestAssert.NotNull(restored);
+            }
+
+            // E: 在已加载且已读取过一次尾窗的目录上重复 30 次尾窗读取。
+            var loadedCatalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+            _ = await loadedCatalog!.ReadWindowAsync(tailReq, CancellationToken.None);
+            for (var i = 0; i < repeats; i++)
+            {
+                var e0 = Stopwatch.GetTimestamp();
+                var tail = await loadedCatalog.ReadWindowAsync(tailReq, CancellationToken.None);
+                repeatTailSamples.Add(Stopwatch.GetElapsedTime(e0).TotalMilliseconds);
+                Assert.That(tail.Items.Count, Is.EqualTo(200));
+                Assert.That(tail.Items[^1].Id, Is.EqualTo(manifest.Entries[^1].Id));
+            }
+
+            WriteStatRow("RealLongRun874", "A. Catalog.LoadAsync", repeats, ComputeStats(loadSamples));
+            WriteStatRow("RealLongRun874", "B. FirstForwardPage(ReadPageAsync 200)", repeats, ComputeStats(firstForwardSamples));
+            WriteStatRow("RealLongRun874", "C. FirstTailWindow(ReadWindowAsync Tail 200)", repeats, ComputeStats(firstTailSamples));
+            WriteStatRow("RealLongRun874", "D. Catalog.LoadAsync + TailWindow", repeats, ComputeStats(loadPlusTailSamples));
+            WriteStatRow("RealLongRun874", "E. RepeatTailWindow(LoadedCatalog)", repeats, ComputeStats(repeatTailSamples));
+            WriteStatRow("RealLongRun874", "F. SessionStoreReader.ReadAsync", repeats, ComputeStats(readerSamples));
+        }
+    }
+
+    private static void WriteStatRow(string dataset, string operation, int samples, (double Median, double Min, double Max, double P95) stats) =>
+        TestContext.Out.WriteLine(
+            $"| {dataset} | {operation} | {samples} | {stats.Median:F2} | {stats.Min:F2} | {stats.Max:F2} | {stats.P95:F2} | WarmInProc |");
+
+    private static void AssertForwardPageAndTailWindow(
+        ExpectedLongRunManifest manifest,
+        SessionHistoryPage      forwardPage,
+        HistoryWindow           tailWindow)
+    {
+        var expectedPageCount = Math.Min(SessionHistoryReader.MaxPageItems, manifest.Entries.Count);
+        Assert.That(forwardPage.Items.Count, Is.EqualTo(expectedPageCount), "Forward page 1 item count mismatch.");
+        Assert.That(tailWindow.Items.Count, Is.EqualTo(expectedPageCount), "Tail window item count mismatch.");
+        Assert.That(tailWindow.Overflow.Count, Is.EqualTo(0), "Tail window must not have overflow items.");
+        Assert.That(tailWindow.HasLater, Is.False, "Tail window must reach the latest persisted record.");
+        Assert.That(tailWindow.HasEarlier, Is.EqualTo(manifest.Entries.Count > expectedPageCount));
+
+        for (var i = 0; i < expectedPageCount; i++)
+        {
+            var expected = manifest.Entries[i];
+            var actual   = forwardPage.Items[i];
+            Assert.That(actual.Id, Is.EqualTo(expected.Id), $"Forward page 1 id mismatch at index {i}.");
+            Assert.That(actual.RunId, Is.EqualTo(manifest.RunId), $"Forward page 1 runId mismatch at index {i}.");
+            Assert.That(actual.Kind, Is.EqualTo(expected.Kind), $"Forward page 1 kind mismatch at index {i}.");
+        }
+
+        var tailStart = manifest.Entries.Count - expectedPageCount;
+        for (var i = 0; i < expectedPageCount; i++)
+        {
+            var expected = manifest.Entries[tailStart + i];
+            var actual   = tailWindow.Items[i];
+            Assert.That(actual.Id, Is.EqualTo(expected.Id), $"Tail window id mismatch at index {i} (pos {expected.DisplayPosition}).");
+            Assert.That(actual.RunId, Is.EqualTo(manifest.RunId), $"Tail window runId mismatch at index {i}.");
+            Assert.That(actual.Kind, Is.EqualTo(expected.Kind), $"Tail window kind mismatch at index {i}.");
+        }
+
+        Assert.That(tailWindow.Items[^1].Id, Is.EqualTo(manifest.Entries[^1].Id),
+                    "Last persisted history item must appear as the final entry of the tail window.");
+    }
+
+    private static bool IsTotalLogSizeLimitException(Exception ex)
+    {
+        if (ex is not SessionStoreException sse) return false;
+        if (sse.InnerException is not null) return false;
+        var expectedMessage = $"Session log would exceed {SessionStoreWriter.MaxLogBytes:N0} bytes; no data was appended.";
+        return string.Equals(sse.Message, expectedMessage, StringComparison.Ordinal);
+    }
+
+    private static async Task<long> GenerateReadOnlySessionAsync(string storeRoot, string sessionId, int runs, int callsPerRun)
+    {
+        var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("R0 benchmark system prompt."));
+        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        await writer.CommitAsync(session, context, CancellationToken.None);
+        var idx = 0;
+        for (var r = 0; r < runs; r++)
+        {
+            var turn = new SessionTurn($"turn-{r + 1}", $"Run {r + 1}", FixedUtc);
+            var run  = new SessionRun($"run-{r + 1}", sessionId, turn.Id, FixedUtc);
+            session.AddTurn(turn);
+            turn.AddRun(run);
+            var records = new List<ToolCallRecord>(callsPerRun);
+            for (var c = 0; c < callsPerRun; c++)
+            {
+                idx++;
+                records.Add(CreateReadOnlyCallRecord(idx));
+                run.RecordExecutionIntent(records.ToArray());
+                await writer.CommitAsync(session, context, CancellationToken.None);
+            }
+        }
+
+        return writer.CommitSequence;
+    }
+
+    private static async Task<MatrixRow> MeasureMatrixCellAsync(string mode, int runs, int callsPerRun)
+    {
+        using var dir   = new TestTempDir();
+        var storeRoot   = Path.Combine(dir.Root, "sessions");
+        var totalCalls  = runs * callsPerRun;
+        var sessionId   = Guid.NewGuid().ToString("N");
+        var session     = new ChatSession(sessionId, dir.Root, Model, FixedUtc);
+        var context     = new ConversationContext();
+        context.Append(ChatMessage.System("R0 benchmark system prompt."));
+
+        double  initialCommitMs         = 0;
+        double  buildMs                 = 0;
+        double  copyMs                  = 0;
+        double  commitTotalMs           = 0;
+        double  failedCommitMs          = 0;
+        var     commitTimes             = new List<double>(totalCalls);
+        string  snapshotPath;
+        long    succeededBatches;
+        int     succeededCalls          = 0;
+        int?    failedCallOrdinal       = null;
+        bool    hitTotalLogLimit        = false;
+        string  exceptionClassification = "None";
+        string  exceptionReason         = string.Empty;
+        string  status                  = "OK";
+        long?   fileBytesBeforeFailure  = null;
+
+        // WriteTotalMs 覆盖范围：SessionStoreWriter 创建、初始空会话提交、全部 Turn/Run 创建、
+        // Build/Copy、所有工具调用 CommitAsync（含失败尝试）以及 writer.Dispose()。
+        var writeStarted = Stopwatch.GetTimestamp();
+        using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+        {
+            var init0 = Stopwatch.GetTimestamp();
+            await writer.CommitAsync(session, context, CancellationToken.None);
+            initialCommitMs = Stopwatch.GetElapsedTime(init0).TotalMilliseconds;
+
+            var idx = 0;
+            for (var r = 0; r < runs && !hitTotalLogLimit; r++)
+            {
+                var turn    = new SessionTurn($"turn-{r + 1}", $"Run {r + 1}", FixedUtc);
+                var run     = new SessionRun($"run-{r + 1}", sessionId, turn.Id, FixedUtc);
+                session.AddTurn(turn);
+                turn.AddRun(run);
+                var records = new List<ToolCallRecord>(callsPerRun);
+
+                for (var c = 0; c < callsPerRun; c++)
+                {
+                    idx++;
+                    var b0 = Stopwatch.GetTimestamp();
+                    var rec = CreateReadOnlyCallRecord(idx);
+                    records.Add(rec);
+                    buildMs += Stopwatch.GetElapsedTime(b0).TotalMilliseconds;
+
+                    var c0 = Stopwatch.GetTimestamp();
+                    run.RecordExecutionIntent(records.ToArray());
+                    copyMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
+
+                    var m0 = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        await writer.CommitAsync(session, context, CancellationToken.None);
+                    }
+                    catch (Exception ex) when (IsTotalLogSizeLimitException(ex))
+                    {
+                        failedCommitMs          = Stopwatch.GetElapsedTime(m0).TotalMilliseconds;
+                        hitTotalLogLimit        = true;
+                        failedCallOrdinal       = idx;
+                        fileBytesBeforeFailure  = new FileInfo(writer.SnapshotPath).Length;
+                        exceptionClassification = $"TotalLogSizeLimit({ex.GetType().Name})";
+                        exceptionReason         = ex.Message;
+                        status                  = $"TotalLogLimitAtCall{idx}";
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        var currentBytes = File.Exists(writer.SnapshotPath) ? new FileInfo(writer.SnapshotPath).Length : -1L;
+                        Assert.Fail(
+                            $"Unexpected non-capacity-limit exception in {mode}({runs}x{callsPerRun}) at call #{idx} " +
+                            $"(succeededCalls={succeededCalls}, commitSeq={writer.CommitSequence}, fileBytes={currentBytes}): " +
+                            $"{ex.GetType().FullName}: {ex.Message}" +
+                            (ex.InnerException is not null ? $" | Inner: {ex.InnerException.GetType().FullName}: {ex.InnerException.Message}" : string.Empty));
+                    }
+
+                    var ms = Stopwatch.GetElapsedTime(m0).TotalMilliseconds;
+                    commitTotalMs += ms;
+                    commitTimes.Add(ms);
+                    succeededCalls++;
+                }
+            }
+
+            snapshotPath     = writer.SnapshotPath;
+            succeededBatches = writer.CommitSequence;
+        }
+        var writeTotalMs   = Stopwatch.GetElapsedTime(writeStarted).TotalMilliseconds;
+        var unclassifiedMs = writeTotalMs - initialCommitMs - buildMs - copyMs - commitTotalMs - failedCommitMs;
+
+        var (bytes, runRecords, cumulativeTools, distinctCount) = InspectRunStats(snapshotPath);
+        var limitBytes     = SessionStoreWriter.MaxLogBytes;
+        var remainingBytes = limitBytes - bytes;
+
+        if (hitTotalLogLimit)
+        {
+            Assert.That(bytes, Is.EqualTo(fileBytesBeforeFailure!.Value),
+                        "Failed capacity-limit commit must not append any bytes to the JSONL file.");
+            Assert.That(bytes, Is.LessThanOrEqualTo(limitBytes));
+        }
+
+        // 无论是否触发 256 MiB 上限，都通过三条生产读取路径核对已提交可靠前缀。
+        // 1. SessionLogScanner 严格前缀扫描（禁止不完整尾行）。
+        var failedInvocationId = failedCallOrdinal is { } failedOrd ? $"inv-{failedOrd}" : null;
+        var scannedBatches     = 0L;
+        var sawFailedInScan    = false;
+        var scanResult = await SessionLogScanner.ScanAsync(
+            snapshotPath, sessionId, null, null, allowIncompleteTail: false,
+            (batch, _) =>
+            {
+                scannedBatches++;
+                if (failedInvocationId is not null)
+                {
+                    foreach (var rec in batch.Records)
+                    {
+                        if (rec.Kind == "run" &&
+                            rec.Payload.TryGetProperty("run", out var runEl) &&
+                            runEl.TryGetProperty("toolCalls", out var tc) &&
+                            tc.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var call in tc.EnumerateArray())
+                            {
+                                if (call.TryGetProperty("invocationId", out var inv) &&
+                                    string.Equals(inv.GetString(), failedInvocationId, StringComparison.Ordinal))
+                                    sawFailedInScan = true;
+                            }
+                        }
+                    }
+                }
+
+                return ValueTask.CompletedTask;
+            },
+            CancellationToken.None);
+
+        Assert.That(scanResult.Warning, Is.Null, "Reliable prefix scan must not have trailing partial line warning.");
+        Assert.That(scanResult.LastSequence, Is.EqualTo(succeededBatches));
+        Assert.That(scannedBatches, Is.EqualTo(succeededBatches));
+        Assert.That(scanResult.CapturedLength, Is.EqualTo(bytes));
+        Assert.That(sawFailedInScan, Is.False, $"Failed call '{failedInvocationId}' must not appear in scanned JSONL batches.");
+
+        // 2. SessionHistoryCatalog.LoadAsync。
+        var cat0 = Stopwatch.GetTimestamp();
+        var catalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+        var catalogMs = Stopwatch.GetElapsedTime(cat0).TotalMilliseconds;
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.ReliableUpperSequence, Is.EqualTo(succeededBatches));
+        Assert.That(catalog.Warning, Is.Null);
+
+        // 3. SessionStoreReader.ReadAsync：逐 Run、逐调用核对全部已成功提交的调用身份与顺序，并确认失败调用未进入。
+        var rd0 = Stopwatch.GetTimestamp();
+        var restored = await SessionStoreReader.ReadAsync(storeRoot, sessionId, CancellationToken.None);
+        var readMs = Stopwatch.GetElapsedTime(rd0).TotalMilliseconds;
+
+        TestAssert.NotNull(restored);
+        Assert.That(restored!.Id, Is.EqualTo(sessionId));
+        var expectedIdx = 0;
+        var restoredTotalCalls = 0;
+        for (var r = 0; r < restored.Turns.Count; r++)
+        {
+            var t = restored.Turns[r];
+            Assert.That(t.Id, Is.EqualTo($"turn-{r + 1}"));
+            var run = TestAssert.Single(t.Runs);
+            Assert.That(run.Id, Is.EqualTo($"run-{r + 1}"));
+            var calls = run.ToolCalls ?? [];
+            for (var c = 0; c < calls.Count; c++)
+            {
+                expectedIdx++;
+                restoredTotalCalls++;
+                var call = calls[c];
+                Assert.That(call.InvocationId, Is.EqualTo($"inv-{expectedIdx}"));
+                Assert.That(call.CallId, Is.EqualTo($"call-{expectedIdx}"));
+                Assert.That(call.ToolName, Is.EqualTo("read_file"));
+                Assert.That(call.Capability, Is.EqualTo("filesystem.read"));
+                Assert.That(call.SideEffects, Is.False);
+                Assert.That(call.State, Is.EqualTo(nameof(ToolCallExecutionState.ConfirmedResult)));
+            }
+        }
+
+        Assert.That(restoredTotalCalls, Is.EqualTo(succeededCalls),
+                    "Restored tool call count must equal actual succeeded calls.");
+        Assert.That(distinctCount, Is.EqualTo(succeededCalls),
+                    "Distinct persisted invocations must equal actual succeeded calls.");
+        if (!hitTotalLogLimit)
+            Assert.That(restored.Turns.Count, Is.EqualTo(runs));
+        if (failedInvocationId is not null)
+        {
+            var allRestoredIds = restored.Turns
+                                         .SelectMany(t => t.Runs)
+                                         .SelectMany(r => r.ToolCalls ?? [])
+                                         .Select(c => c.InvocationId);
+            Assert.That(allRestoredIds, Does.Not.Contain(failedInvocationId),
+                        $"Failed call '{failedInvocationId}' must not appear in restored session.");
+        }
+
+        var stats = ComputeStats(commitTimes);
+        var slice = Math.Max(1, commitTimes.Count / 10);
+        var first10Mean = commitTimes.Count > 0 ? commitTimes.Take(slice).Average() : 0;
+        var last10Mean  = commitTimes.Count > 0 ? commitTimes.Skip(Math.Max(0, commitTimes.Count - slice)).Average() : 0;
+
+        return new MatrixRow(
+            mode, runs, callsPerRun, totalCalls, succeededCalls, failedCallOrdinal, succeededBatches,
+            runRecords, cumulativeTools, bytes, limitBytes, remainingBytes,
+            initialCommitMs, buildMs, copyMs, commitTotalMs, failedCommitMs, unclassifiedMs, writeTotalMs,
+            catalogMs, readMs, status, hitTotalLogLimit, exceptionClassification, exceptionReason,
+            commitTimes.Count, stats.Median, stats.P95, stats.Max, first10Mean, last10Mean);
+    }
+
+    private static (double Median, double Min, double Max, double P95) ComputeStats(List<double> values)
+    {
+        if (values.Count == 0) return (0, 0, 0, 0);
+        var sorted = values.OrderBy(v => v).ToArray();
+        var n      = sorted.Length;
+        var median = n % 2 == 1 ? sorted[n / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0;
+        var p95Idx = Math.Clamp((int)Math.Ceiling(0.95 * n) - 1, 0, n - 1);
+        return (median, sorted[0], sorted[^1], sorted[p95Idx]);
+    }
+
+    private sealed record MatrixRow(
+        string Mode,
+        int    Runs,
+        int    CallsPerRun,
+        int    RequestedCalls,
+        int    SucceededCalls,
+        int?   FailedCallOrdinal,
+        long   SucceededBatches,
+        long   RunRecords,
+        long   CumulativeEntries,
+        long   FileBytes,
+        long   LimitBytes,
+        long   RemainingBytes,
+        double InitialCommitMs,
+        double BuildMs,
+        double CopyMs,
+        double CommitTotalMs,
+        double FailedCommitMs,
+        double UnclassifiedMs,
+        double WriteTotalMs,
+        double CatalogMs,
+        double ReadMs,
+        string Status,
+        bool   HitTotalLogLimit,
+        string ExceptionClassification,
+        string ExceptionReason,
+        int    CommitCount,
+        double CommitMedianMs,
+        double CommitP95Ms,
+        double CommitMaxMs,
+        double First10MeanMs,
+        double Last10MeanMs);
+
     private static async Task<ExpectedLongRunManifest> GenerateLongRunAsync(
         string storeRoot,
         string sessionId,
