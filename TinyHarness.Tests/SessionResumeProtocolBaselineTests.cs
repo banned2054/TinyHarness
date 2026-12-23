@@ -33,18 +33,18 @@ namespace TinyHarness.Tests;
 /// </summary>
 public class SessionResumeProtocolBaselineTests
 {
-    private const string Model = "baseline-test-model";
-    private const string SystemPrompt = "You are a baseline test harness.\nPreserve exact instructions.";
-    private const string NextUserInput = "Follow-up: 继续检查\r\n第二行 ✓";
-    private const string PermissionNoticePrefix = "当前审批模式：";
+    internal const string Model = "baseline-test-model";
+    internal const string SystemPrompt = "You are a baseline test harness.\nPreserve exact instructions.";
+    internal const string NextUserInput = "Follow-up: 继续检查\r\n第二行 ✓";
+    internal const string PermissionNoticePrefix = "当前审批模式：";
 
-    private static SessionPermissionSelectionV2 DefaultPermissionSelection() => new()
+    internal static SessionPermissionSelectionV2 DefaultPermissionSelection() => new()
     {
         Revision     = 1,
         ApprovalMode = SessionApprovalMode.HumanApproval
     };
 
-    private static Task CommitPermissionSelectionAsync(
+    internal static Task CommitPermissionSelectionAsync(
         SessionStoreWriter writer, ChatSession session, ConversationContext context,
         SessionPermissionSelectionV2 permission)
     {
@@ -56,20 +56,20 @@ public class SessionResumeProtocolBaselineTests
         return writer.CommitControlAsync(session, context, [record], CancellationToken.None);
     }
 
-    private static AgentOptions CreateOptions() => new()
+    internal static AgentOptions CreateOptions() => new()
     {
         Model                     = Model,
         MaxAgentSteps             = 4,
         DefaultToolTimeoutSeconds = 30
     };
 
-    private static ContextOptions CreateContextOptions() => new()
+    internal static ContextOptions CreateContextOptions() => new()
     {
         ContextWindowTokens  = 100_000,
         ReservedOutputTokens = 1_000
     };
 
-    private static string ChatCompletionsTextSse(string text) =>
+    internal static string ChatCompletionsTextSse(string text) =>
         $$"""
           data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1,"model":"{{Model}}","choices":[{"index":0,"delta":{"role":"assistant","content":"{{text}}"},"finish_reason":null}]}
 
@@ -80,7 +80,7 @@ public class SessionResumeProtocolBaselineTests
 
           """;
 
-    private static (ChatMessage[] Messages, CompactionState State, int FoldStart, int FoldEnd)
+    internal static (ChatMessage[] Messages, CompactionState State, int FoldStart, int FoldEnd)
         BuildProtocolFixture(bool compacted)
     {
         const string rawArgs1 = "{ \"path\": \"src/测试.cs\", \"mode\": \"read\" }";
@@ -140,7 +140,7 @@ public class SessionResumeProtocolBaselineTests
         return (messages, state, compacted ? 1 : -1, compacted ? 3 : 0);
     }
 
-    private static (ChatSession Session, ConversationContext Context) BuildSessionAndContext(
+    internal static (ChatSession Session, ConversationContext Context) BuildSessionAndContext(
         string workspaceRoot, SessionModelIdentity identity, ChatMessage[] messages, CompactionState state,
         bool compacted, int foldStart, int foldEnd, SessionPermissionSelectionV2? permissionSelection)
     {
@@ -265,7 +265,7 @@ public class SessionResumeProtocolBaselineTests
                     $"HTTP request JSON mismatch for {apiKind} (compacted={compacted}).");
     }
 
-    private static void AssertChatCompletionsBody(
+    internal static void AssertChatCompletionsBody(
         JsonObject body, bool compacted, ChatMessage[] messages, CompactionState state)
     {
         var list = body["messages"]!.AsArray();
@@ -317,7 +317,7 @@ public class SessionResumeProtocolBaselineTests
         Assert.That(list[^1]!["content"]!.GetValue<string>(), Is.EqualTo(NextUserInput));
     }
 
-    private static void AssertResponsesBody(
+    internal static void AssertResponsesBody(
         JsonObject body, bool compacted, ChatMessage[] messages, CompactionState state)
     {
         Assert.That(body["store"]!.GetValue<bool>(), Is.False);
@@ -681,7 +681,7 @@ public class SessionResumeProtocolBaselineTests
         Assert.That(restored.NeedsInspection, Is.Null);
     }
 
-    private static void AssertCanonicalRequestsEqual(ChatCompletionRequest a, ChatCompletionRequest b)
+    internal static void AssertCanonicalRequestsEqual(ChatCompletionRequest a, ChatCompletionRequest b)
     {
         Assert.That(b.Model, Is.EqualTo(a.Model));
         Assert.That(b.Messages.Count, Is.EqualTo(a.Messages.Count));
@@ -946,7 +946,7 @@ public class SessionResumeProtocolBaselineTests
         }
     }
 
-    private sealed class CapturingChatClient(IChatCompletionClient inner) : IChatCompletionClient
+    internal sealed class CapturingChatClient(IChatCompletionClient inner) : IChatCompletionClient
     {
         public List<ChatCompletionRequest> Captured { get; } = [];
 
