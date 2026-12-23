@@ -1,8 +1,8 @@
 # 会话存储持久化、查询、版本与保护契约（R1-B）
 
-> 状态：R1-B **第四轮独立 Review 修复完成，待复审**（尚未冻结为最终验收版本）。
-> 本文在 [R1-A 存储语义契约](session-storage-contract.md)（身份、事件、状态机、事务边界与旧记录映射）的基础上，冻结 **R1-B** 六项存储契约：逻辑表结构、正文共享与附件归属、查询窗口与游标、版本与备份切换协议、存储错误分类及旧客户端误写保护。
-> 本文**没有**建立生产 SQLite 新后端、**没有**修改生产读写路径或默认存储格式、**没有**实施真实迁移或操作真实用户数据；R1-C 及 R2～R6 尚未实施。
+> 状态：R1-B **已完成并通过独立 Review**（R1 整体已完成）。
+> 本文在 [R1-A 存储语义契约](session-storage-contract.md)（已完成并通过独立 Review）的基础上，冻结 **R1-B** 六项存储契约：逻辑表结构、正文共享与附件归属、查询窗口与游标、版本与备份切换协议、存储错误分类及旧客户端误写保护。
+> 本文**没有**建立真实 SQLite 会话正文后端、**没有**修改生产读写路径或默认存储格式、**没有**实施真实迁移或操作真实用户数据；R1-C（[R1-C 双后端契约对照](session-storage-r1c-contract.md)）已完成并通过独立 Review，R2～R6 尚未实施。
 
 ---
 
@@ -378,17 +378,17 @@
 
 **本阶段明确尚未验证的行为**：
 1. 真实生产 SQLite 写入路径的并发写竞争、WAL 峰值与 checkpoint 耗时（留待 R2）。
-2. R1-C 双后端统一测试适配器（JSONL vs SQLite 逐项对账）与全量 22 种旧记录端到端转换（留待 R1-C）。
+2. R1-C 双后端统一测试适配器（JSONL vs 目标契约逐项对账）与全量 22 种旧记录端到端转换（**已在 R1-C 完成并通过独立 Review**，详见 [R1-C 双后端契约对照](session-storage-r1c-contract.md)）。
 3. 真实历史旧版本二进制可执行文件对已切换目录的并发打开与误写拦截（留待 R5/R6）。
 4. 真实断电、跨进程 `SIGKILL` 与真实 Desktop GUI 滚动帧率/锚点回归（留待 R4/R6）。
 
 ---
 
-## 8. 移交 R1-C、R2 及后续阶段的明确事项
+## 8. 移交 R2 及后续阶段的明确事项
 
-- **移交 R1-C**：
-  - 复用 `R1BQueryWindowContract` 与 `R1-A` 状态机建立统一双后端契约执行入口；
-  - 将既有 `SessionHistoryCatalog` / `SessionStoreReader` 适配为 JSONL 参考后端，与 R1-A/R1-B 契约执行全量 22 种旧记录与双协议对照。
+- **R1-C 承接结果（已完成，通过独立 Review）**：
+  - 已复用 `R1BQueryWindowContract` 与 `R1-A` 状态机建立统一双后端契约执行入口；
+  - 已将既有 `SessionHistoryCatalog` / `SessionStoreReader` 适配为 JSONL 参考后端，与 R1-A/R1-B 契约完成全量 22 种旧记录、工具矩阵、历史查询与双协议对照（详见 [R1-C 双后端契约对照](session-storage-r1c-contract.md)）。
 - **移交 R2**：
   - 以 `R1BSchemaContract` 中的 v2→v3 DDL 作为隔离临时业务库 schema 起点；
   - 实测 `EXPLAIN QUERY PLAN` 验证首批索引无全表扫描/深页扫描，测量单库跨会话写竞争、WAL 增长与 R0 阈值对照。

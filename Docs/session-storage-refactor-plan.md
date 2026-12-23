@@ -1,6 +1,6 @@
 # 会话存储重构计划：SQLite 主存储与完整时间线
 
-2026-12-23 · R0 事实与基线已完成并通过独立 Review（详见 [R0 事实与基线](Design/session-storage-baseline.md)）。现已进入 **R1（契约与状态机冻结）**：**R1-A**（身份、事件、状态机、事务边界及旧记录映射）已完成设计文档（[R1-A 存储语义契约](Design/session-storage-contract.md)）与测试侧可执行契约模型及测试，**待独立 Review**；**R1-B**（逻辑表结构、正文共享与附件归属、查询窗口游标、版本与备份协议、错误分类及旧客户端误写保护）已完成**第四轮独立 Review 修复，待复审**（见 [R1-B 存储持久化与保护契约](Design/session-storage-r1b-contract.md)）；**R1-C 及 R2～R6 尚未实施**。本文没有建立 SQLite 新后端，未修改生产存储行为，未迁移用户数据。阶段编号 R0～R6 与归档的存储治理 S1～S5、Desktop 渲染 M1～M6 分开。
+2026-12-23 · R0 事实与基线（[R0 事实与基线](Design/session-storage-baseline.md)）与 **R1（契约与状态机冻结）** 均已完成并通过独立 Review：**R1-A**（[R1-A 存储语义契约](Design/session-storage-contract.md)）、**R1-B**（[R1-B 存储持久化与保护契约](Design/session-storage-r1b-contract.md)）与 **R1-C**（[R1-C 双后端契约对照](Design/session-storage-r1c-contract.md)）均已通过独立 Review，**R1 整体已完成**；**R2～R6 尚未实施**。本文没有建立真实 SQLite 会话正文后端，未修改生产存储行为，未迁移用户数据。阶段编号 R0～R6 与归档的存储治理 S1～S5、Desktop 渲染 M1～M6 分开。
 
 **目标体验**　打开长会话直接看到最新回复或中断位置。展开一次长任务后，从第一条到最后一条都能连续浏览。滚动、折叠、切换会话只影响当前加载的内容。重开后，模型能从最后一个完整协议边界继续，工具是否可能已经执行过仍有可靠证据。
 
@@ -178,16 +178,16 @@
 <a id="stages"></a>
 ## 8. 分阶段实施与退出条件
 
-R0 事实与基线已完成并通过独立 Review（2026-12-23，见 [R0 事实与基线](Design/session-storage-baseline.md)）。现已进入 **R1（进行中）**：
-- **R1-A（已完成，待独立 Review）**：新增 [R1-A 存储语义契约](Design/session-storage-contract.md)，并在 `TinyHarness.Tests/SessionStorage/Contracts/` 建立后端无关的契约模型、纯内存参考状态机、旧累计快照/O2 转换器及自动化测试，覆盖身份模型、顺序与提交幂等、工具执行五维状态机、事务 A/B 与故障切点矩阵、检查确认位置范围及旧 JSONL 转换与 O2-4 差异锚点；零生产代码修改。
-- **R1-B（第四轮独立 Review 修复完成，待复审）**：新增 [R1-B 存储持久化与保护契约](Design/session-storage-r1b-contract.md)，并在 `TinyHarness.Tests/SessionStorage/Contracts/` 建立 SQLite v2→v3 DDL（19 张新表、7 个索引、20 个触发器、五类权威事件表与统一事件槽双向 1:1 映射、`session_lifecycle` 在新提交与幂等重放中的测试准备隔离、全主键不可变约束及深度结构校验）与事务幂等校验器、正文共享与隔离外部附件契约、查询窗口与游标（含原地结算 `RowVersion`、连续 `ReadAroundKey` 预算、代理对安全切片与长 Run 独立窗口）、兼容真实生产 v1 组织标记与冻结 v2/正文权威标记及独立迁移身份交叉校验的严格备份/恢复协议（区分 S2 `OrganizationOnly`、S7 `AuthoritativeRestorable` 与 S3～S5 `FaultPreservationSnapshot`）、17 类错误分类及旧客户端误写保护契约与自动化测试（含真实 `Microsoft.Data.Sqlite` 约束/触发器/WAL 在线备份与真实 `SessionStoreMigration`/`SessionStoreDatabase`/`SessionStoreAuthority` 实测）；零生产代码修改。
-- **R1-C（尚未实施）**：完整双后端契约测试入口、JSONL 参考适配器、全量旧记录兼容矩阵与双协议历史对照。
-- **R2～R6（尚未实施）**：尚未建立 SQLite 新后端，尚未修改生产存储行为，尚未迁移用户数据。
+R0 事实与基线已完成并通过独立 Review（2026-12-23，见 [R0 事实与基线](Design/session-storage-baseline.md)）。**R1（契约与状态机冻结）已整体完成并通过独立 Review**：
+- **R1-A（已完成，通过独立 Review）**：新增 [R1-A 存储语义契约](Design/session-storage-contract.md)，并在 `TinyHarness.Tests/SessionStorage/Contracts/` 建立后端无关的契约模型、纯内存参考状态机、旧累计快照/O2 转换器及自动化测试，覆盖身份模型、顺序与提交幂等、工具执行五维状态机、事务 A/B 与故障切点矩阵、检查确认位置范围及旧 JSONL 转换与 O2-4 差异锚点；零生产代码修改。
+- **R1-B（已完成，通过独立 Review）**：新增 [R1-B 存储持久化与保护契约](Design/session-storage-r1b-contract.md)，并在 `TinyHarness.Tests/SessionStorage/Contracts/` 建立 SQLite v2→v3 DDL（19 张新表、7 个索引、20 个触发器、五类权威事件表与统一事件槽双向 1:1 映射、`session_lifecycle` 在新提交与幂等重放中的测试准备隔离、全主键不可变约束及深度结构校验）与事务幂等校验器、正文共享与隔离外部附件契约、查询窗口与游标（含原地结算 `RowVersion`、连续 `ReadAroundKey` 预算、代理对安全切片与长 Run 独立窗口）、兼容真实生产 v1 组织标记与冻结 v2/正文权威标记及独立迁移身份交叉校验的严格备份/恢复协议（区分 S2 `OrganizationOnly`、S7 `AuthoritativeRestorable` 与 S3～S5 `FaultPreservationSnapshot`）、17 类错误分类及旧客户端误写保护契约与自动化测试（含真实 `Microsoft.Data.Sqlite` 约束/触发器/WAL 在线备份与真实 `SessionStoreMigration`/`SessionStoreDatabase`/`SessionStoreAuthority` 实测）；零生产代码修改。
+- **R1-C（已完成，通过第四轮独立 Review）**：新增 [R1-C 双后端契约对照](Design/session-storage-r1c-contract.md)，在 `TinyHarness.Tests/SessionStorage/Contracts/` 建立双后端共用场景入口（`IContractStorageParticipant`、真实 JSONL 生产观察参与者与原始顺序批次独立目标映射参与者）、全量 22 种旧记录兼容矩阵与未知 kind 守卫、R0 工具矩阵诚实迁移投影与显式证据五维状态机联验、预读图片观察与检查确认链路双端回归、§5.1 六项真实历史查询对照、双协议×压缩 4 组合三路径（A/B/C）canonical 与 HTTP JSON 等价验证以及压缩与用量独立对账（双向唯一非空关联、同来源去重与冲突拒绝、保留 308/309 异常）；独立验收 134 契约 + 17 协议基线普通宿主全通过（沙箱 4 项本地 `HttpListener` 受限），114 恢复与历史回归沙箱全通过（合计 265 项，0 失败，0 跳过）；零生产代码修改。
+- **R2～R6（尚未实施）**：尚未建立真实 SQLite 会话正文后端，尚未修改生产存储行为，尚未迁移用户数据。
 
 | 阶段 | 交付物 | 进入下一阶段的依据 |
 | --- | --- | --- |
 | R0 事实与基线（已完成，通过独立 Review） | 盘点 CLI、Desktop、宿主、MCP 和图片路径；建立旧 kind 到新事实的映射表。记录第 9 节基线、性能阈值草案与现有失败 | 覆盖所有写入、展示、续聊、检查确认和删除入口。对照样本可离线重放，并已通过独立 Review 确认 |
-| R1 契约与状态机（进行中：R1-A 待独立 Review；R1-B 第四轮修复完成待复审；R1-C 未开始） | 分批冻结身份、顺序、提交边界、状态转换、读窗口、错误分类、备份及版本协议；先写双后端共用契约测试 | 每条旧记录都有迁移、派生或明确拒绝规则。未知状态不会降级。旧后端能给出参考输出，并通过独立 Review |
+| R1 契约与状态机（已完成：R1-A / R1-B / R1-C 均通过独立 Review） | 分批冻结身份、顺序、提交边界、状态转换、读窗口、错误分类、备份及版本协议；先写双后端共用契约测试 | 每条旧记录都有迁移、派生或明确拒绝规则。未知状态不会降级。旧后端能给出参考输出，并通过独立 Review |
 | R2 SQLite 验证 | 独立临时业务库实现最小闭环，验证事务 A/B、增量写入、组内查询、列表与两进程竞争。对照旧数据量和性能 | 证明写入不再重复前缀，首屏无需完整恢复，关键事务可靠。若失败先定位瓶颈，不进入真实切换 |
 | R3 Core 完整路径 | 接入普通工具、特殊调用、审计、图片与附件来源、压缩、请求统计、严格恢复、CLI 与 Desktop 运行时 | 两种模型协议、所有崩溃点及续聊通过。无整组复制热点，旧读取兼容。仍只在隔离数据上验收 |
 | R4 Desktop 读取与 M5 | R1 后先用旧目录完成组内访问与锚点回归，R2 后接同一查询契约，R3 后测实时与冷开一致 | 首尾和中部均可达。第 9 节样本全量对账、真实滚动和资源验收通过。M6 去留有测量依据 |
