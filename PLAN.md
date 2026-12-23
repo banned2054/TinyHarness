@@ -4,13 +4,14 @@
 
 ## 当前活动计划
 
+- [会话存储重构计划](Docs/session-storage-refactor-plan.md)的 R0（事实与基线）已完成并通过独立 Review，详见 [R0 基线报告](Docs/Design/session-storage-baseline.md)。下一阶段为 R1（契约与状态机冻结），R1 尚未实施，尚未切换存储后端或迁移用户数据。
+
 - [Desktop 会话时间线](Docs/desktop-conversation-rendering-and-paging-plan.md)已实施至 M4。保留 Core 既有失败和 Desktop 跳过项的验收边界。Windows 真机窗口切换、触控板惯性仍待验证，M5／M6 按 §3.5、§3.6 实测决定。
 
 - [多模态输入](Docs/multimodal-input-plan.md#native-image-progress)的三个图片阶段已本地提交。原生图片遗留项、[辅助视觉模型](Docs/multimodal-input-plan.md#vision-model)和 [MCP 图片理解](Docs/multimodal-input-plan.md#vision-mcp)的受限环境回归及真实环境验证范围见专项计划。
 
 ## 后续方案
 
-- [会话存储重构计划](Docs/session-storage-refactor-plan.md)（草案，待评审）。评估以 SQLite 业务库保存会话正文与增量执行事件，保留工具派发前的可靠提交和严格续聊。与 [Desktop M4～M6](Docs/desktop-conversation-rendering-and-paging-plan.md#storage-handoff) 共用长 Run 验收，组内完整浏览可先在旧后端实施。尚未切换存储或迁移用户数据。
 - [用量统计与会话上下文计划](Docs/usage-and-context-plan.md)（草案，未排期）。展示单个会话的上下文占用与累计用量，支持从全局按月、周、日、小时下钻到分钟。建议先统一请求计数，再接入子智能体。
 - [内置子智能体（Subagent）计划](Docs/subagent-plan.md)（草案，未排期）。先支持单个只读调查任务，再支持有并发上限的多任务协作。写入与跨轮恢复单独评审。
 - [MCP 客户端接入计划](Docs/mcp-client-plan.md)（待评审）。让 CLI 和 Desktop 会话调用用户配置的外部 MCP 工具，先完成 Streamable HTTP，再接入本地 stdio。
