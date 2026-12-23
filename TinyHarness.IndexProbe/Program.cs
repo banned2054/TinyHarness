@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
@@ -78,6 +81,7 @@ internal static partial class Program
     /// </returns>
     private static async Task<int> Main(string[] args)
     {
+        var entryTimestamp = Stopwatch.GetTimestamp();
         var diagnostics = args is ["reconcile", _, "--diagnostics"];
         try
         {
@@ -91,6 +95,7 @@ internal static partial class Program
                 "sandbox-provision-timeout"                                     => 6,
                 "reconcile" or "list" or "corrupt-index" or "sleep"             => 2,
                 "catalog-rename"                                                => 4,
+                "cold-read"                                                     => 5,
                 _                                                               => 1
             };
             if (args.Length < requiredArgCount)
@@ -110,6 +115,7 @@ internal static partial class Program
                 "catalog-create"            => await CatalogCreateAsync(args[1], args[2]),
                 "catalog-rename"            => await CatalogRenameAsync(args[1], args[2], string.Join(' ', args.Skip(3))),
                 "sleep"                     => await SleepAsync(ParsePositive(args, 1, "milliseconds")),
+                "cold-read"                 => await ColdReadAsync(args[1], args[2], args[3], args[4], entryTimestamp),
                 "sandbox-provision-timeout" => await SandboxProvisionTimeoutAsync(args[1], args[2], args[3],
                                                                                   ParsePositive(args, 4, "milliseconds"),
                                                                                   args[5]),
@@ -417,6 +423,134 @@ internal static partial class Program
     private static async Task<int> SleepAsync(int milliseconds)
     {
         await Task.Delay(milliseconds).ConfigureAwait(false);
+        return 0;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在独立进程中执行一次只读会话冷开测量：区分进程启动、目录构建、真实尾窗与完整会话读取，
+    ///         并输出 PID、耗时、峰值工作集、GC 次数增量与分配字节增量。
+    ///     </para>
+    ///     <para>
+    ///         Runs one read-only session cold-start measurement in a separate process, separating process startup,
+    ///         catalog load, real tail window, and full session read while reporting PID, timings, peak working set,
+    ///         GC collection deltas, and allocated-byte delta.
+    ///     </para>
+    /// </summary>
+    private static async Task<int> ColdReadAsync(
+        string store, string sessionId, string operation, string parentStartTimestampText, long entryTimestamp)
+    {
+        if (!long.TryParse(parentStartTimestampText, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                           out var parentStartTimestamp))
+            throw new ArgumentException("A valid Stopwatch timestamp is required.", nameof(parentStartTimestampText));
+
+        var startupMs   = Math.Max(0, Stopwatch.GetElapsedTime(parentStartTimestamp, entryTimestamp).TotalMilliseconds);
+        var gc0Before   = GC.CollectionCount(0);
+        var gc1Before   = GC.CollectionCount(1);
+        var gc2Before   = GC.CollectionCount(2);
+        var allocBefore = GC.GetTotalAllocatedBytes(precise: true);
+
+        double catalogMs = 0;
+        double tailMs    = 0;
+        double readMs    = 0;
+
+        SessionHistoryCatalog? catalog  = null;
+        HistoryWindow?         tail     = null;
+        PersistedSession?      restored = null;
+
+        // 核心计时与分配/GC 采样区间仅覆盖目标生产读取调用，不包含后续校验与摘要计算。
+        switch (operation)
+        {
+            case "catalog-only":
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                catalog = await SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None)
+                                                     .ConfigureAwait(false)
+                          ?? throw new InvalidDataException($"Session '{sessionId}' catalog returned null.");
+                catalogMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                break;
+            }
+            case "catalog-tail":
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                catalog = await SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None)
+                                                     .ConfigureAwait(false)
+                          ?? throw new InvalidDataException($"Session '{sessionId}' catalog returned null.");
+                catalogMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
+                var t1 = Stopwatch.GetTimestamp();
+                tail = await catalog.ReadWindowAsync(
+                    new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                             SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes),
+                    CancellationToken.None).ConfigureAwait(false);
+                tailMs = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
+                break;
+            }
+            case "reader-full":
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                restored = await SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None)
+                                                   .ConfigureAwait(false)
+                           ?? throw new InvalidDataException($"Session '{sessionId}' reader returned null.");
+                readMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                break;
+            }
+            default:
+                throw new ArgumentException($"Unknown cold-read operation '{operation}'.");
+        }
+
+        // 在任何后置校验与输出格式化之前立即捕获目标操作的分配量与 GC 增量。
+        var allocDelta = GC.GetTotalAllocatedBytes(precise: true) - allocBefore;
+        var gc0Delta   = GC.CollectionCount(0) - gc0Before;
+        var gc1Delta   = GC.CollectionCount(1) - gc1Before;
+        var gc2Delta   = GC.CollectionCount(2) - gc2Before;
+
+        // 以下后置完整性信息在计时与分配采样之后提取，不污染核心指标。
+        var metaSessionId     = catalog?.Metadata.SessionId ?? restored?.Id ?? "-";
+        var commitSeq         = catalog?.ReliableUpperSequence ?? restored?.CommitSequence ?? 0;
+        var hasHistoricalRuns = catalog?.Metadata.HasHistoricalRuns ?? (restored is { Turns.Count: > 0 });
+        var warningPresent    = catalog?.Warning is not null;
+        var entryCount        = catalog?.EntryCount ?? 0;
+        var tailCount         = tail?.Items.Count ?? 0;
+        var firstTailId       = tail is { Items.Count: > 0 } ? tail.Items[0].Id : "-";
+        var lastTailId        = tail is { Items.Count: > 0 } ? tail.Items[^1].Id : "-";
+        var tailHasEarlier    = tail?.HasEarlier ?? false;
+        var tailHasLater      = tail?.HasLater ?? false;
+        var tailOverflow      = tail?.Overflow.Count ?? 0;
+        var tailIdsSha256     = tail is { Items.Count: > 0 }
+            ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                  string.Join('\n', tail.Items.Select(i => $"{i.Id}|{i.RunId}|{i.Kind}")))))
+            : "-";
+        var restoredTurns = restored?.Turns.Count ?? 0;
+        var restoredRuns  = restored?.Turns.Sum(turn => turn.Runs.Count) ?? 0;
+        var restoredCalls = restored?.Turns.Sum(turn => turn.Runs.Sum(run => run.ToolCalls?.Count ?? 0)) ?? 0;
+        var distinctInvocations = restored is null
+            ? 0
+            : restored.Turns
+                      .SelectMany(turn => turn.Runs)
+                      .SelectMany(run => run.ToolCalls ?? [])
+                      .Select(call => call.InvocationId)
+                      .Where(id => !string.IsNullOrEmpty(id))
+                      .Distinct(StringComparer.Ordinal)
+                      .Count();
+
+        // PeakWorkingSet64 为进程全生命周期指标（含启动、JIT、读取及后置校验）。
+        using var proc = Process.GetCurrentProcess();
+        var peakWsBytes = proc.PeakWorkingSet64;
+
+        Console.Out.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"pid={Environment.ProcessId}\tstartupMs={startupMs:F3}\tcatalogMs={catalogMs:F3}\ttailMs={tailMs:F3}\t" +
+            $"readMs={readMs:F3}\tmetaSessionId={metaSessionId}\tcommitSeq={commitSeq}\t" +
+            $"hasHistoricalRuns={(hasHistoricalRuns ? 1 : 0)}\twarningPresent={(warningPresent ? 1 : 0)}\t" +
+            $"entryCount={entryCount}\ttailCount={tailCount}\tfirstTailId={firstTailId}\tlastTailId={lastTailId}\t" +
+            $"tailHasEarlier={(tailHasEarlier ? 1 : 0)}\ttailHasLater={(tailHasLater ? 1 : 0)}\t" +
+            $"tailOverflow={tailOverflow}\ttailIdsSha256={tailIdsSha256}\t" +
+            $"restoredTurns={restoredTurns}\trestoredRuns={restoredRuns}\trestoredCalls={restoredCalls}\t" +
+            $"distinctInvocations={distinctInvocations}\tpeakWsBytes={peakWsBytes}\tallocBytes={allocDelta}\t" +
+            $"gc0={gc0Delta}\tgc1={gc1Delta}\tgc2={gc2Delta}\t" +
+            $"framework={RuntimeInformation.FrameworkDescription}\tos={RuntimeInformation.OSDescription.Trim()}\t" +
+            $"arch={RuntimeInformation.ProcessArchitecture}\tlogicalCpu={Environment.ProcessorCount}"));
         return 0;
     }
 

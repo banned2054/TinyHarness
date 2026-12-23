@@ -470,6 +470,442 @@ public sealed class SessionStorageBaselineBenchmarkTests
                     "Last persisted history item must appear as the final entry of the tail window.");
     }
 
+    [Test]
+    public async Task ColdReadProbe_RunsInSeparateProcess_AndReportsMetrics()
+    {
+        using var dir = new TestTempDir();
+        var storeRoot = Path.Combine(dir.Root, "sessions");
+        var sessionId = "00000000000000000000000000000020";
+        var manifest = await GenerateLongRunAsync(
+            storeRoot, sessionId,
+            processCount: 10, totalCalls: 10, notStartedCount: 1,
+            editCount: 1, writeCount: 1, editWriteStartDisplayPos: 15);
+
+        var expectedTailDigest = ComputeExpectedTailDigest(manifest.Entries);
+        var expected = new ColdDatasetExpectation(
+            sessionId,
+            ExpectedTurns: 1,
+            ExpectedRuns: 1,
+            ExpectedCalls: 10,
+            ExpectedEntryCount: 20,
+            ExpectedCommitSequence: manifest.CommitSequence,
+            ExpectedTailCount: 20,
+            ExpectedFirstTailId: manifest.Entries[0].Id,
+            ExpectedLastTailId: manifest.Entries[^1].Id,
+            ExpectedTailHasEarlier: false,
+            ExpectedTailIdsSha256: expectedTailDigest);
+
+        var catSample  = await RunColdReadProbeAsync(dir.Root, storeRoot, sessionId, "catalog-tail");
+        var readSample = await RunColdReadProbeAsync(dir.Root, storeRoot, sessionId, "reader-full");
+
+        Assert.That(catSample.Pid, Is.Not.EqualTo(Environment.ProcessId));
+        Assert.That(readSample.Pid, Is.Not.EqualTo(Environment.ProcessId));
+        Assert.That(catSample.Pid, Is.Not.EqualTo(readSample.Pid));
+        AssertColdCatalogSample(catSample, expected, verifyTail: true);
+        AssertColdReaderSample(readSample, expected);
+        Assert.That(catSample.PeakWsBytes, Is.GreaterThan(0));
+        Assert.That(catSample.AllocBytes, Is.GreaterThan(0));
+    }
+
+    [Test]
+    [Explicit("Opt-in R0 independent-process cold-start benchmark: 4 datasets x 2 ops x 5 separate OS processes (40 processes total).")]
+    public async Task RepresentativeSamples_ColdStartInSeparateProcesses_MeasuresLatencyAndResources()
+    {
+        const int runsPerOp = 5;
+        var cases = new (string Name, string CatalogOp, Func<string, string, Task<ColdDatasetExpectation>> Generate)[]
+        {
+            ("Single(500)", "catalog-only", async (root, id) =>
+            {
+                var commitSeq = await GenerateReadOnlySessionAsync(root, id, 1, 500);
+                // 纯工具快照样本不写入 history 记录，目录条目预期为 0，通过 CommitSequence 与 HasHistoricalRuns 核对真实日志。
+                return new ColdDatasetExpectation(id, 1, 1, 500, 0, commitSeq, 0, "-", "-", false, "-");
+            }),
+            ("Single(1000)", "catalog-only", async (root, id) =>
+            {
+                var commitSeq = await GenerateReadOnlySessionAsync(root, id, 1, 1_000);
+                return new ColdDatasetExpectation(id, 1, 1, 1_000, 0, commitSeq, 0, "-", "-", false, "-");
+            }),
+            ("Multi(10x50)", "catalog-only", async (root, id) =>
+            {
+                var commitSeq = await GenerateReadOnlySessionAsync(root, id, 10, 50);
+                return new ColdDatasetExpectation(id, 10, 10, 500, 0, commitSeq, 0, "-", "-", false, "-");
+            }),
+            ("RealLongRun874", "catalog-tail", async (root, id) =>
+            {
+                var manifest = await GenerateLongRunAsync(root, id, 402, 472, 3, 38, 8, 401);
+                var tailSlice = manifest.Entries.Skip(manifest.Entries.Count - SessionHistoryReader.MaxPageItems).ToArray();
+                return new ColdDatasetExpectation(
+                    id,
+                    ExpectedTurns: 1,
+                    ExpectedRuns: 1,
+                    ExpectedCalls: 472,
+                    ExpectedEntryCount: 874,
+                    ExpectedCommitSequence: manifest.CommitSequence,
+                    ExpectedTailCount: SessionHistoryReader.MaxPageItems,
+                    ExpectedFirstTailId: tailSlice[0].Id,
+                    ExpectedLastTailId: tailSlice[^1].Id,
+                    ExpectedTailHasEarlier: true,
+                    ExpectedTailIdsSha256: ComputeExpectedTailDigest(tailSlice));
+            })
+        };
+
+        var allProcessInstances = new List<(int Pid, long StartTicks)>();
+        ColdReadSample? envSample = null;
+
+        TestContext.Out.WriteLine("| Dataset | Operation | N | StartupMedMs | OpMedMs | OpMinMs | OpMaxMs | TailMedMs | PeakWsMedMiB | AllocMedMiB | GC0/1/2(Med) | PIDs |");
+        TestContext.Out.WriteLine("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |");
+
+        foreach (var (name, catalogOp, generate) in cases)
+        {
+            using var dir = new TestTempDir();
+            var storeRoot = Path.Combine(dir.Root, "sessions");
+            var sessionId = Guid.NewGuid().ToString("N");
+            var expected  = await generate(storeRoot, sessionId);
+
+            // 路径 1：5 个独立 OS 进程分别执行 CatalogLoad（RealLongRun874 含 TailWindow）。
+            var catSamples = new List<ColdReadSample>(runsPerOp);
+            for (var i = 0; i < runsPerOp; i++)
+            {
+                var s = await RunColdReadProbeAsync(dir.Root, storeRoot, sessionId, catalogOp);
+                catSamples.Add(s);
+                allProcessInstances.Add((s.Pid, s.ProcessStartTicks));
+                envSample ??= s;
+                AssertColdCatalogSample(s, expected, verifyTail: catalogOp == "catalog-tail");
+            }
+
+            // 路径 2：5 个独立 OS 进程分别执行 SessionStoreReader.ReadAsync（与目录扫描进程隔离）。
+            var readSamples = new List<ColdReadSample>(runsPerOp);
+            for (var i = 0; i < runsPerOp; i++)
+            {
+                var s = await RunColdReadProbeAsync(dir.Root, storeRoot, sessionId, "reader-full");
+                readSamples.Add(s);
+                allProcessInstances.Add((s.Pid, s.ProcessStartTicks));
+                AssertColdReaderSample(s, expected);
+            }
+
+            WriteColdStatRow(name, catalogOp, catSamples, isReader: false);
+            WriteColdStatRow(name, "reader-full", readSamples, isReader: true);
+        }
+
+        // Windows 会复用已退出进程的 PID，因此使用 (Pid, ProcessStartTicks) 验证全部 40 次均为独立 OS 进程实例。
+        Assert.That(allProcessInstances.Distinct().Count(), Is.EqualTo(allProcessInstances.Count),
+                    "Every cold-start sample must execute in a distinct OS process instance (PID + StartTime).");
+        Assert.That(allProcessInstances.Select(p => p.Pid), Does.Not.Contain(Environment.ProcessId));
+
+        if (envSample is not null)
+        {
+            TestContext.Out.WriteLine();
+            TestContext.Out.WriteLine(
+                $"ColdStartEnv: Framework={envSample.Framework}, OS={envSample.Os}, Arch={envSample.Arch}, " +
+                $"LogicalProcessors={envSample.LogicalCpu}, TotalDistinctChildProcesses={allProcessInstances.Count}");
+        }
+    }
+
+    private static void AssertColdCatalogSample(ColdReadSample sample, ColdDatasetExpectation expected, bool verifyTail)
+    {
+        Assert.That(sample.MetaSessionId, Is.EqualTo(expected.SessionId), "Catalog metadata SessionId mismatch.");
+        Assert.That(sample.CommitSeq, Is.EqualTo(expected.ExpectedCommitSequence), "Catalog ReliableUpperSequence mismatch.");
+        Assert.That(sample.HasHistoricalRuns, Is.True, "Catalog must recognize historical runs in the log.");
+        Assert.That(sample.WarningPresent, Is.False, "Catalog must load cleanly without warnings.");
+        Assert.That(sample.EntryCount, Is.EqualTo(expected.ExpectedEntryCount), "Catalog entry count mismatch.");
+        if (!verifyTail) return;
+
+        Assert.That(sample.TailCount, Is.EqualTo(expected.ExpectedTailCount), "Tail window item count mismatch.");
+        Assert.That(sample.FirstTailId, Is.EqualTo(expected.ExpectedFirstTailId), "Tail window first item ID mismatch.");
+        Assert.That(sample.LastTailId, Is.EqualTo(expected.ExpectedLastTailId), "Tail window last item ID mismatch.");
+        Assert.That(sample.TailHasEarlier, Is.EqualTo(expected.ExpectedTailHasEarlier), "Tail window HasEarlier mismatch.");
+        Assert.That(sample.TailHasLater, Is.False, "Tail window HasLater must be false.");
+        Assert.That(sample.TailOverflow, Is.EqualTo(0), "Tail window must not report overflow items.");
+        Assert.That(sample.TailIdsSha256, Is.EqualTo(expected.ExpectedTailIdsSha256),
+                    "Tail window full ordered (Id|RunId|Kind) SHA-256 digest mismatch.");
+    }
+
+    private static void AssertColdReaderSample(ColdReadSample sample, ColdDatasetExpectation expected)
+    {
+        Assert.That(sample.MetaSessionId, Is.EqualTo(expected.SessionId), "Reader SessionId mismatch.");
+        Assert.That(sample.CommitSeq, Is.EqualTo(expected.ExpectedCommitSequence), "Reader CommitSequence mismatch.");
+        Assert.That(sample.RestoredTurns, Is.EqualTo(expected.ExpectedTurns), "Reader Turn count mismatch.");
+        Assert.That(sample.RestoredRuns, Is.EqualTo(expected.ExpectedRuns), "Reader Run count mismatch.");
+        Assert.That(sample.RestoredCalls, Is.EqualTo(expected.ExpectedCalls), "Reader ToolCalls count mismatch.");
+        Assert.That(sample.DistinctInvocations, Is.EqualTo(expected.ExpectedCalls),
+                    "Reader distinct InvocationId count mismatch.");
+    }
+
+    private static string ComputeExpectedTailDigest(IEnumerable<ExpectedHistoryEntry> entries) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            string.Join('\n', entries.Select(e => $"{e.Id}|{e.RunId}|{e.Kind}")))));
+
+    private static void WriteColdStatRow(string dataset, string op, List<ColdReadSample> samples, bool isReader)
+    {
+        var startupStats = ComputeStats(samples.Select(s => s.StartupMs).ToList());
+        var opValues = isReader
+            ? samples.Select(s => s.ReadMs).ToList()
+            : samples.Select(s => s.CatalogMs).ToList();
+        var opStats   = ComputeStats(opValues);
+        var tailStats = ComputeStats(samples.Select(s => s.TailMs).ToList());
+        var wsStats   = ComputeStats(samples.Select(s => s.PeakWsBytes / (1024.0 * 1024.0)).ToList());
+        var alStats   = ComputeStats(samples.Select(s => s.AllocBytes / (1024.0 * 1024.0)).ToList());
+        var gc0Med    = ComputeStats(samples.Select(s => (double)s.Gc0).ToList()).Median;
+        var gc1Med    = ComputeStats(samples.Select(s => (double)s.Gc1).ToList()).Median;
+        var gc2Med    = ComputeStats(samples.Select(s => (double)s.Gc2).ToList()).Median;
+        var tailCol   = op == "catalog-tail" ? $"{tailStats.Median:F2}" : "-";
+        var pids      = string.Join(",", samples.Select(s => s.Pid));
+
+        TestContext.Out.WriteLine(
+            $"| {dataset} | {op} | {samples.Count} | {startupStats.Median:F2} | {opStats.Median:F2} | {opStats.Min:F2} | {opStats.Max:F2} | {tailCol} | {wsStats.Median:F2} | {alStats.Median:F2} | {gc0Med:F0}/{gc1Med:F0}/{gc2Med:F0} | {pids} |");
+    }
+
+    private static async Task<ColdReadSample> RunColdReadProbeAsync(
+        string isolatedRoot, string storeRoot, string sessionId, string operation)
+    {
+        var probeExe = ResolveIndexProbeExePath();
+        var childTemp = Path.Combine(isolatedRoot, "child-tmp");
+        Directory.CreateDirectory(childTemp);
+
+        var startTimestamp = Stopwatch.GetTimestamp();
+        var psi = new ProcessStartInfo
+        {
+            FileName               = probeExe,
+            UseShellExecute        = false,
+            CreateNoWindow         = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError  = true,
+            WorkingDirectory       = isolatedRoot
+        };
+        psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        psi.Environment["TEMP"] = childTemp;
+        psi.Environment["TMP"]  = childTemp;
+        psi.ArgumentList.Add("cold-read");
+        psi.ArgumentList.Add(storeRoot);
+        psi.ArgumentList.Add(sessionId);
+        psi.ArgumentList.Add(operation);
+        psi.ArgumentList.Add(startTimestamp.ToString(CultureInfo.InvariantCulture));
+
+        using var process = Process.Start(psi)
+                            ?? throw new InvalidOperationException("Failed to start TinyHarness.IndexProbe.");
+        var processStartTicks = process.StartTime.ToUniversalTime().Ticks;
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        try
+        {
+            await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await IndexProbeProcess.StopIfRunningAsync(process).ConfigureAwait(false);
+            throw;
+        }
+
+        var stdout = (await stdoutTask.ConfigureAwait(false)).Trim();
+        var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
+        Assert.That(process.ExitCode, Is.EqualTo(0),
+                    $"Cold-read probe '{operation}' failed (exit={process.ExitCode}): stderr={stderr} stdout={stdout}");
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var token in stdout.Split('\t', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = token.IndexOf('=');
+            if (eq > 0) map[token[..eq]] = token[(eq + 1)..];
+        }
+
+        return new ColdReadSample(
+            int.Parse(map["pid"], CultureInfo.InvariantCulture),
+            processStartTicks,
+            double.Parse(map["startupMs"], CultureInfo.InvariantCulture),
+            double.Parse(map["catalogMs"], CultureInfo.InvariantCulture),
+            double.Parse(map["tailMs"], CultureInfo.InvariantCulture),
+            double.Parse(map["readMs"], CultureInfo.InvariantCulture),
+            map["metaSessionId"],
+            long.Parse(map["commitSeq"], CultureInfo.InvariantCulture),
+            map["hasHistoricalRuns"] == "1",
+            map["warningPresent"] == "1",
+            int.Parse(map["entryCount"], CultureInfo.InvariantCulture),
+            int.Parse(map["tailCount"], CultureInfo.InvariantCulture),
+            map["firstTailId"],
+            map["lastTailId"],
+            map["tailHasEarlier"] == "1",
+            map["tailHasLater"] == "1",
+            int.Parse(map["tailOverflow"], CultureInfo.InvariantCulture),
+            map["tailIdsSha256"],
+            int.Parse(map["restoredTurns"], CultureInfo.InvariantCulture),
+            int.Parse(map["restoredRuns"], CultureInfo.InvariantCulture),
+            int.Parse(map["restoredCalls"], CultureInfo.InvariantCulture),
+            int.Parse(map["distinctInvocations"], CultureInfo.InvariantCulture),
+            long.Parse(map["peakWsBytes"], CultureInfo.InvariantCulture),
+            long.Parse(map["allocBytes"], CultureInfo.InvariantCulture),
+            int.Parse(map["gc0"], CultureInfo.InvariantCulture),
+            int.Parse(map["gc1"], CultureInfo.InvariantCulture),
+            int.Parse(map["gc2"], CultureInfo.InvariantCulture),
+            map["framework"],
+            map["os"],
+            map["arch"],
+            int.Parse(map["logicalCpu"], CultureInfo.InvariantCulture));
+    }
+
+    private static string ResolveIndexProbeExePath()
+    {
+        var current = new DirectoryInfo(AppContext.BaseDirectory);
+        while (current is not null && !File.Exists(Path.Combine(current.FullName, "TinyHarness.slnx")))
+            current = current.Parent;
+        Assert.That(current, Is.Not.Null, "Could not locate TinyHarness.slnx.");
+
+        var segments = AppContext.BaseDirectory.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var binIndex = Array.LastIndexOf(segments, "bin");
+        var probeBin = Path.Combine(current!.FullName, "TinyHarness.IndexProbe", "bin");
+        if (binIndex >= 0 && binIndex + 2 < segments.Length)
+        {
+            var sameConfig = Path.Combine(probeBin, segments[binIndex + 1], segments[binIndex + 2], "TinyHarness.IndexProbe.exe");
+            if (File.Exists(sameConfig)) return sameConfig;
+        }
+
+        throw new FileNotFoundException($"Could not find matching TinyHarness.IndexProbe.exe under '{probeBin}'.");
+    }
+
+    private sealed record ColdDatasetExpectation(
+        string SessionId,
+        int    ExpectedTurns,
+        int    ExpectedRuns,
+        int    ExpectedCalls,
+        int    ExpectedEntryCount,
+        long   ExpectedCommitSequence,
+        int    ExpectedTailCount,
+        string ExpectedFirstTailId,
+        string ExpectedLastTailId,
+        bool   ExpectedTailHasEarlier,
+        string ExpectedTailIdsSha256);
+
+    private sealed record ColdReadSample(
+        int    Pid,
+        long   ProcessStartTicks,
+        double StartupMs,
+        double CatalogMs,
+        double TailMs,
+        double ReadMs,
+        string MetaSessionId,
+        long   CommitSeq,
+        bool   HasHistoricalRuns,
+        bool   WarningPresent,
+        int    EntryCount,
+        int    TailCount,
+        string FirstTailId,
+        string LastTailId,
+        bool   TailHasEarlier,
+        bool   TailHasLater,
+        int    TailOverflow,
+        string TailIdsSha256,
+        int    RestoredTurns,
+        int    RestoredRuns,
+        int    RestoredCalls,
+        int    DistinctInvocations,
+        long   PeakWsBytes,
+        long   AllocBytes,
+        int    Gc0,
+        int    Gc1,
+        int    Gc2,
+        string Framework,
+        string Os,
+        string Arch,
+        int    LogicalCpu);
+
+    [TestCase(49_999)]
+    [TestCase(50_000)]
+    [TestCase(50_001)]
+    [Explicit("Opt-in R0 catalog scale boundary test: 49,999 / 50,000 / 50,001 lightweight history entries.")]
+    public async Task CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange(int totalEntries)
+    {
+        using var dir = new TestTempDir();
+        var storeRoot = Path.Combine(dir.Root, "sessions");
+        var sessionId = $"c{totalEntries:x31}";
+        var session   = new ChatSession(sessionId, dir.Root, Model, FixedUtc);
+        var context   = new ConversationContext();
+        context.Append(ChatMessage.System("R0 catalog 50k boundary test."));
+        var turn = new SessionTurn("turn-1", "Catalog boundary", FixedUtc);
+        var run  = new SessionRun("run-1", sessionId, turn.Id, FixedUtc);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+
+        var expectedIds = new List<string>(totalEntries);
+        long fileBytes;
+        using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+        {
+            await writer.CommitAsync(session, context, CancellationToken.None);
+            const int batchSize = 500;
+            for (var start = 1; start <= totalEntries; start += batchSize)
+            {
+                var count = Math.Min(batchSize, totalEntries - start + 1);
+                var batch = new SessionLogRecord[count];
+                for (var i = 0; i < count; i++)
+                {
+                    var ordinal = start + i;
+                    var item = new SessionHistoryItem
+                    {
+                        Id        = string.Empty,
+                        SessionId = sessionId,
+                        TurnId    = turn.Id,
+                        RunId     = run.Id,
+                        Kind      = SessionHistoryKind.Final,
+                        Text      = $"entry-{ordinal}"
+                    };
+                    batch[i] = new SessionLogRecord(
+                        string.Empty, "history",
+                        JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+                }
+
+                var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+                foreach (var rec in appended) expectedIds.Add(rec.Id);
+            }
+
+            fileBytes = new FileInfo(writer.SnapshotPath).Length;
+        }
+
+        var load0   = Stopwatch.GetTimestamp();
+        var catalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+        var loadMs  = Stopwatch.GetElapsedTime(load0).TotalMilliseconds;
+        TestAssert.NotNull(catalog);
+
+        var (_, entries) = catalog!.SnapshotEntries();
+        var tailWindow = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes),
+            CancellationToken.None);
+
+        var dropped = totalEntries - catalog.EntryCount;
+        var evicted = catalog.TruncationNotice is not null;
+        var retainedFirstOrdinal = expectedIds.IndexOf(entries[0].Id) + 1;
+        var retainedLastOrdinal  = expectedIds.IndexOf(entries[^1].Id) + 1;
+
+        TestContext.Out.WriteLine(
+            $"CatalogBoundary {totalEntries}: persisted={totalEntries}, fileMiB={fileBytes / (1024.0 * 1024.0):F2}, " +
+            $"catalogRecognizable={catalog.EntryCount}, dropped={dropped}, evicted={evicted}, " +
+            $"retainedRange={retainedFirstOrdinal}-{retainedLastOrdinal}, " +
+            $"unreachableRange={(dropped > 0 ? $"1-{dropped}" : "(none)")}, " +
+            $"tailCount={tailWindow.Items.Count}, tailLastIdMatches={(tailWindow.Items[^1].Id == expectedIds[^1])}, " +
+            $"loadMs={loadMs:F2}, notice=\"{catalog.TruncationNotice ?? "(none)"}\"");
+
+        Assert.That(tailWindow.Items.Count, Is.EqualTo(SessionHistoryReader.MaxPageItems));
+        Assert.That(tailWindow.Items[^1].Id, Is.EqualTo(expectedIds[^1]));
+        Assert.That(tailWindow.HasLater, Is.False);
+        Assert.That(tailWindow.HasEarlier, Is.True);
+
+        if (totalEntries <= SessionHistoryCatalog.MaxCatalogEntries)
+        {
+            Assert.That(catalog.EntryCount, Is.EqualTo(totalEntries));
+            Assert.That(catalog.TruncationNotice, Is.Null);
+            Assert.That(retainedFirstOrdinal, Is.EqualTo(1));
+            Assert.That(retainedLastOrdinal, Is.EqualTo(totalEntries));
+        }
+        else
+        {
+            // 超过 50,000 条时丢弃最旧四分之一（50,001 / 4 = 12,500），剩余 37,501 条；被丢弃部分在目录中永久不可达。
+            var expectedDropped = totalEntries / 4;
+            Assert.That(catalog.EntryCount, Is.EqualTo(totalEntries - expectedDropped));
+            Assert.That(catalog.TruncationNotice, Is.Not.Null.And.Not.Empty);
+            Assert.That(retainedFirstOrdinal, Is.EqualTo(expectedDropped + 1));
+            Assert.That(retainedLastOrdinal, Is.EqualTo(totalEntries));
+        }
+    }
+
     private static bool IsTotalLogSizeLimitException(Exception ex)
     {
         if (ex is not SessionStoreException sse) return false;
