@@ -1,7 +1,7 @@
 # 会话存储统一契约（R1）
 
-> 状态：**R1 已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的唯一契约依据。
-> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2～R6 尚未实施**，尚未建立真实 SQLite 会话正文后端，未修改生产存储行为，未迁移用户数据。
+> 状态：**R1 与 R2-A（隔离单业务库基础设施）均已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的唯一契约依据。
+> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-B～R2-D 与 R3～R6 均尚未实施**，未接入生产入口，未修改生产存储行为，未迁移用户数据。
 
 - [1. 身份模型、顺序与提交幂等](#1-身份模型顺序与提交幂等) · [2. 不可变事实、工具状态机与事务 A/B](#2-不可变事实工具状态机与事务-ab) · [3. SQLite Schema v3、正文共享与附件](#3-sqlite-schema-v3正文共享与附件)
 - [4. 查询窗口、游标与行版本一致性](#4-查询窗口游标与行版本一致性) · [5. 版本、备份切换、错误分类与旧客户端保护](#5-版本备份切换错误分类与旧客户端保护)
@@ -47,8 +47,8 @@
 | **Tool invocation** | 联合键 `(SessionId, RunId, InvocationId)`；现行格式：助手调用 `call-{seq:D8}`，宿主 MCP 预读 `host-image-{guid:N}` | `(SessionId, RunId)` 内 `InvocationId` 唯一 | Assistant 工具轮声明或宿主 MCP 预读准备 | 新契约不可为空；旧 JSONL 遗留记录可能为 `null` | 身份与工具名/能力/副作用属性不可修改；仅生命周期与结算状态按状态机推进 | 永久稳定；压缩不销毁执行事实 | 见 [§6.3](#63-旧-invocationid-缺失o2-系列规则)：双侧均缺且同 Run `CallId` 唯一时允许兼容关联，保留 `InvocationId=null`，不伪造随机 ID | 同 Run 重复 `InvocationId`、跨 Run 误用、同一 `InvocationId` 绑定不同 `CallId`/`ToolName`/`Capability`/`SideEffects` 时拒绝 | `ToolCallRecord.cs`、`SessionLogRunRecorder.cs`、`ProjectionBuilder.ReconcileRun` |
 | **Tool execution event** | `(SessionId, CommitPosition, EventIndex)` + 稳定 `EventId` | Session 内全局唯一 | 工具生命周期事实提交（准备、授权、意图、未启动、结果等） | 否 | 不可修改（严格追加） | 永久稳定 | 旧 JSONL 由 `record.id = "{sessionId}:{seq:D20}:{idx:D4}"` 映射到确定性来源位置 | 重复 `EventId`、引用不存在的 `InvocationId`、非法状态转换时拒绝 | `SessionStoreWriter.RecordId`、`SessionLogRunRecorder.cs` |
 | **展示历史项** | 稳定 `DisplayEntryId`（旧 JSONL 普通项为 `record.id`，含图用户输入为 `{sessionId}:image-input:{imageInputId:N}`；目标契约工具项统一绑定同一 `DisplayEntryId`） | Session 内唯一 | 历史展示条目首次可靠提交（或未绑定含图输入的只读投影） | 否 | 身份不可修改；工具项的展示状态随同一 `InvocationId` 原地更新，不分裂为多条终态行 | 重开、分页、压缩、迁移后稳定 | 旧 `history.id` 缺失或与 `record.id` 不符直接拒绝 | `history.sessionId`/`id`/`sequence` 与外层批次不符、工具重复终态历史项、未绑定图片历史项时拒绝 | `SessionHistoryItem.cs`、`ProjectionBuilder.ApplyHistory` |
-| **提交批次** | `CommitId`（调用方稳定幂等键）+ Session 内单调 `CommitPosition`（旧 JSONL 为 `Sequence` 与 `BatchId = "{sessionId}:{seq:D20}"`） | Session 内 `CommitId` 与 `CommitPosition` 均唯一 | 每次可靠提交边界 | 否 | 不可修改 | 永久稳定 | 旧 JSONL 以 `BatchId` 作源 `CommitId`，`Sequence` 作 `CommitPosition` | 序号断层/倒退/重复、相同 `CommitId` 但归属或载荷内容不同时拒绝 | `SessionLogBatch.cs`、`SessionLogScanner.ValidateBatch` |
-| **检查确认记录** | `AcknowledgementId` + 绑定的 `AcknowledgedThroughCommitPosition` 与 `AcknowledgedUtc` | Session 内 `AcknowledgementId` 唯一；覆盖范围按 `AcknowledgedThroughCommitPosition` 锚定 | 用户显式调用 `AcknowledgeInspectionAsync` 并可靠提交 | 否（确认存在时位置必填） | 不可修改（只追加新确认记录，不改写旧确认） | 重开、续聊、压缩后保持有效，直至更高 `CommitPosition` 出现新的 `UnknownResult` | 旧 JSONL 仅存 `session-state.inspectionAcknowledgedUtc`，迁移时以该批次 `Sequence` 派生 `AcknowledgedThroughCommitPosition` | 确认位置 `<= 0` 或大于当前已提交最大 `CommitPosition`、或企图篡改历史 `UnknownResult` 为 `ConfirmedResult` 时拒绝 | `ChatSessionHost.AcknowledgeInspectionAsync`、`ProjectionBuilder.Apply` |
+| **提交批次** | `CommitId`（调用方稳定幂等键）+ Session 内单调 `CommitPosition`（旧 JSONL 源坐标为 `Sequence` 与 `BatchId = "{sessionId}:{seq:D20}"`） | Session 内 `CommitId` 与 `CommitPosition` 均唯一 | 每次可靠提交边界 | 否 | 不可修改 | 永久稳定 | 旧 JSONL 以 `BatchId` 作源 `CommitId`、`Sequence` 作源坐标；导入 SQLite 时映射为连续目标 `commit_position` 并保留可逆来源映射 | 序号断层/倒退/重复、相同 `CommitId` 但归属或载荷内容不同时拒绝 | `SessionLogBatch.cs`、`SessionLogScanner.ValidateBatch` |
+| **检查确认记录** | `AcknowledgementId` + 绑定的 `AcknowledgedThroughCommitPosition` 与 `AcknowledgedUtc` | Session 内 `AcknowledgementId` 唯一；覆盖范围按 `AcknowledgedThroughCommitPosition` 锚定 | 用户显式调用 `AcknowledgeInspectionAsync` 并可靠提交 | 否（确认存在时位置必填） | 不可修改（只追加新确认记录，不改写旧确认） | 重开、续聊、压缩后保持有效，直至更高 `CommitPosition` 出现新的 `UnknownResult` | 旧 JSONL 源坐标覆盖上界为该批次 `Sequence`；导入 SQLite 时确认行必须指向严格早于本行的已证明被确认前缀末尾（`acknowledged_through_commit_position < commit_position`），不补造占位事实，同批新增未知风险无法证明顺序时拒绝 | 确认位置 `<= 0`、大于等于本行或大于当前已提交最大 `CommitPosition`、或企图篡改历史 `UnknownResult` 为 `ConfirmedResult` 时拒绝 | `ChatSessionHost.AcknowledgeInspectionAsync`、`ProjectionBuilder.Apply` |
 | **压缩检查点** | `CheckpointId` + 连续序号 + `FoldStartMessageIndex` / `FoldEndMessageIndex` / `ModelSelectionRevision` | Session 内唯一 | 上下文压缩成功并可靠提交（`compaction-checkpoint`） | 否 | 不可修改（多次压缩只追加新检查点，旧检查点保留为历史演进记录） | 永久稳定；压缩不删除原始历史消息 | 旧 `compaction-checkpoint` 按所在批次 `Sequence` 派生确定性 `CheckpointId`；旧七字段 `checkpoint` 直接拒绝 | `schema != tinyharness.compaction/1`、引用未知 `ModelSelectionRevision`、折叠边界拆分工具组、保留原话角色或文本不匹配时拒绝 | `SessionLogCheckpoint`、`SessionLogScanner.ValidatePayload`、`ConversationContext.Restore` |
 | **附件及外部正文引用** | 图片输入 `InputId` (`Guid`) + 单图 `AttachmentId` (`Guid`) + 内容 `Sha256`；图片观察 `ObservationId` (`Guid`) + `Key` | `InputId`、`AttachmentId`、`ObservationId` 均在 Session 内唯一 | 用户提交图片输入（先落原件再提交 `user-input` + 源记录）；观察创建于预读/按需观察 | 否 | 原件内容与 `Sha256` 不可修改；观察记录仅允许从 `Unknown`/`Unread` 推进至终态（同 ID） | 跨重开/续聊/压缩稳定；迁移保留 `InputId`/`AttachmentId`/`Sha256` 与 `ObservationId` 归属 | 缺失 `user-input` 与 `turn`/`run-amendment` 紧邻绑定时拒绝 | 重复 `InputId`、`Sha256` 不符、观察引用未知 Run 或未进入 canonical 的图片、观察从非 `Unknown` 覆盖或改变 `Key`/`RunId`/`ToolCallId`/`McpInvocationId` 时拒绝 | `SessionImageInputFact.cs`、`SessionImageObservation.cs`、`SessionStoreWriter.SaveImagesAsync` |
 
@@ -85,7 +85,7 @@
    - **完全等价（Idempotent Replay）**：归属身份（`SessionId` 及适用的 `ExpectedParentPosition`）与全部逻辑载荷（事件数量、顺序、类型、业务字段，忽略重试调用时间）一致时，返回原 `CommitReceipt`（含原 `CommitPosition`），不追加事件、不递增位置、不重复状态跃迁。
    - **归属或载荷不同（Commit Conflict）**：明确拒绝（`CommitIdConflict`），保持已有状态完全不变，禁止静默忽略或覆盖。
 5. **提交响应丢失后的核对**：写入阶段出现 I/O 异常、超时或确认丢失时，当前写入器进入毒化停写态，禁止继续盲目追加；重开后按稳定 `CommitId` 只读核对事务是否已生效。
-6. **旧 JSONL 映射**：`batch.Sequence` → 源 `CommitPosition`，`batch.BatchId` → 源 `CommitId`，批内 `recordIndex` → `EventIndex`。
+6. **旧 JSONL 源坐标与导入映射**：`batch.Sequence`、`batch.BatchId` 与批内 `recordIndex` 属于旧 JSONL **源坐标**（R1 目标映射中的确认源覆盖上界仍记为 `batch.Sequence`）。导入 SQLite 时必须建立可逆来源映射，在同一 SQLite 事务内按需将来源批次映射为连续目标 `commit_position` 并保持源批次原子性与来源幂等；不得削弱 `inspection_acknowledgement` 的 `acknowledged_through_commit_position < commit_position` 约束，也不得补造占位事实。
 
 | 操作类型 | 定义 | 允许条件 | 严禁行为 |
 | --- | --- | --- | --- |
@@ -459,7 +459,7 @@
 | 13 | `project-instructions` | `ProjectInstructionsRecorded` | 迁移规则快照/哈希；`scopes-tracked` 继承上一修订文档列表 | `rules-applied` 缺紧邻 `history`、修订链断、渲染失配、位于不完整工具组 |
 | 14 | `checkpoint` | **不迁移（拒绝）** | 旧七字段结构化检查点，保留原文件不改写 | **无条件拒绝** |
 | 15 | `compaction-checkpoint` | `CompactionCheckpointCreated` | 全字段迁移（支持多检查点演进），派生 `CheckpointId` | 缺 `state`/非 `tinyharness.compaction/1`、未知 `modelSelectionRevision`、拆工具组、保留原话角色或正文失配 |
-| 16 | `session-state` | `InspectionAcknowledged` / 意图锚点 / 阻断原因 | `AcknowledgedThroughCommitPosition = batch.Sequence`；区分显式 `null` 确认伴随新阻断原因 | 字段类型非法 |
+| 16 | `session-state` | `InspectionAcknowledged` / 意图锚点 / 阻断原因 | R1 源坐标覆盖上界为 `batch.Sequence`；区分显式 `null` 确认伴随新阻断原因。导入 SQLite 时确认行必须指向严格早于本行的已落库位置（禁止填本行或机械减一）：在同一事务内将确认覆盖映射到已证明被确认的真实前缀末尾，确认单独落后继位置，后续风险严格在覆盖外；纯确认批次映射到此前真实前缀（不补造占位事实） | 字段类型非法；同批新增未知风险且无法证明顺序与覆盖范围时拒绝不安全转换 |
 | 17 | `project-binding` | 复用业务库归属 | 迁移 `projectId`（32 hex） | 已有归属或已标记无项目时重复绑定 |
 | 18 | `project-assignment` | 复用业务库归属 | 迁移 `state="no-project"` | 已有项目或重复声明无项目 |
 | 19 | `project-unassignment` | 复用业务库归属 | 解除 `projectId` → `NoProject` | 当前未绑定或 `projectId` 不匹配 |
@@ -534,6 +534,6 @@
 - **验证条件与引用边界**：
   - **本地 SSE HTTP 运行环境条件**：`ThreePathEquivalence_*` 与 `SessionResumeProtocolBaselineTests.NextRequest_*` 依赖 `HttpListener.Start()`（仅本地环回端口，无网络外发）；受限沙箱因系统句柄限制报 `ErrorCode: 6`，需在普通宿主运行并已在普通宿主验收通过。
   - **R0 规模行为证据引用**：Desktop 旧单组 400 项 / 4 MiB 截断与 Catalog 50,000 条硬上限行为继续引用 R0 `DesktopLongRunReachabilityBaselineTests` 与 `SessionStorageBaselineBenchmarkTests.CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange` 实证。
-- **尚未验证（移交 R2～R6）**：
-  1. **真实 SQLite 会话正文后端读写、其余核心查询 `EXPLAIN QUERY PLAN`（除已验证的 `ix_timeline_session_run_pos` 外）、跨会话写竞争、WAL 峰值与 checkpoint 耗时**（移交 R2-A～R2-D）。
+- **尚未验证（移交 R2-B～R6）**：
+  1. **真实 SQLite 工具状态机与事务 A/B 增量写路径、其余核心查询 `EXPLAIN QUERY PLAN`（除已验证的 `ix_timeline_session_run_pos` 外）、双后端契约对账、跨会话写竞争、WAL 峰值与 checkpoint 耗时**（移交 R2-B～R2-D；R2-A 隔离库升级重开、规范全定义、双向槽核验、正文共享与外部附件生命周期已通过独立 Review，含 284 项独立回归［沙箱 276 通过、8 项 `HttpListener` 错误 6 于普通宿主离线重跑通过，0 跳过］与 9 个独立反例）。
   2. **真实历史旧版本二进制程序并发误写、真实 Desktop GUI 滚动帧率/锚点、真实断电/SIGKILL、真实模型与真实用户迁移**（移交 R4～R6）。
