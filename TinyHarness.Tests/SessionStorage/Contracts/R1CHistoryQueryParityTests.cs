@@ -1,0 +1,419 @@
+using System.Text;
+using System.Text.Json;
+using TinyHarness.Core.Exceptions;
+using TinyHarness.Core.Models.Agent;
+using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Context;
+using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Context;
+using TinyHarness.Core.Services.Persistence;
+
+namespace TinyHarness.Tests.SessionStorage.Contracts;
+
+/// <summary>
+///     <para>
+///         R1-C 批次二：按专项计划 §5.1 六项需求执行真实历史查询双后端对照，覆盖完整正向页逐行核对、
+///         选择元数据对照、尾窗/双向翻页/围绕键/长 Run 独立窗口、精确整轮复制预期、超预算切片与实时版本合并，
+///         并以可执行逐项归类区分 <see cref="EquivalenceClassification.LegacyLimitation" /> 与
+///         <see cref="EquivalenceClassification.TargetAddition" />。
+///     </para>
+///     <para>
+///         R1-C Batch 2: real history-query dual-backend parity across all six §5.1 requirements with full forward-page
+///         row-by-row parity, selection metadata parity, tail/bidirectional/around-key/long-run windows, exact turn-copy
+///         expectations, oversized slicing, live row-version reconciliation, and executable difference classifications.
+///     </para>
+/// </summary>
+public sealed class R1CHistoryQueryParityTests
+{
+    private const string ModelId = "r1c-history-model";
+    private const string SystemPrompt = "You are the R1-C history query test harness.";
+
+    private static readonly SessionModelIdentity ModelIdentity =
+        new(ModelId, "https://example.invalid/v1", ChatApiKind.ChatCompletions);
+
+    private static async Task<string> WriteMultiRunSessionAsync(
+        string storeDir, string wsRoot, int longRunItemCount, int secondRunItemCount)
+    {
+        var sessionId = Guid.NewGuid().ToString("N");
+        var session   = new ChatSession(sessionId, wsRoot, ModelIdentity)
+        {
+            Title = new SessionTitle { Name = SessionTitle.Normalize("R1-C History Parity Session"), Pending = false }
+        };
+        var context   = new ConversationContext(new ContextOptions { ContextWindowTokens = 100_000, ReservedOutputTokens = 1_000 });
+        context.Append(ChatMessage.System(SystemPrompt));
+
+        var turn1 = new SessionTurn("turn-1", "Long run request");
+        var run1  = new SessionRun("run-long", sessionId, turn1.Id);
+        session.AddTurn(turn1);
+        turn1.AddRun(run1);
+        run1.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = $"Long run final answer #{longRunItemCount} ✓" });
+        context.Append(ChatMessage.User(turn1.UserInput));
+
+        var turn2 = new SessionTurn("turn-2", "Second run request");
+        var run2  = new SessionRun("run-short", sessionId, turn2.Id);
+        session.AddTurn(turn2);
+        turn2.AddRun(run2);
+        run2.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = $"Short run item #{secondRunItemCount}" });
+
+        using var writer = new SessionStoreWriter(storeDir, sessionId);
+        await writer.CommitAsync(session, context, CancellationToken.None);
+        await writer.CommitControlAsync(session, context, [
+            new SessionLogRecord(string.Empty, "session-title",
+                                 JsonSerializer.SerializeToElement(session.Title, SessionLogJsonContext.Default.SessionTitle))
+        ], CancellationToken.None);
+
+        var batch1Records = new List<SessionLogRecord>
+        {
+            MakeHistoryRecord(new SessionHistoryItem
+            {
+                Id = string.Empty, SessionId = sessionId, TurnId = turn1.Id, RunId = run1.Id,
+                Kind = SessionHistoryKind.User, Text = "Long run request"
+            })
+        };
+        await writer.AppendRecordsAsync(batch1Records, CancellationToken.None);
+
+        for (var i = 1; i <= longRunItemCount; i++)
+        {
+            SessionHistoryItem item;
+            if (i == longRunItemCount)
+            {
+                item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn1.Id, RunId = run1.Id,
+                    Kind = SessionHistoryKind.Final, Text = $"Long run final answer #{i} ✓"
+                };
+            }
+            else if (i % 5 == 0)
+            {
+                item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn1.Id, RunId = run1.Id,
+                    Kind = SessionHistoryKind.Process, Text = "   ", Reasoning = $"Hidden reasoning #{i}"
+                };
+            }
+            else if (i % 2 == 0)
+            {
+                item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn1.Id, RunId = run1.Id,
+                    Kind = SessionHistoryKind.Tool, CallId = $"call_{i}", InvocationId = $"inv-{i:D4}",
+                    ToolName = "read_file", Capability = "filesystem.read",
+                    Summary = $"read file {i}", State = nameof(ToolCallExecutionState.ConfirmedResult),
+                    Succeeded = true, Text = $"Tool output #{i}"
+                };
+            }
+            else
+            {
+                item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn1.Id, RunId = run1.Id,
+                    Kind = SessionHistoryKind.Process, Text = $"Process step #{i}"
+                };
+            }
+
+            await writer.AppendRecordsAsync([MakeHistoryRecord(item)], CancellationToken.None);
+        }
+
+        for (var j = 1; j <= secondRunItemCount; j++)
+        {
+            var item = new SessionHistoryItem
+            {
+                Id = string.Empty, SessionId = sessionId, TurnId = turn2.Id, RunId = run2.Id,
+                Kind = j == secondRunItemCount ? SessionHistoryKind.Final : SessionHistoryKind.Process,
+                Text = $"Short run item #{j}"
+            };
+            await writer.AppendRecordsAsync([MakeHistoryRecord(item)], CancellationToken.None);
+        }
+
+        return sessionId;
+    }
+
+    private static SessionLogRecord MakeHistoryRecord(SessionHistoryItem item) =>
+        new(string.Empty, "history", JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+
+    [Test]
+    public async Task Section51_FullForwardPaging_Metadata_TailBidirectional_AroundKey_LongRun_AndExactTurnCopy()
+    {
+        using var dir = new TestTempDir();
+        using var ws  = new TestTempDir();
+        var sessionId = await WriteMultiRunSessionAsync(dir.Root, ws.Root, longRunItemCount : 215, secondRunItemCount : 10);
+
+        // 1. 真实 JSONL 生产路径：SessionHistoryReader 完整正向分页（跨 200 项页界）
+        var reader = new SessionHistoryReader();
+        var page1  = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
+        Assert.That(page1.Items.Count, Is.EqualTo(SessionHistoryReader.MaxPageItems));
+        Assert.That(page1.NextCursor, Is.Not.Null);
+        var page2 = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryReader.MaxPageItems, page1.NextCursor, CancellationToken.None);
+        Assert.That(page2.Items.Count, Is.EqualTo(26));
+        Assert.That(page2.NextCursor, Is.Null);
+        var legacyAll = page1.Items.Concat(page2.Items).ToArray();
+        Assert.That(legacyAll.Length, Is.EqualTo(226));
+
+        // 2. 真实 SessionHistoryCatalog 加载与选择元数据、尾窗、双向翻页
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, CancellationToken.None);
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.EntryCount, Is.EqualTo(226));
+
+        var legacyTail = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes),
+            CancellationToken.None);
+        Assert.That(legacyTail.Items.Count, Is.EqualTo(20));
+        Assert.That(legacyTail.HasEarlier, Is.True);
+        Assert.That(legacyTail.HasLater, Is.False);
+
+        var legacyEarlier = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Earlier, legacyTail.DisplayPositions[0], 20, SessionHistoryReader.MaxPageBytes),
+            CancellationToken.None);
+        Assert.That(legacyEarlier.Items.Count, Is.EqualTo(20));
+        Assert.That(legacyEarlier.HasLater, Is.True);
+
+        var legacyLater = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Later, legacyEarlier.DisplayPositions[^1], 20, SessionHistoryReader.MaxPageBytes),
+            CancellationToken.None);
+        Assert.That(legacyLater.Items.Select(i => i.Id), Is.EqualTo(legacyTail.Items.Select(i => i.Id)));
+
+        // 3. 独立目标契约映射（直接从磁盘原始 JSONL 批次映射）
+        var journalPath  = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var rawSource    = RawJournalSourceLoader.LoadFromFile(journalPath, sessionId);
+        var targetMapped = TargetContractMappingParticipant.MapFromRawSource(
+            rawSource, dir.Root, ws.Root, ModelIdentity, SystemPrompt);
+        var timeline = targetMapped.TimelineStore;
+
+        // 4. 选择会话元数据对照（标题、模型身份、归属状态、告警）
+        var metaOutcomes = new List<FieldComparisonOutcome>
+        {
+            new("select.metadata.title", EquivalenceClassification.MustBeEquivalent,
+                catalog.Metadata.Title.Name == targetMapped.Snapshot.Title.Name,
+                catalog.Metadata.Title.Name, targetMapped.Snapshot.Title.Name),
+            new("select.metadata.modelId", EquivalenceClassification.MustBeEquivalent,
+                catalog.Metadata.Model?.ModelId == targetMapped.Snapshot.EffectiveModel.ModelId,
+                catalog.Metadata.Model?.ModelId, targetMapped.Snapshot.EffectiveModel.ModelId),
+            new("select.metadata.entryCount", EquivalenceClassification.MustBeEquivalent,
+                catalog.EntryCount == targetMapped.Snapshot.HistoryRows.Count,
+                catalog.EntryCount.ToString(), targetMapped.Snapshot.HistoryRows.Count.ToString()),
+            new("select.metadata.warning", EquivalenceClassification.MustBeEquivalent,
+                catalog.Warning == null, catalog.Warning, null)
+        };
+        new DualBackendComparisonReport(metaOutcomes).AssertAllMustBeEquivalentPassed();
+
+        // 5. 完整正向页 226 条逐行对照（ReadPageAsync 全量 == TimelineWindowContractStore 全量正向序列）
+        var targetAll = new List<TimelineEntryRecord>();
+        var scanWin = timeline.SelectTail(TimelineWindowScope.Main, 100, SessionHistoryReader.MaxPageBytes);
+        targetAll.InsertRange(0, scanWin.Items);
+        while (scanWin.HasEarlier)
+        {
+            scanWin = timeline.ReadEarlier(scanWin.EarlierCursor!, 100, SessionHistoryReader.MaxPageBytes);
+            targetAll.InsertRange(0, scanWin.Items);
+        }
+        AssertWindowMatchesLegacy(legacyAll, targetAll);
+
+        // 6. 尾窗、更早、更晚逐行对照
+        var targetTail = timeline.SelectTail(TimelineWindowScope.Main, 20, SessionHistoryReader.MaxPageBytes);
+        AssertWindowMatchesLegacy(legacyTail.Items, targetTail.Items);
+        Assert.That(targetTail.HasEarlier, Is.EqualTo(legacyTail.HasEarlier));
+        Assert.That(targetTail.HasLater, Is.EqualTo(legacyTail.HasLater));
+
+        var targetEarlier = timeline.ReadEarlier(targetTail.EarlierCursor!, 20, SessionHistoryReader.MaxPageBytes);
+        AssertWindowMatchesLegacy(legacyEarlier.Items, targetEarlier.Items);
+
+        var targetLater = timeline.ReadLater(targetEarlier.LaterCursor!, 20, SessionHistoryReader.MaxPageBytes);
+        AssertWindowMatchesLegacy(legacyLater.Items, targetLater.Items);
+
+        // 7. 实际观测差异断言（旧 Catalog 仅支持主时间线 Tail/Earlier/Later，无原生 ReadAroundKey 或 Run 独立窗口；
+        // 目标窗口原生支持 ReadAroundKey 与 Run 独立窗口，且 Desktop 旧 400 项限制由 R0 DesktopLongRunReachabilityBaselineTests 实证）
+        Assert.That(Enum.GetNames<HistoryWindowDirection>(), Is.EquivalentTo(new[] { "Tail", "Earlier", "Later" }));
+        Assert.That(legacyTail.Items.Select(i => i.RunId).Distinct().Count(), Is.EqualTo(2),
+                    "Legacy Catalog tail window mixes both runs on the main timeline without run-scoped filtering.");
+
+        var midKey = legacyAll[110].Id;
+        var around = timeline.ReadAroundKey(TimelineWindowScope.Main, midKey, beforeCount : 5, afterCount : 5);
+        Assert.That(around.Items.Count, Is.EqualTo(11));
+        Assert.That(around.Items[5].DisplayEntryId, Is.EqualTo(midKey));
+        AssertWindowMatchesLegacy(legacyAll.Skip(105).Take(11).ToArray(), around.Items);
+
+        var runSegments = timeline.DescribeRunSegments("run-long", segmentSize : 50);
+        Assert.That(runSegments.Count, Is.EqualTo(5));
+        var runTail = timeline.SelectTail(TimelineWindowScope.ForRun("run-long"), 15, SessionHistoryReader.MaxPageBytes);
+        Assert.That(runTail.Items.All(i => i.RunId == "run-long"), Is.True,
+                    "Target run-internal window returns strictly entries belonging to the requested run.");
+        var expectedRunLongAll = legacyAll.Where(i => i.RunId == "run-long").ToArray();
+        Assert.That(expectedRunLongAll.Length, Is.EqualTo(216));
+        AssertWindowMatchesLegacy(expectedRunLongAll.TakeLast(15).ToArray(), runTail.Items);
+        var runEarlier = timeline.ReadEarlier(runTail.EarlierCursor!, 15, SessionHistoryReader.MaxPageBytes);
+        AssertWindowMatchesLegacy(expectedRunLongAll.Skip(216 - 30).Take(15).ToArray(), runEarlier.Items);
+
+        // 8. 整轮复制精确预期字符串断言（含未落盘回复、排除纯思考与工具、取消返回 null、超 8 MiB BudgetExceeded）
+        var unflushed = new UnflushedReplySegment(
+            DisplayEntryId : "live-unflushed-1",
+            Position       : new TimelinePosition(timeline.CurrentCommitPosition + 1, 0),
+            TurnId         : "turn-2",
+            RunId          : "run-short",
+            Kind           : "final",
+            BodyText       : "Unflushed live suffix");
+        var expectedShortCopy = string.Join("\n\n",
+            Enumerable.Range(1, 10).Select(j => $"Short run item #{j}").Append("Unflushed live suffix"));
+        var copiedShort = timeline.ReadTurnCopy("turn-2", "run-short",
+                                                new TimelinePosition(timeline.CurrentCommitPosition + 1, 0),
+                                                [unflushed]);
+        Assert.That(copiedShort, Is.EqualTo(expectedShortCopy));
+
+        var expectedLongParts = new List<string>();
+        for (var i = 1; i <= 215; i++)
+        {
+            if (i == 215) expectedLongParts.Add($"Long run final answer #{i} ✓");
+            else if (i % 5 != 0 && i % 2 != 0) expectedLongParts.Add($"Process step #{i}");
+        }
+        var expectedLongCopy = string.Join("\n\n", expectedLongParts);
+        var copiedLong = timeline.ReadTurnCopy("turn-1", "run-long",
+                                               new TimelinePosition(timeline.CurrentCommitPosition, 999));
+        Assert.That(copiedLong, Is.EqualTo(expectedLongCopy));
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        Assert.That(timeline.ReadTurnCopy("turn-1", "run-long",
+                                          new TimelinePosition(timeline.CurrentCommitPosition, 999),
+                                          cancellationToken : cts.Token), Is.Null);
+
+        var budgetEx = Assert.Throws<StorageContractException>(() =>
+            timeline.ReadTurnCopy("turn-1", "run-long",
+                                  new TimelinePosition(timeline.CurrentCommitPosition, 999),
+                                  maxBytes : 16))!;
+        Assert.That(budgetEx.Category, Is.EqualTo(StorageErrorCategory.BudgetExceeded));
+    }
+
+    [Test]
+    public async Task OversizedBody_UnicodeSlicing_LiveReconciliation_AndCursorInvalidation_Boundaries()
+    {
+        using var dir = new TestTempDir();
+        using var ws  = new TestTempDir();
+        var sessionId = Guid.NewGuid().ToString("N");
+        var session   = new ChatSession(sessionId, ws.Root, ModelIdentity);
+        var context   = new ConversationContext(new ContextOptions { ContextWindowTokens = 100_000, ReservedOutputTokens = 1_000 });
+        context.Append(ChatMessage.System(SystemPrompt));
+        var turn = new SessionTurn("t1", "oversized test");
+        var run  = new SessionRun("r1", sessionId, turn.Id);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+        context.Append(ChatMessage.User(turn.UserInput));
+
+        var bigUnicodeBody = string.Concat(Enumerable.Repeat("中🚀", 1_000));
+        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        {
+            await writer.CommitAsync(session, context, CancellationToken.None);
+            await writer.AppendRecordsAsync([
+                MakeHistoryRecord(new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                    Kind = SessionHistoryKind.Process, Text = bigUnicodeBody
+                }),
+                MakeHistoryRecord(new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                    Kind = SessionHistoryKind.Final, Text = "small tail"
+                })
+            ], CancellationToken.None);
+        }
+
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, CancellationToken.None);
+        var legacyWin = await catalog!.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 10, 1024), CancellationToken.None);
+        Assert.That(legacyWin.Items.Count, Is.EqualTo(1));
+        Assert.That(legacyWin.Items[0].Text, Is.EqualTo("small tail"));
+        Assert.That(legacyWin.Overflow.Count, Is.EqualTo(1));
+
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var timeline = TargetContractMappingParticipant.MapFromRawSource(
+            RawJournalSourceLoader.LoadFromFile(journalPath, sessionId), dir.Root, ws.Root, ModelIdentity, SystemPrompt).TimelineStore;
+
+        var targetWin = timeline.SelectTail(TimelineWindowScope.Main, 10, 1024);
+        Assert.That(targetWin.OversizedItems.Count, Is.EqualTo(1));
+        Assert.That(targetWin.Items.Count, Is.EqualTo(2));
+        Assert.That(targetWin.Items[0].IsBodyOmittedDueToBudget, Is.True);
+        Assert.That(targetWin.Items[1].BodyText, Is.EqualTo("small tail"));
+
+        var oversizedId = targetWin.OversizedItems[0].DisplayEntryId;
+        var batch = timeline.ReadBodiesBatch([oversizedId, targetWin.Items[1].DisplayEntryId], 1024);
+        Assert.That(batch.OversizedItems.Count, Is.EqualTo(1));
+        Assert.That(batch.Bodies[targetWin.Items[1].DisplayEntryId], Is.EqualTo("small tail"));
+
+        var slice = timeline.ReadItemBodySlice(oversizedId, 0, 2);
+        Assert.That(slice, Is.EqualTo("中"));
+        Assert.That(char.IsHighSurrogate(slice[^1]), Is.False);
+
+        var toolRow = timeline.AppendEntry(10, 0, "tool-live-1", turn.Id, run.Id, "inv-live", "tool",
+                                           "running", null, null, ToolOutcomeState.UnknownResult);
+        var settled = timeline.SettleEntryInPlace("tool-live-1", 11, "done", "result ok", ToolOutcomeState.ConfirmedResult);
+        Assert.That(settled.RowVersion, Is.EqualTo(2));
+        Assert.That(settled.LastSettledCommitPosition, Is.EqualTo(11));
+
+        var merged = TimelineWindowContractStore.ReconcileEntry(settled, toolRow);
+        Assert.That(merged.RowVersion, Is.EqualTo(2));
+        Assert.That(merged.ToolOutcome, Is.EqualTo(ToolOutcomeState.ConfirmedResult));
+
+        var validCursor = timeline.SelectTail(TimelineWindowScope.Main, 5, 65536).EarlierCursor!;
+        timeline.AdvanceSelectionGeneration();
+        Assert.That(Assert.Throws<StorageContractException>(() => timeline.ReadEarlier(validCursor, 5, 65536))!.Category,
+                    Is.EqualTo(StorageErrorCategory.StaleOrInvalidCursor));
+
+        var gen2Cursor = timeline.SelectTail(TimelineWindowScope.Main, 5, 65536).EarlierCursor!;
+        timeline.AdvanceStoreEpoch();
+        Assert.That(Assert.Throws<StorageContractException>(() => timeline.ReadEarlier(gen2Cursor, 5, 65536))!.Category,
+                    Is.EqualTo(StorageErrorCategory.StaleOrInvalidCursor));
+
+        var gen3Cursor = timeline.SelectTail(TimelineWindowScope.Main, 5, 65536).EarlierCursor!;
+        timeline.MarkSessionDeleted();
+        Assert.That(Assert.Throws<StorageContractException>(() => timeline.ReadEarlier(gen3Cursor, 5, 65536))!.Category,
+                    Is.EqualTo(StorageErrorCategory.StaleOrInvalidCursor));
+    }
+
+    [Test]
+    public void R0ScaleBounds_CiteBehavioralEvidence_AndVerifyTargetRunFullAddressabilityOver400()
+    {
+        // 以下为生产契约常数核对；真实行为证据由 R0 规模测试提供（不将常数检查冒充行为验证）：
+        // - Catalog 50,000 硬上限及丢弃最旧 25% 行为：见 R0 SessionStorageBaselineBenchmarkTests.CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange
+        // - Desktop 单组 400 项 / 4 MiB 截断行为：见 R0 DesktopLongRunReachabilityBaselineTests（399/400/401、4 MiB ± 1 与 874 项生命周期）
+        Assert.That(SessionHistoryReader.MaxPageItems, Is.EqualTo(200));
+        Assert.That(SessionHistoryReader.MaxPageBytes, Is.EqualTo(8 * 1024 * 1024));
+        Assert.That(SessionHistoryCatalog.MaxCatalogEntries, Is.EqualTo(50_000));
+        Assert.That(TimelineWindowContractStore.MaxTurnCopyBytes, Is.EqualTo(8 * 1024 * 1024));
+
+        // 行为验证（TargetAddition）：目标单 Run 窗口对超过 Desktop 旧 400 项限制的 450 项全量双向可达
+        var store = new TimelineWindowContractStore("store-scale", new string('3', 32));
+        for (var i = 1; i <= 450; i++)
+            store.AppendEntry(i, 0, $"entry-{i:D4}", "t1", "run-450", null, "process", $"step {i}", $"body {i}");
+
+        var allReachable = new HashSet<string>(StringComparer.Ordinal);
+        var win = store.SelectTail(TimelineWindowScope.ForRun("run-450"), 100, 1024 * 1024);
+        foreach (var item in win.Items) allReachable.Add(item.DisplayEntryId);
+        while (win.HasEarlier)
+        {
+            win = store.ReadEarlier(win.EarlierCursor!, 100, 1024 * 1024);
+            foreach (var item in win.Items) allReachable.Add(item.DisplayEntryId);
+        }
+
+        Assert.That(allReachable.Count, Is.EqualTo(450));
+        Assert.That(allReachable.Contains("entry-0001"), Is.True);
+        Assert.That(allReachable.Contains("entry-0400"), Is.True);
+        Assert.That(allReachable.Contains("entry-0401"), Is.True);
+        Assert.That(allReachable.Contains("entry-0450"), Is.True);
+    }
+
+    private static void AssertWindowMatchesLegacy(
+        IReadOnlyList<SessionHistoryItem> legacy, IReadOnlyList<TimelineEntryRecord> target)
+    {
+        Assert.That(target.Count, Is.EqualTo(legacy.Count));
+        for (var i = 0; i < legacy.Count; i++)
+        {
+            Assert.That(target[i].DisplayEntryId, Is.EqualTo(legacy[i].Id), $"Row[{i}] DisplayEntryId mismatch.");
+            Assert.That(target[i].Kind, Is.EqualTo(legacy[i].Kind), $"Row[{i}] Kind mismatch.");
+            Assert.That(target[i].TurnId, Is.EqualTo(legacy[i].TurnId), $"Row[{i}] TurnId mismatch.");
+            Assert.That(target[i].RunId, Is.EqualTo(legacy[i].RunId), $"Row[{i}] RunId mismatch.");
+            Assert.That(target[i].FirstPosition.CommitPosition, Is.EqualTo(legacy[i].Sequence), $"Row[{i}] Sequence mismatch.");
+            Assert.That(target[i].BodyText, Is.EqualTo(legacy[i].Text), $"Row[{i}] BodyText mismatch.");
+            Assert.That(target[i].ReasoningText, Is.EqualTo(legacy[i].Reasoning), $"Row[{i}] ReasoningText mismatch.");
+        }
+    }
+}
