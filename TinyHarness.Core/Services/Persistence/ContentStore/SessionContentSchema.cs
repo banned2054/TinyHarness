@@ -93,7 +93,8 @@ internal static partial class SessionContentSchema
         "ix_protocol_message_session_idx",
         "ix_tool_call_unsettled_unknown",
         "ix_model_request_ended",
-        "ix_model_request_session"
+        "ix_model_request_session",
+        "ix_session_activity_keyset"
     ];
 
     internal static readonly string[] V3Triggers =

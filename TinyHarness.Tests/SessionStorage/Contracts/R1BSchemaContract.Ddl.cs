@@ -79,7 +79,8 @@ public static partial class R1BSchemaContract
         "ix_protocol_message_session_idx",
         "ix_tool_call_unsettled_unknown",
         "ix_model_request_ended",
-        "ix_model_request_session"
+        "ix_model_request_session",
+        "ix_session_activity_keyset"
     ];
 
     /// <summary>
@@ -611,6 +612,9 @@ public static partial class R1BSchemaContract
 
         CREATE INDEX ix_model_request_session
             ON model_request (session_id, started_utc, request_id);
+
+        CREATE INDEX ix_session_activity_keyset
+            ON session (last_activity_utc DESC, session_id ASC);
 
         CREATE TRIGGER trg_session_reject_tombstoned_insert
         BEFORE INSERT ON session

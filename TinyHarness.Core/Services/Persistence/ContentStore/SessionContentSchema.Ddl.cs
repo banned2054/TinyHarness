@@ -602,6 +602,9 @@ internal static partial class SessionContentSchema
         CREATE INDEX ix_model_request_session
             ON model_request (session_id, started_utc, request_id);
 
+        CREATE INDEX ix_session_activity_keyset
+            ON session (last_activity_utc DESC, session_id ASC);
+
         CREATE TRIGGER trg_session_reject_tombstoned_insert
         BEFORE INSERT ON session
         WHEN EXISTS (SELECT 1 FROM session_tombstone WHERE session_id = NEW.session_id)
