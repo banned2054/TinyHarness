@@ -47,6 +47,903 @@ internal sealed class SqliteContractStorageParticipant : IContractStoragePartici
     private const string MetaStateContentId = "meta-session-state";
     private const string MetaMsgPresenceContentId = "meta-msg-presence";
 
+    /// <summary>
+    ///     <para>
+    ///         将磁盘 JSONL 日志导入隔离 SQLite v3 工作区并提交；返回可释放工作区供窗口查询、游标与 EXPLAIN 直接复用。
+    ///     </para>
+    ///     <para>
+    ///         Imports the on-disk JSONL journal into an isolated SQLite v3 workspace and commits it; returns the disposable
+    ///         workspace for direct window, cursor, and EXPLAIN verification.
+    ///     </para>
+    /// </summary>
+    internal async Task<R2CTestWorkspace> ImportAsync(
+        string storeDirectory, string sessionId, ContextOptions? contextOptions, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var journalPath = Path.Combine(storeDirectory, $"{sessionId}{SessionStoreWriter.LogFileSuffix}");
+        RawJournalSource rawSource;
+        try
+        {
+            rawSource = RawJournalSourceLoader.LoadFromFile(journalPath, sessionId);
+        }
+        catch (StorageContractException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or ArgumentException)
+        {
+            throw new StorageContractException(StorageErrorCategory.DataCorruption, $"Failed to load journal: {ex.Message}", ex);
+        }
+
+        if (rawSource.HasTrailingPartialLine)
+            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                               "Strict target mapping rejects trailing incomplete JSONL line.");
+        if (rawSource.Batches.Count == 0)
+            throw new StorageContractException(StorageErrorCategory.DataCorruption, "Journal contains no committed batches.");
+        if (!IsHex32(rawSource.ExpectedSessionId))
+            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                               $"Invalid expected session ID '{rawSource.ExpectedSessionId}'.");
+
+        var ws = await R2CTestWorkspace.CreateAsync().ConfigureAwait(false);
+        try
+        {
+            await using (var writeConn = await ws.OpenAsync().ConfigureAwait(false))
+            {
+                using var tx = ws.Database.BeginVerifiedV3WriteTransaction(writeConn);
+                try
+                {
+                    ImportBatches(writeConn, tx, ws.Database, rawSource, contextOptions, cancellationToken);
+                    tx.Commit();
+                }
+                catch (StorageContractException)
+                {
+                    tx.Rollback();
+                    throw;
+                }
+                catch (SessionContentStoreException ex)
+                {
+                    tx.Rollback();
+                    throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                       $"SQLite content store rejected import: {ex.Message}", ex);
+                }
+                catch (SessionStoreDatabaseException ex)
+                {
+                    tx.Rollback();
+                    throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                       $"SQLite store rejected import: {ex.Message}", ex);
+                }
+                catch (SqliteException ex)
+                {
+                    tx.Rollback();
+                    throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                       $"SQLite constraint failed during import: {ex.Message}", ex);
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+            }
+            return ws;
+        }
+        catch (Exception importError)
+        {
+            try
+            {
+                await ws.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception cleanupError)
+            {
+                throw new AggregateException("SQLite import failed and workspace cleanup failed.", importError, cleanupError);
+            }
+            throw;
+        }
+    }
+
+    private static void ImportBatches(
+        SqliteConnection          connection,
+        SqliteTransaction         tx,
+        SessionContentDatabase    database,
+        RawJournalSource          raw,
+        ContextOptions?           legacyContextOptions,
+        CancellationToken         cancellationToken)
+    {
+        _ = database;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var sid = raw.ExpectedSessionId;
+
+        string seedWorkspace = "import-seed";
+        string seedModelId = "import-seed-model";
+        foreach (var b0 in raw.Batches)
+        {
+            var idRec = b0.Records.FirstOrDefault(r => r.Kind == "identity");
+            if (idRec is not null)
+            {
+                var seedId = idRec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogIdentity);
+                if (seedId is not null)
+                {
+                    seedWorkspace = seedId.WorkspaceRoot;
+                    seedModelId = seedId.Model?.ModelId ?? seedModelId;
+                }
+                break;
+            }
+        }
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO session (session_id, workspace_root, initial_model_id, title, title_pending_generation,
+                                     last_commit_position, complete_protocol_boundary, acknowledged_through_commit_position,
+                                     created_utc, updated_utc, last_activity_utc)
+                VALUES ($sid, $ws, $m, NULL, 1, 0, 0, 0, $now, $now, $now);
+                """;
+            cmd.Parameters.AddWithValue("$sid", sid);
+            cmd.Parameters.AddWithValue("$ws", seedWorkspace);
+            cmd.Parameters.AddWithValue("$m", seedModelId);
+            cmd.Parameters.AddWithValue("$now", now);
+            cmd.ExecuteNonQuery();
+        }
+
+        var converter = new LegacyRunSnapshotConverter();
+        var migratedToolFacts = new Dictionary<LegacyToolKey, MigratedToolFactProjection>();
+        var seenBatchIds = new HashSet<string>(StringComparer.Ordinal);
+        SessionLogIdentity? identity = null;
+        var title = new SessionTitle();
+        string? projectId = null;
+        var projectAssignment = SessionProjectAssignmentState.PendingInitialization;
+        var modelSelections = new List<SessionModelSelection>();
+        LegacyPermissionSelection? legacyPermission = null;
+        SessionPermissionSelectionV2? permissionV2 = null;
+        PermissionMigrationRecord? permissionMigration = null;
+        var imageInputs = new Dictionary<Guid, SessionImageInputFact>();
+        var canonicalImageInputs = new HashSet<Guid>();
+        var imageObservations = new Dictionary<Guid, SessionImageObservation>();
+        var turns = new List<SessionLogTurn>();
+        var imageTurnPositions = new Dictionary<Guid, (long Sequence, int RecordIndex, SessionLogTurn Turn)>();
+        var boundImageHistoryIds = new HashSet<Guid>();
+        var runsById = new Dictionary<string, (string TurnId, PersistedRun Run)>(StringComparer.Ordinal);
+        var runInsertionOrder = new List<string>();
+        var messages = new List<PersistedMessage>();
+        var msgPresenceMasks = new List<int>();
+        var amendments = new Dictionary<string, RunAmendment>(StringComparer.Ordinal);
+        var workItems = new Dictionary<string, SessionWorkItem>(StringComparer.Ordinal);
+        var projectInstructions = new List<ProjectInstructionRecord>();
+        var checkpoints = new List<SessionLogCheckpoint>();
+        var audits = new List<(long Sequence, int RecordIndex, AuditRecord Record)>();
+
+
+        var activeIntentRunIds = new HashSet<string>(StringComparer.Ordinal);
+        long acknowledgedThroughCommitPosition = 0;
+        string? pendingInspectionReason = null;
+        var lastStateWasExecutionIntent = false;
+        DateTimeOffset? inspectionAcknowledgedUtc = null;
+
+        for (var batchIdx = 0; batchIdx < raw.Batches.Count; batchIdx++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var batch = raw.Batches[batchIdx];
+            RawJournalSourceLoader.ValidateBatchEnvelope(
+                new SessionLogBatch
+                {
+                    Format     = SessionLogFormat.FormatName,
+                    SessionId  = batch.SessionId,
+                    Sequence   = batch.Sequence,
+                    BatchId    = batch.BatchId,
+                    WrittenUtc = batch.WrittenUtc,
+                    Records    = batch.Records
+                },
+                raw.ExpectedSessionId, batchIdx + 1L, seenBatchIds, batchIdx + 1);
+
+            InsertCommitBatch(connection, tx, sid, batch);
+
+            var batchHasExecutionIntent = false;
+            var batchUnfinishedRunIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var rec in batch.Records)
+            {
+                if (rec.Kind == "session-state")
+                {
+                    var st = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogSessionState);
+                    if (st is { ExecutionIntent: true }) batchHasExecutionIntent = true;
+                }
+                else if (rec.Kind == "run")
+                {
+                    var lr = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogRun);
+                    if (lr?.Run is { Status: null, Id: { } unfinishedRunId }) batchUnfinishedRunIds.Add(unfinishedRunId);
+                }
+            }
+            if (batchHasExecutionIntent && batchUnfinishedRunIds.Count > 1)
+                throw new StorageContractException(
+                    StorageErrorCategory.IdentityOrOwnershipConflict,
+                    $"Batch {batch.Sequence} carries executionIntent=true across multiple unfinished runs ({string.Join(", ", batchUnfinishedRunIds)}); cross-run intent broadcast is forbidden.");
+
+            var slot = 0;
+            for (var recIdx = 0; recIdx < batch.Records.Count; recIdx++)
+            {
+                var rec = batch.Records[recIdx];
+                if (!TargetContractMappingParticipant.Frozen22KindDispositions.TryGetValue(rec.Kind, out _))
+                    throw new StorageContractException(StorageErrorCategory.UnsupportedVersion,
+                                                       $"Unknown required record kind '{rec.Kind}' at sequence {batch.Sequence}.");
+
+                switch (rec.Kind)
+                {
+                    case "checkpoint":
+                        throw new StorageContractException(StorageErrorCategory.UnsupportedVersion,
+                                                           "Legacy seven-field 'checkpoint' record is explicitly rejected and never migrated.");
+
+                    case "identity":
+                    {
+                        if (identity is not null || batch.Sequence != 1)
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Duplicate or misplaced identity record.");
+                        identity = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogIdentity)
+                                   ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null identity.");
+                        if (identity.Id != sid || identity.Model is null)
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Identity session ID or model mismatch.");
+                        UpsertFixedBlob(connection, tx, sid, MetaIdentityContentId, "protocol_opaque", "meta:identity",
+                                        JsonSerializer.Serialize(identity, SessionLogJsonContext.Default.SessionLogIdentity), now);
+                        break;
+                    }
+
+                    case "model-selection":
+                    {
+                        var sel = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionModelSelection)
+                                  ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null model-selection.");
+                        sel.Validate();
+                        var prevSel = modelSelections.LastOrDefault();
+                        if (!sel.IsLegacySchema && sel.PreviousRevision != (prevSel?.Revision ?? 0))
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Invalid model selection predecessor revision.");
+                        if (sel.Revision != (prevSel?.Revision ?? 0) + 1)
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Model selection revisions must be contiguous.");
+                        modelSelections.Add(sel);
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "model-selection", sel.Revision,
+                                           JsonSerializer.Serialize(sel, SessionLogJsonContext.Default.SessionModelSelection));
+                        break;
+                    }
+
+                    case "permission-selection":
+                    {
+                        var schemaName = rec.Payload.TryGetProperty("schema", out var sp) ? sp.GetString() : null;
+                        var expectedPermRev = Math.Max(legacyPermission?.Revision ?? 0, permissionV2?.Revision ?? 0) + 1;
+                        string json;
+                        long rev;
+                        if (schemaName == SessionPermissionSelectionV2.CurrentSchema)
+                        {
+                            var pv2 = rec.Payload.Deserialize(PermissionPersistenceJsonContext.Default.SessionPermissionSelectionV2)
+                                      ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null permission-selection/2.");
+                            pv2.Validate();
+                            if (pv2.Revision != expectedPermRev)
+                                throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                                   "Permission selection revisions must be contiguous.");
+                            permissionV2 = pv2;
+                            json = JsonSerializer.Serialize(pv2, PermissionPersistenceJsonContext.Default.SessionPermissionSelectionV2);
+                            rev = pv2.Revision;
+                        }
+                        else
+                        {
+                            var pv1 = rec.Payload.Deserialize(PermissionPersistenceJsonContext.Default.LegacyPermissionSelection)
+                                      ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null permission-selection/1.");
+                            pv1.Validate();
+                            if (pv1.Revision != expectedPermRev)
+                                throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                                   "Permission selection revisions must be contiguous.");
+                            legacyPermission = pv1;
+                            json = JsonSerializer.Serialize(pv1, PermissionPersistenceJsonContext.Default.LegacyPermissionSelection);
+                            rev = pv1.Revision;
+                        }
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "permission-selection", rev, json);
+                        break;
+                    }
+
+                    case "permission-migration":
+                    {
+                        if (permissionMigration is not null)
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption, "Duplicate permission-migration.");
+                        var mig = rec.Payload.Deserialize(PermissionPersistenceJsonContext.Default.PermissionMigrationRecord)
+                                  ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null permission-migration.");
+                        mig.Validate();
+                        var latestRev = Math.Max(legacyPermission?.Revision ?? 0, permissionV2?.Revision ?? 0);
+                        if (mig.Revision != latestRev && mig.Revision != latestRev + 1)
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Permission migration revision mismatch.");
+                        permissionMigration = mig;
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "permission-migration", mig.Revision,
+                                           JsonSerializer.Serialize(mig, PermissionPersistenceJsonContext.Default.PermissionMigrationRecord));
+                        break;
+                    }
+
+                    case "permission-grant-event":
+                    {
+                        var ge = rec.Payload.Deserialize(PermissionPersistenceJsonContext.Default.PermissionGrantEventRecord)
+                                 ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null permission-grant-event.");
+                        ge.Validate();
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "permission-grant-event", null,
+                                           JsonSerializer.Serialize(ge, PermissionPersistenceJsonContext.Default.PermissionGrantEventRecord));
+                        break;
+                    }
+
+                    case "user-input":
+                    {
+                        var imgFact = rec.Payload.Deserialize(SessionImageJsonContext.Default.SessionImageInputFact)
+                                      ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null user-input.");
+                        var imgText = imgFact.ValidateAndGetText();
+                        if (recIdx + 1 >= batch.Records.Count)
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "user-input must be immediately followed by turn or run-amendment.");
+                        var nextRec = batch.Records[recIdx + 1];
+                        var adjacentValid = false;
+                        if (imgFact.AmendmentId is null && nextRec.Kind == "turn")
+                        {
+                            var nextTurn = nextRec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogTurn);
+                            adjacentValid = nextTurn is not null && nextTurn.Id == imgFact.TurnId &&
+                                            nextTurn.ImageInputId == imgFact.Input.Id && nextTurn.UserInput == imgText;
+                        }
+                        else if (imgFact.AmendmentId is not null && nextRec.Kind == "run-amendment")
+                        {
+                            var nextAmend = nextRec.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment);
+                            adjacentValid = nextAmend is not null && nextAmend.Id == imgFact.AmendmentId &&
+                                            nextAmend.TurnId == imgFact.TurnId && nextAmend.ImageInputId == imgFact.Input.Id &&
+                                            nextAmend.Text == imgText && nextAmend.DisplayText == imgText;
+                        }
+                        if (!adjacentValid)
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "user-input does not match its adjacent turn or run-amendment.");
+                        if (!imageInputs.TryAdd(imgFact.Input.Id, imgFact))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               $"Duplicate image input ID '{imgFact.Input.Id}'.");
+                        InsertImageInput(connection, tx, sid, imgFact, batch.Sequence, now);
+                        UpsertFixedBlob(connection, tx, sid, $"imgfact-{imgFact.Input.Id:N}", "project_instructions", $"imgf:{imgFact.Input.Id:N}",
+                                        JsonSerializer.Serialize(imgFact, SessionImageJsonContext.Default.SessionImageInputFact), now);
+                        break;
+                    }
+
+                    case SessionImageObservation.Kind:
+                    {
+                        var obs = SessionImageObservation.Read(rec.Payload);
+                        if (!runsById.ContainsKey(obs.RunId) ||
+                            obs.Images.Any(img => !canonicalImageInputs.Contains(img.InputId) ||
+                                                  !imageInputs[img.InputId].Input.Attachments.Any(att =>
+                                                      att.Id == img.ImageId && att.Sha256 == img.Sha256 && att.Number == img.Number)))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Image observation references unknown run or image source.");
+                        if (imageObservations.TryGetValue(obs.Id, out var prevObs) &&
+                            (prevObs.Status != ImageObservationStatus.Unknown ||
+                             prevObs.Key != obs.Key || prevObs.RunId != obs.RunId ||
+                             prevObs.ToolCallId != obs.ToolCallId || prevObs.McpInvocationId != obs.McpInvocationId))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Image observation mutated immutable identity or settled status.");
+                        imageObservations[obs.Id] = obs;
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "image-observation", null,
+                                           JsonSerializer.Serialize(obs, ImageObservationJsonContext.Default.SessionImageObservation));
+                        break;
+                    }
+
+                    case "turn":
+                    {
+                        var turn = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogTurn)
+                                   ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null turn.");
+                        if (turns.Any(t => t.Id == turn.Id))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               $"Duplicate turn '{turn.Id}'.");
+                        if (turn.ImageInputId is not null && (recIdx == 0 || batch.Records[recIdx - 1].Kind != "user-input"))
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Image turn must immediately follow user-input.");
+                        turns.Add(turn);
+                        if (turn.ImageInputId is { } turnImgId)
+                            imageTurnPositions[turnImgId] = (batch.Sequence, recIdx, turn);
+
+                        var cid = PutBlob(connection, tx, sid, SessionContentSourceScope.UserInput, $"turn:{turn.Id}", turn.UserInput, now);
+                        Exec(connection, tx, """
+                            INSERT INTO session_turn (session_id, turn_id, turn_order, user_input_content_id, image_input_id, created_commit_pos, created_utc)
+                            VALUES ($sid, $tid, $ord, $cid, $img, $pos, $now);
+                            """,
+                            ("$sid", sid), ("$tid", turn.Id), ("$ord", turns.Count - 1),
+                            ("$cid", cid), ("$img", turn.ImageInputId is { } img ? img.ToString("N") : DBNull.Value),
+                            ("$pos", batch.Sequence), ("$now", batch.WrittenUtc.ToUnixTimeMilliseconds()));
+                        break;
+                    }
+
+                    case "run":
+                    {
+                        var logRun = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogRun)
+                                     ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null run.");
+                        if (turns.All(t => t.Id != logRun.TurnId))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               $"Run '{logRun.Run.Id}' references unknown turn '{logRun.TurnId}'.");
+                        if (runsById.TryGetValue(logRun.Run.Id, out var existingRunEntry))
+                        {
+                            if (existingRunEntry.TurnId != logRun.TurnId)
+                                throw new StorageContractException(
+                                    StorageErrorCategory.IdentityOrOwnershipConflict,
+                                    $"Run '{logRun.Run.Id}' belongs to turn '{existingRunEntry.TurnId}', cannot be reused in turn '{logRun.TurnId}'.");
+                        }
+
+                        var intentSignal = batchHasExecutionIntent && logRun.Run.Status is null
+                            ? LegacyIntentSignal.ExplicitBatchIntent
+                            : logRun.Run.Status is null && activeIntentRunIds.Contains(logRun.Run.Id)
+                                ? LegacyIntentSignal.SameRunDeduplicatedIntent
+                                : LegacyIntentSignal.None;
+                        if (intentSignal == LegacyIntentSignal.ExplicitBatchIntent)
+                            activeIntentRunIds.Add(logRun.Run.Id);
+                        else if (intentSignal == LegacyIntentSignal.None)
+                            activeIntentRunIds.Remove(logRun.Run.Id);
+
+                        var runFacts = converter.ConvertRunSnapshot(logRun.TurnId, logRun.Run, batch.Sequence, intentSignal);
+                        if (!runsById.ContainsKey(logRun.Run.Id))
+                            runInsertionOrder.Add(logRun.Run.Id);
+                        runsById[logRun.Run.Id] = (logRun.TurnId, logRun.Run);
+
+                        UpsertRunRow(connection, tx, sid, logRun.TurnId, logRun.Run, batch.Sequence);
+
+                        var callsByKey = new Dictionary<LegacyToolKey, PersistedToolCallRecord>();
+                        foreach (var tc in logRun.Run.ToolCalls ?? [])
+                        {
+                            var tKey = LegacyToolKey.From(logRun.Run.Id, tc.InvocationId, tc.CallId);
+                            if (!callsByKey.TryAdd(tKey, tc))
+                                throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                                   $"Duplicate tool call key '{tKey}' in run snapshot '{logRun.Run.Id}'.");
+                        }
+
+                        var factKeysInSnapshot = new HashSet<LegacyToolKey>();
+                        foreach (var fact in runFacts)
+                        {
+                            if (fact.FactKind is not ("tool.intent" or "tool.snapshot-initial" or "tool.state-changed"))
+                                continue;
+                            var tKey = LegacyToolKey.From(logRun.Run.Id, fact.InvocationId, fact.CallId!);
+                            if (!callsByKey.TryGetValue(tKey, out var tc))
+                                throw new StorageContractException(
+                                    StorageErrorCategory.DataCorruption,
+                                    $"Incremental fact '{fact.FactKind}' for '{tKey}' has no matching call in run snapshot '{logRun.Run.Id}'.");
+                            factKeysInSnapshot.Add(tKey);
+
+                            var outcome = TargetContractMappingParticipant.ParseOutcomeState(tc.State);
+                            var hasIntent = fact.FactKind == "tool.intent" ||
+                                            (migratedToolFacts.TryGetValue(tKey, out var existingFact) && existingFact.HasDurableIntent);
+                            long? lastUnknownPos = migratedToolFacts.TryGetValue(tKey, out var prevFact)
+                                ? prevFact.LastUnknownCommitPosition
+                                : null;
+                            if (tc.SideEffects && outcome == ToolOutcomeState.UnknownResult)
+                                lastUnknownPos = batch.Sequence;
+
+                            var mf = new MigratedToolFactProjection(
+                                Key: tKey,
+                                TurnId: logRun.TurnId,
+                                InvocationId: tc.InvocationId,
+                                CallId: tc.CallId,
+                                ToolName: tc.ToolName,
+                                Capability: tc.Capability,
+                                SideEffects: tc.SideEffects,
+                                OutcomeState: outcome,
+                                BusinessSucceeded: prevFact?.BusinessSucceeded,
+                                ResultContent: prevFact?.ResultContent,
+                                Stdout: prevFact?.Stdout,
+                                Stderr: prevFact?.Stderr,
+                                PatchChanges: prevFact?.PatchChanges,
+                                Approval: tc.Approval,
+                                NotStartedReason: tc.NotStartedReason,
+                                PreparationError: tc.PreparationError,
+                                HasDurableIntent: hasIntent,
+                                LastUnknownCommitPosition: lastUnknownPos,
+                                RequiresInspection: false);
+                            migratedToolFacts[tKey] = mf;
+                        }
+
+                        SyncRunSummaryToolCalls(connection, tx, sid, logRun.Run.Id, logRun.TurnId,
+                            logRun.Run.ToolCalls ?? [], migratedToolFacts, batch.Sequence, now);
+                        break;
+                    }
+                    case "message":
+                    {
+                        var logMsg = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogMessage)
+                                     ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null message.");
+                        var pMsg = logMsg.Message
+                                   ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null message body.");
+                        pMsg.ValidateTextItems();
+                        if (pMsg.Reasoning is not null)
+                        {
+                            foreach (var r in pMsg.Reasoning)
+                                if (!string.Equals(PersistedReasoning.ComputeOpaqueHash(r.ProtectedData, r.ItemId),
+                                                   r.OpaqueHash, StringComparison.Ordinal))
+                                    throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                                       "Opaque reasoning hash mismatch (payload redacted).");
+                        }
+                        if (pMsg.ImageInputId is { } msgImgId)
+                        {
+                            if (pMsg.Role != nameof(ChatRole.User) ||
+                                !imageInputs.TryGetValue(msgImgId, out var matchedFact) ||
+                                pMsg.Content != matchedFact.ValidateAndGetText() ||
+                                !canonicalImageInputs.Add(msgImgId))
+                                throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                                   "Invalid canonical image input binding.");
+                            pMsg = pMsg with { ImageInput = matchedFact };
+                        }
+                        var msgIndex = messages.Count;
+                        messages.Add(pMsg);
+                        InsertProtocolMessage(connection, tx, sid, msgIndex, pMsg, batch.Sequence, ref slot, now);
+                        var mask = (pMsg.ToolCalls is not null ? 1 : 0) |
+                                   (pMsg.TextItems is not null ? 2 : 0) |
+                                   (pMsg.Reasoning is not null ? 4 : 0);
+                        msgPresenceMasks.Add(mask);
+                        break;
+                    }
+
+                    case "run-amendment":
+                    {
+                        var amend = rec.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment)
+                                    ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null run-amendment.");
+                        amend.Validate();
+                        if (!runsById.ContainsKey(amend.RunId))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Amendment references unknown run.");
+                        if (amendments.TryGetValue(amend.Id, out var priorAmend))
+                        {
+                            if (priorAmend.CanonicalMessageIndex is not null ||
+                                amend.CanonicalMessageIndex is null ||
+                                priorAmend with { CanonicalMessageIndex = amend.CanonicalMessageIndex } != amend)
+                                throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                                   "Amendment rewritten or applied more than once.");
+                        }
+                        else if (amend.CanonicalMessageIndex is not null)
+                        {
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Applied amendment lacks prior acceptance record.");
+                        }
+                        if (amend.ImageInputId is { } amendImgId)
+                        {
+                            if (!imageInputs.TryGetValue(amendImgId, out var aFact) ||
+                                aFact.AmendmentId != amend.Id || aFact.TurnId != amend.TurnId)
+                                throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                                   "Amendment image input mismatch.");
+                            amend = amend with { ImageInput = aFact };
+                        }
+                        if (amend.CanonicalMessageIndex is { } aIdx &&
+                            (aIdx >= messages.Count || messages[aIdx].Role != nameof(ChatRole.User) ||
+                             messages[aIdx].Content != amend.Text))
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Amendment canonical message binding mismatch.");
+                        amendments[amend.Id] = amend;
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "run-amendment", null,
+                                           JsonSerializer.Serialize(amend, SessionLogJsonContext.Default.RunAmendment));
+                        break;
+                    }
+
+                    case "work-item":
+                    {
+                        var wi = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionWorkItem)
+                                 ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null work-item.");
+                        wi.Validate();
+                        if (turns.All(t => t.Id != wi.SourceTurnId) || !runsById.ContainsKey(wi.UpdatedRunId) ||
+                            wi.EvidenceMessageIndexes.Any(idx => idx >= messages.Count || messages[idx].Role != nameof(ChatRole.Tool)))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Work item references unknown source or non-tool evidence.");
+                        if (workItems.TryGetValue(wi.Id, out var priorWi))
+                        {
+                            if (priorWi.SourceTurnId != wi.SourceTurnId || wi.Revision != priorWi.Revision + 1)
+                                throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                                   "Work item revision chain mismatch.");
+                        }
+                        else if (wi.Revision != 1 || workItems.Count >= 128)
+                        {
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Invalid initial work-item revision or limit exceeded.");
+                        }
+                        workItems[wi.Id] = wi;
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "work-item", wi.Revision,
+                                           JsonSerializer.Serialize(wi, SessionLogJsonContext.Default.SessionWorkItem));
+                        break;
+                    }
+
+                    case "project-instructions":
+                    {
+                        var pi = rec.Payload.Deserialize(SessionLogJsonContext.Default.ProjectInstructionRecord)
+                                 ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null project-instructions.");
+                        if (pi.Schema != "tinyharness.project-instructions/1" ||
+                            pi.Action is not ("rules-applied" or "scopes-tracked"))
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                               "Invalid project-instructions schema or action.");
+                        if (pi.Action == "scopes-tracked")
+                        {
+                            var prevPi = projectInstructions.LastOrDefault()
+                                         ?? throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                                               "scopes-tracked lacks prior rules-applied snapshot.");
+                            pi = pi with
+                            {
+                                Snapshot = pi.Snapshot with
+                                {
+                                    Documents = prevPi.Snapshot.Documents,
+                                    Omissions = prevPi.Snapshot.Omissions
+                                }
+                            };
+                        }
+                        projectInstructions.Add(pi);
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "project-instructions", null,
+                                           JsonSerializer.Serialize(pi, SessionLogJsonContext.Default.ProjectInstructionRecord));
+                        break;
+                    }
+
+                    case "compaction-checkpoint":
+                    {
+                        var cp = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogCheckpoint)
+                                 ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null compaction-checkpoint.");
+                        if (cp.HasState && (cp.State is null || cp.State.Schema != CompactionState.CurrentSchema ||
+                                            string.IsNullOrWhiteSpace(cp.State.Summary)))
+                            throw new StorageContractException(StorageErrorCategory.UnsupportedVersion,
+                                                               "Invalid compaction-checkpoint schema or summary.");
+                        if (cp.ModelSelectionRevision is { } cpRev && modelSelections.All(s => s.Revision != cpRev))
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Compaction checkpoint references unknown model selection.");
+                        if (cp.HasState)
+                        {
+                            var cpOptions = modelSelections.FirstOrDefault(s => s.Revision == cp.ModelSelectionRevision)?.Context
+                                         ?? modelSelections.FirstOrDefault()?.Context
+                                         ?? legacyContextOptions;
+                            TargetContractMappingParticipant.ValidateCheckpointAgainstMessages(cp, messages, projectInstructions, cpOptions);
+                        }
+                        checkpoints.Add(cp);
+
+                        var ordinal = checkpoints.Count;
+                        Exec(connection, tx, "UPDATE context_checkpoint SET status = 'superseded' WHERE session_id = $sid AND status = 'active';",
+                            ("$sid", sid));
+                        var summaryCid = PutBlob(connection, tx, sid, SessionContentSourceScope.CompactionSummary,
+                                                 $"cp:{batch.Sequence}:{recIdx}",
+                                                 JsonSerializer.Serialize(cp, SessionLogJsonContext.Default.SessionLogCheckpoint), now);
+                        var cpEventId = ReserveSlot(connection, tx, sid, batch.Sequence, ref slot, "context_checkpoint");
+                        var foldStartDb = Math.Max(0, cp.FoldStartMessageIndex);
+                        var foldEndDb = Math.Max(foldStartDb + 1, cp.FoldEndMessageIndex);
+                        Exec(connection, tx, """
+                            INSERT INTO context_checkpoint (session_id, checkpoint_id, checkpoint_ordinal,
+                                fold_start_message_index, fold_end_message_index, model_selection_revision,
+                                summary_content_id, status, created_commit_pos, created_event_index, event_id)
+                            VALUES ($sid, $cid, $ord, $fs, $fe, $mrev, $sum, 'active', $pos, $eidx, $eid);
+                            """,
+                            ("$sid", sid), ("$cid", $"cp-{ordinal}"), ("$ord", ordinal), ("$fs", foldStartDb), ("$fe", foldEndDb),
+                            ("$mrev", cp.ModelSelectionRevision is { } rev ? rev : DBNull.Value),
+                            ("$sum", summaryCid), ("$pos", batch.Sequence), ("$eidx", SlotIndexFromId(cpEventId)), ("$eid", cpEventId));
+                        break;
+                    }
+
+                    case "session-state":
+                    {
+                        var st = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogSessionState)
+                                 ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null session-state.");
+                        lastStateWasExecutionIntent = st.ExecutionIntent;
+                        pendingInspectionReason = st.PendingInspectionReason;
+                        inspectionAcknowledgedUtc = st.InspectionAcknowledgedUtc;
+                        if (st.InspectionAcknowledgedUtc is not null)
+                            acknowledgedThroughCommitPosition = batch.Sequence;
+                        break;
+                    }
+
+                    case "project-binding":
+                    {
+                        var boundPid = SessionLogProjectBinding.Parse(rec.Payload);
+                        if (projectId is not null || projectAssignment != SessionProjectAssignmentState.PendingInitialization)
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Duplicate or conflicting project-binding.");
+                        projectId = boundPid;
+                        projectAssignment = SessionProjectAssignmentState.Project;
+                        break;
+                    }
+
+                    case "project-assignment":
+                        SessionLogProjectAssignment.ValidateNoProject(rec.Payload);
+                        if (projectId is not null || projectAssignment != SessionProjectAssignmentState.PendingInitialization)
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Duplicate or conflicting project-assignment.");
+                        projectAssignment = SessionProjectAssignmentState.NoProject;
+                        break;
+
+                    case "project-unassignment":
+                    {
+                        var unPid = SessionLogProjectUnassignment.Parse(rec.Payload);
+                        if (projectAssignment != SessionProjectAssignmentState.Project || projectId != unPid)
+                            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                                               "Mismatched project-unassignment.");
+                        projectId = null;
+                        projectAssignment = SessionProjectAssignmentState.NoProject;
+                        break;
+                    }
+
+                    case "session-title":
+                    {
+                        var t = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionTitle)
+                                ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null session-title.");
+                        t.Validate();
+                        if (t.Name is not null || title.Name is null)
+                        {
+                            title = t;
+                            Exec(connection, tx, "UPDATE session SET title = $name, title_pending_generation = $pend WHERE session_id = $sid;",
+                                ("$name", title.Name is null ? DBNull.Value : title.Name), ("$pend", title.Pending ? 1 : 0), ("$sid", sid));
+                            InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "session-title", null,
+                                               JsonSerializer.Serialize(title, SessionLogJsonContext.Default.SessionTitle));
+                        }
+                        break;
+                    }
+
+                    case "audit":
+                    {
+                        var audit = rec.Payload.Deserialize(PersistenceJsonContext.Default.AuditRecord)
+                                    ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null audit.");
+                        if (string.IsNullOrWhiteSpace(audit.RunId) || string.IsNullOrWhiteSpace(audit.Kind))
+                            throw new StorageContractException(StorageErrorCategory.DataCorruption, "Invalid audit record.");
+                        audits.Add((batch.Sequence, recIdx, audit));
+                        InsertControlEvent(connection, tx, sid, batch.Sequence, ref slot, "audit", null, rec.Payload.GetRawText());
+                        break;
+                    }
+
+                    case "history":
+                    {
+                        var hItem = rec.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                                    ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null history.");
+                        hItem = hItem.WithImageInputDisplayId();
+                        if (hItem.ImageInput is { } boundImg) boundImageHistoryIds.Add(boundImg.Id);
+
+                        if (hItem.Kind == SessionHistoryKind.Tool)
+                        {
+                            var corr = converter.ConvertToolHistoryItem(hItem, batch.Sequence);
+                            if (hItem.RunId is not null && runsById.TryGetValue(hItem.RunId, out var trackedRun))
+                            {
+                                var updatedCalls = (trackedRun.Run.ToolCalls ?? []).ToList();
+                                var matchIdx = updatedCalls.FindIndex(c =>
+                                    hItem.InvocationId is not null
+                                        ? c.InvocationId == hItem.InvocationId
+                                        : c.InvocationId is null && c.CallId == hItem.CallId);
+                                var isSideEffect = hItem.Capability is not null && !ToolCapabilities.IsReadOnly(hItem.Capability);
+                                var reconciledCall = new PersistedToolCallRecord
+                                {
+                                    CallId = hItem.CallId ?? string.Empty,
+                                    InvocationId = corr.ResolvedInvocationId,
+                                    ToolName = hItem.ToolName ?? string.Empty,
+                                    Capability = hItem.Capability,
+                                    SideEffects = isSideEffect,
+                                    Summary = hItem.Summary ?? string.Empty,
+                                    PreparationError = hItem.PreparationError,
+                                    NotStartedReason = hItem.NotStartedReason,
+                                    Approval = hItem.Approval,
+                                    State = hItem.State ?? string.Empty
+                                };
+                                if (matchIdx >= 0) updatedCalls[matchIdx] = reconciledCall;
+                                else updatedCalls.Add(reconciledCall);
+                                runsById[hItem.RunId] = (trackedRun.TurnId, trackedRun.Run with { ToolCalls = updatedCalls });
+
+                                var resolvedKey = LegacyToolKey.From(hItem.RunId, corr.ResolvedInvocationId, hItem.CallId!);
+                                var legacyFallbackKey = LegacyToolKey.From(hItem.RunId, null, hItem.CallId!);
+                                MigratedToolFactProjection? prevFact = null;
+                                if (migratedToolFacts.TryGetValue(resolvedKey, out var exactPrev))
+                                    prevFact = exactPrev;
+                                else if (corr.UsedOneSidedFallback && migratedToolFacts.TryGetValue(legacyFallbackKey, out var fallbackPrev))
+                                {
+                                    prevFact = fallbackPrev;
+                                    migratedToolFacts.Remove(legacyFallbackKey);
+                                }
+
+                                var outcome = TargetContractMappingParticipant.ParseOutcomeState(hItem.State!);
+                                long? lastUnknownPos = prevFact?.LastUnknownCommitPosition;
+                                if (isSideEffect && outcome == ToolOutcomeState.UnknownResult)
+                                    lastUnknownPos = batch.Sequence;
+
+                                var mf = new MigratedToolFactProjection(
+                                    Key: resolvedKey,
+                                    TurnId: hItem.TurnId,
+                                    InvocationId: corr.ResolvedInvocationId,
+                                    CallId: hItem.CallId!,
+                                    ToolName: hItem.ToolName ?? prevFact?.ToolName ?? string.Empty,
+                                    Capability: hItem.Capability ?? prevFact?.Capability,
+                                    SideEffects: isSideEffect,
+                                    OutcomeState: outcome,
+                                    BusinessSucceeded: hItem.Succeeded,
+                                    ResultContent: hItem.Text,
+                                    Stdout: hItem.Stdout,
+                                    Stderr: hItem.Stderr,
+                                    PatchChanges: hItem.PatchChanges?.ToArray(),
+                                    Approval: hItem.Approval ?? prevFact?.Approval,
+                                    NotStartedReason: hItem.NotStartedReason ?? prevFact?.NotStartedReason,
+                                    PreparationError: hItem.PreparationError ?? prevFact?.PreparationError,
+                                    HasDurableIntent: prevFact?.HasDurableIntent ?? false,
+                                    LastUnknownCommitPosition: lastUnknownPos,
+                                    RequiresInspection: false);
+                                migratedToolFacts[resolvedKey] = mf;
+
+                                SyncRunSummaryToolCalls(connection, tx, sid, hItem.RunId, trackedRun.TurnId,
+                                    updatedCalls, migratedToolFacts, batch.Sequence, now);
+                            }
+                        }
+
+                        WriteTimelineRow(connection, tx, sid, batch.Sequence, recIdx, hItem.Id, hItem.Kind, hItem.TurnId,
+                                         hItem.RunId, hItem.InvocationId, hItem.CallId, hItem.ToolName, hItem.Capability,
+                                         hItem.Summary, hItem.Text, hItem.Reasoning, hItem.State, hItem.Succeeded, hItem.NotStartedReason,
+                                         hItem.PatchChanges?.ToArray(), now);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (identity?.Model is null)
+            throw new StorageContractException(StorageErrorCategory.DataCorruption, "Missing identity record.");
+
+        // 未绑定含图回合投影为 user 历史行。
+        foreach (var (imgId, info) in imageTurnPositions)
+        {
+            if (boundImageHistoryIds.Contains(imgId)) continue;
+            var projectedId = SessionHistoryItem.ImageInputDisplayId(identity.Id, imgId);
+            var turnFirstRunId = runsById.Values.FirstOrDefault(r => r.TurnId == info.Turn.Id).Run?.Id;
+            WriteTimelineRow(connection, tx, sid, info.Sequence, info.RecordIndex, projectedId, SessionHistoryKind.User,
+                             info.Turn.Id, turnFirstRunId, null, null, null, null, null, info.Turn.UserInput, null,
+                             null, null, null, null, now);
+        }
+        var chatMessages = messages.Select(TargetContractMappingParticipant.ToChatMessage).ToList();
+        var boundary = ChatHistoryInvariants.LastCompleteBoundary(chatMessages);
+        if (boundary < 0)
+            throw new StorageContractException(StorageErrorCategory.DataCorruption, "Incomplete tool group inside mid-history.");
+
+        // 最新检查点针对有效边界再做一次完整校验。
+        var latestCheckpoint = checkpoints.LastOrDefault();
+        if (latestCheckpoint is { HasState: true })
+        {
+            var effectiveMsgs = chatMessages.Take(boundary).ToArray();
+            var cpOptions = modelSelections.FirstOrDefault(s => s.Revision == latestCheckpoint.ModelSelectionRevision)?.Context
+                         ?? modelSelections.FirstOrDefault()?.Context
+                         ?? legacyContextOptions;
+            var ctx = new ConversationContext(cpOptions);
+            try
+            {
+                ctx.Restore(effectiveMsgs, latestCheckpoint.State!, true,
+                            latestCheckpoint.FoldStartMessageIndex, latestCheckpoint.FoldEndMessageIndex,
+                            latestCheckpoint.ModelSelectionRevision);
+                if (projectInstructions.Count > 0)
+                    ctx.RestoreProjectInstructions(projectInstructions);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
+            {
+                throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                   $"Compaction checkpoint validation failed: {ex.Message}", ex);
+            }
+        }
+
+        _ = ReconcileAuditsSqlite(audits);
+
+        Exec(connection, tx, """
+            UPDATE session SET last_commit_position = $lastPos, complete_protocol_boundary = $boundary,
+                acknowledged_through_commit_position = $ack, last_activity_utc = $now
+            WHERE session_id = $sid;
+            """,
+            ("$lastPos", raw.Batches[^1].Sequence), ("$boundary", boundary), ("$ack", acknowledgedThroughCommitPosition),
+            ("$now", now), ("$sid", sid));
+
+        UpsertFixedBlob(connection, tx, sid, MetaMsgPresenceContentId, "protocol_opaque", "meta:msgpresence",
+                        SerializeIntArray(msgPresenceMasks), now);
+
+        // 持久化派生会话状态供纯 SQL 观察读取。
+        using (var ms = new MemoryStream())
+        {
+            using (var writer = new Utf8JsonWriter(ms))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("lastRunId", runInsertionOrder.Count > 0 ? runInsertionOrder[^1] : null);
+                writer.WriteNumber("ackThrough", acknowledgedThroughCommitPosition);
+                writer.WriteString("pendingInspectionReason", pendingInspectionReason);
+                writer.WriteString("inspectionAckUtc", inspectionAcknowledgedUtc is { } ack ? ack.ToString("O") : null);
+                writer.WriteBoolean("lastExecIntent", lastStateWasExecutionIntent);
+                writer.WriteNumber("turnCount", turns.Count);
+                writer.WriteNumber("runCount", runsById.Count);
+                writer.WriteString("projectId", projectId);
+                writer.WriteNumber("projectAssignment", (int)projectAssignment);
+                writer.WriteEndObject();
+            }
+            UpsertFixedBlob(connection, tx, sid, MetaStateContentId, "protocol_opaque", "meta:session-state",
+                            Encoding.UTF8.GetString(ms.ToArray()), now);
+        }
+    }
+
+    private static UsageReconciliationResult ReconcileAuditsSqlite(List<(long Sequence, int RecordIndex, AuditRecord Record)> audits)
+    {
+        if (audits.Count == 0) return new UsageReconciliationResult([], 0, 0, 0, 0, 0);
+        return TargetContractMappingParticipant.ReconcileUsageAudits(audits);
+    }
+
     private static void InsertCommitBatch(SqliteConnection connection, SqliteTransaction tx, string sid, RawOrderedJournalBatch batch)
     {
         var rawPayload = string.Concat(batch.Records.Select(r => r.Payload.GetRawText()));
