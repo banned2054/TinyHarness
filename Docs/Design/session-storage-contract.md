@@ -1,7 +1,7 @@
 # 会话存储统一契约（R1）
 
-> 状态：**R1 与 R2-A（隔离单业务库基础设施）均已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的唯一契约依据。
-> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-B～R2-D 与 R3～R6 均尚未实施**，未接入生产入口，未修改生产存储行为，未迁移用户数据。
+> 状态：**R1、R2-A 与 R2-B均已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的唯一契约依据。
+> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-C～R2-D 与 R3～R6 均尚未实施**，未接入生产入口，未修改生产存储行为，未迁移用户数据。
 
 - [1. 身份模型、顺序与提交幂等](#1-身份模型顺序与提交幂等) · [2. 不可变事实、工具状态机与事务 A/B](#2-不可变事实工具状态机与事务-ab) · [3. SQLite Schema v3、正文共享与附件](#3-sqlite-schema-v3正文共享与附件)
 - [4. 查询窗口、游标与行版本一致性](#4-查询窗口游标与行版本一致性) · [5. 版本、备份切换、错误分类与旧客户端保护](#5-版本备份切换错误分类与旧客户端保护)
@@ -534,6 +534,6 @@
 - **验证条件与引用边界**：
   - **本地 SSE HTTP 运行环境条件**：`ThreePathEquivalence_*` 与 `SessionResumeProtocolBaselineTests.NextRequest_*` 依赖 `HttpListener.Start()`（仅本地环回端口，无网络外发）；受限沙箱因系统句柄限制报 `ErrorCode: 6`，需在普通宿主运行并已在普通宿主验收通过。
   - **R0 规模行为证据引用**：Desktop 旧单组 400 项 / 4 MiB 截断与 Catalog 50,000 条硬上限行为继续引用 R0 `DesktopLongRunReachabilityBaselineTests` 与 `SessionStorageBaselineBenchmarkTests.CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange` 实证。
-- **尚未验证（移交 R2-B～R6）**：
-  1. **真实 SQLite 工具状态机与事务 A/B 增量写路径、其余核心查询 `EXPLAIN QUERY PLAN`（除已验证的 `ix_timeline_session_run_pos` 外）、双后端契约对账、跨会话写竞争、WAL 峰值与 checkpoint 耗时**（移交 R2-B～R2-D；R2-A 隔离库升级重开、规范全定义、双向槽核验、正文共享与外部附件生命周期已通过独立 Review，含 284 项独立回归［沙箱 276 通过、8 项 `HttpListener` 错误 6 于普通宿主离线重跑通过，0 跳过］与 9 个独立反例）。
+- **尚未验证（移交 R2-C～R6）**：
+  1. **其余核心查询 `EXPLAIN QUERY PLAN`（除已验证的 `ix_timeline_session_run_pos` 外）、双后端契约对账、跨会话写竞争、WAL 峰值与 checkpoint 耗时**（移交 R2-C～R2-D；R2-A 隔离库升级重开、规范全定义、双向槽核验、正文共享与外部附件生命周期已通过独立 Review，含 284 项独立回归［沙箱 276 通过、8 项 `HttpListener` 错误 6 于普通宿主离线重跑通过，0 跳过］与 9 个独立反例）。
   2. **真实历史旧版本二进制程序并发误写、真实 Desktop GUI 滚动帧率/锚点、真实断电/SIGKILL、真实模型与真实用户迁移**（移交 R4～R6）。
