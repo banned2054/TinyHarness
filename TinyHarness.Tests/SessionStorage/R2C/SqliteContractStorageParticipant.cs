@@ -47,6 +47,88 @@ internal sealed class SqliteContractStorageParticipant : IContractStoragePartici
     private const string MetaStateContentId = "meta-session-state";
     private const string MetaMsgPresenceContentId = "meta-msg-presence";
 
+    public async Task<ParticipantObservationSnapshot> ObserveAsync(
+        string               storeDirectory,
+        string               sessionId,
+        string               workspaceRoot,
+        SessionModelIdentity expectedModel,
+        string               systemPrompt,
+        ContextOptions?      contextOptions,
+        CancellationToken    cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var journalPath = Path.Combine(storeDirectory, $"{sessionId}{SessionStoreWriter.LogFileSuffix}");
+        RawJournalSource rawSource;
+        try
+        {
+            rawSource = RawJournalSourceLoader.LoadFromFile(journalPath, sessionId);
+        }
+        catch (StorageContractException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or ArgumentException)
+        {
+            throw new StorageContractException(StorageErrorCategory.DataCorruption, $"Failed to load journal: {ex.Message}", ex);
+        }
+
+        if (rawSource.HasTrailingPartialLine)
+            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                               "Strict target mapping rejects trailing incomplete JSONL line.");
+        if (rawSource.Batches.Count == 0)
+            throw new StorageContractException(StorageErrorCategory.DataCorruption, "Journal contains no committed batches.");
+        if (!IsHex32(rawSource.ExpectedSessionId))
+            throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
+                                               $"Invalid expected session ID '{rawSource.ExpectedSessionId}'.");
+
+        var ws = await ImportAsync(storeDirectory, sessionId, contextOptions, cancellationToken).ConfigureAwait(false);
+        await using (ws)
+        {
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await using var readConn = await ws.OpenAsync().ConfigureAwait(false);
+                var snapshot = ReadObservation(readConn, rawSource.ExpectedSessionId, workspaceRoot, expectedModel, systemPrompt,
+                                               contextOptions);
+
+                if (!string.Equals(Path.GetFullPath(snapshot.WorkspaceRoot).TrimEnd('\\', '/'),
+                                   Path.GetFullPath(workspaceRoot).TrimEnd('\\', '/'),
+                                   OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict, "Workspace root mismatch.");
+
+                if (!snapshot.EffectiveModel.Equals(expectedModel))
+                    throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict, "Expected model identity mismatch.");
+
+                if (snapshot.EffectiveCanonicalMessages.Count == 0 ||
+                    snapshot.CanonicalMessages.Count == 0 ||
+                    snapshot.CanonicalMessages[0].Role != nameof(ChatRole.System) ||
+                    !string.Equals(snapshot.CanonicalMessages[0].Content, systemPrompt, StringComparison.Ordinal))
+                    throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict, "System prompt mismatch.");
+
+                if (string.IsNullOrWhiteSpace(snapshot.InitialModel.ModelId))
+                    throw new StorageContractException(StorageErrorCategory.DataCorruption, "Initial model ID is empty.");
+
+                return snapshot;
+            }
+            catch (StorageContractException)
+            {
+                throw;
+            }
+            catch (ContractViolationException)
+            {
+                throw;
+            }
+            catch (SessionContentStoreException ex)
+            {
+                throw new StorageContractException(StorageErrorCategory.DataCorruption, ex.Message, ex);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or JsonException)
+            {
+                throw new StorageContractException(StorageErrorCategory.DataCorruption, ex.Message, ex);
+            }
+        }
+    }
+
     /// <summary>
     ///     <para>
     ///         将磁盘 JSONL 日志导入隔离 SQLite v3 工作区并提交；返回可释放工作区供窗口查询、游标与 EXPLAIN 直接复用。
@@ -138,6 +220,526 @@ internal sealed class SqliteContractStorageParticipant : IContractStoragePartici
             }
             throw;
         }
+    }
+
+    /// <summary>
+    ///     <para>独立只读观察入口：仅通过 SQL 从重开后的 SQLite 业务表读取并构造观察快照。</para>
+    ///     <para>Independent read-only observer reconstructing the snapshot purely from SQL queries on reopened SQLite tables.</para>
+    /// </summary>
+    internal static ParticipantObservationSnapshot ReadObservation(
+        SqliteConnection     connection,
+        string               sessionId,
+        string               workspaceRoot,
+        SessionModelIdentity expectedModel,
+        string               systemPrompt,
+        ContextOptions?      contextOptions = null)
+    {
+        try
+        {
+            return ReadObservationCore(connection, sessionId, workspaceRoot, expectedModel, systemPrompt, contextOptions);
+        }
+        catch (StorageContractException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                               $"Corrupted JSON payload in SQLite session '{sessionId}': {ex.Message}", ex);
+        }
+    }
+
+    private static ParticipantObservationSnapshot ReadObservationCore(
+        SqliteConnection     connection,
+        string               sessionId,
+        string               workspaceRoot,
+        SessionModelIdentity expectedModel,
+        string               systemPrompt,
+        ContextOptions?      contextOptions = null)
+    {
+        string? titleName = null;
+        var     titlePending = true;
+        string  dbWorkspaceRoot = workspaceRoot;
+        string  dbInitialModelId = expectedModel.ModelId;
+        long    dbAckThrough = 0;
+        using (var sCmd = connection.CreateCommand())
+        {
+            sCmd.CommandText = """
+                SELECT title, title_pending_generation, workspace_root, initial_model_id, acknowledged_through_commit_position
+                FROM session WHERE session_id = $sid;
+                """;
+            sCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = sCmd.ExecuteReader();
+            if (!r.Read())
+                throw new StorageContractException(StorageErrorCategory.DataCorruption, $"Session '{sessionId}' not found in SQLite.");
+            titleName    = r.IsDBNull(0) ? null : r.GetString(0);
+            titlePending = r.GetInt32(1) == 1;
+            dbWorkspaceRoot = r.GetString(2);
+            dbInitialModelId = r.GetString(3);
+            dbAckThrough     = r.GetInt64(4);
+        }
+
+        var title = new SessionTitle { Name = titleName, Pending = titlePending };
+
+        SessionLogIdentity? identity = null;
+        var identityJson = GetFixedBlob(connection, sessionId, MetaIdentityContentId);
+        if (identityJson is not null)
+            identity = JsonSerializer.Deserialize(identityJson, SessionLogJsonContext.Default.SessionLogIdentity);
+        var initialModel = identity?.Model ?? new SessionModelIdentity(dbInitialModelId, expectedModel.Endpoint, expectedModel.ChatApi);
+        var effectiveWorkspace = identity?.WorkspaceRoot ?? dbWorkspaceRoot;
+
+        // 会话派生控制状态（仅来自导入写入的 SQLite blob 与表，不读取源 JSONL）。
+        string? lastRunId = null;
+        string? pendingInspectionReason = null;
+        DateTimeOffset? inspectionAcknowledgedUtc = null;
+        var lastStateWasExecutionIntent = false;
+        long turnCount = 0;
+        long runCount = 0;
+        string? projectId = null;
+        var projectAssignment = SessionProjectAssignmentState.PendingInitialization;
+        var stateJson = GetFixedBlob(connection, sessionId, MetaStateContentId);
+        if (stateJson is not null)
+        {
+            using var doc = JsonDocument.Parse(stateJson);
+            var root = doc.RootElement;
+            lastRunId = GetStringOrNull(root, "lastRunId");
+            pendingInspectionReason = GetStringOrNull(root, "pendingInspectionReason");
+            if (GetStringOrNull(root, "inspectionAckUtc") is { } ackText)
+                inspectionAcknowledgedUtc = DateTimeOffset.Parse(ackText, System.Globalization.CultureInfo.InvariantCulture);
+            lastStateWasExecutionIntent = root.TryGetProperty("lastExecIntent", out var li) && li.GetBoolean();
+            turnCount = root.GetProperty("turnCount").GetInt64();
+            runCount = root.GetProperty("runCount").GetInt64();
+            projectId = GetStringOrNull(root, "projectId");
+            projectAssignment = (SessionProjectAssignmentState)root.GetProperty("projectAssignment").GetInt32();
+            var ackProp = root.GetProperty("ackThrough").GetInt64();
+            dbAckThrough = Math.Max(dbAckThrough, ackProp);
+        }
+        else
+        {
+            turnCount = ScalarLong(connection, "SELECT COUNT(*) FROM session_turn WHERE session_id = $sid;", sessionId);
+            runCount  = ScalarLong(connection, "SELECT COUNT(*) FROM session_run WHERE session_id = $sid;", sessionId);
+            using var pCmd = connection.CreateCommand();
+            pCmd.CommandText = "SELECT project_id FROM session_placement WHERE session_id = $sid;";
+            pCmd.Parameters.AddWithValue("$sid", sessionId);
+            if (pCmd.ExecuteScalar() is string pid)
+            {
+                projectId = pid;
+                projectAssignment = SessionProjectAssignmentState.Project;
+            }
+        }
+
+        var modelSelections = new List<SessionModelSelection>();
+        LegacyPermissionSelection? legacyPerm = null;
+        SessionPermissionSelectionV2? permV2 = null;
+        PermissionMigrationRecord? permMig = null;
+        var amendments = new List<RunAmendment>();
+        var workItems = new Dictionary<string, SessionWorkItem>(StringComparer.Ordinal);
+        var projectInstructions = new List<ProjectInstructionRecord>();
+        var imageObservations = new Dictionary<Guid, SessionImageObservation>();
+
+        using (var cCmd = connection.CreateCommand())
+        {
+            cCmd.CommandText = """
+                SELECT event_kind, payload_json FROM session_control_event
+                WHERE session_id = $sid
+                ORDER BY commit_position ASC, event_index ASC;
+                """;
+            cCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = cCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var kind = r.GetString(0);
+                var json = r.GetString(1);
+                switch (kind)
+                {
+                    case "model-selection":
+                        modelSelections.Add(JsonSerializer.Deserialize(json, SessionLogJsonContext.Default.SessionModelSelection)!);
+                        break;
+                    case "permission-selection":
+                        if (json.Contains(SessionPermissionSelectionV2.CurrentSchema, StringComparison.Ordinal))
+                            permV2 = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.SessionPermissionSelectionV2);
+                        else
+                            legacyPerm = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.LegacyPermissionSelection);
+                        break;
+                    case "permission-migration":
+                        permMig = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.PermissionMigrationRecord);
+                        break;
+                    case "run-amendment":
+                    {
+                        var am = JsonSerializer.Deserialize(json, SessionLogJsonContext.Default.RunAmendment)!;
+                        if (am.ImageInputId is { } amImgId)
+                            am = am with { ImageInput = LoadImageInputFact(connection, sessionId, amImgId) };
+                        var idx = amendments.FindIndex(a => a.Id == am.Id);
+                        if (idx >= 0) amendments[idx] = am;
+                        else amendments.Add(am);
+                        break;
+                    }
+                    case "work-item":
+                    {
+                        var wi = JsonSerializer.Deserialize(json, SessionLogJsonContext.Default.SessionWorkItem)!;
+                        workItems[wi.Id] = wi;
+                        break;
+                    }
+                    case "project-instructions":
+                        projectInstructions.Add(JsonSerializer.Deserialize(json, SessionLogJsonContext.Default.ProjectInstructionRecord)!);
+                        break;
+                    case "image-observation":
+                    {
+                        var obs = JsonSerializer.Deserialize(json, ImageObservationJsonContext.Default.SessionImageObservation)!;
+                        imageObservations[obs.Id] = obs;
+                        break;
+                    }
+                }
+            }
+        }
+
+        var workItemList = workItems.Values.ToArray();
+        var effectiveModel = modelSelections.LastOrDefault()?.Model ?? initialModel;
+
+        // 协议消息与分片全部经 SQL 读取。
+        var messageRows = new List<(string MessageId, int Index, string Role, string? ToolCallId, string? ToolName, string? ImageHex)>();
+        using (var mCmd = connection.CreateCommand())
+        {
+            mCmd.CommandText = """
+                SELECT message_id, protocol_index, role, tool_call_id, tool_name, image_input_id
+                FROM protocol_message WHERE session_id = $sid
+                ORDER BY protocol_index ASC;
+                """;
+            mCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = mCmd.ExecuteReader();
+            while (r.Read())
+                messageRows.Add((r.GetString(0), r.GetInt32(1), r.GetString(2),
+                                 r.IsDBNull(3) ? null : r.GetString(3),
+                                 r.IsDBNull(4) ? null : r.GetString(4),
+                                 r.IsDBNull(5) ? null : r.GetString(5)));
+        }
+
+        var partsByMessage = new Dictionary<string, List<(int Index, string Kind, string? ProtocolItemId, string? BodyText)>>(StringComparer.Ordinal);
+        using (var pCmd = connection.CreateCommand())
+        {
+            pCmd.CommandText = """
+                SELECT p.message_id, p.part_index, p.part_kind, p.protocol_item_id, b.body_text
+                FROM protocol_message_part p
+                LEFT JOIN content_blob b ON b.session_id = p.session_id AND b.content_id = p.content_id
+                WHERE p.session_id = $sid
+                ORDER BY p.message_id ASC, p.part_index ASC;
+                """;
+            pCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = pCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var mid = r.GetString(0);
+                if (!partsByMessage.TryGetValue(mid, out var list))
+                {
+                    list = new List<(int, string, string?, string?)>();
+                    partsByMessage[mid] = list;
+                }
+                list.Add((r.GetInt32(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4)));
+            }
+        }
+
+        var presenceMasks = new List<int>();
+        var presenceJson = GetFixedBlob(connection, sessionId, MetaMsgPresenceContentId);
+        if (presenceJson is not null)
+        {
+            using var doc = JsonDocument.Parse(presenceJson);
+            foreach (var el in doc.RootElement.EnumerateArray()) presenceMasks.Add(el.GetInt32());
+        }
+
+        var reloadedMessages = new List<PersistedMessage>(messageRows.Count);
+        for (var i = 0; i < messageRows.Count; i++)
+        {
+            var row = messageRows[i];
+            if (row.Index != i)
+                throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                   $"Protocol message index gap at position {i}: found {row.Index}.");
+
+            var mask = i < presenceMasks.Count ? presenceMasks[i] : 0;
+            partsByMessage.TryGetValue(row.MessageId, out var parts);
+            parts ??= new List<(int, string, string?, string?)>();
+
+            var textPart = parts.FirstOrDefault(p => p.Kind == "text" && p.ProtocolItemId is null);
+            var textItems = (mask & 2) != 0
+                ? parts.Where(p => p.Kind == "assistant_text_item")
+                       .OrderBy(p => p.Index)
+                       .Select(p => JsonSerializer.Deserialize(p.BodyText!, SessionLogJsonContext.Default.AssistantTextItem)!)
+                       .ToArray()
+                : null;
+            var toolCalls = (mask & 1) != 0
+                ? parts.Where(p => p.ProtocolItemId == "tc-decl")
+                       .OrderBy(p => p.Index)
+                       .Select(p => JsonSerializer.Deserialize(p.BodyText!, SessionLogJsonContext.Default.PersistedToolCall)!)
+                       .ToArray()
+                : null;
+            var reasoning = (mask & 4) != 0
+                ? parts.Where(p => p.Kind == "reasoning")
+                       .OrderBy(p => p.Index)
+                       .Select(p => JsonSerializer.Deserialize(p.BodyText!, SessionLogJsonContext.Default.PersistedReasoning)!)
+                       .ToArray()
+                : null;
+
+            Guid? imageInputId = row.ImageHex is null ? null : Guid.ParseExact(row.ImageHex, "N");
+            var imageFact = imageInputId is { } imgId ? LoadImageInputFact(connection, sessionId, imgId) : null;
+
+            reloadedMessages.Add(new PersistedMessage
+            {
+                Role        = row.Role,
+                Content     = textPart.BodyText ?? string.Empty,
+                ToolCallId  = row.ToolCallId,
+                Name        = row.ToolName,
+                TextItems   = textItems,
+                ToolCalls   = toolCalls,
+                Reasoning   = reasoning,
+                ImageInputId = imageInputId,
+                ImageInput  = imageFact
+            });
+        }
+
+        var chatMessages = reloadedMessages.Select(TargetContractMappingParticipant.ToChatMessage).ToList();
+        var boundary = ChatHistoryInvariants.LastCompleteBoundary(chatMessages);
+        if (boundary < 0)
+            throw new StorageContractException(StorageErrorCategory.DataCorruption, "Incomplete tool group inside mid-history.");
+        var rewoundTail = boundary < chatMessages.Count;
+        var effectiveChatMessages = rewoundTail ? chatMessages.Take(boundary).ToArray() : chatMessages.ToArray();
+
+        // 工具执行摘要仅来自 tool_call 表（协议声明不在其中）。
+        var toolSummaries = new Dictionary<LegacyToolKey, ObservedToolSummary>();
+        using (var tCmd = connection.CreateCommand())
+        {
+            tCmd.CommandText = """
+                SELECT run_id, invocation_id, invocation_id_is_synthetic, call_id, tool_name,
+                       capability, side_effects, outcome, not_started_reason, preparation_error, approval_outcome
+                FROM tool_call
+                WHERE session_id = $sid AND pending_inspection_reason IS NULL
+                ORDER BY run_id ASC, declaration_ordinal ASC;
+                """;
+            tCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = tCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var runId = r.GetString(0);
+                var invId = r.GetInt32(2) == 1 ? null : r.GetString(1);
+                var callId = r.GetString(3);
+                var key = LegacyToolKey.From(runId, invId, callId);
+                toolSummaries[key] = new ObservedToolSummary(
+                    runId, invId, callId, r.GetString(4),
+                    r.IsDBNull(5) ? null : r.GetString(5),
+                    r.GetInt32(6) == 1,
+                    r.GetString(7),
+                    r.IsDBNull(8) ? null : r.GetString(8),
+                    r.IsDBNull(9) ? null : r.GetString(9),
+                    r.IsDBNull(10) ? null : r.GetString(10));
+            }
+        }
+
+        var patchesByTool = new Dictionary<(string RunId, string InvId), List<PatchChange>>();
+        using (var patchCmd = connection.CreateCommand())
+        {
+            patchCmd.CommandText = """
+                SELECT p.run_id, p.invocation_id, p.file_index, p.target_path, p.operation, p.patch_state, db.body_text
+                FROM tool_patch_file p
+                LEFT JOIN content_blob db ON db.session_id = p.session_id AND db.content_id = p.diff_content_id
+                WHERE p.session_id = $sid
+                ORDER BY p.run_id ASC, p.invocation_id ASC, p.file_index ASC;
+                """;
+            patchCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var pr = patchCmd.ExecuteReader();
+            while (pr.Read())
+            {
+                var state = pr.GetString(5);
+                if (state is not (PatchChange.ConfirmedState or PatchChange.UnknownState) || pr.IsDBNull(6))
+                    throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                       $"Invalid tool_patch_file state '{state}' or missing diff content.");
+                var key = (pr.GetString(0), pr.GetString(1));
+                if (!patchesByTool.TryGetValue(key, out var list))
+                    patchesByTool[key] = list = [];
+                list.Add(new PatchChange(pr.GetString(3), pr.GetString(4), pr.GetString(6), state));
+            }
+        }
+
+        var runsForUserLookup = new List<(string RunId, string TurnId, long RunOrder, long StartedCommitPos)>();
+        using (var runCmd = connection.CreateCommand())
+        {
+            runCmd.CommandText = "SELECT run_id, turn_id, run_order, started_commit_pos FROM session_run WHERE session_id = $sid;";
+            runCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var rr = runCmd.ExecuteReader();
+            while (rr.Read())
+                runsForUserLookup.Add((rr.GetString(0), rr.GetString(1), rr.GetInt64(2), rr.GetInt64(3)));
+        }
+
+        // summary_text 是普通摘要文本，绝不按 JSON 解析；历史身份与状态由 timeline_entry / tool_call / tool_patch_file 列读回。
+        var historyRows = new List<ObservedHistoryRow>();
+        using (var hCmd = connection.CreateCommand())
+        {
+            hCmd.CommandText = """
+                SELECT t.display_entry_id, t.first_commit_position, t.turn_id, t.run_id, t.invocation_id,
+                       t.entry_kind, t.summary_text, pb.body_text, rb.body_text,
+                       tc.invocation_id_is_synthetic, tc.call_id, tc.tool_name, tc.capability,
+                       tc.outcome, tc.business_succeeded, tc.not_started_reason
+                FROM timeline_entry t
+                LEFT JOIN content_blob pb ON pb.session_id = t.session_id AND pb.content_id = t.primary_content_id
+                LEFT JOIN content_blob rb ON rb.session_id = t.session_id AND rb.content_id = t.reasoning_content_id
+                LEFT JOIN tool_call tc ON tc.session_id = t.session_id AND tc.run_id = t.run_id AND tc.invocation_id = t.invocation_id
+                WHERE t.session_id = $sid
+                ORDER BY t.first_commit_position ASC, t.first_event_index ASC;
+                """;
+            hCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = hCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var kind = r.GetString(5);
+                var turnId = r.GetString(2);
+                var firstPos = r.GetInt64(1);
+                string? runId;
+                if (kind == "user")
+                    runId = runsForUserLookup
+                        .Where(x => string.Equals(x.TurnId, turnId, StringComparison.Ordinal))
+                        .OrderByDescending(x => x.StartedCommitPos == firstPos)
+                        .ThenBy(x => x.StartedCommitPos)
+                        .ThenBy(x => x.RunOrder)
+                        .Select(x => x.RunId)
+                        .FirstOrDefault();
+                else
+                    runId = r.IsDBNull(3) ? null : r.GetString(3);
+
+                string? invocationId = null;
+                string? callId = null, toolName = null, capability = null, toolState = null, notStarted = null;
+                bool? succeeded = null;
+                PatchChange[]? patches = null;
+                if (kind == "tool")
+                {
+                    if (r.IsDBNull(9))
+                        throw new StorageContractException(StorageErrorCategory.DataCorruption,
+                                                           $"Tool timeline entry '{r.GetString(0)}' lacks its tool_call projection row.");
+                    invocationId = r.GetInt32(9) == 1 ? null : r.GetString(4);
+                    if (invocationId is not null && invocationId.EndsWith("#tl", StringComparison.Ordinal))
+                        invocationId = invocationId[..^3];
+                    callId = r.IsDBNull(10) ? null : r.GetString(10);
+                    toolName = r.IsDBNull(11) ? null : r.GetString(11);
+                    capability = r.IsDBNull(12) ? null : r.GetString(12);
+                    toolState = r.IsDBNull(13) ? null : r.GetString(13);
+                    succeeded = r.IsDBNull(14) ? null : r.GetInt32(14) == 1;
+                    notStarted = r.IsDBNull(15) ? null : r.GetString(15);
+                    var dbInvKey = r.GetString(4);
+                    if (runId is not null && patchesByTool.TryGetValue((runId, dbInvKey), out var pl))
+                        patches = pl.ToArray();
+                }
+
+                historyRows.Add(new ObservedHistoryRow(
+                    r.GetString(0), firstPos, turnId, runId, invocationId, callId,
+                    toolName, capability, kind,
+                    r.IsDBNull(7) ? null : r.GetString(7),
+                    r.IsDBNull(8) ? null : r.GetString(8),
+                    toolState, succeeded, notStarted, patches));
+            }
+        }
+        // 检查点（最新 active）从 context_checkpoint 与 content_blob 读回。
+        SessionLogCheckpoint? latestCheckpoint = null;
+        using (var cpCmd = connection.CreateCommand())
+        {
+            cpCmd.CommandText = """
+                SELECT b.body_text
+                FROM context_checkpoint c
+                JOIN content_blob b ON b.session_id = c.session_id AND b.content_id = c.summary_content_id
+                WHERE c.session_id = $sid AND c.status = 'active'
+                ORDER BY c.checkpoint_ordinal DESC
+                LIMIT 1;
+                """;
+            cpCmd.Parameters.AddWithValue("$sid", sessionId);
+            var cpJson = cpCmd.ExecuteScalar() as string;
+            if (cpJson is not null)
+                latestCheckpoint = JsonSerializer.Deserialize(cpJson, SessionLogJsonContext.Default.SessionLogCheckpoint);
+        }
+
+        var hasCompaction = latestCheckpoint?.HasState ?? false;
+        var foldStart = latestCheckpoint?.FoldStartMessageIndex ?? -1;
+        var foldEnd = latestCheckpoint?.FoldEndMessageIndex ?? 0;
+        long? checkpointModelRev = latestCheckpoint?.ModelSelectionRevision;
+        var compactionSummary = hasCompaction ? latestCheckpoint?.State?.Summary : null;
+        var retainedUsers = hasCompaction && latestCheckpoint?.State is not null
+            ? latestCheckpoint.State.RetainedUserMessages
+            : [];
+
+        // NeedsInspection 各分量经 SQLite 查询与已读回状态推导。
+        var hasUnacknowledgedUnknown = ScalarLong(
+            connection,
+            """
+            SELECT COUNT(*) FROM tool_call
+            WHERE session_id = $sid AND side_effects = 1 AND outcome = 'UnknownResult'
+              AND pending_inspection_reason IS NULL AND last_outcome_commit_position > $ackPos;
+            """,
+            sessionId, ("$ackPos", dbAckThrough)) > 0;
+
+        var unresolvedPreReadRunIds = imageObservations.Values
+            .Where(obs => obs.ToolCallId is null && obs.Status == ImageObservationStatus.Unknown)
+            .Select(obs => obs.RunId)
+            .ToHashSet(StringComparer.Ordinal);
+        var hasUnresolvedPreRead = false;
+        if (unresolvedPreReadRunIds.Count > 0)
+        {
+            var runStarted = new List<(string RunId, DateTimeOffset StartedUtc)>();
+            using var rCmd = connection.CreateCommand();
+            rCmd.CommandText = "SELECT run_id, started_utc FROM session_run WHERE session_id = $sid;";
+            rCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = rCmd.ExecuteReader();
+            while (r.Read())
+                runStarted.Add((r.GetString(0), DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(1))));
+            hasUnresolvedPreRead = inspectionAcknowledgedUtc is not { } ackUtc ||
+                                   runStarted.Any(x => unresolvedPreReadRunIds.Contains(x.RunId) && x.StartedUtc > ackUtc);
+        }
+
+        var lastRunHasToolCalls = false;
+        if (lastRunId is not null)
+        {
+            lastRunHasToolCalls = ScalarLong(
+                connection,
+                "SELECT COUNT(*) FROM tool_call WHERE session_id = $sid AND run_id = $rid AND pending_inspection_reason IS NULL;",
+                sessionId, ("$rid", lastRunId)) > 0;
+        }
+
+        var needsInspection = hasUnacknowledgedUnknown ||
+                              hasUnresolvedPreRead ||
+                              (!lastStateWasExecutionIntent && inspectionAcknowledgedUtc is null &&
+                               !string.IsNullOrWhiteSpace(pendingInspectionReason)) ||
+                              (rewoundTail && !lastRunHasToolCalls);
+
+        var permMigrationPending = PermissionSelectionMigration.Evaluate(
+            hasLegacySelection: legacyPerm is not null && permMig is null,
+            hasSelection: permV2 is not null,
+            hasHistoryRuns: turnCount > 0) == PermissionSelectionMigrationStatus.MigrationPending;
+
+        return new ParticipantObservationSnapshot(
+            ParticipantName: "IsolatedSqliteV3",
+            SessionId: sessionId,
+            WorkspaceRoot: effectiveWorkspace,
+            InitialModel: initialModel,
+            EffectiveModel: effectiveModel,
+            Title: title,
+            ProjectId: projectId,
+            ProjectAssignmentState: projectAssignment,
+            ModelSelections: modelSelections,
+            LegacyPermissionSelection: legacyPerm,
+            PermissionSelectionV2: permV2,
+            PermissionMigration: permMig,
+            TurnCount: (int)turnCount,
+            RunCount: (int)runCount,
+            CanonicalMessages: reloadedMessages,
+            EffectiveCanonicalMessages: effectiveChatMessages,
+            HasCompactionState: hasCompaction,
+            FoldStartMessageIndex: foldStart,
+            FoldEndMessageIndex: foldEnd,
+            CheckpointModelSelectionRevision: checkpointModelRev,
+            CompactionSummary: compactionSummary,
+            RetainedUserMessages: retainedUsers,
+            Amendments: amendments,
+            WorkItems: workItemList,
+            ProjectInstructions: projectInstructions,
+            ImageObservations: imageObservations.Values.ToArray(),
+            NeedsInspection: needsInspection,
+            RewoundTail: rewoundTail,
+            PermissionMigrationPending: permMigrationPending,
+            ToolSummaries: toolSummaries,
+            HistoryRows: historyRows);
     }
 
     private static void ImportBatches(
@@ -943,6 +1545,33 @@ internal sealed class SqliteContractStorageParticipant : IContractStoragePartici
         if (audits.Count == 0) return new UsageReconciliationResult([], 0, 0, 0, 0, 0);
         return TargetContractMappingParticipant.ReconcileUsageAudits(audits);
     }
+
+    /// <summary>
+    ///     <para>仅从 SQLite <c>session_control_event</c> 已落库的 audit 载荷重读并执行用量关联去重。</para>
+    ///     <para>Reads persisted audit payloads from SQLite <c>session_control_event</c> and reconciles usage correlation and deduplication.</para>
+    /// </summary>
+    internal static UsageReconciliationResult ReadUsageReconciliationFromSqlite(SqliteConnection connection, string sessionId)
+    {
+        var audits = new List<(long Sequence, int RecordIndex, AuditRecord Record)>();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT commit_position, event_index, payload_json
+            FROM session_control_event
+            WHERE session_id = $sid AND event_kind = 'audit'
+            ORDER BY commit_position ASC, event_index ASC;
+            """;
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var record = JsonSerializer.Deserialize(reader.GetString(2), PersistenceJsonContext.Default.AuditRecord)
+                         ?? throw new StorageContractException(StorageErrorCategory.DataCorruption, "Null persisted audit row.");
+            audits.Add((reader.GetInt64(0), reader.GetInt32(1), record));
+        }
+        return TargetContractMappingParticipant.ReconcileUsageAudits(audits);
+    }
+
+    // ─────────────────────────── SQLite 写入辅助 ───────────────────────────
 
     private static void InsertCommitBatch(SqliteConnection connection, SqliteTransaction tx, string sid, RawOrderedJournalBatch batch)
     {
