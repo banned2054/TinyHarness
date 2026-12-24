@@ -4,7 +4,7 @@
 
 ## 当前活动计划
 
-- [会话存储重构计划](Docs/session-storage-refactor-plan.md)的 **R0**（[R0 基线报告](Docs/Design/session-storage-baseline.md)）、**R1**（[会话存储统一契约](Docs/Design/session-storage-contract.md)）、**R2-A**（隔离单业务库基础）与 **R2-B**（增量写入、事务恢复与写放大）均已完成并通过独立 Review。**R2-C～R2-D 与 R3～R6 均尚未实施**；尚未接入生产入口，尚未修改生产存储行为，尚未迁移用户数据。
+- [会话存储重构计划](Docs/session-storage-refactor-plan.md)的 **R0**（[R0 基线报告](Docs/Design/session-storage-baseline.md)）、**R1**（[会话存储统一契约](Docs/Design/session-storage-contract.md)）、**R2-A**（隔离单业务库基础）、**R2-B**（增量写入、事务恢复与写放大）与 **R2-C**（真实 SQLite 共用契约、查询游标与双协议对照）均已完成并通过独立 Review。**R2-D 与 R3～R6 均尚未实施，尚未进入 R2-D**。R2-C 验收证据：普通宿主指定回归 **265/265 通过（0 跳过，含本机本地 SSE）**；受限环境 `--no-build` 独立复跑指定子集 **22 项通过**（子集复跑，非 265 全集）。当前全部工作仍在隔离临时业务库，**未接入生产入口、未切换生产 JSONL 读写或生产存储行为、未迁移用户数据**。详见专项计划 [R2-C 独立复核与验收边界](Docs/session-storage-refactor-plan.md#r2-c-review)。
 
 - [Desktop 会话时间线](Docs/desktop-conversation-rendering-and-paging-plan.md)已实施至 M4。保留 Core 既有失败和 Desktop 跳过项的验收边界。Windows 真机窗口切换、触控板惯性仍待验证，M5／M6 按 §3.5、§3.6 实测决定。
 

@@ -1,7 +1,7 @@
 # 会话存储统一契约（R1）
 
-> 状态：**R1、R2-A 与 R2-B均已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的唯一契约依据。
-> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-C～R2-D 与 R3～R6 均尚未实施**，未接入生产入口，未修改生产存储行为，未迁移用户数据。
+> 状态：**R1、R2-A、R2-B 与 R2-C 均已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的契约依据。
+> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-D 与 R3～R6 尚未实施（尚未进入 R2-D）**，未接入生产入口，未修改生产存储行为，未迁移用户数据。
 
 - [1. 身份模型、顺序与提交幂等](#1-身份模型顺序与提交幂等) · [2. 不可变事实、工具状态机与事务 A/B](#2-不可变事实工具状态机与事务-ab) · [3. SQLite Schema v3、正文共享与附件](#3-sqlite-schema-v3正文共享与附件)
 - [4. 查询窗口、游标与行版本一致性](#4-查询窗口游标与行版本一致性) · [5. 版本、备份切换、错误分类与旧客户端保护](#5-版本备份切换错误分类与旧客户端保护)
@@ -272,13 +272,14 @@
   - `timeline_entry`：PK `(session_id, display_entry_id)` + `UNIQUE(session_id, first_commit_position, first_event_index)`；工具结算仅更新 `last_settled_commit_position` 与 `row_version`。
   - `inspection_acknowledgement`：PK `(session_id, acknowledgement_id)` + FK `(session_id, acknowledged_through_commit_position)` → `commit_batch`。
 - **跨层外键与墓碑删除**：`session_turn` → `session`、`session_run` → `session_turn`、`tool_call` → `session_run`、`tool_call_event` → `tool_call` + `commit_batch`、`timeline_entry` → `session_turn` + 可空复合 FK `session_run`；**全部使用 `ON DELETE RESTRICT`（禁止 `ON DELETE CASCADE`）**；永久删除遵循 `session_tombstone` 两阶段协议（`pending` → 持锁清理原件与业务行 → `deleted` 永久保留），触发器 `trg_session_reject_tombstoned_insert` 与 `trg_commit_batch_reject_tombstoned_insert` 彻底阻断复活与续写。
-- **首批 7 个必需索引**（正文列 `content_blob.body_text` 绝不进入覆盖索引）：
+- **必需索引（8 个）**（正文列 `content_blob.body_text` 绝不进入覆盖索引）：
   - `ix_timeline_session_pos` ON `timeline_entry(session_id, first_commit_position, first_event_index)`
   - `ix_timeline_session_run_pos` ON `timeline_entry(session_id, run_id, first_commit_position, first_event_index) WHERE run_id IS NOT NULL`
   - `ux_timeline_tool_invocation` ON `timeline_entry(session_id, run_id, invocation_id) WHERE invocation_id IS NOT NULL`
   - `ix_protocol_message_session_idx` ON `protocol_message(session_id, protocol_index)`
   - `ix_tool_call_unsettled_unknown` ON `tool_call(session_id, outcome, last_outcome_commit_position) WHERE side_effects = 1 AND outcome = 'UnknownResult'`
   - `ix_model_request_ended` ON `model_request(ended_utc, request_id)` 与 `ix_model_request_session` ON `model_request(session_id, started_utc, request_id)`
+  - `ix_session_activity_keyset` ON `session(last_activity_utc DESC, session_id ASC)`：会话列表有界键集翻页支撑索引。设计动机是使按 `(last_activity_utc DESC, session_id ASC)` 排序的会话列表首页与深页键集范围查询直接通过索引范围定位并借索引顺序输出，消除主表全表扫描、同时间戳并列组从头过滤与临时 B-Tree 排序，不在索引中包含任何正文列。
 - **SQL vs 事务/应用层约束分工**：
   - **SQL `CHECK` / `PK` / `UNIQUE` / `FK`**：32 位 hex ID、64 位 hex SHA-256、枚举域、跨层归属、`tool_call` ↔ `timeline_entry` 四列复合外键 `(session_id, run_id, invocation_id, display_entry_id)` 一致性。
   - **SQL Triggers（20 个）**：禁止对只追加表执行 `UPDATE`；禁止改写全主键、不可变身份与事件槽绑定；强制五类权威事件表与 `batch_event_slot` 四列外键/表类型/`event_id` 精确 1:1 匹配；阻断墓碑会话插入与提交。
@@ -508,7 +509,7 @@
 
 ### 8.1 三层隔离测试架构（供 R2 SQLite 直接接入）
 
-契约测试位于 `TinyHarness.Tests/SessionStorage/Contracts/`，未来 R2 真实 SQLite 后端直接实现 `IContractStorageParticipant` 接入同一套场景与逐字段深度比较器：
+契约测试位于 `TinyHarness.Tests/SessionStorage/Contracts/`，各后端参与者实现 `IContractStorageParticipant` 接入同一套场景与逐字段深度比较器（R2-C 已新增隔离 SQLite 参与者 `TinyHarness.Tests/SessionStorage/R2C/SqliteContractStorageParticipant.cs`）：
 
 1. **原始来源层（`RawJournalSource` / `RawJournalSourceLoader`）**：直接读取磁盘顺序 `.session.jsonl` 批次，参照 `SessionLogScanner` 校验信封、会话/批次/记录身份、连续序号、中段损坏与无换行尾行。
 2. **参与者 1（`LegacyJsonlReferenceParticipant`）**：经由生产 `SessionStoreReader`、`SessionStoreWriter`、`SessionResume.Restore`、`SessionHistoryReader` 与 `SessionHistoryCatalog` 观察，分离严格续聊有效边界（`EffectiveCanonicalMessages`）与历史浏览。
@@ -528,12 +529,15 @@
 ### 8.3 验证边界声明（如实记录）
 
 - **已验证（R1 验收范围）**：
-  - 真实 `Microsoft.Data.Sqlite` v2→v3 DDL/外键/20 触发器/WAL 在线备份，以及 **长 Run 内部窗口索引（`ix_timeline_session_run_pos`）的 `EXPLAIN QUERY PLAN` 命中验证**（其余核心查询的 `EXPLAIN QUERY PLAN` 移交 R2-C）；
+  - 真实 `Microsoft.Data.Sqlite` v2→v3 DDL/外键/20 触发器/WAL 在线备份，以及 **长 Run 内部窗口索引（`ix_timeline_session_run_pos`）的 `EXPLAIN QUERY PLAN` 命中验证**（其余核心查询的 `EXPLAIN QUERY PLAN` 已在 R2-C 验证，见下）；
   - 真实生产 `SessionStoreMigration`/`SessionStoreDatabase`/`SessionStoreAuthority` 阻断与 G0 漂移检测；
   - JSONL 参考参与者与独立目标映射参与者的 22 种旧记录、工具矩阵、历史查询、双协议×压缩 4 组合三路径（本地 SSE HTTP 已于普通宿主完整验证）与用量对账（独立验收共 265 项通过：134 契约 + 17 协议基线于普通宿主通过，114 恢复与历史回归于沙箱通过）。
 - **验证条件与引用边界**：
   - **本地 SSE HTTP 运行环境条件**：`ThreePathEquivalence_*` 与 `SessionResumeProtocolBaselineTests.NextRequest_*` 依赖 `HttpListener.Start()`（仅本地环回端口，无网络外发）；受限沙箱因系统句柄限制报 `ErrorCode: 6`，需在普通宿主运行并已在普通宿主验收通过。
   - **R0 规模行为证据引用**：Desktop 旧单组 400 项 / 4 MiB 截断与 Catalog 50,000 条硬上限行为继续引用 R0 `DesktopLongRunReachabilityBaselineTests` 与 `SessionStorageBaselineBenchmarkTests.CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange` 实证。
-- **尚未验证（移交 R2-C～R6）**：
-  1. **其余核心查询 `EXPLAIN QUERY PLAN`（除已验证的 `ix_timeline_session_run_pos` 外）、双后端契约对账、跨会话写竞争、WAL 峰值与 checkpoint 耗时**（移交 R2-C～R2-D；R2-A 隔离库升级重开、规范全定义、双向槽核验、正文共享与外部附件生命周期已通过独立 Review，含 284 项独立回归［沙箱 276 通过、8 项 `HttpListener` 错误 6 于普通宿主离线重跑通过，0 跳过］与 9 个独立反例）。
-  2. **真实历史旧版本二进制程序并发误写、真实 Desktop GUI 滚动帧率/锚点、真实断电/SIGKILL、真实模型与真实用户迁移**（移交 R4～R6）。
+- **已验证（R2-C 验收范围，通过独立 Review）**：
+  - 真实 SQLite 参与者接入 `IContractStorageParticipant`：22 种旧记录、工具矩阵、历史窗口（含按需可见推理读取比对）与双协议 × 压缩 4 组合双后端契约对账全通过；普通宿主指定回归 **265 项全过（0 跳过，含本机本地 SSE HTTP）**，受限环境 `--no-build` 指定子集独立复跑 **22 项全过**（子集结果，非 265 全集）；
+  - 全部核心查询的实际 `EXPLAIN QUERY PLAN` 命中索引或主键，无全表/索引 `SCAN`、无临时排序与 `OFFSET`；会话列表具备有界稳定键集分页及 `ix_session_activity_keyset` 支撑索引（见 §3.3），长 Run 分段有界且不遍历全 Run，深段支持位置键直达与反向游标；同值并列深页 VM 步数与浅页一致；窗口总预算流式控制、分块 UTF-8 切片、严格恢复拒绝与展示来源白名单隔离均有自动化断言与先红后绿负测。详见 [专项计划 R2-C 独立复核与验收边界](../session-storage-refactor-plan.md#r2-c-review)。
+- **尚未验证（移交 R2-D～R6）**：
+  1. **R2-D 并发与实测项**：跨会话/两进程写竞争、WAL 峰值与 checkpoint 耗时、总空间占用、短会话与规模样本延迟吞吐实测、win-x64 NativeAOT 发布与离线 smoke、单库与 `session-index.db` 去留决策，以及受限环境全量 265 项回归（均未实施/未验证，尚未进入 R2-D；R2-A 的 284 项独立回归、9 个独立反例与 R2-B 的事务/故障矩阵保持各自既有验收结论，R2-B 延迟超阈值风险待 R2-D 同条件复核）。
+  2. **真实环境项（移交 R3～R6）**：真实历史旧版本二进制程序并发误写、真实 Desktop GUI 滚动帧率/锚点、真实断电/SIGKILL、真实模型与真实用户迁移。
