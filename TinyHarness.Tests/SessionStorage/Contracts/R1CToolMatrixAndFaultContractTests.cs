@@ -10,6 +10,7 @@ using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
+using TinyHarness.Tests.SessionStorage.R2C;
 
 namespace TinyHarness.Tests.SessionStorage.Contracts;
 
@@ -251,6 +252,15 @@ public sealed class R1CToolMatrixAndFaultContractTests
         var targetSnap = mapped.Snapshot;
 
         DualBackendEquivalenceComparator.Compare(legacySnap, targetSnap).AssertAllMustBeEquivalentPassed();
+        var sqliteSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legacySnap, sqliteSnap).AssertAllMustBeEquivalentPassed();
+        var sqlitePatchRow = sqliteSnap.HistoryRows.Single(r => r.InvocationId == "call-00000004");
+        Assert.That(sqlitePatchRow.PatchChanges, Is.EqualTo(new[]
+        {
+            new PatchChange("ok.cs", "modify", "@@ -1 +1 @@\n-a\n+b", PatchChange.ConfirmedState),
+            new PatchChange("temp_fail.cs", "modify", "@@ -1 +1 @@\n-c\n+d", PatchChange.UnknownState)
+        }));
 
         // 验证诚实迁移工具事实投影（零伪造：保留可空 Approval、失败 Succeeded=false、Stderr 与逐文件状态）
         Assert.That(mapped.Snapshot.NeedsInspection, Is.True);
@@ -389,6 +399,11 @@ public sealed class R1CToolMatrixAndFaultContractTests
             Assert.That(mappedRepeat.MigratedToolFacts[unkKey].OutcomeState, Is.EqualTo(ToolOutcomeState.UnknownResult));
             Assert.That(mappedRepeat.MigratedToolFacts[unkKey].BusinessSucceeded, Is.Null);
             Assert.That(mappedRepeat.Snapshot.ToolSummaries[unkKey].OutcomeState, Is.EqualTo("UnknownResult"));
+
+            var sqliteRepeat = await new SqliteContractStorageParticipant().ObserveAsync(
+                repeatDir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+            DualBackendEquivalenceComparator.Compare(mappedRepeat.Snapshot, sqliteRepeat).AssertAllMustBeEquivalentPassed();
+            Assert.That(sqliteRepeat.NeedsInspection, Is.False);
         }
 
         // 在原目录追加新的未知风险（run-2 / inv-2）：旧确认必须失效并重新阻断，双端完全一致
@@ -422,6 +437,9 @@ public sealed class R1CToolMatrixAndFaultContractTests
         var targetReblocked = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(legacyReblocked, targetReblocked).AssertAllMustBeEquivalentPassed();
+        var sqliteReblocked = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legacyReblocked, sqliteReblocked).AssertAllMustBeEquivalentPassed();
         Assert.That(legacyReblocked.NeedsInspection, Is.True);
         Assert.That(targetReblocked.NeedsInspection, Is.True);
     }
@@ -451,6 +469,9 @@ public sealed class R1CToolMatrixAndFaultContractTests
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
 
         DualBackendEquivalenceComparator.Compare(legacySnap, targetSnap).AssertAllMustBeEquivalentPassed();
+        var sqliteSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legacySnap, sqliteSnap).AssertAllMustBeEquivalentPassed();
         Assert.That(legacySnap.RewoundTail, Is.True);
         Assert.That(legacySnap.CanonicalMessages.Count, Is.EqualTo(4));
         // 严格恢复后的有效消息必须回退至索引 2（仅保留 System + User），绝不重建不完整工具组！
@@ -488,6 +509,11 @@ public sealed class R1CToolMatrixAndFaultContractTests
         var targetErr = Assert.Throws<StorageContractException>(() =>
             TargetContractMappingParticipant.MapFromRawSource(rawMid, midDir.Root, ws.Root, ModelIdentity, SystemPrompt))!;
         Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
+
+        var sqliteMidErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+            new SqliteContractStorageParticipant().ObserveAsync(
+                midDir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+        Assert.That(sqliteMidErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
     }
 
     [Test]
@@ -542,6 +568,12 @@ public sealed class R1CToolMatrixAndFaultContractTests
                 TargetContractMappingParticipant.MapFromRawSource(raw, d1.Root, ws.Root, ModelIdentity, SystemPrompt))!;
             Assert.That(ex.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
             Assert.That(ex.Message, Does.Contain("cross-run intent broadcast"));
+
+            var sqliteCrossEx = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    d1.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteCrossEx.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
+            Assert.That(sqliteCrossEx.Message, Does.Contain("cross-run intent broadcast"));
         }
 
         // 2. 未知工具执行状态字符串（"BogusState"）-> 双端严格拒绝
@@ -585,6 +617,11 @@ public sealed class R1CToolMatrixAndFaultContractTests
             var targetEx = Assert.Throws<ContractViolationException>(() =>
                 TargetContractMappingParticipant.MapFromRawSource(raw, d2.Root, ws.Root, ModelIdentity, SystemPrompt))!;
             Assert.That(targetEx.Kind, Is.EqualTo(ContractErrorKind.IllegalStateTransition));
+
+            var sqliteBadState = await TestAssert.ThrowsAsync<ContractViolationException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    d2.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteBadState.Kind, Is.EqualTo(ContractErrorKind.IllegalStateTransition));
         }
     }
 
@@ -729,6 +766,14 @@ public sealed class R1CToolMatrixAndFaultContractTests
         Assert.That(mapped.MigratedToolFacts[kModern].BusinessSucceeded, Is.False);
         Assert.That(mapped.MigratedToolFacts[kModern].Stderr, Is.EqualTo("explicit failure"));
 
+        var legacyNoInvSnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        var sqliteNoInvSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legacyNoInvSnap, sqliteNoInvSnap).AssertAllMustBeEquivalentPassed();
+        Assert.That(sqliteNoInvSnap.ToolSummaries[kLegacy].InvocationId, Is.Null);
+        Assert.That(sqliteNoInvSnap.ToolSummaries[kModern].InvocationId, Is.EqualTo("shared-id"));
+
         // B. 完整显式证据下的冻结五维状态机 + ContractToolExecutionDriver 验证（无授权/显式拒绝/失败 ConfirmedResult）
         var sm     = new ReferenceContractStateMachine();
         var smSid  = new string('9', 32);
@@ -804,6 +849,9 @@ public sealed class R1CToolMatrixAndFaultContractTests
         var tgtAck = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(legAck, tgtAck).AssertAllMustBeEquivalentPassed();
+        var sqlAck = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legAck, sqlAck).AssertAllMustBeEquivalentPassed();
         Assert.That(legAck.NeedsInspection, Is.False);
         Assert.That(tgtAck.NeedsInspection, Is.False);
 
@@ -823,6 +871,9 @@ public sealed class R1CToolMatrixAndFaultContractTests
         var tgtReblocked = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(legReblocked, tgtReblocked).AssertAllMustBeEquivalentPassed();
+        var sqlReblocked = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legReblocked, sqlReblocked).AssertAllMustBeEquivalentPassed();
         Assert.That(legReblocked.NeedsInspection, Is.True);
         Assert.That(tgtReblocked.NeedsInspection, Is.True);
     }

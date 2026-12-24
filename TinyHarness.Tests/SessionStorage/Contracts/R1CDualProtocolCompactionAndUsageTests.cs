@@ -15,6 +15,7 @@ using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R2C;
 
 namespace TinyHarness.Tests.SessionStorage.Contracts;
 
@@ -47,6 +48,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         var sse = apiKind == ChatApiKind.Responses
             ? MicrosoftAiChatClientResponsesTests.TextSse("continued")
             : SessionResumeProtocolBaselineTests.ChatCompletionsTextSse("continued");
+        server.EnqueueRaw(sse);
         server.EnqueueRaw(sse);
         server.EnqueueRaw(sse);
         server.EnqueueRaw(sse);
@@ -115,22 +117,43 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
             var runC = await hostC.SubmitTurnAsync(SessionResumeProtocolBaselineTests.NextUserInput, CancellationToken.None);
             Assert.That(runC.Result!.Status, Is.EqualTo(AgentStatus.Completed));
 
+            // 路径 D：从 targetCopyDir 经隔离 SQLite v3 导入并严格重读重建，走同一生产 HTTP 请求路径
+            var sqliteSnapD = await new SqliteContractStorageParticipant().ObserveAsync(
+                targetCopyDir.Root, sessionId, ws.Root, identity,
+                SessionResumeProtocolBaselineTests.SystemPrompt,
+                SessionResumeProtocolBaselineTests.CreateContextOptions());
+            var (sessionD, contextD) = RebuildRuntimeFromTargetMapped(sqliteSnapD,
+                                                                      SessionResumeProtocolBaselineTests.CreateContextOptions());
+            using var innerD = (MicrosoftAiChatClient)ModelClientFactory.Create(
+                SessionResumeProtocolBaselineTests.Model, server.BaseUrl, "test-key", apiKind);
+            var clientD = new SessionResumeProtocolBaselineTests.CapturingChatClient(innerD);
+            using var hostD = new ChatSessionHost(sessionD, contextD,
+                                                  SessionResumeProtocolBaselineTests.CreateOptions(),
+                                                  clientD, new ToolRegistry([]),
+                                                  SessionResumeProtocolBaselineTests.SystemPrompt);
+            var runD = await hostD.SubmitTurnAsync(SessionResumeProtocolBaselineTests.NextUserInput, CancellationToken.None);
+            Assert.That(runD.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+
             var canonicalA = TestAssert.Single(clientA.Captured);
             var canonicalB = TestAssert.Single(clientB.Captured);
             var canonicalC = TestAssert.Single(clientC.Captured);
+            var canonicalD = TestAssert.Single(clientD.Captured);
             SessionResumeProtocolBaselineTests.AssertCanonicalRequestsEqual(canonicalA, canonicalB);
             SessionResumeProtocolBaselineTests.AssertCanonicalRequestsEqual(canonicalA, canonicalC);
+            SessionResumeProtocolBaselineTests.AssertCanonicalRequestsEqual(canonicalA, canonicalD);
         }
 
-        Assert.That(server.Requests.Count, Is.EqualTo(3));
+        Assert.That(server.Requests.Count, Is.EqualTo(4));
         var expectedPath = apiKind == ChatApiKind.Responses ? "/v1/responses" : "/v1/chat/completions";
         Assert.That(server.Requests[0].Path, Is.EqualTo(expectedPath));
         Assert.That(server.Requests[1].Path, Is.EqualTo(expectedPath));
         Assert.That(server.Requests[2].Path, Is.EqualTo(expectedPath));
+        Assert.That(server.Requests[3].Path, Is.EqualTo(expectedPath));
 
         var bodyA = JsonNode.Parse(server.Requests[0].Body)!.AsObject();
         var bodyB = JsonNode.Parse(server.Requests[1].Body)!.AsObject();
         var bodyC = JsonNode.Parse(server.Requests[2].Body)!.AsObject();
+        var bodyD = JsonNode.Parse(server.Requests[3].Body)!.AsObject();
 
         if (apiKind == ChatApiKind.ChatCompletions)
             SessionResumeProtocolBaselineTests.AssertChatCompletionsBody(bodyC, compacted, messagesA, stateA);
@@ -139,11 +162,76 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
 
         Assert.That(JsonNode.DeepEquals(bodyA, bodyB), Is.True, "HTTP JSON mismatch between A and B.");
         Assert.That(JsonNode.DeepEquals(bodyA, bodyC), Is.True, "HTTP JSON mismatch between A and C.");
+        Assert.That(JsonNode.DeepEquals(bodyA, bodyD), Is.True, "HTTP JSON mismatch between A and D.");
 
         var mutatedC = bodyC.DeepClone().AsObject();
         mutatedC["model"] = "tampered-model";
         Assert.That(JsonNode.DeepEquals(bodyA, mutatedC), Is.False,
                     "Comparator must reject mutated HTTP request JSON.");
+    }
+
+    [TestCase(ChatApiKind.ChatCompletions, false)]
+    [TestCase(ChatApiKind.ChatCompletions, true)]
+    [TestCase(ChatApiKind.Responses, false)]
+    [TestCase(ChatApiKind.Responses, true)]
+    public async Task SqliteFourCombinations_ParityAndNextCanonicalRequest_WithoutHttpListener(
+        ChatApiKind apiKind, bool compacted)
+    {
+        using var ws  = new TestTempDir();
+        using var dir = new TestTempDir();
+
+        var identity   = new SessionModelIdentity(SessionResumeProtocolBaselineTests.Model, "https://example.invalid/v1", apiKind);
+        var permission = SessionResumeProtocolBaselineTests.DefaultPermissionSelection();
+        var (messages, state, foldStart, foldEnd) = SessionResumeProtocolBaselineTests.BuildProtocolFixture(compacted);
+        var (session, context) = SessionResumeProtocolBaselineTests.BuildSessionAndContext(
+            ws.Root, identity, messages, state, compacted, foldStart, foldEnd, permission);
+        var sessionId = session.Id;
+
+        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        {
+            await SessionResumeProtocolBaselineTests.CommitPermissionSelectionAsync(writer, session, context, permission);
+        }
+
+        var legacySnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, identity, SessionResumeProtocolBaselineTests.SystemPrompt,
+            SessionResumeProtocolBaselineTests.CreateContextOptions());
+        var sqliteSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, identity, SessionResumeProtocolBaselineTests.SystemPrompt,
+            SessionResumeProtocolBaselineTests.CreateContextOptions());
+
+        DualBackendEquivalenceComparator.Compare(legacySnap, sqliteSnap).AssertAllMustBeEquivalentPassed();
+
+        var (sessionSqlite, contextSqlite) = RebuildRuntimeFromTargetMapped(
+            sqliteSnap, SessionResumeProtocolBaselineTests.CreateContextOptions());
+        var clientLegacy = new FakeChatClient();
+        clientLegacy.Enqueue(FakeChatClient.Text("continued"));
+        var clientSqlite = new FakeChatClient();
+        clientSqlite.Enqueue(FakeChatClient.Text("continued"));
+
+        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        {
+            var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity,
+                                                 SessionResumeProtocolBaselineTests.SystemPrompt,
+                                                 SessionResumeProtocolBaselineTests.CreateContextOptions());
+            using var hostLegacy = new ChatSessionHost(restored.Session, restored.Context,
+                                                       SessionResumeProtocolBaselineTests.CreateOptions(),
+                                                       clientLegacy, new ToolRegistry([]),
+                                                       SessionResumeProtocolBaselineTests.SystemPrompt,
+                                                       sessionWriter: reopened);
+            var runL = await hostLegacy.SubmitTurnAsync(SessionResumeProtocolBaselineTests.NextUserInput, CancellationToken.None);
+            Assert.That(runL.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+        }
+
+        using var hostSqlite = new ChatSessionHost(sessionSqlite, contextSqlite,
+                                                   SessionResumeProtocolBaselineTests.CreateOptions(),
+                                                   clientSqlite, new ToolRegistry([]),
+                                                   SessionResumeProtocolBaselineTests.SystemPrompt);
+        var runS = await hostSqlite.SubmitTurnAsync(SessionResumeProtocolBaselineTests.NextUserInput, CancellationToken.None);
+        Assert.That(runS.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+
+        var reqL = TestAssert.Single(clientLegacy.RequestLog);
+        var reqS = TestAssert.Single(clientSqlite.RequestLog);
+        SessionResumeProtocolBaselineTests.AssertCanonicalRequestsEqual(reqL, reqS);
     }
 
     [Test]
@@ -245,6 +333,9 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
             RawJournalSourceLoader.LoadFromFile(journalPath, sessionId),
             dir.Root, ws.Root, modelV2, SessionResumeProtocolBaselineTests.SystemPrompt, optsV1);
         DualBackendEquivalenceComparator.Compare(legacySnap, mapped.Snapshot).AssertAllMustBeEquivalentPassed();
+        var sqliteSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, modelV2, SessionResumeProtocolBaselineTests.SystemPrompt, optsV1);
+        DualBackendEquivalenceComparator.Compare(legacySnap, sqliteSnap).AssertAllMustBeEquivalentPassed();
 
         Assert.That(mapped.CompactionCheckpointHistory.Count, Is.EqualTo(2));
         Assert.That(mapped.Snapshot.EffectiveModel, Is.EqualTo(modelV2));
@@ -267,6 +358,10 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         }
         Assert.That(viewC.Any(m => m.Content.Contains(ruleText, StringComparison.Ordinal)), Is.True);
         Assert.That(viewC.Any(m => m.Content.Contains("Checkpoint 2 covers u1..a2 on model v2.", StringComparison.Ordinal)), Is.True);
+
+        var (_, contextFromSqlite) = RebuildRuntimeFromTargetMapped(sqliteSnap, optsV1);
+        var viewD = contextFromSqlite.BuildRequestView(null);
+        Assert.That(viewD.Select(m => (m.Role, m.Content)), Is.EqualTo(viewB.Select(m => (m.Role, m.Content))));
 
         // 损坏检查点反例：引用未知 ModelSelectionRevision (99) -> 双端严格拒绝
         using var badDir = new TestTempDir();
@@ -296,6 +391,11 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
                 RawJournalSourceLoader.LoadFromFile(badPath, sessionId),
                 badDir.Root, ws.Root, modelV2, SessionResumeProtocolBaselineTests.SystemPrompt, optsV1))!;
         Assert.That(targetBadErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
+
+        var sqliteBadErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+            new SqliteContractStorageParticipant().ObserveAsync(
+                badDir.Root, sessionId, ws.Root, modelV2, SessionResumeProtocolBaselineTests.SystemPrompt, optsV1))!;
+        Assert.That(sqliteBadErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
     }
 
     [Test]
@@ -427,6 +527,20 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         Assert.That(usage.Entries[2].IsUncertainCorrelation, Is.True);
         Assert.That(usage.EffectiveInputTokens, Is.EqualTo(1000 + 394_908));
         Assert.That(usage.EffectiveOutputTokens, Is.EqualTo(200 + 308));
+
+        await using var sqliteWs = await new SqliteContractStorageParticipant().ImportAsync(
+            dir.Root, sessionId, SessionResumeProtocolBaselineTests.CreateContextOptions());
+        await using var sqliteConn = await sqliteWs.OpenAsync();
+        var sqliteUsage = SqliteContractStorageParticipant.ReadUsageReconciliationFromSqlite(sqliteConn, sessionId);
+        Assert.That(sqliteUsage.Entries.Count, Is.EqualTo(3));
+        Assert.That(sqliteUsage.Entries[0].MergedWithModelUsageAudit, Is.True);
+        Assert.That(sqliteUsage.Entries[1].HasRawAnomaly, Is.True);
+        Assert.That(sqliteUsage.Entries[1].IsPartialStats, Is.True);
+        Assert.That(sqliteUsage.Entries[1].RawOutputTokens, Is.EqualTo(308));
+        Assert.That(sqliteUsage.Entries[1].RawReasoningTokens, Is.EqualTo(309));
+        Assert.That(sqliteUsage.Entries[2].IsUncertainCorrelation, Is.True);
+        Assert.That(sqliteUsage.EffectiveInputTokens, Is.EqualTo(usage.EffectiveInputTokens));
+        Assert.That(sqliteUsage.EffectiveOutputTokens, Is.EqualTo(usage.EffectiveOutputTokens));
     }
 
     [Test]

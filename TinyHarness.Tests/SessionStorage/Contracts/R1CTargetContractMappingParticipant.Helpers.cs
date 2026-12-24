@@ -70,7 +70,7 @@ internal sealed record TargetContractMappedResult(
 
 internal sealed partial class TargetContractMappingParticipant
 {
-    private static ToolOutcomeState ParseOutcomeState(string state) => state switch
+    internal static ToolOutcomeState ParseOutcomeState(string state) => state switch
     {
         nameof(ToolCallExecutionState.ConfirmedResult) => ToolOutcomeState.ConfirmedResult,
         nameof(ToolCallExecutionState.KnownNotStarted) => ToolOutcomeState.KnownNotStarted,
@@ -79,7 +79,7 @@ internal sealed partial class TargetContractMappingParticipant
                                                   $"Unrecognized tool outcome state '{state}'.")
     };
 
-    private static void ValidateCheckpointAgainstMessages(
+    internal static void ValidateCheckpointAgainstMessages(
         SessionLogCheckpoint cp, List<PersistedMessage> messages,
         List<ProjectInstructionRecord> projectInstructions, ContextOptions? options)
     {

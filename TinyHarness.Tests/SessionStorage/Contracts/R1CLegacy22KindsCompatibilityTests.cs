@@ -15,6 +15,7 @@ using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
+using TinyHarness.Tests.SessionStorage.R2C;
 
 namespace TinyHarness.Tests.SessionStorage.Contracts;
 
@@ -122,6 +123,12 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             TargetContractMappingParticipant.MapFromRawSource(raw, dir.Root, ws.Root, ModelIdentity, SystemPrompt))!;
         Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.UnsupportedVersion));
         Assert.That(targetErr.Message, Does.Contain("unknown-future-kind"));
+
+        var sqliteErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+            new SqliteContractStorageParticipant().ObserveAsync(
+                dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+        Assert.That(sqliteErr.Category, Is.EqualTo(StorageErrorCategory.UnsupportedVersion));
+        Assert.That(sqliteErr.Message, Does.Contain("unknown-future-kind"));
     }
 
     [Test]
@@ -312,6 +319,9 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var midTarget = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(midLegacy, midTarget).AssertAllMustBeEquivalentPassed();
+        var midSqlite = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(midLegacy, midSqlite).AssertAllMustBeEquivalentPassed();
         Assert.That(midLegacy.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.Project));
         Assert.That(midLegacy.ProjectId, Is.EqualTo(projectId));
 
@@ -366,6 +376,10 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var targetSnap = targetMapped.Snapshot;
 
         DualBackendEquivalenceComparator.Compare(legacySnap, targetSnap).AssertAllMustBeEquivalentPassed();
+
+        var sqliteSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legacySnap, sqliteSnap).AssertAllMustBeEquivalentPassed();
 
         // 核对 permission-grant-event 具体字段，且不重建可执行授权
         var ge = TestAssert.Single(targetMapped.PermissionGrantEvents);
@@ -523,6 +537,11 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             var targetErr = Assert.Throws<StorageContractException>(() =>
                 RawJournalSourceLoader.LoadFromFile(p1, sessionId))!;
             Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
+
+            var sqliteErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    d1.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
         }
 
         // 2. 磁盘真实篡改：无换行尾部截断 -> 生产 Reader 严格拒绝，RawJournalSourceLoader 标 HasTrailingPartialLine 且严格映射拒绝
@@ -539,6 +558,11 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             var targetErr = Assert.Throws<StorageContractException>(() =>
                 TargetContractMappingParticipant.MapFromRawSource(raw, d2.Root, ws.Root, ModelIdentity, SystemPrompt))!;
             Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
+
+            var sqliteErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    d2.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
         }
 
         // 3. 跨 Turn 重用同一 RunId -> 目标映射器明确拒绝 IdentityOrOwnershipConflict（不覆盖已有 Run）
@@ -570,6 +594,12 @@ public sealed class R1CLegacy22KindsCompatibilityTests
                 TargetContractMappingParticipant.MapFromRawSource(raw, d3.Root, ws.Root, ModelIdentity, SystemPrompt))!;
             Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
             Assert.That(targetErr.Message, Does.Contain("cannot be reused in turn"));
+
+            var sqliteErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    d3.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
+            Assert.That(sqliteErr.Message, Does.Contain("cannot be reused in turn"));
         }
     }
 
@@ -593,6 +623,10 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
 
         DualBackendEquivalenceComparator.Compare(legacySnap, targetSnap).AssertAllMustBeEquivalentPassed();
+
+        var sqliteSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legacySnap, sqliteSnap).AssertAllMustBeEquivalentPassed();
         Assert.That(legacySnap.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject));
         Assert.That(legacySnap.ProjectId, Is.Null);
     }
@@ -658,6 +692,9 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             dir.Root, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
 
         DualBackendEquivalenceComparator.Compare(legacySnap, mapped.Snapshot).AssertAllMustBeEquivalentPassed();
+        var sqliteSnap = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(legacySnap, sqliteSnap).AssertAllMustBeEquivalentPassed();
         Assert.That(legacySnap.HistoryRows.Count, Is.EqualTo(2));
         Assert.That(legacySnap.HistoryRows[0].Kind, Is.EqualTo(SessionHistoryKind.User));
         Assert.That(legacySnap.HistoryRows[1].Kind, Is.EqualTo(SessionHistoryKind.Final));
@@ -697,6 +734,11 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             var targetErr = Assert.Throws<StorageContractException>(() =>
                 TargetContractMappingParticipant.MapFromRawSource(rawBad, badDir.Root, ws.Root, ModelIdentity, SystemPrompt))!;
             Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
+
+            var sqliteBadErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    badDir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteBadErr.Category, Is.EqualTo(StorageErrorCategory.IdentityOrOwnershipConflict));
         }
 
         // 异常路径 2：user-input 未紧邻位于 turn 之前（孤立 user-input），双后端严格拒绝
@@ -723,6 +765,11 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var targetAdjErr = Assert.Throws<StorageContractException>(() =>
             TargetContractMappingParticipant.MapFromRawSource(rawNonAdj, nonAdjDir.Root, ws.Root, ModelIdentity, SystemPrompt))!;
         Assert.That(targetAdjErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
+
+        var sqliteAdjErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+            new SqliteContractStorageParticipant().ObserveAsync(
+                nonAdjDir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+        Assert.That(sqliteAdjErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
     }
 
     [Test]
@@ -775,6 +822,9 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var tgt1 = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(leg1, tgt1).AssertAllMustBeEquivalentPassed();
+        var sql1 = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(leg1, sql1).AssertAllMustBeEquivalentPassed();
         Assert.That(leg1.NeedsInspection, Is.True);
         Assert.That(tgt1.NeedsInspection, Is.True);
 
@@ -794,6 +844,9 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var tgt2 = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(leg2, tgt2).AssertAllMustBeEquivalentPassed();
+        var sql2 = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(leg2, sql2).AssertAllMustBeEquivalentPassed();
         Assert.That(leg2.NeedsInspection, Is.False);
         Assert.That(tgt2.NeedsInspection, Is.False);
 
@@ -827,6 +880,9 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var tgt3 = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(leg3, tgt3).AssertAllMustBeEquivalentPassed();
+        var sql3 = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(leg3, sql3).AssertAllMustBeEquivalentPassed();
         Assert.That(leg3.NeedsInspection, Is.True);
         Assert.That(tgt3.NeedsInspection, Is.True);
 
@@ -846,6 +902,9 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var tgt4 = await new TargetContractMappingParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
         DualBackendEquivalenceComparator.Compare(leg4, tgt4).AssertAllMustBeEquivalentPassed();
+        var sql4 = await new SqliteContractStorageParticipant().ObserveAsync(
+            dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
+        DualBackendEquivalenceComparator.Compare(leg4, sql4).AssertAllMustBeEquivalentPassed();
         Assert.That(leg4.NeedsInspection, Is.False);
         Assert.That(tgt4.NeedsInspection, Is.False);
     }
@@ -887,6 +946,12 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             TargetContractMappingParticipant.MapFromRawSource(raw, dir.Root, ws.Root, ModelIdentity, SystemPrompt))!;
         Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.UnsupportedVersion));
         Assert.That(targetErr.Message, Does.Contain("explicitly rejected"));
+
+        var sqliteErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+            new SqliteContractStorageParticipant().ObserveAsync(
+                dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+        Assert.That(sqliteErr.Category, Is.EqualTo(StorageErrorCategory.UnsupportedVersion));
+        Assert.That(sqliteErr.Message, Does.Contain("explicitly rejected"));
     }
 
     [Test]
@@ -947,6 +1012,11 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             var targetErr = Assert.Throws<StorageContractException>(() =>
                 TargetContractMappingParticipant.MapFromRawSource(raw, badAmendDir.Root, ws.Root, ModelIdentity, SystemPrompt))!;
             Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
+
+            var sqliteAmendErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    badAmendDir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteAmendErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
         }
 
         using (var badSelDir = new TestTempDir())
@@ -988,6 +1058,11 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             var targetErr = Assert.Throws<StorageContractException>(() =>
                 TargetContractMappingParticipant.MapFromRawSource(raw, badSelDir.Root, ws.Root, ModelIdentity, SystemPrompt))!;
             Assert.That(targetErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
+
+            var sqliteSelErr = await TestAssert.ThrowsAsync<StorageContractException>(() =>
+                new SqliteContractStorageParticipant().ObserveAsync(
+                    badSelDir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions()))!;
+            Assert.That(sqliteSelErr.Category, Is.EqualTo(StorageErrorCategory.DataCorruption));
         }
     }
 }
