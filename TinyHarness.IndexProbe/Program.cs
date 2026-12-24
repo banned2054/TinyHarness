@@ -13,6 +13,7 @@ using TinyHarness.Core.Models.Runtime.WindowsSandbox;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 
@@ -96,6 +97,9 @@ internal static partial class Program
                 "reconcile" or "list" or "corrupt-index" or "sleep"             => 2,
                 "catalog-rename"                                                => 4,
                 "cold-read"                                                     => 5,
+                "content-crash-probe"                                           => 5,
+                "content-write-amp"                                             => 3,
+                "content-side-effect-amp"                                       => 3,
                 _                                                               => 1
             };
             if (args.Length < requiredArgCount)
@@ -116,6 +120,11 @@ internal static partial class Program
                 "catalog-rename"            => await CatalogRenameAsync(args[1], args[2], string.Join(' ', args.Skip(3))),
                 "sleep"                     => await SleepAsync(ParsePositive(args, 1, "milliseconds")),
                 "cold-read"                 => await ColdReadAsync(args[1], args[2], args[3], args[4], entryTimestamp),
+                "content-crash-probe"       => await ContentCrashProbeAsync(args[1], args[2], args[3], args[4]),
+                "content-write-amp"         => await ContentWriteAmpBenchmarkAsync(
+                    args[1], ParsePositive(args, 2, "calls"), args.Length >= 4 ? ParsePositive(args, 3, "runs") : 1),
+                "content-side-effect-amp"   => await ContentSideEffectAmpBenchmarkAsync(
+                    args[1], ParsePositive(args, 2, "calls"), args.Length >= 4 ? ParsePositive(args, 3, "runs") : 1),
                 "sandbox-provision-timeout" => await SandboxProvisionTimeoutAsync(args[1], args[2], args[3],
                                                                                   ParsePositive(args, 4, "milliseconds"),
                                                                                   args[5]),
