@@ -649,6 +649,156 @@ internal static class SessionContentQueryStore
     }
 
     /// <summary>
+    ///     <para>
+    ///         描述长 Run 内部有界分段范围（命中 <c>ix_timeline_session_run_pos</c> 的 LIMIT 索引范围扫描，最多返回 <paramref name="maxSegments" /> 段，
+    ///         最多读取 <c>segmentSize * maxSegments</c> 个位置键，绝不遍历整个 Run）。可通过位置键 <paramref name="afterCommitPosition" /> 直达深段。
+    ///     </para>
+    ///     <para>
+    ///         Describes a bounded page of run-internal segments via an indexed LIMIT range search on <c>ix_timeline_session_run_pos</c>
+    ///         (at most <paramref name="maxSegments" /> segments and <c>segmentSize * maxSegments</c> position keys, never traversing the whole run).
+    ///         The position key <paramref name="afterCommitPosition" /> jumps directly to deep segments without OFFSET.
+    ///     </para>
+    /// </summary>
+    internal static IReadOnlyList<SessionContentRunSegmentDescriptor> DescribeRunSegments(
+        SqliteConnection connection, SqliteTransaction? tx, string sessionId, string runId, int segmentSize,
+        long? afterCommitPosition = null, int afterEventIndex = 0, int maxSegments = 64)
+    {
+        if (segmentSize <= 0)
+            throw new ArgumentOutOfRangeException(nameof(segmentSize), "Segment size must be positive.");
+        if (maxSegments is < 1 or > 1024)
+            throw new ArgumentOutOfRangeException(nameof(maxSegments), "maxSegments must be within 1..1024.");
+        if (afterCommitPosition is < 0 || afterEventIndex < 0)
+            throw new ArgumentOutOfRangeException(nameof(afterCommitPosition), "Position key must be non-negative.");
+
+        using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
+        var readTx = tx ?? ownedTx;
+        EnsureSessionReadable(connection, readTx, sessionId);
+
+        var positions = new List<SessionContentTimelinePosition>();
+        var positionBudget = (long)segmentSize * maxSegments;
+        if (afterCommitPosition is null)
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.Transaction = readTx;
+            cmd.CommandText = DescribeRunSegmentsSql;
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            cmd.Parameters.AddWithValue("$rid", runId);
+            cmd.Parameters.AddWithValue("$limit", positionBudget);
+            AppendSegmentPositions(cmd, positions, positionBudget);
+        }
+        else
+        {
+            using (var eqCmd = connection.CreateCommand())
+            {
+                eqCmd.Transaction = readTx;
+                eqCmd.CommandText = DescribeRunSegmentsSameCommitAfterSql;
+                eqCmd.Parameters.AddWithValue("$sid", sessionId);
+                eqCmd.Parameters.AddWithValue("$rid", runId);
+                eqCmd.Parameters.AddWithValue("$afterPos", afterCommitPosition.Value);
+                eqCmd.Parameters.AddWithValue("$afterEventIndex", afterEventIndex);
+                eqCmd.Parameters.AddWithValue("$limit", positionBudget);
+                AppendSegmentPositions(eqCmd, positions, positionBudget);
+            }
+            if (positions.Count < positionBudget)
+            {
+                using var laterCmd = connection.CreateCommand();
+                laterCmd.Transaction = readTx;
+                laterCmd.CommandText = DescribeRunSegmentsLaterCommitSql;
+                laterCmd.Parameters.AddWithValue("$sid", sessionId);
+                laterCmd.Parameters.AddWithValue("$rid", runId);
+                laterCmd.Parameters.AddWithValue("$afterPos", afterCommitPosition.Value);
+                laterCmd.Parameters.AddWithValue("$limit", positionBudget - positions.Count);
+                AppendSegmentPositions(laterCmd, positions, positionBudget);
+            }
+        }
+
+        var result = new List<SessionContentRunSegmentDescriptor>();
+        var segIdx = 0;
+        for (var start = 0; start < positions.Count; start += segmentSize)
+        {
+            var count = Math.Min(segmentSize, positions.Count - start);
+            result.Add(new SessionContentRunSegmentDescriptor(
+                segIdx++, start, count, positions[start], positions[start + count - 1]));
+        }
+        return result;
+    }
+
+    private static void AppendSegmentPositions(SqliteCommand cmd, List<SessionContentTimelinePosition> positions, long positionBudget)
+    {
+        using var reader = cmd.ExecuteReader();
+        while (positions.Count < positionBudget && reader.Read())
+            positions.Add(new SessionContentTimelinePosition(reader.GetInt64(0), reader.GetInt32(1)));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         按位置键直达长 Run 内任意深段起点并执行有界读取（含起点位置键，走 <c>ix_timeline_session_run_pos</c> 范围定位，不用 OFFSET，不从头翻页）。
+    ///     </para>
+    ///     <para>
+    ///         Jumps directly to any deep run segment start position key and reads a bounded window (inclusive of the start key,
+    ///         positioned via <c>ix_timeline_session_run_pos</c> range seek with no OFFSET and no page-by-page walk).
+    ///     </para>
+    /// </summary>
+    internal static SessionContentTimelineWindowResult ReadSegmentAtPosition(
+        SqliteConnection connection, SqliteTransaction? tx, string sessionId, string runId,
+        long startCommitPosition, int startEventIndex, int maxItems, int maxBodyBytes,
+        long? snapshotUpperCommitPosition = null, long selectionGeneration = 1, long storeEpoch = 1)
+    {
+        ValidateBudgetArgs(maxItems, maxBodyBytes);
+        if (startCommitPosition < 0 || startEventIndex < 0)
+            throw new ArgumentOutOfRangeException(nameof(startCommitPosition), "Start position key must be non-negative.");
+        using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
+        var readTx = tx ?? ownedTx;
+        EnsureSessionReadable(connection, readTx, sessionId);
+
+        var storeIdentity = ReadStoreIdentity(connection, readTx);
+        var currentUpper = ReadLastCommitPosition(connection, readTx, sessionId);
+        var upper = snapshotUpperCommitPosition ?? currentUpper;
+        if (upper < 0 || upper > currentUpper)
+            throw new SessionContentStoreException(SessionContentErrorCategory.StaleOrInvalidCursor,
+                                                   $"SnapshotUpperCommitPosition {upper} is outside current upper {currentUpper}.");
+
+        var scope = SessionContentWindowScope.ForRun(runId);
+        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes);
+        using (var eqCmd = connection.CreateCommand())
+        {
+            eqCmd.Transaction = readTx;
+            eqCmd.CommandText = BuildReadSegmentStartSql(equalCommit: true);
+            eqCmd.Parameters.AddWithValue("$sid", sessionId);
+            eqCmd.Parameters.AddWithValue("$rid", runId);
+            eqCmd.Parameters.AddWithValue("$upper", upper);
+            eqCmd.Parameters.AddWithValue("$startPos", startCommitPosition);
+            eqCmd.Parameters.AddWithValue("$startEventIndex", startEventIndex);
+            eqCmd.Parameters.AddWithValue("$limit", maxItems + 1L);
+            acc.Consume(eqCmd);
+        }
+        if (!acc.HasMore)
+        {
+            using var laterCmd = connection.CreateCommand();
+            laterCmd.Transaction = readTx;
+            laterCmd.CommandText = BuildReadSegmentStartSql(equalCommit: false);
+            laterCmd.Parameters.AddWithValue("$sid", sessionId);
+            laterCmd.Parameters.AddWithValue("$rid", runId);
+            laterCmd.Parameters.AddWithValue("$upper", upper);
+            laterCmd.Parameters.AddWithValue("$startPos", startCommitPosition);
+            laterCmd.Parameters.AddWithValue("$limit", acc.RemainingItemSlots + 1L);
+            acc.Consume(laterCmd);
+        }
+
+        // 同一读快照内做有界前驱探测：先跨 commit 范围找，再在同 commit 内按 event_index 找，命中即生成 EarlierCursor。
+        var hasEarlier = ScalarExists(connection, readTx, ReadSegmentEarlierCommitProbeSql, sessionId,
+                                      ("$rid", runId), ("$upper", upper), ("$startPos", startCommitPosition));
+        if (!hasEarlier && startEventIndex > 0)
+            hasEarlier = ScalarExists(connection, readTx, ReadSegmentSameCommitEarlierProbeSql, sessionId,
+                                      ("$rid", runId), ("$upper", upper), ("$startPos", startCommitPosition),
+                                      ("$startEventIndex", startEventIndex));
+
+        var (selected, oversized, hasMore) = acc.Finish(sqlOrderDescending: false);
+        return BuildResult(storeIdentity, sessionId, selected, hasEarlier, hasMore,
+                           scope, upper, selectionGeneration, storeEpoch, oversized);
+    }
+
+    /// <summary>
     ///     <para>批量按稳定 ID 读取正文；超限单项隔离至 <c>OversizedItems</c>。</para>
     ///     <para>Batch-reads bodies by display ID, isolating oversized items into <c>OversizedItems</c>.</para>
     /// </summary>
@@ -872,6 +1022,291 @@ internal static class SessionContentQueryStore
         return new SessionContentBodySliceResult(text, charOffset + len, sliceChars.Length > len);
     }
 
+    /// <summary>
+    ///     <para>整轮复制：合并已落盘回复与未落盘内存段，排除纯思考与工具，超 8 MiB 抛出 <c>BudgetExceeded</c>。</para>
+    ///     <para>Turn copy merging persisted replies and unflushed segments, excluding thinking-only and tools, enforcing 8 MiB budget.</para>
+    /// </summary>
+    internal static string? ReadTurnCopy(
+        SqliteConnection                                     connection,
+        SqliteTransaction?                                   tx,
+        string                                               sessionId,
+        string                                               turnId,
+        string?                                              runId,
+        long                                                 throughCommitPosition,
+        IReadOnlyList<SessionContentUnflushedReplySegment>?  unflushedSegments = null,
+        CancellationToken                                    cancellationToken = default,
+        int                                                  maxBytes          = MaxTurnCopyBytes,
+        int                                                  throughEventIndex = int.MaxValue)
+    {
+        if (maxBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxBytes), "maxBytes must be positive.");
+        if (cancellationToken.IsCancellationRequested) return null;
+        using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
+        var readTx = tx ?? ownedTx;
+        EnsureSessionReadable(connection, readTx, sessionId);
+
+        var effectiveMaxBytes = (long)Math.Min(maxBytes, MaxTurnCopyBytes);
+        var upper = new SessionContentTimelinePosition(throughCommitPosition, throughEventIndex);
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        var segments = new List<(SessionContentTimelinePosition Pos, string Text)>();
+        long totalBytes = 0;
+
+        void TryAdd(string did, SessionContentTimelinePosition pos, string text)
+        {
+            if (!seenIds.Add(did)) return;
+            var bytes = Encoding.UTF8.GetByteCount(text);
+            var separator = segments.Count == 0 ? 0L : 2L;
+            if (totalBytes + separator + bytes > effectiveMaxBytes)
+                throw new SessionContentStoreException(SessionContentErrorCategory.BudgetExceeded,
+                                                       $"Turn copy text exceeds the {effectiveMaxBytes:N0}-byte budget.");
+            totalBytes += separator + bytes;
+            segments.Add((pos, text));
+        }
+
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.Transaction = readTx;
+            cmd.CommandText = runId is not null ? ReadTurnCopyForRunSql : ReadTurnCopyForTurnSql;
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            cmd.Parameters.AddWithValue("$tid", turnId);
+            if (runId is not null) cmd.Parameters.AddWithValue("$rid", runId);
+            cmd.Parameters.AddWithValue("$upper", throughCommitPosition);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (cancellationToken.IsCancellationRequested) return null;
+                var pos = new SessionContentTimelinePosition(reader.GetInt64(1), reader.GetInt32(2));
+                if (pos.CompareTo(upper) > 0) continue;
+                var did = reader.GetString(0);
+                if (seenIds.Contains(did)) continue;
+                EnsureDisplayBodyScopeOrThrow(reader.IsDBNull(6) ? null : reader.GetString(6), did);
+                var kind = reader.GetString(3);
+                var byteLen = reader.IsDBNull(5) ? 0L : reader.GetInt64(5);
+                if (byteLen == 0) continue;
+
+                if (kind == "process")
+                {
+                    if (byteLen <= effectiveMaxBytes - totalBytes)
+                    {
+                        var body = reader.IsDBNull(4) ? null : reader.GetString(4);
+                        if (string.IsNullOrWhiteSpace(body)) continue;
+                        TryAdd(did, pos, body!);
+                    }
+                    else
+                    {
+                        // 超剩余预算的 process 先按分块字节验证是否纯空白（排除语义优先），非纯空白立即拒绝而不物化正文。
+                        if (IsBodyAllWhitespace(connection, readTx, sessionId, did)) continue;
+                        throw new SessionContentStoreException(SessionContentErrorCategory.BudgetExceeded,
+                                                               $"Turn copy text exceeds the {effectiveMaxBytes:N0}-byte budget.");
+                    }
+                }
+                else
+                {
+                    var separator = segments.Count == 0 ? 0L : 2L;
+                    if (totalBytes + separator + byteLen > effectiveMaxBytes)
+                        throw new SessionContentStoreException(SessionContentErrorCategory.BudgetExceeded,
+                                                               $"Turn copy text exceeds the {effectiveMaxBytes:N0}-byte budget.");
+                    var body = reader.IsDBNull(4) ? null : reader.GetString(4);
+                    if (string.IsNullOrEmpty(body)) continue;
+                    TryAdd(did, pos, body);
+                }
+            }
+        }
+
+        if (unflushedSegments is not null)
+        {
+            foreach (var seg in unflushedSegments)
+            {
+                if (cancellationToken.IsCancellationRequested) return null;
+                if (!string.Equals(seg.TurnId, turnId, StringComparison.Ordinal)) continue;
+                if (runId is not null && !string.Equals(seg.RunId, runId, StringComparison.Ordinal)) continue;
+                if (seg.Position.CompareTo(upper) > 0) continue;
+                if (seg.Kind is not ("process" or "final")) continue;
+                if (seg.Kind == "process" && string.IsNullOrWhiteSpace(seg.BodyText)) continue;
+                if (string.IsNullOrEmpty(seg.BodyText)) continue;
+                TryAdd(seg.DisplayEntryId, seg.Position, seg.BodyText);
+            }
+        }
+
+        return string.Join("\n\n", segments.OrderBy(s => s.Pos).Select(s => s.Text));
+    }
+
+    /// <summary>
+    ///     <para>读取严格续聊恢复快照：仅返回 <c>complete_protocol_boundary</c> 内的完整消息及未确认副作用调用。</para>
+    ///     <para>Reads the strict resume snapshot containing only messages inside <c>complete_protocol_boundary</c> and unsettled side-effect calls.</para>
+    /// </summary>
+    internal static SessionContentStrictResumeSnapshot ReadStrictResumeSnapshot(
+        SqliteConnection connection, SqliteTransaction? tx, string sessionId)
+    {
+        using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
+        var readTx = tx ?? ownedTx;
+        EnsureSessionReadable(connection, readTx, sessionId);
+
+        string workspaceRoot;
+        string initialModelId;
+        long   lastCommitPos;
+        int    completeBoundary;
+        long   ackPos;
+        string? activeRunId;
+
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.Transaction = readTx;
+            cmd.CommandText = """
+                SELECT workspace_root, initial_model_id, last_commit_position,
+                       complete_protocol_boundary, acknowledged_through_commit_position, active_run_id
+                FROM session
+                WHERE session_id = $sid;
+                """;
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read())
+                throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                                                       $"Session '{sessionId}' does not exist.");
+            workspaceRoot    = reader.GetString(0);
+            initialModelId   = reader.GetString(1);
+            lastCommitPos    = reader.GetInt64(2);
+            completeBoundary = reader.GetInt32(3);
+            ackPos           = reader.GetInt64(4);
+            activeRunId      = reader.IsDBNull(5) ? null : reader.GetString(5);
+        }
+
+        using (var ledgerCmd = connection.CreateCommand())
+        {
+            ledgerCmd.Transaction = readTx;
+            ledgerCmd.CommandText = "SELECT COALESCE(MAX(commit_position), 0), COUNT(*) FROM commit_batch WHERE session_id = $sid;";
+            ledgerCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var ledgerReader = ledgerCmd.ExecuteReader();
+            ledgerReader.Read();
+            if (ledgerReader.GetInt64(0) != lastCommitPos || ledgerReader.GetInt64(1) != lastCommitPos)
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Session '{sessionId}' last_commit_position ({lastCommitPos}) diverges from commit_batch ledger.");
+        }
+
+        if (completeBoundary < 0 || ackPos < 0 || ackPos > lastCommitPos)
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   $"Session '{sessionId}' has invalid boundary/ack watermark ({completeBoundary}, {ackPos}, {lastCommitPos}).");
+
+        var partsByMessage = new Dictionary<string, List<SessionContentProtocolPartSnapshot>>(StringComparer.Ordinal);
+        using (var partCmd = connection.CreateCommand())
+        {
+            partCmd.Transaction = readTx;
+            partCmd.CommandText = StrictResumePartsSql;
+            partCmd.Parameters.AddWithValue("$sid", sessionId);
+            partCmd.Parameters.AddWithValue("$boundary", completeBoundary);
+            using var reader = partCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var mid = reader.GetString(0);
+                var partIndex = reader.GetInt32(1);
+                if (!partsByMessage.TryGetValue(mid, out var list))
+                    partsByMessage[mid] = list = [];
+                if (partIndex != list.Count || reader.IsDBNull(11) || reader.IsDBNull(3) || reader.IsDBNull(12))
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                           $"Protocol message '{mid}' has missing part content or non-contiguous part_index at {partIndex}.");
+
+                var partKind = reader.GetString(2);
+                var sourceScope = reader.IsDBNull(14) ? null : reader.GetString(14);
+                EnsureResumePartScopeAllowed(partKind, sourceScope, mid);
+
+                var bodyText = reader.GetString(3);
+                var actualBytes = Encoding.UTF8.GetBytes(bodyText);
+                var actualSha = Convert.ToHexStringLower(SHA256.HashData(actualBytes));
+                if (actualBytes.Length != reader.GetInt32(12) ||
+                    !string.Equals(actualSha, reader.GetString(13), StringComparison.Ordinal))
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                           $"Protocol part content blob '{reader.GetString(11)}' failed byte length or SHA-256 verification.");
+
+                list.Add(new SessionContentProtocolPartSnapshot(
+                    partIndex,
+                    partKind,
+                    bodyText,
+                    reader.IsDBNull(4) ? null : reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.IsDBNull(7) ? null : reader.GetString(7),
+                    reader.IsDBNull(8) ? null : reader.GetString(8),
+                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    reader.IsDBNull(10) ? null : reader.GetString(10))
+                {
+                    SourceScope = sourceScope
+                });
+            }
+        }
+
+        var messages = new List<SessionContentProtocolMessageSnapshot>();
+        using (var msgCmd = connection.CreateCommand())
+        {
+            msgCmd.Transaction = readTx;
+            msgCmd.CommandText = StrictResumeMessagesSql;
+            msgCmd.Parameters.AddWithValue("$sid", sessionId);
+            msgCmd.Parameters.AddWithValue("$boundary", completeBoundary);
+            using var reader = msgCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var mid = reader.GetString(0);
+                var protocolIndex = reader.GetInt32(1);
+                if (protocolIndex != messages.Count || !partsByMessage.TryGetValue(mid, out var parts) || parts.Count == 0)
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                           $"Strict resume boundary {completeBoundary} has missing protocol message or part at index {protocolIndex} ({mid}).");
+                messages.Add(new SessionContentProtocolMessageSnapshot(
+                    mid,
+                    protocolIndex,
+                    reader.IsDBNull(2) ? null : reader.GetString(2),
+                    reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    parts));
+            }
+        }
+
+        if (messages.Count != completeBoundary)
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   $"Strict resume expected {completeBoundary} boundary messages but found {messages.Count}; refusing silent truncation.");
+
+        var corruptedTools = ScalarCountWhere(connection, readTx,
+            "SELECT COUNT(*) FROM tool_call WHERE session_id = $sid AND outcome = 'Corrupted';", sessionId);
+        if (corruptedTools > 0)
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   $"Session '{sessionId}' contains {corruptedTools} Corrupted tool projection row(s).");
+
+        var unsettled = new List<string>();
+        using (var unkCmd = connection.CreateCommand())
+        {
+            unkCmd.Transaction = readTx;
+            unkCmd.CommandText = StrictResumeUnsettledUnknownSql;
+            unkCmd.Parameters.AddWithValue("$sid", sessionId);
+            unkCmd.Parameters.AddWithValue("$ackPos", ackPos);
+            using var reader = unkCmd.ExecuteReader();
+            while (reader.Read())
+                unsettled.Add(reader.GetString(0));
+        }
+
+        return new SessionContentStrictResumeSnapshot(
+            sessionId, workspaceRoot, initialModelId, lastCommitPos,
+            completeBoundary, ackPos, activeRunId, messages, unsettled);
+    }
+
+    /// <summary>
+    ///     <para>执行 <c>EXPLAIN QUERY PLAN</c> 并返回详细计划行，用于索引命中验证。</para>
+    ///     <para>Executes <c>EXPLAIN QUERY PLAN</c> and returns detail rows for index verification.</para>
+    /// </summary>
+    internal static IReadOnlyList<string> ExplainQueryPlan(
+        SqliteConnection connection, SqliteTransaction? tx, string sql, params (string Name, object Value)[] parameters)
+    {
+        var lines = new List<string>();
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "EXPLAIN QUERY PLAN " + sql;
+        foreach (var (name, value) in parameters)
+            cmd.Parameters.AddWithValue(name, value);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            lines.Add(reader.GetString(3));
+        return lines;
+    }
+
     private sealed class WindowBudgetAccumulator(int maxItems, int maxBodyBytes)
     {
         public List<SessionContentTimelineEntry> Selected { get; } = new(Math.Min(maxItems, 64));
@@ -987,6 +1422,18 @@ internal static class SessionContentQueryStore
         }
     }
 
+    private static bool ScalarExists(
+        SqliteConnection connection, SqliteTransaction? tx, string sql, string sessionId,
+        params (string Name, object Value)[] extra)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        foreach (var (name, value) in extra) cmd.Parameters.AddWithValue(name, value);
+        return cmd.ExecuteScalar() is not null;
+    }
+
     private static SessionContentTimelineEntry CreateWindowEntry(SqliteDataReader reader, string? bodyText, bool omitted) =>
         new SessionContentTimelineEntry(
             reader.GetString(0),
@@ -1031,6 +1478,35 @@ internal static class SessionContentQueryStore
             var item = selected[i];
             if (!item.IsBodyOmittedDueToBudget && !string.Equals(item.DisplayEntryId, excludeAlreadyLoadedId, StringComparison.Ordinal))
                 selected[i] = item with { BodyText = bodies.TryGetValue(item.DisplayEntryId, out var b) ? b : null };
+        }
+    }
+
+    private static bool IsBodyAllWhitespace(
+        SqliteConnection connection, SqliteTransaction? tx, string sessionId, string displayEntryId)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = BuildReadBodyChunkSql();
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        cmd.Parameters.AddWithValue("$did", displayEntryId);
+        var offsetParam = cmd.Parameters.AddWithValue("$byteOffset", 1L);
+        cmd.Parameters.AddWithValue("$chunkBytes", BodySliceChunkBytes);
+
+        var decoder = Encoding.UTF8.GetDecoder();
+        var charBuffer = new char[BodySliceChunkBytes];
+        long byteOffset = 1;
+        while (true)
+        {
+            offsetParam.Value = byteOffset;
+            var chunk = cmd.ExecuteScalar() as byte[];
+            if (chunk is null || chunk.Length == 0) return true;
+            byteOffset += chunk.Length;
+            var isLastChunk = chunk.Length < BodySliceChunkBytes;
+            decoder.Convert(chunk, 0, chunk.Length, charBuffer, 0, charBuffer.Length, isLastChunk,
+                            out _, out var charsDecoded, out _);
+            for (var i = 0; i < charsDecoded; i++)
+                if (!char.IsWhiteSpace(charBuffer[i]))
+                    return false;
         }
     }
 
@@ -1120,6 +1596,78 @@ internal static class SessionContentQueryStore
         return storeIdentity;
     }
 
+    private static long ScalarCountWhere(SqliteConnection connection, SqliteTransaction? tx, string sql, string sessionId)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         合并历史补读与实时增量的同一条目版本：校验不可变归属、拒绝版本/位置方向矛盾与终态降级，
+    ///         同版本区分预算省略与真实正文并双向保留已加载正文，绝不以旧版本正文回填新版本。
+    ///     </para>
+    ///     <para>
+    ///         Reconciles historical backfill with a live row version: validates immutable ownership, rejects contradictory
+    ///         version/position pairs and terminal downgrades, merges loaded vs budget-omitted bodies bidirectionally at the same
+    ///         version, and never backfills a newer version from an older version's body.
+    ///     </para>
+    /// </summary>
+    internal static SessionContentTimelineEntry ReconcileEntry(SessionContentTimelineEntry existing, SessionContentTimelineEntry incoming)
+    {
+        ArgumentNullException.ThrowIfNull(existing);
+        ArgumentNullException.ThrowIfNull(incoming);
+        if (!string.Equals(existing.DisplayEntryId, incoming.DisplayEntryId, StringComparison.Ordinal) ||
+            existing.FirstPosition != incoming.FirstPosition ||
+            !string.Equals(existing.Kind, incoming.Kind, StringComparison.Ordinal) ||
+            !string.Equals(existing.TurnId, incoming.TurnId, StringComparison.Ordinal) ||
+            !string.Equals(existing.RunId, incoming.RunId, StringComparison.Ordinal) ||
+            !string.Equals(existing.InvocationId, incoming.InvocationId, StringComparison.Ordinal))
+            throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                                                   "Cannot reconcile timeline entries with different immutable ownership.");
+
+        if ((incoming.RowVersion > existing.RowVersion && incoming.LastSettledCommitPosition <= existing.LastSettledCommitPosition) ||
+            (incoming.RowVersion < existing.RowVersion && incoming.LastSettledCommitPosition >= existing.LastSettledCommitPosition) ||
+            (incoming.RowVersion == existing.RowVersion && incoming.LastSettledCommitPosition != existing.LastSettledCommitPosition))
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   "Contradictory RowVersion and LastSettledCommitPosition direction.");
+
+        static bool IsTerminal(SessionContentToolOutcome outcome) =>
+            outcome is SessionContentToolOutcome.ConfirmedResult or SessionContentToolOutcome.KnownNotStarted;
+
+        if (incoming.RowVersion > existing.RowVersion)
+        {
+            if (existing.Kind == "tool" && IsTerminal(existing.ToolOutcome) && incoming.ToolOutcome != existing.ToolOutcome)
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Higher RowVersion cannot flip terminal outcome '{existing.ToolOutcome}'.");
+            return incoming;
+        }
+
+        if (incoming.RowVersion < existing.RowVersion)
+        {
+            if (incoming.Kind == "tool" && IsTerminal(incoming.ToolOutcome) && existing.ToolOutcome != incoming.ToolOutcome)
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       "Older version terminal outcome contradicts current settled row.");
+            return existing;
+        }
+
+        if (incoming.ToolOutcome != existing.ToolOutcome || !string.Equals(incoming.Summary, existing.Summary, StringComparison.Ordinal))
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   "Conflicting status or summary at identical RowVersion.");
+
+        if (existing.IsBodyOmittedDueToBudget && !incoming.IsBodyOmittedDueToBudget) return incoming;
+        if (!existing.IsBodyOmittedDueToBudget && incoming.IsBodyOmittedDueToBudget) return existing;
+        if (existing.IsBodyOmittedDueToBudget) return existing;
+
+        if (!string.Equals(incoming.BodyText, existing.BodyText, StringComparison.Ordinal))
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   "Conflicting loaded body text at identical RowVersion.");
+        return existing;
+    }
+
     private static SessionContentTimelineWindowResult BuildResult(
         string                                  storeIdentity,
         string                                  sessionId,
@@ -1162,6 +1710,29 @@ internal static class SessionContentQueryStore
         if (!IsDisplayPrimaryScope(scope))
             throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                                                    $"Timeline primary content '{displayEntryId}' has non-display source scope '{scope}'; refusing body read.");
+    }
+
+    private static void EnsureResumePartScopeAllowed(string partKind, string? sourceScope, string messageId)
+    {
+        if (partKind is "text" or "assistant_text_item" or "tool_result")
+        {
+            if (sourceScope is null || !IsDisplayPrimaryScope(sourceScope))
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Protocol text part '{messageId}' ({partKind}) references non-text source scope '{sourceScope ?? "(null)"}'; refusing opaque as plain text.");
+            return;
+        }
+
+        if (partKind is "reasoning" or "opaque_reasoning")
+        {
+            if (sourceScope is not ("assistant_reasoning" or "protocol_opaque"))
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Protocol reasoning part '{messageId}' ({partKind}) has invalid source scope '{sourceScope ?? "(null)"}'.");
+            return;
+        }
+
+        if (sourceScope is "protocol_opaque" or "audit_summary")
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   $"Protocol part '{messageId}' ({partKind}) references restricted source scope '{sourceScope}'.");
     }
 
     private static int Utf8Bytes(string? text) => text is null ? 0 : Encoding.UTF8.GetByteCount(text);
