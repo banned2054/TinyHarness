@@ -4,7 +4,7 @@
 
 ## 当前活动计划
 
-- [会话存储重构计划](Docs/session-storage-refactor-plan.md)的 **R0**（[R0 基线报告](Docs/Design/session-storage-baseline.md)）、**R1**（[会话存储统一契约](Docs/Design/session-storage-contract.md)）、**R2-A**、**R2-B** 与 **R2-C** 均已完成并通过独立 Review。**R2-D 本轮实施与收尾已通过独立复核（仅实施审查，未发现需继续改代码的问题），进一步性能优化延期**：常规存储+双协议回归 **287/287 全绿**（`R2DWriteFairnessTests` 8/8、干净环境 2W1R 全项 MET、`win-x64` NativeAOT 0 警告发布与原生离线 smoke 全过）；但须严格区分“实施复核通过”与“原冻结性能准入通过”——**3 项原冻结写入阈值仍未达标**（干净环境复测 `1284.35>575 ms`、`3101.05>2106.33 ms`、`6.009>4.0 ms`；同窗归因 `Single1000` 为同机 R0 的 `0.608×`、`Multi5x50` 为 `1.40×`；钉住 WAL 末 200 批均值约 `51.62/53.92` 帧/批），独立 `[Explicit]` 零退避 40 次压力对照失败保留。**不改阈值、不冒称性能准入通过；R3～R6 未启动，未授权生产切换或用户数据迁移**（生产 `schema_version` 仍为 2）。详见 [R2-D 实测结论与架构决策](Docs/Design/session-storage-contract.md#r2-d-decisions) 与 [专项计划 R2-D 状态](Docs/session-storage-refactor-plan.md#r2-d-report)。
+- [会话存储重构计划](Docs/session-storage-refactor-plan.md)：**R0**（[基线](Docs/Design/session-storage-baseline.md)）、**R1**（[契约](Docs/Design/session-storage-contract.md)）与 **R2-A～R2-C** 已通过独立 Review；**R2-D** 本轮实施与收尾复核通过（仅实施审查），但原冻结 3 项写入门槛未达标、零退避 40 次对照失败保留、性能优化延期（详见 [R2-D 实测结论与架构决策](Docs/Design/session-storage-contract.md#r2-d-decisions) 与 [R2 状态](Docs/session-storage-refactor-plan.md#r2-d-report)）。**R3** 已完成 [R3-A～R3-D 四阶段设计](Docs/session-storage-refactor-plan.md#r3-plan)（仅设计，实施前须先显式处理原性能准入问题）；**R3～R6 未启动，未授权生产切换或用户数据迁移**（生产 `schema_version` 仍为 2）。
 
 - [Desktop 会话时间线](Docs/desktop-conversation-rendering-and-paging-plan.md)已实施至 M4。保留 Core 既有失败和 Desktop 跳过项的验收边界。Windows 真机窗口切换、触控板惯性仍待验证，M5／M6 按 §3.5、§3.6 实测决定。
 
