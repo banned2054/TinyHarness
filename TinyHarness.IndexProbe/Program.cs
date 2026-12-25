@@ -100,6 +100,8 @@ internal static partial class Program
                 "content-crash-probe"                                           => 5,
                 "content-write-amp"                                             => 3,
                 "content-side-effect-amp"                                       => 3,
+                "content-profile"                                               => 4,
+                "content-natural-write-total"                                    => 4,
                 _                                                               => 1
             };
             if (args.Length < requiredArgCount)
@@ -125,6 +127,11 @@ internal static partial class Program
                     args[1], ParsePositive(args, 2, "calls"), args.Length >= 4 ? ParsePositive(args, 3, "runs") : 1),
                 "content-side-effect-amp"   => await ContentSideEffectAmpBenchmarkAsync(
                     args[1], ParsePositive(args, 2, "calls"), args.Length >= 4 ? ParsePositive(args, 3, "runs") : 1),
+                "content-natural-write-total" => await ContentNaturalWriteTotalAsync(
+                    args[1], ParsePositive(args, 2, "calls"), ParsePositive(args, 3, "runs")),
+                "content-profile"           => await ContentProfileAsync(
+                    args[1], ParsePositive(args, 2, "calls"), ParsePositive(args, 3, "runs"),
+                    args.Length >= 5 && args[4] == "1"),
                 "sandbox-provision-timeout" => await SandboxProvisionTimeoutAsync(args[1], args[2], args[3],
                                                                                   ParsePositive(args, 4, "milliseconds"),
                                                                                   args[5]),
