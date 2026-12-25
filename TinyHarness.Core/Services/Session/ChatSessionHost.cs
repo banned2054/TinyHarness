@@ -13,6 +13,7 @@ using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Tools;
 using TinyHarness.Core.Services.Runtime;
@@ -870,16 +871,51 @@ public sealed partial class ChatSessionHost : IDisposable
 
         try
         {
-            var previousAcknowledgement = Session.InspectionAcknowledgedUtc;
-            var previousReason          = Session.PendingInspectionReason;
-            Session.InspectionAcknowledgedUtc = DateTimeOffset.UtcNow;
-            Session.PendingInspectionReason   = null;
-            if (!await CommitSnapshotAsync().ConfigureAwait(false))
+            var acknowledgedUtc = DateTimeOffset.UtcNow;
+            if (_sessionWriter is SessionStoreWriter legacyWriter)
             {
-                Session.InspectionAcknowledgedUtc = previousAcknowledgement;
-                Session.PendingInspectionReason   = previousReason;
-                throw new
-                    InvalidOperationException("Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.");
+                if (!legacyWriter.IsHealthy)
+                {
+                    PersistenceWarning = legacyWriter.WriteFailure ??
+                                         "The session journal is poisoned after an earlier write failure.";
+                    throw new InvalidOperationException(
+                        "Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.");
+                }
+
+                try
+                {
+                    await legacyWriter.CommitSessionStateWithPendingOverrideAsync(
+                        Session, _context, pendingInspectionReason : null,
+                        pendingInspectionAcknowledgedUtc : acknowledgedUtc, CancellationToken.None).ConfigureAwait(false);
+                    PersistenceWarning = null;
+                }
+                catch (Exception ex)
+                {
+                    PersistenceWarning = ex.Message;
+                    throw new InvalidOperationException(
+                        "Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.", ex);
+                }
+
+                Session.InspectionAcknowledgedUtc = acknowledgedUtc;
+                Session.PendingInspectionReason   = null;
+            }
+            else if (_sessionWriter is IIncrementalSessionStoreWriter)
+            {
+                throw new NotSupportedException(SessionContentStoreWriter.SideEffectBlockedMessage);
+            }
+            else
+            {
+                var previousAcknowledgement = Session.InspectionAcknowledgedUtc;
+                var previousReason          = Session.PendingInspectionReason;
+                Session.InspectionAcknowledgedUtc = acknowledgedUtc;
+                Session.PendingInspectionReason   = null;
+                if (!await CommitSnapshotAsync().ConfigureAwait(false))
+                {
+                    Session.InspectionAcknowledgedUtc = previousAcknowledgement;
+                    Session.PendingInspectionReason   = previousReason;
+                    throw new
+                        InvalidOperationException("Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.");
+                }
             }
 
             _inspectionNote = null;
@@ -892,22 +928,53 @@ public sealed partial class ChatSessionHost : IDisposable
     }
 
     private async Task CheckpointExecutionAsync(
-        SessionRun run, IReadOnlyList<ToolCallRecord> records, CancellationToken cancellationToken)
+        SessionRun run, ToolExecutionDelta delta, CancellationToken cancellationToken)
     {
         if (_sessionWriter is null) return;
 
-        // 副作用前必须可靠保存执行意图；只截取完整协议边界，不为活动运行补造终态。
-        var safeContext = CompleteContextSnapshot();
-        run.RecordExecutionIntent(records);
-        var previousReason          = Session.PendingInspectionReason;
-        var previousAcknowledgement = Session.InspectionAcknowledgedUtc;
+        var pendingReason = $"run '{run.Id}' may have started side-effect tools whose results " +
+                            "were not reliably saved; inspect the workspace before continuing.";
+        if (_sessionWriter is IIncrementalSessionStoreWriter incrementalWriter)
+        {
+            // 隔离无副作用接缝硬阻断副作用意图提交，且绝不修改内存投影。
+            var boundary = ChatHistoryInvariants.LastCompleteBoundary(_context.Messages);
+            try
+            {
+                await incrementalWriter.CommitExecutionIntentDeltaAsync(
+                    Session, run, delta, boundary, pendingReason, cancellationToken).ConfigureAwait(false);
+                run.ApplyConfirmedExecutionDeltas(delta.RoundRecords, delta.RoundStartOrder);
+                PersistenceWarning = null;
+            }
+            catch (Exception ex)
+            {
+                PersistenceWarning = ex.Message;
+                throw new InvalidOperationException(
+                    "Execution intent was not reliably saved; the tool was not started. " + ex.Message, ex);
+            }
+
+            return;
+        }
+
+        // 旧 JSONL 与自定义写入端路径：通过只读叠加视图或隔离待写投影提交，await 期间不修改活动 SessionRun 或 Session；
+        // 仅在提交确认返回后才将本轮增量按声明顺序应用到活动 SessionRun。
+        var safeContext    = CompleteContextSnapshot();
+        var pendingOverlay = run.CreatePendingExecutionOverlay(delta.RoundRecords, delta.RoundStartOrder);
         try
         {
-            Session.PendingInspectionReason = $"run '{run.Id}' may have started side-effect tools whose results " +
-                                              "were not reliably saved; inspect the workspace before continuing.";
-            Session.InspectionAcknowledgedUtc = null;
-            await _sessionWriter.CommitExecutionIntentAsync(Session, safeContext, cancellationToken)
-                                .ConfigureAwait(false);
+            if (_sessionWriter is SessionStoreWriter legacyWriter)
+            {
+                await legacyWriter.CommitExecutionIntentWithPendingStateAsync(
+                    Session, safeContext, run, pendingOverlay, pendingReason,
+                    pendingInspectionAcknowledgedUtc : null, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var pendingSession = BuildPendingIntentSessionProjection(Session, run, pendingOverlay, pendingReason);
+                await _sessionWriter.CommitExecutionIntentAsync(pendingSession, safeContext, cancellationToken)
+                                    .ConfigureAwait(false);
+            }
+
+            run.ApplyConfirmedExecutionDeltas(delta.RoundRecords, delta.RoundStartOrder);
             PersistenceWarning = null;
         }
         catch (Exception ex)
@@ -916,11 +983,58 @@ public sealed partial class ChatSessionHost : IDisposable
             throw new InvalidOperationException("Execution intent was not reliably saved; the tool was not started. " +
                                                 ex.Message, ex);
         }
-        finally
+    }
+
+    private static ChatSession BuildPendingIntentSessionProjection(
+        ChatSession                        source,
+        SessionRun                         activeRun,
+        SessionRun.PendingExecutionOverlay pendingOverlay,
+        string                             pendingInspectionReason)
+    {
+        var projected = new ChatSession(source.Id, source.WorkspaceRoot, source.InitialModel,
+                                        source.CreatedUtc, source.ProjectId, source.ProjectAssignmentState)
         {
-            Session.PendingInspectionReason   = previousReason;
-            Session.InspectionAcknowledgedUtc = previousAcknowledgement;
+            Title                      = source.Title,
+            PermissionSelection        = source.PermissionSelection,
+            PermissionSelectionV2      = source.PermissionSelectionV2,
+            PermissionMigration        = source.PermissionMigration,
+            PermissionMigrationPending = source.PermissionMigrationPending,
+            PendingInspectionReason    = pendingInspectionReason,
+            InspectionAcknowledgedUtc  = null
+        };
+        foreach (var selection in source.ModelSelections)
+            projected.RecordModelSelection(selection);
+
+        foreach (var turn in source.Turns)
+        {
+            if (!string.Equals(turn.Id, activeRun.TurnId, StringComparison.Ordinal))
+            {
+                projected.AddTurn(turn);
+                continue;
+            }
+
+            var projectedTurn = new SessionTurn(turn.Id, turn.UserInput, turn.CreatedUtc)
+            {
+                ImageInput = turn.ImageInput
+            };
+            foreach (var candidateRun in turn.Runs)
+            {
+                if (!ReferenceEquals(candidateRun, activeRun))
+                {
+                    projectedTurn.AddRun(candidateRun);
+                    continue;
+                }
+
+                var projectedRun = new SessionRun(candidateRun.Id, candidateRun.SessionId, candidateRun.TurnId,
+                                                  candidateRun.StartedUtc, candidateRun.ModelSelection);
+                projectedRun.RecordExecutionIntent(pendingOverlay.Enumerate().ToArray());
+                projectedTurn.AddRun(projectedRun);
+            }
+
+            projected.AddTurn(projectedTurn);
         }
+
+        return projected;
     }
 
     /// <summary>
@@ -1079,10 +1193,11 @@ public sealed partial class ChatSessionHost : IDisposable
         };
 
         return new AgentLoop(_binding!.Client, tools, _options, permissions, _approver, recorder, events, _context,
-                             _sessionWriter is null
+                             executionCheckpoint : null,
+                             instructions, control, CheckCompositionGuard,
+                             incrementalExecutionCheckpoint : _sessionWriter is null
                                  ? null
-                                 : (records, token) => CheckpointExecutionAsync(run, records, token),
-                             instructions, control, CheckCompositionGuard)
+                                 : (delta, token) => CheckpointExecutionAsync(run, delta, token))
         {
             SharedRunBudget            = budget,
             McpReplaySession           = Session,
@@ -1098,7 +1213,8 @@ public sealed partial class ChatSessionHost : IDisposable
             DiagnosticRunId            = run.Id,
 #endif
             ContainsMcpReplayCredential = containsMcpReplayCredential,
-            TimeProvider                = ModelRequestTimeProvider ?? TimeProvider.System
+            TimeProvider                = ModelRequestTimeProvider ?? TimeProvider.System,
+            OnToolDeltaConfirmed        = delta => run.ApplyConfirmedExecutionDelta(delta.PrimaryRecord, delta.PrimaryOrder)
         };
 
         async ValueTask PublishHistoryItemAsync(SessionHistoryItem item, CancellationToken token)
@@ -1141,8 +1257,9 @@ public sealed partial class ChatSessionHost : IDisposable
         SessionRun run, SessionRunControl control, RunEventCorrelator? events, CancellationToken cancellationToken,
         bool exposeInspect)
     {
-        // 外部调用一律非只读且必须经权限引擎派发：引擎缺失或硬拒绝非只读能力时不注册任何外部工具。
+        // 外部调用一律非只读且必须经权限引擎派发：引擎缺失、硬拒绝非只读能力或处于隔离无副作用接缝时不注册任何外部工具。
         if (_mcpTools is null || _permissions is null || _permissions.DeniesNonReadOnlyCapabilities) return null;
+        if (_sessionWriter is IIncrementalSessionStoreWriter) return null;
         if (InspectionPending || Session.PermissionMigrationPending) return null;
 
         var reserved = new List<string>(_tools.Keys);

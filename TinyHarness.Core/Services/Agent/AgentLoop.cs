@@ -118,6 +118,7 @@ public sealed partial class AgentLoop
     private readonly IHostEventSink?     _events;
 
     private readonly Func<IReadOnlyList<ToolCallRecord>, CancellationToken, Task>? _executionCheckpoint;
+    private readonly Func<ToolExecutionDelta, CancellationToken, Task>?            _incrementalExecutionCheckpoint;
 
     private readonly IAgentInstructionBoundary? _instructionBoundary;
     private readonly IChatCompletionClient      _model;
@@ -143,6 +144,7 @@ public sealed partial class AgentLoop
     ///     </para>
     /// </remarks>
     private readonly List<ToolCallRecord> _toolCallRecords = [];
+    private readonly Dictionary<string, int> _latestToolCallIndexByCallId = new(StringComparer.Ordinal);
 
 
 
@@ -197,24 +199,26 @@ public sealed partial class AgentLoop
                        IHostEventSink? events, ConversationContext? context,
                        Func<IReadOnlyList<ToolCallRecord>, CancellationToken, Task>? executionCheckpoint,
                        IAgentInstructionBoundary? instructionBoundary, SessionRunControl? control = null,
-                       Func<string?>? compositionGuardCheck = null)
+                       Func<string?>? compositionGuardCheck = null,
+                       Func<ToolExecutionDelta, CancellationToken, Task>? incrementalExecutionCheckpoint = null)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(tools);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxAgentSteps);
-        _model                 = model;
-        _tools                 = tools;
-        _options               = options;
-        _permissions           = permissions;
-        _approver              = approver;
-        _recorder              = recorder;
-        _events                = events;
-        _context               = context ?? new ConversationContext(options.Context);
-        _executionCheckpoint   = executionCheckpoint;
-        _instructionBoundary   = instructionBoundary;
-        _control               = control;
-        _compositionGuardCheck = compositionGuardCheck;
+        _model                          = model;
+        _tools                          = tools;
+        _options                        = options;
+        _permissions                    = permissions;
+        _approver                       = approver;
+        _recorder                       = recorder;
+        _events                         = events;
+        _context                        = context ?? new ConversationContext(options.Context);
+        _executionCheckpoint            = executionCheckpoint;
+        _incrementalExecutionCheckpoint = incrementalExecutionCheckpoint;
+        _instructionBoundary            = instructionBoundary;
+        _control                        = control;
+        _compositionGuardCheck          = compositionGuardCheck;
     }
 
     /// <summary>
@@ -239,6 +243,12 @@ public sealed partial class AgentLoop
     }
 
     public IReadOnlyList<ChatMessage> History => _context.Messages;
+
+    /// <summary>
+    ///     <para>工具结算经 recorder 确认落盘后的 O(1) 增量回调，用于推进运行投影而不复制全量数组。</para>
+    ///     <para>O(1) incremental callback fired after recorder settlement confirmation to advance run projections without copying full arrays.</para>
+    /// </summary>
+    internal Action<ToolExecutionDelta>? OnToolDeltaConfirmed { private get; init; }
 
     /// <summary>
     ///     <para>
@@ -349,6 +359,7 @@ public sealed partial class AgentLoop
         _reportedInputTokens            = null;
         _reportedOutputTokens           = null;
         _toolCallRecords.Clear();
+        _latestToolCallIndexByCallId.Clear();
         _dispatchedImageInputs.Clear();
         _undispatchedImageInputs.Clear();
         _nextInvocationSequence = 0;
@@ -672,9 +683,13 @@ public sealed partial class AgentLoop
 
                     if (_recorder is not null)
                         foreach (var item in round)
+                        {
+                            var record = roundRecords[item.Call.Id];
                             await _recorder
-                                 .RecordNotStartedAsync(roundRecords[item.Call.Id].Snapshot(), cancellationToken)
+                                 .RecordNotStartedAsync(record.Snapshot(), cancellationToken)
                                  .ConfigureAwait(false);
+                            NotifyConfirmedToolDelta(record);
+                        }
 
                     continue;
                 }
@@ -703,7 +718,11 @@ public sealed partial class AgentLoop
                     if (!authorization.Allowed)
                     {
                         roundRefusals[item.Call.Id] = authorization.Reason;
-                        if (authorization.PersistedAsDenied) roundNotStartedRecorded.Add(item.Call.Id);
+                        if (authorization.PersistedAsDenied)
+                        {
+                            roundNotStartedRecorded.Add(item.Call.Id);
+                            NotifyConfirmedToolDelta(roundRecords[item.Call.Id]);
+                        }
                     }
                     if (!authorization.Allowed && item.Preparation.McpImageApproval is not null && McpImages is not null)
                         await McpImages.FinishAsync(item.Preparation, authorization.RefusalStatus, authorization.Reason)
@@ -903,13 +922,13 @@ public sealed partial class AgentLoop
                             throw;
                         }
 
-                        // 派发前持久化未知状态；检查点使用快照，不能共享可变执行记录。
+                        // 派发前持久化未知状态；仅传递本轮调用的不可变快照，不复制历史轮次数组。
                         record.State = ToolCallExecutionState.UnknownResult;
                         try
                         {
-                            if (record.SideEffects && _executionCheckpoint is not null)
-                                await _executionCheckpoint(_toolCallRecords.Select(call => call.Snapshot()).ToArray(),
-                                                           cancellationToken).ConfigureAwait(false);
+                            if (record.SideEffects)
+                                await CommitExecutionIntentCheckpointAsync(record, roundRecordStartIndex,
+                                                                           cancellationToken).ConfigureAwait(false);
                             if (item.RoundCall.Preparation!.McpImageApproval is not null && McpImages is not null)
                                 await McpImages.RecordIntentAsync(item.RoundCall.Preparation, cancellationToken)
                                                .ConfigureAwait(false);
@@ -1160,6 +1179,7 @@ public sealed partial class AgentLoop
                             {
                                 await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None)
                                                .ConfigureAwait(false);
+                                NotifyConfirmedToolDelta(record);
                                 roundNotStartedRecorded.Add(record.CallId);
                             }
                             catch (Exception writeError)
@@ -1256,6 +1276,7 @@ public sealed partial class AgentLoop
                             {
                                 await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None)
                                                .ConfigureAwait(false);
+                                NotifyConfirmedToolDelta(record);
                                 roundNotStartedRecorded.Add(record.CallId);
                             }
                             catch (Exception ex)
@@ -1353,6 +1374,7 @@ public sealed partial class AgentLoop
                         result.PatchChanges?.Any(change => change.State == PatchChange.UnknownState) == true)
                     {
                         MarkRecordState(roundRecords, item.RoundCall.Call.Id, ToolCallExecutionState.UnknownResult);
+                        NotifyConfirmedToolDelta(record);
                         await PublishEventAsync(HostEventKind.ToolFinished,
                                                 new ToolExecutionOutcome(item.RoundCall.Preparation!, result),
                                                 CancellationToken.None).ConfigureAwait(false);
@@ -1383,6 +1405,7 @@ public sealed partial class AgentLoop
                     }
 
                     MarkRecordState(roundRecords, item.RoundCall.Call.Id, ToolCallExecutionState.ConfirmedResult);
+                    NotifyConfirmedToolDelta(record);
                     await PublishEventAsync(HostEventKind.ToolFinished,
                                             new ToolExecutionOutcome(item.RoundCall.Preparation!, result),
                                             CancellationToken.None).ConfigureAwait(false);
@@ -1686,7 +1709,10 @@ public sealed partial class AgentLoop
     {
         if (_recorder is null) return;
         foreach (var record in records.Values)
+        {
             await _recorder.RecordNotStartedAsync(record.Snapshot(), cancellationToken).ConfigureAwait(false);
+            NotifyConfirmedToolDelta(record);
+        }
     }
 
     /// <summary>
@@ -2350,8 +2376,9 @@ public sealed partial class AgentLoop
     private async Task RecordApprovalAsync(
         ToolPreparation preparation, string outcome, CancellationToken cancellationToken)
     {
-        var record = _toolCallRecords.LastOrDefault(item =>
-            string.Equals(item.CallId, preparation.CallId, StringComparison.Ordinal));
+        var record = _latestToolCallIndexByCallId.TryGetValue(preparation.CallId, out var index)
+            ? _toolCallRecords[index]
+            : null;
         if (record is not null) record.Approval = outcome;
         if (_recorder is null) return;
 
@@ -2457,10 +2484,42 @@ public sealed partial class AgentLoop
                 State        = ToolCallExecutionState.KnownNotStarted
             };
             records[call.Id] = record;
+            _latestToolCallIndexByCallId[call.Id] = _toolCallRecords.Count;
             _toolCallRecords.Add(record);
         }
 
         return records;
+    }
+
+    private void NotifyConfirmedToolDelta(ToolCallRecord record)
+    {
+        if (OnToolDeltaConfirmed is null) return;
+        var order    = _latestToolCallIndexByCallId.TryGetValue(record.CallId, out var idx) ? idx : _toolCallRecords.Count;
+        var snapshot = record.Snapshot();
+        OnToolDeltaConfirmed(new ToolExecutionDelta(snapshot, order, [snapshot], order, IsExecutionIntent : false));
+    }
+
+    private Task CommitExecutionIntentCheckpointAsync(
+        ToolCallRecord record, int roundRecordStartIndex, CancellationToken cancellationToken)
+    {
+        if (_incrementalExecutionCheckpoint is not null)
+        {
+            var count = Math.Max(0, _toolCallRecords.Count - roundRecordStartIndex);
+            var roundSnapshots = new ToolCallRecord[count];
+            for (var i = 0; i < count; i++)
+                roundSnapshots[i] = _toolCallRecords[roundRecordStartIndex + i].Snapshot();
+            var primaryOrder = _latestToolCallIndexByCallId.TryGetValue(record.CallId, out var idx)
+                ? idx
+                : roundRecordStartIndex;
+            return _incrementalExecutionCheckpoint(
+                new ToolExecutionDelta(record.Snapshot(), primaryOrder, roundSnapshots, roundRecordStartIndex,
+                                       IsExecutionIntent : true),
+                cancellationToken);
+        }
+
+        return _executionCheckpoint is not null
+            ? _executionCheckpoint(_toolCallRecords.Select(call => call.Snapshot()).ToArray(), cancellationToken)
+            : Task.CompletedTask;
     }
 
     /// <summary>

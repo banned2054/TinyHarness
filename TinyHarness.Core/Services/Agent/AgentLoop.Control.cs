@@ -147,6 +147,7 @@ public sealed partial class AgentLoop
             if (!swallowPersistenceErrors)
             {
                 await _recorder!.RecordNotStartedAsync(record.Snapshot(), persistenceToken).ConfigureAwait(false);
+                NotifyConfirmedToolDelta(record);
                 recorded.Add(record.CallId);
                 continue;
             }
@@ -154,6 +155,7 @@ public sealed partial class AgentLoop
             try
             {
                 await _recorder!.RecordNotStartedAsync(record.Snapshot(), persistenceToken).ConfigureAwait(false);
+                NotifyConfirmedToolDelta(record);
                 recorded.Add(record.CallId);
             }
             catch (Exception ex)

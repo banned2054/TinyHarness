@@ -107,3 +107,14 @@ public sealed class ToolCallRecord
         State            = State
     };
 }
+
+/// <summary>
+///     <para>工具调用的不可变增量变更集：携带当前进入意图的调用快照、声明序号与本轮调用快照，不复制历史轮次数组。</para>
+///     <para>Immutable incremental delta carrying the primary snapshot, declaration ordinals, and current-round snapshots without copying prior rounds.</para>
+/// </summary>
+internal sealed record ToolExecutionDelta(
+    ToolCallRecord                PrimaryRecord,
+    int                           PrimaryOrder,
+    IReadOnlyList<ToolCallRecord> RoundRecords,
+    int                           RoundStartOrder,
+    bool                          IsExecutionIntent);

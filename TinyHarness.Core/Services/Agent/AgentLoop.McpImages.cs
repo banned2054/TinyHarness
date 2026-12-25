@@ -21,7 +21,8 @@ public sealed partial class AgentLoop
             await vision.RegisterInputAsync(input, token).ConfigureAwait(false);
         if (McpImages is not { } images || await images.RegisterAsync(input, token).ConfigureAwait(false) is not { } preparation)
             return;
-        if (_permissions is null || _recorder is not SessionLogRunRecorder recorder || _executionCheckpoint is null)
+        if (_permissions is null || _recorder is not SessionLogRunRecorder recorder ||
+            (_executionCheckpoint is null && _incrementalExecutionCheckpoint is null))
             throw new InvalidOperationException("MCP image pre-read requires human approval and durable tool recording.");
 
         if (_instructionBoundary is not null)
@@ -39,6 +40,7 @@ public sealed partial class AgentLoop
             ExternalCallTarget = preparation.ExternalCallTarget, State = ToolCallExecutionState.KnownNotStarted
         };
         images.Track(preparation, record);
+        _latestToolCallIndexByCallId[record.CallId] = _toolCallRecords.Count;
         _toolCallRecords.Add(record);
         await recorder.RecordHostImagePreparedAsync(preparation, token).ConfigureAwait(false);
         await PublishEventAsync(HostEventKind.ToolPrepared, preparation, token).ConfigureAwait(false);
@@ -61,7 +63,7 @@ public sealed partial class AgentLoop
             await WaitForControlAsync(token).ConfigureAwait(false);
             await RecheckAsync(token).ConfigureAwait(false);
             record.State = ToolCallExecutionState.UnknownResult;
-            await _executionCheckpoint(_toolCallRecords.Select(call => call.Snapshot()).ToArray(), token).ConfigureAwait(false);
+            await CommitExecutionIntentCheckpointAsync(record, _toolCallRecords.Count - 1, token).ConfigureAwait(false);
             await images.RecordIntentAsync(preparation, token).ConfigureAwait(false);
             await PublishEventAsync(HostEventKind.ToolStarted, preparation, token).ConfigureAwait(false);
             await RecheckAsync(token).ConfigureAwait(false);
@@ -102,6 +104,7 @@ public sealed partial class AgentLoop
         result = ProtectImageResult(result);
         await recorder.RecordResultAsync(preparation, result, CancellationToken.None).ConfigureAwait(false);
         await FinishMcpImageAsync(preparation, record, result).ConfigureAwait(false);
+        NotifyConfirmedToolDelta(record);
         await PublishEventAsync(HostEventKind.ToolFinished, new ToolExecutionOutcome(preparation, result),
                                 CancellationToken.None).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
@@ -119,7 +122,10 @@ public sealed partial class AgentLoop
         record.State = ToolCallExecutionState.KnownNotStarted;
         record.NotStartedReason = result.Content;
         if (_recorder is not null)
+        {
             await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None).ConfigureAwait(false);
+            NotifyConfirmedToolDelta(record);
+        }
         if (McpImages is not null)
             await McpImages.FinishAsync(preparation, ImageObservationStatus.NotDispatched, result.Content).ConfigureAwait(false);
         await PublishEventAsync(HostEventKind.ToolFinished, new ToolExecutionOutcome(preparation, result),

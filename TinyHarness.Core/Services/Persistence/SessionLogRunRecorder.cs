@@ -378,9 +378,25 @@ public sealed class SessionLogRunRecorder : IRunRecorder
                 Outcome = _redactor.RedactNullable(result.Error)
             })
         };
+        Dictionary<string, ToolCallRecord>? byInvocation = null;
+        Dictionary<string, ToolCallRecord>? byLegacyCallId = null;
+        if ((_pendingTools.Count > 0 || _assistantCalls.Count > 0) && result.ToolCalls is { Count: > 0 } toolCalls)
+        {
+            byInvocation   = new Dictionary<string, ToolCallRecord>(toolCalls.Count, StringComparer.Ordinal);
+            byLegacyCallId = new Dictionary<string, ToolCallRecord>(StringComparer.Ordinal);
+            foreach (var call in toolCalls)
+            {
+                if (call.InvocationId is { Length: > 0 } invId)
+                    byInvocation.TryAdd(invId, call);
+                else
+                    byLegacyCallId.TryAdd(call.CallId, call);
+            }
+        }
+
         foreach (var (invocationId, pending) in _pendingTools)
         {
-            var execution = FindExecution(result, invocationId, pending.Call?.Id ?? pending.Preparation!.CallId);
+            var execution = FindExecution(byInvocation, byLegacyCallId, invocationId,
+                                          pending.Call?.Id ?? pending.Preparation!.CallId);
             var item = await CreateToolHistoryItemAsync(pending, invocationId, null,
                                                         execution?.State.ToString() ??
                                                         nameof(ToolCallExecutionState.UnknownResult), true,
@@ -391,7 +407,7 @@ public sealed class SessionLogRunRecorder : IRunRecorder
         foreach (var (invocationId, call) in _assistantCalls)
         {
             if (_pendingTools.ContainsKey(invocationId) || _completedInvocationIds.Contains(invocationId)) continue;
-            var execution = FindExecution(result, invocationId, call.Id);
+            var execution = FindExecution(byInvocation, byLegacyCallId, invocationId, call.Id);
             var pending   = new PendingTool(call, null, null, execution?.Approval);
             var item = await CreateToolHistoryItemAsync(pending, invocationId, null,
                                                         execution?.State.ToString() ??
@@ -478,9 +494,18 @@ public sealed class SessionLogRunRecorder : IRunRecorder
             throw new InvalidOperationException($"Tool invocation '{invocationId}' already has a persisted result.");
     }
 
-    private static ToolCallRecord? FindExecution(AgentResult result, string invocationId, string callId) =>
-        result.ToolCalls?.FirstOrDefault(call => call.InvocationId == invocationId) ??
-        result.ToolCalls?.FirstOrDefault(call => call.InvocationId is null && call.CallId == callId);
+    private static ToolCallRecord? FindExecution(
+        Dictionary<string, ToolCallRecord>? byInvocation,
+        Dictionary<string, ToolCallRecord>? byLegacyCallId,
+        string invocationId,
+        string callId)
+    {
+        if (byInvocation is not null && byInvocation.TryGetValue(invocationId, out var matched))
+            return matched;
+        if (byLegacyCallId is not null && byLegacyCallId.TryGetValue(callId, out var legacy))
+            return legacy;
+        return null;
+    }
 
     private async Task AppendAuditAsync(AuditRecord audit, CancellationToken cancellationToken) =>
         _ = await AppendBatchAsync([AuditRecord(audit)], cancellationToken).ConfigureAwait(false);

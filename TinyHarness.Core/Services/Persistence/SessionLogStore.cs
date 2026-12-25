@@ -275,6 +275,28 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         ChatSession session, ConversationContext context, CancellationToken cancellationToken) =>
         CommitCoreAsync(session, context, true, cancellationToken);
 
+    internal Task CommitExecutionIntentWithPendingStateAsync(
+        ChatSession                        session,
+        ConversationContext                context,
+        SessionRun                         pendingRun,
+        SessionRun.PendingExecutionOverlay pendingRunOverlay,
+        string?                            pendingInspectionReason,
+        DateTimeOffset?                    pendingInspectionAcknowledgedUtc,
+        CancellationToken                  cancellationToken) =>
+        CommitCoreAsync(session, context, true, cancellationToken,
+                        pendingOverride : new PendingCommitStateOverride(
+                            pendingRun, pendingRunOverlay, pendingInspectionReason, pendingInspectionAcknowledgedUtc));
+
+    internal Task CommitSessionStateWithPendingOverrideAsync(
+        ChatSession         session,
+        ConversationContext context,
+        string?             pendingInspectionReason,
+        DateTimeOffset?     pendingInspectionAcknowledgedUtc,
+        CancellationToken   cancellationToken) =>
+        CommitCoreAsync(session, context, false, cancellationToken,
+                        pendingOverride : new PendingCommitStateOverride(
+                            null, null, pendingInspectionReason, pendingInspectionAcknowledgedUtc));
+
     public Task CommitControlAsync(ChatSession                     session,
                                    ConversationContext             context,
                                    IReadOnlyList<SessionLogRecord> records,
@@ -554,7 +576,8 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
 
     private async Task CommitCoreAsync(ChatSession session, ConversationContext context, bool executionIntent,
                                        CancellationToken cancellationToken,
-                                       IReadOnlyList<SessionLogRecord>? controlRecords = null)
+                                       IReadOnlyList<SessionLogRecord>? controlRecords = null,
+                                       PendingCommitStateOverride?      pendingOverride = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(context);
@@ -644,7 +667,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                 });
                 foreach (var run in turn.Runs)
                 {
-                    var persistedRun = PersistRun(run);
+                    var persistedRun = PersistRun(run, pendingOverride);
                     Add("run", new SessionLogRun(turn.Id, persistedRun));
                     lastRunId   = run.Id;
                     lastRunJson = JsonSerializer.Serialize(persistedRun, SessionLogJsonContext.Default.PersistedRun);
@@ -668,7 +691,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                 for (var i = trackedTurnRunCount; i < lastTurn.Runs.Count; i++)
                 {
                     var newRun       = lastTurn.Runs[i];
-                    var persistedRun = PersistRun(newRun);
+                    var persistedRun = PersistRun(newRun, pendingOverride);
                     Add("run", new SessionLogRun(lastTurn.Id, persistedRun));
                     lastRunId = newRun.Id;
                     lastRunJson =
@@ -679,7 +702,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
 
                 if (lastTurn.Runs.LastOrDefault() is { } activeRun && activeRun.Id == lastRunId)
                 {
-                    var persistedRun = PersistRun(activeRun);
+                    var persistedRun = PersistRun(activeRun, pendingOverride);
                     var runJson =
                         JsonSerializer.Serialize(persistedRun, SessionLogJsonContext.Default.PersistedRun);
                     if (!string.Equals(runJson, lastRunJson, StringComparison.Ordinal))
@@ -751,8 +774,14 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
                 checkpointFingerprint = nextCheckpointFingerprint;
             }
 
-            var state = new SessionLogSessionState(session.InspectionAcknowledgedUtc,
-                                                   _redactor.RedactNullable(session.PendingInspectionReason),
+            var effectiveAckUtc = pendingOverride is { } ackOverride
+                ? ackOverride.InspectionAcknowledgedUtc
+                : session.InspectionAcknowledgedUtc;
+            var effectivePendingReason = pendingOverride is { } reasonOverride
+                ? reasonOverride.PendingInspectionReason
+                : session.PendingInspectionReason;
+            var state = new SessionLogSessionState(effectiveAckUtc,
+                                                   _redactor.RedactNullable(effectivePendingReason),
                                                    executionIntent);
             if (lastSessionState != state)
             {
@@ -1050,9 +1079,29 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         _lastRunJson = JsonSerializer.Serialize(lastRun, SessionLogJsonContext.Default.PersistedRun);
     }
 
-    private PersistedRun PersistRun(SessionRun run)
+    private PersistedRun PersistRun(SessionRun run, PendingCommitStateOverride? pendingOverride = null)
     {
-        var toolCalls = run.Result?.ToolCalls ?? run.ExecutionRecords;
+        var hasPendingOverlay = pendingOverride is { PendingRun: { } overrideRun, PendingOverlay: not null } &&
+                                ReferenceEquals(run, overrideRun);
+        PersistedToolCallRecord[]? persistedToolCalls;
+        bool? needsInspection;
+        if (hasPendingOverlay)
+        {
+            var overlay = pendingOverride!.Value.PendingOverlay!.Value;
+            persistedToolCalls = overlay.Count == 0
+                ? null
+                : overlay.Enumerate().Select(ToPersistedToolCallRecord).ToArray();
+            needsInspection = overlay.Count == 0 ? null : overlay.HasUnknownSideEffects();
+        }
+        else
+        {
+            var toolCalls = run.Result?.ToolCalls ?? run.ExecutionRecords;
+            persistedToolCalls = toolCalls?.Select(ToPersistedToolCallRecord).ToArray();
+            needsInspection = run.Result is null && run.ExecutionRecords is not null
+                ? run.HasUnknownSideEffects
+                : toolCalls?.Any(c => c is { SideEffects: true, State: ToolCallExecutionState.UnknownResult });
+        }
+
         return new PersistedRun
         {
             ModelSelectionRevision = run.ModelSelection?.Revision,
@@ -1067,23 +1116,24 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
             InputTokens            = run.Result?.InputTokens,
             OutputTokens           = run.Result?.OutputTokens,
             Budget                 = run.Result?.Budget,
-            NeedsInspection =
-                toolCalls?.Any(c => c is { SideEffects: true, State: ToolCallExecutionState.UnknownResult }),
-            ToolCalls = toolCalls?.Select(c => new PersistedToolCallRecord
-            {
-                CallId           = c.CallId,
-                InvocationId     = c.InvocationId,
-                ToolName         = c.ToolName,
-                Capability       = c.Capability,
-                SideEffects      = c.SideEffects,
-                Summary          = c.Summary,
-                PreparationError = _redactor.RedactNullable(c.PreparationError),
-                NotStartedReason = _redactor.RedactNullable(c.NotStartedReason),
-                Approval         = c.Approval,
-                State            = c.State.ToString()
-            }).ToArray()
+            NeedsInspection        = needsInspection,
+            ToolCalls              = persistedToolCalls
         };
     }
+
+    private PersistedToolCallRecord ToPersistedToolCallRecord(ToolCallRecord c) => new()
+    {
+        CallId           = c.CallId,
+        InvocationId     = c.InvocationId,
+        ToolName         = c.ToolName,
+        Capability       = c.Capability,
+        SideEffects      = c.SideEffects,
+        Summary          = c.Summary,
+        PreparationError = _redactor.RedactNullable(c.PreparationError),
+        NotStartedReason = _redactor.RedactNullable(c.NotStartedReason),
+        Approval         = c.Approval,
+        State            = c.State.ToString()
+    };
 
     internal static void ValidateControlRecord(SessionLogRecord record)
     {
@@ -1218,6 +1268,12 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
 
     private SessionStoreException PoisonedException() =>
         new($"Session '{SessionId}' journal writer is poisoned after a failed append: {WriteFailure ?? "unknown write failure"}.");
+
+    private readonly record struct PendingCommitStateOverride(
+        SessionRun?                         PendingRun,
+        SessionRun.PendingExecutionOverlay? PendingOverlay,
+        string?                             PendingInspectionReason,
+        DateTimeOffset?                     InspectionAcknowledgedUtc);
 }
 
 /// <summary>
