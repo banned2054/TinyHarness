@@ -10,116 +10,114 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static void ApplyStartTurnWithUserMessage(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, StartTurnWithUserMessageFact f, ref SessionRowState sessionState, SessionGateCache gateCache)
+        long writtenUtcMs, StartTurnWithUserMessageFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
+        InTransactionWriteState? txState = null)
     {
+        txState ??= new InTransactionWriteState();
         var expectedTurnOrder = ReadNextTurnOrder(connection, tx, sessionId);
         if (f.TurnOrder != expectedTurnOrder)
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    $"Non-contiguous turn_order: expected {expectedTurnOrder}, got {f.TurnOrder}.");
 
-        var expectedProtoIdx = ReadNextProtocolIndex(connection, tx, sessionId);
+        var expectedProtoIdx = ReadNextProtocolIndex(connection, tx, sessionId, txState);
         if (f.ProtocolIndex != expectedProtoIdx)
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    $"Non-contiguous protocol_index: expected {expectedProtoIdx}, got {f.ProtocolIndex}.");
 
-        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache);
+        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache, txState);
         if (openTail.RemainingOpenCallIds.Count > 0)
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 "Cannot start a new user turn while previous declared tool calls remain unpaired.");
 
         var userBlob = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.UserInput, $"turn:{f.TurnId}", f.UserText, writtenUtcMs)!.Value;
+            connection, tx, sessionId, SessionContentSourceScope.UserInput, $"turn:{f.TurnId}", f.UserText, writtenUtcMs, tombstoneVerifiedInTransaction : true)!.Value;
 
-        using (var turnCmd = connection.CreateCommand())
         {
-            turnCmd.Transaction = tx;
-            turnCmd.CommandText = """
-                INSERT INTO session_turn (session_id, turn_id, turn_order, user_input_content_id, created_commit_pos, created_utc)
-                VALUES ($sid, $tid, $ord, $cid, $pos, $utc);
-                """;
-            turnCmd.Parameters.AddWithValue("$sid", sessionId);
-            turnCmd.Parameters.AddWithValue("$tid", f.TurnId);
-            turnCmd.Parameters.AddWithValue("$ord", f.TurnOrder);
-            turnCmd.Parameters.AddWithValue("$cid", userBlob.ContentId);
-            turnCmd.Parameters.AddWithValue("$pos", pos);
-            turnCmd.Parameters.AddWithValue("$utc", writtenUtcMs);
+            var turnCmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO session_turn (session_id, turn_id, turn_order, user_input_content_id, created_commit_pos, created_utc)
+                    VALUES ($sid, $tid, $ord, $cid, $pos, $utc);
+                    """, "$sid", "$tid", "$ord", "$cid", "$pos", "$utc");
+            turnCmd[0] = sessionId;
+            turnCmd[1] = f.TurnId;
+            turnCmd[2] = f.TurnOrder;
+            turnCmd[3] = userBlob.ContentId;
+            turnCmd[4] = pos;
+            turnCmd[5] = writtenUtcMs;
             turnCmd.ExecuteNonQuery();
         }
 
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "protocol_message");
 
-        using (var msgCmd = connection.CreateCommand())
         {
-            msgCmd.Transaction = tx;
-            msgCmd.CommandText = """
-                INSERT INTO protocol_message (
-                    session_id, message_id, protocol_index, run_id, role, created_commit_pos, created_event_index, event_id
-                ) VALUES ($sid, $mid, $pidx, NULL, 'User', $pos, $eidx, $eid);
-                """;
-            msgCmd.Parameters.AddWithValue("$sid", sessionId);
-            msgCmd.Parameters.AddWithValue("$mid", f.MessageId);
-            msgCmd.Parameters.AddWithValue("$pidx", f.ProtocolIndex);
-            msgCmd.Parameters.AddWithValue("$pos", pos);
-            msgCmd.Parameters.AddWithValue("$eidx", evIdx);
-            msgCmd.Parameters.AddWithValue("$eid", f.EventId);
+            var msgCmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO protocol_message (
+                        session_id, message_id, protocol_index, run_id, role, created_commit_pos, created_event_index, event_id
+                    ) VALUES ($sid, $mid, $pidx, NULL, 'User', $pos, $eidx, $eid);
+                    """, "$sid", "$mid", "$pidx", "$pos", "$eidx", "$eid");
+            msgCmd[0] = sessionId;
+            msgCmd[1] = f.MessageId;
+            msgCmd[2] = f.ProtocolIndex;
+            msgCmd[3] = pos;
+            msgCmd[4] = evIdx;
+            msgCmd[5] = f.EventId;
             msgCmd.ExecuteNonQuery();
         }
 
-        using (var partCmd = connection.CreateCommand())
         {
-            partCmd.Transaction = tx;
-            partCmd.CommandText = """
-                INSERT INTO protocol_message_part (session_id, message_id, part_index, part_kind, content_id)
-                VALUES ($sid, $mid, 0, 'text', $cid);
-                """;
-            partCmd.Parameters.AddWithValue("$sid", sessionId);
-            partCmd.Parameters.AddWithValue("$mid", f.MessageId);
-            partCmd.Parameters.AddWithValue("$cid", userBlob.ContentId);
+            var partCmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO protocol_message_part (session_id, message_id, part_index, part_kind, content_id)
+                    VALUES ($sid, $mid, 0, 'text', $cid);
+                    """, "$sid", "$mid", "$cid");
+            partCmd[0] = sessionId;
+            partCmd[1] = f.MessageId;
+            partCmd[2] = userBlob.ContentId;
             partCmd.ExecuteNonQuery();
         }
 
-        using (var tlCmd = connection.CreateCommand())
         {
-            tlCmd.Transaction = tx;
-            tlCmd.CommandText = """
-                INSERT INTO timeline_entry (
-                    session_id, display_entry_id, first_commit_position, first_event_index,
-                    last_settled_commit_position, row_version, turn_id, run_id, invocation_id, entry_kind, primary_content_id
-                ) VALUES ($sid, $did, $pos, $eidx, $pos, 1, $tid, NULL, NULL, 'user', $cid);
-                """;
-            tlCmd.Parameters.AddWithValue("$sid", sessionId);
-            tlCmd.Parameters.AddWithValue("$did", f.DisplayEntryId);
-            tlCmd.Parameters.AddWithValue("$pos", pos);
-            tlCmd.Parameters.AddWithValue("$eidx", evIdx);
-            tlCmd.Parameters.AddWithValue("$tid", f.TurnId);
-            tlCmd.Parameters.AddWithValue("$cid", userBlob.ContentId);
+            var tlCmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO timeline_entry (
+                        session_id, display_entry_id, first_commit_position, first_event_index,
+                        last_settled_commit_position, row_version, turn_id, run_id, invocation_id, entry_kind, primary_content_id
+                    ) VALUES ($sid, $did, $pos, $eidx, $pos, 1, $tid, NULL, NULL, 'user', $cid);
+                    """, "$sid", "$did", "$pos", "$eidx", "$tid", "$cid");
+            tlCmd[0] = sessionId;
+            tlCmd[1] = f.DisplayEntryId;
+            tlCmd[2] = pos;
+            tlCmd[3] = evIdx;
+            tlCmd[4] = f.TurnId;
+            tlCmd[5] = userBlob.ContentId;
             tlCmd.ExecuteNonQuery();
         }
 
+        txState.NextProtocolIndex = f.ProtocolIndex + 1;
+
         // User 消息天然构成完整协议边界。
-        UpdateCompleteProtocolBoundary(connection, tx, sessionId, f.ProtocolIndex + 1, ref sessionState);
+        UpdateCompleteProtocolBoundary(connection, tx, sessionId, f.ProtocolIndex + 1, ref sessionState, txState);
 
         if (f.InitialRunId is not null)
         {
             ApplyStartRun(connection, tx, sessionId, pos, writtenUtcMs,
                           new StartRunFact(f.TurnId, f.InitialRunId, f.InitialRunOrder ?? 0, f.InitialModelSelectionRevision),
-                          ref sessionState, gateCache);
+                          ref sessionState, gateCache, txState);
         }
     }
 
     private static void ApplyStartRun(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos,
-        long writtenUtcMs, StartRunFact f, ref SessionRowState sessionState, SessionGateCache gateCache)
+        long writtenUtcMs, StartRunFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
+        InTransactionWriteState? txState = null)
     {
+        txState ??= new InTransactionWriteState();
         if (sessionState.ActiveRunId is not null)
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 $"Cannot start run '{f.RunId}' while run '{sessionState.ActiveRunId}' is still active (single active run invariant).");
 
         // 若前一 Run 留有未闭合协议工具组，必须先显式执行 RecoverSession，严禁跨 Run 直接启动新 Run。
-        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache);
+        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache, txState);
         if (openTail.RemainingOpenCallIds.Count > 0)
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
@@ -136,33 +134,33 @@ internal sealed partial class SessionContentIncrementalStore
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 $"Non-contiguous run_order for turn '{f.TurnId}': expected {expectedRunOrder}, got {f.RunOrder}.");
 
-        using (var cmd = connection.CreateCommand())
         {
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO session_run (
-                    session_id, turn_id, run_id, run_order, model_selection_revision,
-                    started_commit_pos, started_utc
-                ) VALUES ($sid, $tid, $rid, $ord, $mrev, $pos, $utc);
-                """;
-            cmd.Parameters.AddWithValue("$sid", sessionId);
-            cmd.Parameters.AddWithValue("$tid", f.TurnId);
-            cmd.Parameters.AddWithValue("$rid", f.RunId);
-            cmd.Parameters.AddWithValue("$ord", f.RunOrder);
-            cmd.Parameters.AddWithValue("$mrev", (object?)f.ModelSelectionRevision ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$pos", pos);
-            cmd.Parameters.AddWithValue("$utc", writtenUtcMs);
+            var cmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO session_run (
+                        session_id, turn_id, run_id, run_order, model_selection_revision,
+                        started_commit_pos, started_utc
+                    ) VALUES ($sid, $tid, $rid, $ord, $mrev, $pos, $utc);
+                    """, "$sid", "$tid", "$rid", "$ord", "$mrev", "$pos", "$utc");
+            cmd[0] = sessionId;
+            cmd[1] = f.TurnId;
+            cmd[2] = f.RunId;
+            cmd[3] = f.RunOrder;
+            cmd[4] = (object?)f.ModelSelectionRevision ?? DBNull.Value;
+            cmd[5] = pos;
+            cmd[6] = writtenUtcMs;
             cmd.ExecuteNonQuery();
         }
 
         SetActiveRunId(connection, tx, sessionId, f.RunId, ref sessionState);
+        txState.VerifiedActiveRun = (f.TurnId, f.RunId);
     }
 
     private static void ApplyAppendProtocolMessage(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
         long writtenUtcMs, AppendProtocolMessageFact f, ref SessionRowState sessionState, int? activeRunUnsettledCount,
-        SessionGateCache gateCache)
+        SessionGateCache gateCache, InTransactionWriteState? txState = null)
     {
+        txState ??= new InTransactionWriteState();
         if (f.Role is "Assistant" or "Tool")
         {
             if (string.IsNullOrWhiteSpace(f.RunId))
@@ -175,6 +173,7 @@ internal sealed partial class SessionContentIncrementalStore
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
                     $"Cannot append '{f.Role}' protocol message for non-active run '{f.RunId}' (active='{sessionState.ActiveRunId ?? "(none)"}').");
         }
+
         else if (f.RunId is not null && !string.Equals(sessionState.ActiveRunId, f.RunId, StringComparison.Ordinal))
         {
             throw new SessionContentStoreException(
@@ -182,12 +181,12 @@ internal sealed partial class SessionContentIncrementalStore
                 $"Cannot append protocol message for non-active run '{f.RunId}' (active='{sessionState.ActiveRunId ?? "(none)"}').");
         }
 
-        var expectedIdx = ReadNextProtocolIndex(connection, tx, sessionId);
+        var expectedIdx = ReadNextProtocolIndex(connection, tx, sessionId, txState);
         if (f.ProtocolIndex != expectedIdx)
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    $"Non-contiguous protocol_index: expected {expectedIdx}, got {f.ProtocolIndex}.");
 
-        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache);
+        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache, txState);
         if (f.Role == "Tool")
         {
             if (string.IsNullOrWhiteSpace(f.ToolCallId))
@@ -217,6 +216,7 @@ internal sealed partial class SessionContentIncrementalStore
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
                     $"Tool protocol message invocation '{f.ToolInvocationId}' does not match open group invocation '{declaredInvId}' for call_id '{f.ToolCallId}'.");
         }
+
         else if (openTail.RemainingOpenCallIds.Count > 0)
         {
             throw new SessionContentStoreException(
@@ -227,25 +227,23 @@ internal sealed partial class SessionContentIncrementalStore
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "protocol_message");
 
-        using (var msgCmd = connection.CreateCommand())
         {
-            msgCmd.Transaction = tx;
-            msgCmd.CommandText = """
-                INSERT INTO protocol_message (
-                    session_id, message_id, protocol_index, run_id, role, tool_call_id, tool_name,
-                    created_commit_pos, created_event_index, event_id
-                ) VALUES ($sid, $mid, $pidx, $rid, $role, $tcid, $tname, $pos, $eidx, $eid);
-                """;
-            msgCmd.Parameters.AddWithValue("$sid", sessionId);
-            msgCmd.Parameters.AddWithValue("$mid", f.MessageId);
-            msgCmd.Parameters.AddWithValue("$pidx", f.ProtocolIndex);
-            msgCmd.Parameters.AddWithValue("$rid", (object?)f.RunId ?? DBNull.Value);
-            msgCmd.Parameters.AddWithValue("$role", f.Role);
-            msgCmd.Parameters.AddWithValue("$tcid", (object?)f.ToolCallId ?? DBNull.Value);
-            msgCmd.Parameters.AddWithValue("$tname", (object?)f.ToolName ?? DBNull.Value);
-            msgCmd.Parameters.AddWithValue("$pos", pos);
-            msgCmd.Parameters.AddWithValue("$eidx", evIdx);
-            msgCmd.Parameters.AddWithValue("$eid", f.EventId);
+            var msgCmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO protocol_message (
+                        session_id, message_id, protocol_index, run_id, role, tool_call_id, tool_name,
+                        created_commit_pos, created_event_index, event_id
+                    ) VALUES ($sid, $mid, $pidx, $rid, $role, $tcid, $tname, $pos, $eidx, $eid);
+                    """, "$sid", "$mid", "$pidx", "$rid", "$role", "$tcid", "$tname", "$pos", "$eidx", "$eid");
+            msgCmd[0] = sessionId;
+            msgCmd[1] = f.MessageId;
+            msgCmd[2] = f.ProtocolIndex;
+            msgCmd[3] = (object?)f.RunId ?? DBNull.Value;
+            msgCmd[4] = f.Role;
+            msgCmd[5] = (object?)f.ToolCallId ?? DBNull.Value;
+            msgCmd[6] = (object?)f.ToolName ?? DBNull.Value;
+            msgCmd[7] = pos;
+            msgCmd[8] = evIdx;
+            msgCmd[9] = f.EventId;
             msgCmd.ExecuteNonQuery();
         }
 
@@ -261,25 +259,32 @@ internal sealed partial class SessionContentIncrementalStore
                 _           => SessionContentSourceScope.ProjectInstructions
             };
             var owner = $"msg:{f.MessageId}:part:0";
-            textBlob = SessionContentBlobStore.PutOrShare(connection, tx, sessionId, scope, owner, f.TextContent, writtenUtcMs);
+            textBlob = SessionContentBlobStore.PutOrShare(connection, tx, sessionId, scope, owner, f.TextContent, writtenUtcMs, tombstoneVerifiedInTransaction : true);
 
-            using var partCmd = connection.CreateCommand();
-            partCmd.Transaction = tx;
-            partCmd.CommandText = """
+            var partCmd = SessionContentCommandCache.Rent(connection, tx, """
                 INSERT INTO protocol_message_part (session_id, message_id, part_index, part_kind, content_id)
                 VALUES ($sid, $mid, $pidx, 'text', $cid);
-                """;
-            partCmd.Parameters.AddWithValue("$sid", sessionId);
-            partCmd.Parameters.AddWithValue("$mid", f.MessageId);
-            partCmd.Parameters.AddWithValue("$pidx", nextPartIndex++);
-            partCmd.Parameters.AddWithValue("$cid", textBlob!.Value.ContentId);
+                """, "$sid", "$mid", "$pidx", "$cid");
+            partCmd[0] = sessionId;
+            partCmd[1] = f.MessageId;
+            partCmd[2] = nextPartIndex++;
+            partCmd[3] = textBlob!.Value.ContentId;
             partCmd.ExecuteNonQuery();
+        }
+
+        txState.NextProtocolIndex = f.ProtocolIndex + 1;
+        openTail.ActiveTailMessageCount++;
+        if (f.Role == "Tool" && f.ToolCallId is not null)
+        {
+            openTail.AnsweredCallIds.Add(f.ToolCallId);
+            openTail.RemainingOpenCallIds.Remove(f.ToolCallId);
         }
 
         var hasDeclaredTools = f.Role == "Assistant" &&
                                ((f.DeclaredTools is { Count: > 0 }) || (f.DeclaredToolCallIds is { Count: > 0 }));
         if (hasDeclaredTools)
         {
+            openTail.OpenGroupRunId = f.RunId;
             var seenDecl = new HashSet<string>(StringComparer.Ordinal);
             if (f.DeclaredTools is { Count: > 0 })
             {
@@ -292,10 +297,14 @@ internal sealed partial class SessionContentIncrementalStore
                             SessionContentErrorCategory.IdentityOrOwnershipConflict,
                             $"Duplicate or invalid declared tool ({decl.InvocationId}, {decl.CallId}) in Assistant message '{f.MessageId}'.");
 
-                    // 直接走 (session_id, run_id, invocation_id) 主键 O(log N) 点查并核验 call_id 一致。
-                    var toolName = LookupToolCallByPrimaryKey(connection, tx, sessionId, f.RunId!, decl.InvocationId, decl.CallId);
+                    // 优先命中事务内工具缓存，未命中时走 (session_id, run_id, invocation_id) 主键 O(log N) 点查并核验 call_id 一致。
+                    var toolName = LookupToolCallByPrimaryKey(connection, tx, sessionId, f.RunId!, decl.InvocationId, decl.CallId, txState);
                     InsertToolDeclarationPart(connection, tx, sessionId, f.MessageId, nextPartIndex++,
                                               f.RunId!, decl.InvocationId, decl.CallId, toolName);
+                    openTail.OpenDeclaredCallIds.Add(decl.CallId);
+                    openTail.CallIdToInvocationId[decl.CallId] = decl.InvocationId;
+                    if (!openTail.AnsweredCallIds.Contains(decl.CallId))
+                        openTail.RemainingOpenCallIds.Add(decl.CallId);
                 }
             }
             else
@@ -310,6 +319,10 @@ internal sealed partial class SessionContentIncrementalStore
                     var (invId, toolName) = LookupUniqueToolCallByCallId(connection, tx, sessionId, f.RunId!, callId);
                     InsertToolDeclarationPart(connection, tx, sessionId, f.MessageId, nextPartIndex++,
                                               f.RunId!, invId, callId, toolName);
+                    openTail.OpenDeclaredCallIds.Add(callId);
+                    openTail.CallIdToInvocationId[callId] = invId;
+                    if (!openTail.AnsweredCallIds.Contains(callId))
+                        openTail.RemainingOpenCallIds.Add(callId);
                 }
             }
         }
@@ -343,15 +356,16 @@ internal sealed partial class SessionContentIncrementalStore
                     "Cannot advance CompleteProtocolBoundary on an Assistant message with unpaired tool calls.");
 
             VerifyAndOptionallyAdvanceCompleteBoundary(connection, tx, sessionId, f.ProtocolIndex + 1,
-                                                       requireAllRunToolsSettled : true, activeRunUnsettledCount, ref sessionState, gateCache);
+                                                       requireAllRunToolsSettled : true, activeRunUnsettledCount, ref sessionState, gateCache, txState);
         }
     }
 
     private static void ApplyFinishRun(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, FinishRunFact f, ref SessionRowState sessionState)
+        long writtenUtcMs, FinishRunFact f, ref SessionRowState sessionState, InTransactionWriteState? txState = null)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
+        txState ??= new InTransactionWriteState();
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
         if (string.IsNullOrWhiteSpace(f.Status))
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    "Run finish Status cannot be empty.");
@@ -382,6 +396,7 @@ internal sealed partial class SessionContentIncrementalStore
         }
 
         SetActiveRunId(connection, tx, sessionId, activeRunId : null, ref sessionState);
+        txState.VerifiedActiveRun = null;
 
         if (f.CompletionAuditEventId is not null)
         {
@@ -397,8 +412,10 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static void ApplyRecoverSession(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        RecoverSessionFact f, ref SessionRowState sessionState, SessionGateCache gateCache)
+        RecoverSessionFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
+        InTransactionWriteState? txState = null)
     {
+        txState ??= new InTransactionWriteState();
         if (string.IsNullOrWhiteSpace(f.Reason))
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    "Recovery reason cannot be empty.");
@@ -434,7 +451,7 @@ internal sealed partial class SessionContentIncrementalStore
                     $"Cannot combine RecoverSession with protocol message(s) written at or after boundary {f.RewoundToProtocolBoundary} in the same batch (commit position {pos}).");
         }
 
-        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache);
+        var openTail = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache, txState);
         if (sessionState.ActiveRunId is not null)
         {
             if (!string.Equals(sessionState.ActiveRunId, f.PreviousRunId, StringComparison.Ordinal))
@@ -455,13 +472,16 @@ internal sealed partial class SessionContentIncrementalStore
             detachCmd.ExecuteNonQuery();
 
             SetActiveRunId(connection, tx, sessionId, activeRunId : null, ref sessionState);
+            txState.VerifiedActiveRun = null;
         }
+
         else if (openTail.ActiveTailMessageCount == 0)
         {
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 $"Session '{sessionId}' has no dangling active run and no unpaired protocol tail to recover.");
         }
+
         else if (openTail.OpenGroupRunId is not null &&
                  !string.Equals(openTail.OpenGroupRunId, f.PreviousRunId, StringComparison.Ordinal))
         {
@@ -479,6 +499,7 @@ internal sealed partial class SessionContentIncrementalStore
                                            "rewoundBoundary", f.RewoundToProtocolBoundary.ToString(CultureInfo.InvariantCulture),
                                            "reason", f.Reason));
         gateCache.RecoveryWindows?.Add((pos, f.RewoundToProtocolBoundary));
+        txState.OpenTail = null;
     }
 
     private static void ApplyAcknowledgeInspection(
@@ -502,35 +523,31 @@ internal sealed partial class SessionContentIncrementalStore
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "inspection_acknowledgement");
 
-        using (var ins = connection.CreateCommand())
         {
-            ins.Transaction = tx;
-            ins.CommandText = """
-                INSERT INTO inspection_acknowledgement (
-                    session_id, acknowledgement_id, commit_position, event_index, event_id,
-                    acknowledged_through_commit_position, acknowledged_utc
-                ) VALUES ($sid, $aid, $pos, $eidx, $eid, $through, $utc);
-                """;
-            ins.Parameters.AddWithValue("$sid", sessionId);
-            ins.Parameters.AddWithValue("$aid", f.AcknowledgementId);
-            ins.Parameters.AddWithValue("$pos", pos);
-            ins.Parameters.AddWithValue("$eidx", evIdx);
-            ins.Parameters.AddWithValue("$eid", f.EventId);
-            ins.Parameters.AddWithValue("$through", f.AcknowledgedThroughCommitPosition);
-            ins.Parameters.AddWithValue("$utc", f.AcknowledgedUtcMs);
+            var ins = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO inspection_acknowledgement (
+                        session_id, acknowledgement_id, commit_position, event_index, event_id,
+                        acknowledged_through_commit_position, acknowledged_utc
+                    ) VALUES ($sid, $aid, $pos, $eidx, $eid, $through, $utc);
+                    """, "$sid", "$aid", "$pos", "$eidx", "$eid", "$through", "$utc");
+            ins[0] = sessionId;
+            ins[1] = f.AcknowledgementId;
+            ins[2] = pos;
+            ins[3] = evIdx;
+            ins[4] = f.EventId;
+            ins[5] = f.AcknowledgedThroughCommitPosition;
+            ins[6] = f.AcknowledgedUtcMs;
             ins.ExecuteNonQuery();
         }
 
-        using (var upd = connection.CreateCommand())
         {
-            upd.Transaction = tx;
-            upd.CommandText = """
-                UPDATE session
-                SET acknowledged_through_commit_position = $through
-                WHERE session_id = $sid;
-                """;
-            upd.Parameters.AddWithValue("$through", f.AcknowledgedThroughCommitPosition);
-            upd.Parameters.AddWithValue("$sid", sessionId);
+            var upd = SessionContentCommandCache.Rent(connection, tx, """
+                    UPDATE session
+                    SET acknowledged_through_commit_position = $through
+                    WHERE session_id = $sid;
+                    """, "$through", "$sid");
+            upd[0] = f.AcknowledgedThroughCommitPosition;
+            upd[1] = sessionId;
             upd.ExecuteNonQuery();
         }
 
@@ -730,15 +747,16 @@ internal sealed partial class SessionContentIncrementalStore
             else
                 openUnknown.Remove(obsId);
         }
+
         return openUnknown;
     }
 
     private static void VerifyAndOptionallyAdvanceCompleteBoundary(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, int proposedBoundary,
         bool requireAllRunToolsSettled, int? activeRunUnsettledCount, ref SessionRowState sessionState,
-        SessionGateCache gateCache)
+        SessionGateCache gateCache, InTransactionWriteState txState)
     {
-        var nextProtoIdx = ReadNextProtocolIndex(connection, tx, sessionId);
+        var nextProtoIdx = ReadNextProtocolIndex(connection, tx, sessionId, txState);
         if (proposedBoundary < sessionState.CompleteProtocolBoundary || proposedBoundary > nextProtoIdx)
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
@@ -746,8 +764,10 @@ internal sealed partial class SessionContentIncrementalStore
 
         if (proposedBoundary > sessionState.CompleteProtocolBoundary)
         {
-            var tailAtProposed = InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary,
-                                                         gateCache, exclusiveUpperProtocolIndex : proposedBoundary);
+            var tailAtProposed = proposedBoundary == nextProtoIdx
+                ? InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache, txState)
+                : InspectOpenProtocolTail(connection, tx, sessionId, sessionState.CompleteProtocolBoundary, gateCache, txState : null,
+                                          exclusiveUpperProtocolIndex : proposedBoundary);
             if (tailAtProposed.RemainingOpenCallIds.Count > 0)
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
@@ -762,7 +782,7 @@ internal sealed partial class SessionContentIncrementalStore
                         $"Cannot advance CompleteProtocolBoundary to {proposedBoundary} while {unsettled} tool invocation(s) in run '{sessionState.ActiveRunId}' are not Settled.");
             }
 
-            UpdateCompleteProtocolBoundary(connection, tx, sessionId, proposedBoundary, ref sessionState);
+            UpdateCompleteProtocolBoundary(connection, tx, sessionId, proposedBoundary, ref sessionState, txState);
         }
     }
 
@@ -770,19 +790,17 @@ internal sealed partial class SessionContentIncrementalStore
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, int evIdx,
         string eventId, string eventKind, string payloadJson)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             INSERT INTO session_control_event (
                 session_id, commit_position, event_index, event_id, event_kind, revision, payload_json
             ) VALUES ($sid, $pos, $eidx, $eid, $kind, NULL, $payload);
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$pos", pos);
-        cmd.Parameters.AddWithValue("$eidx", evIdx);
-        cmd.Parameters.AddWithValue("$eid", eventId);
-        cmd.Parameters.AddWithValue("$kind", eventKind);
-        cmd.Parameters.AddWithValue("$payload", payloadJson);
+            """, "$sid", "$pos", "$eidx", "$eid", "$kind", "$payload");
+        cmd[0] = sessionId;
+        cmd[1] = pos;
+        cmd[2] = evIdx;
+        cmd[3] = eventId;
+        cmd[4] = eventKind;
+        cmd[5] = payloadJson;
         cmd.ExecuteNonQuery();
     }
 
@@ -790,75 +808,78 @@ internal sealed partial class SessionContentIncrementalStore
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string messageId,
         int partIndex, string runId, string invocationId, string callId, string toolName)
     {
-        using var declCmd = connection.CreateCommand();
-        declCmd.Transaction = tx;
-        declCmd.CommandText = """
+        var declCmd = SessionContentCommandCache.Rent(connection, tx, """
             INSERT INTO protocol_message_part (
                 session_id, message_id, part_index, part_kind, run_id, invocation_id, tool_call_id, tool_name
             ) VALUES ($sid, $mid, $pidx, 'tool_call_declaration', $rid, $iid, $cid, $tname);
-            """;
-        declCmd.Parameters.AddWithValue("$sid", sessionId);
-        declCmd.Parameters.AddWithValue("$mid", messageId);
-        declCmd.Parameters.AddWithValue("$pidx", partIndex);
-        declCmd.Parameters.AddWithValue("$rid", runId);
-        declCmd.Parameters.AddWithValue("$iid", invocationId);
-        declCmd.Parameters.AddWithValue("$cid", callId);
-        declCmd.Parameters.AddWithValue("$tname", toolName);
+            """, "$sid", "$mid", "$pidx", "$rid", "$iid", "$cid", "$tname");
+        declCmd[0] = sessionId;
+        declCmd[1] = messageId;
+        declCmd[2] = partIndex;
+        declCmd[3] = runId;
+        declCmd[4] = invocationId;
+        declCmd[5] = callId;
+        declCmd[6] = toolName;
         declCmd.ExecuteNonQuery();
     }
 
     private static void UpdateCompleteProtocolBoundary(
-        SqliteConnection connection, SqliteTransaction tx, string sessionId, int newBoundary, ref SessionRowState sessionState)
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, int newBoundary, ref SessionRowState sessionState,
+        InTransactionWriteState txState)
     {
         if (newBoundary < sessionState.CompleteProtocolBoundary)
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    $"CompleteProtocolBoundary cannot move backward ({newBoundary} < {sessionState.CompleteProtocolBoundary}).");
 
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "UPDATE session SET complete_protocol_boundary = $bound WHERE session_id = $sid;";
-        cmd.Parameters.AddWithValue("$bound", newBoundary);
-        cmd.Parameters.AddWithValue("$sid", sessionId);
+        var cmd = SessionContentCommandCache.Rent(
+            connection, tx, "UPDATE session SET complete_protocol_boundary = $bound WHERE session_id = $sid;", "$bound", "$sid");
+        cmd[0] = newBoundary;
+        cmd[1] = sessionId;
         cmd.ExecuteNonQuery();
-        sessionState = sessionState with { CompleteProtocolBoundary = newBoundary };
+        sessionState     = sessionState with { CompleteProtocolBoundary = newBoundary };
+        txState.OpenTail = null;
     }
 
     private static void SetActiveRunId(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string? activeRunId, ref SessionRowState sessionState)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "UPDATE session SET active_run_id = $rid WHERE session_id = $sid;";
-        cmd.Parameters.AddWithValue("$rid", (object?)activeRunId ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$sid", sessionId);
+        var cmd = SessionContentCommandCache.Rent(
+            connection, tx, "UPDATE session SET active_run_id = $rid WHERE session_id = $sid;", "$rid", "$sid");
+        cmd[0] = activeRunId;
+        cmd[1] = sessionId;
         cmd.ExecuteNonQuery();
         sessionState = sessionState with { ActiveRunId = activeRunId };
     }
 
     private static void RequireActiveRunBelongsToTurn(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string turnId, string runId,
-        SessionRowState sessionState)
+        SessionRowState sessionState, InTransactionWriteState txState)
     {
         if (!string.Equals(sessionState.ActiveRunId, runId, StringComparison.Ordinal))
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 $"Run '{runId}' is not the active run of session '{sessionId}' (active='{sessionState.ActiveRunId ?? "(none)"}').");
 
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        if (txState.VerifiedActiveRun is { } verified &&
+            string.Equals(verified.TurnId, turnId, StringComparison.Ordinal) &&
+            string.Equals(verified.RunId, runId, StringComparison.Ordinal))
+            return;
+
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             SELECT 1 FROM session_run
             WHERE session_id = $sid AND turn_id = $tid AND run_id = $rid
               AND status IS NULL AND is_detached_by_recovery = 0
             LIMIT 1;
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$tid", turnId);
-        cmd.Parameters.AddWithValue("$rid", runId);
+            """, "$sid", "$tid", "$rid");
+        cmd[0] = sessionId;
+        cmd[1] = turnId;
+        cmd[2] = runId;
         if (cmd.ExecuteScalar() is null)
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 $"Run '{runId}' does not belong to turn '{turnId}' or is no longer open.");
+
+        txState.VerifiedActiveRun = (turnId, runId);
     }
 
     private static void VerifyToolOwnership(ToolCallRow tc, string turnId, string callId, string toolName)
@@ -881,18 +902,25 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static string LookupToolCallByPrimaryKey(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string runId,
-        string invocationId, string expectedCallId)
+        string invocationId, string expectedCallId, InTransactionWriteState txState)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        if (txState.TryGetToolCall(runId, invocationId, out var cached))
+        {
+            if (!string.Equals(cached.CallId, expectedCallId, StringComparison.Ordinal))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                    $"Invocation '{invocationId}' has call_id '{cached.CallId}', not '{expectedCallId}'.");
+            return cached.ToolName;
+        }
+
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             SELECT call_id, tool_name
             FROM tool_call
             WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$rid", runId);
-        cmd.Parameters.AddWithValue("$iid", invocationId);
+            """, "$sid", "$rid", "$iid");
+        cmd[0] = sessionId;
+        cmd[1] = runId;
+        cmd[2] = invocationId;
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
             throw new SessionContentStoreException(
@@ -940,21 +968,19 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static bool TurnExists(SqliteConnection connection, SqliteTransaction tx, string sessionId, string turnId)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT 1 FROM session_turn WHERE session_id = $sid AND turn_id = $tid LIMIT 1;";
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$tid", turnId);
+        var cmd = SessionContentCommandCache.Rent(
+            connection, tx, "SELECT 1 FROM session_turn WHERE session_id = $sid AND turn_id = $tid LIMIT 1;", "$sid", "$tid");
+        cmd[0] = sessionId;
+        cmd[1] = turnId;
         return cmd.ExecuteScalar() is not null;
     }
 
     private static bool RunExists(SqliteConnection connection, SqliteTransaction tx, string sessionId, string runId)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT 1 FROM session_run WHERE session_id = $sid AND run_id = $rid LIMIT 1;";
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$rid", runId);
+        var cmd = SessionContentCommandCache.Rent(
+            connection, tx, "SELECT 1 FROM session_run WHERE session_id = $sid AND run_id = $rid LIMIT 1;", "$sid", "$rid");
+        cmd[0] = sessionId;
+        cmd[1] = runId;
         return cmd.ExecuteScalar() is not null;
     }
 
@@ -970,44 +996,59 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static OpenProtocolTail InspectOpenProtocolTail(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, int completeBoundary,
-        SessionGateCache? gateCache = null, int? exclusiveUpperProtocolIndex = null)
+        SessionGateCache? gateCache = null, InTransactionWriteState? txState = null,
+        int? exclusiveUpperProtocolIndex = null)
     {
+        if (exclusiveUpperProtocolIndex is null && txState is not null)
+        {
+            if (txState.OpenTail is not null)
+                return txState.OpenTail;
+
+            var nextIdx = ReadNextProtocolIndex(connection, tx, sessionId, txState);
+            if (completeBoundary >= nextIdx)
+            {
+                var empty = OpenProtocolTail.CreateEmpty();
+                txState.OpenTail = empty;
+                return empty;
+            }
+        }
+
         List<(long RecoveryCommitPos, int RewoundBoundary)> recoveryWindows;
         if (gateCache is not null)
         {
             gateCache.RecoveryWindows ??= ReadRecoveryWindows(connection, tx, sessionId);
             recoveryWindows = gateCache.RecoveryWindows;
         }
+
         else
         {
             recoveryWindows = ReadRecoveryWindows(connection, tx, sessionId);
         }
+
         var openDeclared    = new HashSet<string>(StringComparer.Ordinal);
         var answered        = new HashSet<string>(StringComparer.Ordinal);
         var callToInv       = new Dictionary<string, string>(StringComparer.Ordinal);
         string? openRunId   = null;
         var activeMsgCount  = 0;
 
-        using (var msgCmd = connection.CreateCommand())
-        {
-            msgCmd.Transaction = tx;
-            msgCmd.CommandText = exclusiveUpperProtocolIndex is null
-                ? """
+        var msgCmd = exclusiveUpperProtocolIndex is null
+            ? SessionContentCommandCache.Rent(connection, tx, """
                   SELECT message_id, protocol_index, run_id, role, tool_call_id, created_commit_pos
                   FROM protocol_message
                   WHERE session_id = $sid AND protocol_index >= $bound
                   ORDER BY protocol_index ASC;
-                  """
-                : """
+                  """, "$sid", "$bound")
+            : SessionContentCommandCache.Rent(connection, tx, """
                   SELECT message_id, protocol_index, run_id, role, tool_call_id, created_commit_pos
                   FROM protocol_message
                   WHERE session_id = $sid AND protocol_index >= $bound AND protocol_index < $upper
                   ORDER BY protocol_index ASC;
-                  """;
-            msgCmd.Parameters.AddWithValue("$sid", sessionId);
-            msgCmd.Parameters.AddWithValue("$bound", completeBoundary);
-            if (exclusiveUpperProtocolIndex is not null)
-                msgCmd.Parameters.AddWithValue("$upper", exclusiveUpperProtocolIndex.Value);
+                  """, "$sid", "$bound", "$upper");
+        {
+            msgCmd[0] = sessionId;
+            msgCmd[1] = completeBoundary;
+            if (exclusiveUpperProtocolIndex is { } upperIdx)
+                msgCmd[2] = upperIdx;
 
             var activeAssistants = new List<string>();
             using (var reader = msgCmd.ExecuteReader())
@@ -1029,6 +1070,7 @@ internal sealed partial class SessionContentIncrementalStore
                         activeAssistants.Add(mid);
                         openRunId = rId;
                     }
+
                     else if (role == "Tool" && tcid is not null)
                     {
                         answered.Add(tcid);
@@ -1038,17 +1080,15 @@ internal sealed partial class SessionContentIncrementalStore
 
             foreach (var mid in activeAssistants)
             {
-                using var partCmd = connection.CreateCommand();
-                partCmd.Transaction = tx;
-                partCmd.CommandText = """
+                var partCmd = SessionContentCommandCache.Rent(connection, tx, """
                     SELECT tool_call_id, invocation_id
                     FROM protocol_message_part
                     WHERE session_id = $sid AND message_id = $mid
                       AND part_kind = 'tool_call_declaration'
                       AND tool_call_id IS NOT NULL;
-                    """;
-                partCmd.Parameters.AddWithValue("$sid", sessionId);
-                partCmd.Parameters.AddWithValue("$mid", mid);
+                    """, "$sid", "$mid");
+                partCmd[0] = sessionId;
+                partCmd[1] = mid;
                 using var partReader = partCmd.ExecuteReader();
                 while (partReader.Read())
                 {
@@ -1062,22 +1102,23 @@ internal sealed partial class SessionContentIncrementalStore
 
         var remaining = new HashSet<string>(openDeclared, StringComparer.Ordinal);
         remaining.ExceptWith(answered);
-        return new OpenProtocolTail(openDeclared, answered, remaining, callToInv, openRunId, activeMsgCount);
+        var result = new OpenProtocolTail(openDeclared, answered, remaining, callToInv, openRunId, activeMsgCount);
+        if (exclusiveUpperProtocolIndex is null && txState is not null)
+            txState.OpenTail = result;
+        return result;
     }
 
     private static List<(long RecoveryCommitPos, int RewoundBoundary)> ReadRecoveryWindows(
         SqliteConnection connection, SqliteTransaction tx, string sessionId)
     {
         var list = new List<(long, int)>();
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             SELECT commit_position, payload_json
             FROM session_control_event
             WHERE session_id = $sid AND event_kind = 'audit'
             ORDER BY commit_position ASC, event_index ASC;
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
+            """, "$sid");
+        cmd[0] = sessionId;
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
@@ -1106,11 +1147,27 @@ internal sealed partial class SessionContentIncrementalStore
         return false;
     }
 
-    private sealed record OpenProtocolTail(
-        HashSet<string>            OpenDeclaredCallIds,
-        HashSet<string>            AnsweredCallIds,
-        HashSet<string>            RemainingOpenCallIds,
-        Dictionary<string, string> CallIdToInvocationId,
-        string?                    OpenGroupRunId,
-        int                        ActiveTailMessageCount);
+    private sealed class OpenProtocolTail(
+        HashSet<string>            openDeclaredCallIds,
+        HashSet<string>            answeredCallIds,
+        HashSet<string>            remainingOpenCallIds,
+        Dictionary<string, string> callIdToInvocationId,
+        string?                    openGroupRunId,
+        int                        activeTailMessageCount)
+    {
+        public HashSet<string>            OpenDeclaredCallIds    { get; } = openDeclaredCallIds;
+        public HashSet<string>            AnsweredCallIds        { get; } = answeredCallIds;
+        public HashSet<string>            RemainingOpenCallIds   { get; } = remainingOpenCallIds;
+        public Dictionary<string, string> CallIdToInvocationId   { get; } = callIdToInvocationId;
+        public string?                    OpenGroupRunId         { get; set; } = openGroupRunId;
+        public int                        ActiveTailMessageCount { get; set; } = activeTailMessageCount;
+
+        public static OpenProtocolTail CreateEmpty() =>
+            new(new HashSet<string>(StringComparer.Ordinal),
+                new HashSet<string>(StringComparer.Ordinal),
+                new HashSet<string>(StringComparer.Ordinal),
+                new Dictionary<string, string>(StringComparer.Ordinal),
+                null,
+                0);
+    }
 }
