@@ -9,6 +9,7 @@ using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Core.Services.Persistence;
 
@@ -77,6 +78,30 @@ public interface IRunRecorder
 
     Task CompleteAsync(AgentResult       result, IReadOnlyList<ChatMessage> messages,
                        CancellationToken cancellationToken);
+}
+
+/// <summary>
+///     <para>接收结构化授权结论的内部 recorder 接缝，避免由自由文本 outcome 反推授权或拒绝状态。</para>
+///     <para>Internal recorder seam accepting structured authorization outcomes so callers never infer grants or denials from free-form outcome text.</para>
+/// </summary>
+internal interface IStructuredAuthorizationRunRecorder : IRunRecorder
+{
+    Task RecordStructuredPermissionAsync(
+        ToolPreparation                    preparation,
+        PermissionDecision                 decision,
+        SessionContentAuthorizationStatus? status,
+        string                             outcome,
+        string?                            deniedReason,
+        CancellationToken                  cancellationToken);
+}
+
+/// <summary>
+///     <para>支持宿主 MCP 图片预读记录的内部 recorder 接缝。</para>
+///     <para>Internal recorder seam supporting host-initiated MCP image pre-read recording.</para>
+/// </summary>
+internal interface IHostImageRunRecorder : IRunRecorder
+{
+    Task RecordHostImagePreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken);
 }
 
 internal sealed class SecretRedactor

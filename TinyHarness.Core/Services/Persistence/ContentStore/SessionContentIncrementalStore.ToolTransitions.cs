@@ -600,10 +600,10 @@ internal sealed partial class SessionContentIncrementalStore
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
                     $"Invocation '{f.InvocationId}' requires a terminal MCP image-observation ('Completed') when settling ConfirmedResult.");
 
-            if (!string.Equals(f.McpObservationTerminal.State, "Completed", StringComparison.Ordinal))
+            if (f.McpObservationTerminal.State is not ("Completed" or "Partial" or "Failed"))
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
-                    $"ConfirmedResult MCP observation state must be 'Completed' (got '{f.McpObservationTerminal.State}').");
+                    $"ConfirmedResult MCP observation state must be 'Completed', 'Partial', or 'Failed' (got '{f.McpObservationTerminal.State}').");
 
             VerifyMcpTerminalMatchesInvocationIntent(connection, tx, sessionId, f.RunId, f.InvocationId, f.McpObservationTerminal.ObservationId);
             var obsIdx = nextEventIndex++;
@@ -617,10 +617,10 @@ internal sealed partial class SessionContentIncrementalStore
                 throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                        "McpObservationEventId is required when settling MCP observation.");
 
-            if (!string.Equals(f.McpObservationTerminal.State, "Completed", StringComparison.Ordinal))
+            if (f.McpObservationTerminal.State is not ("Completed" or "Partial" or "Failed"))
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
-                    $"ConfirmedResult MCP observation state must be 'Completed' (got '{f.McpObservationTerminal.State}').");
+                    $"ConfirmedResult MCP observation state must be 'Completed', 'Partial', or 'Failed' (got '{f.McpObservationTerminal.State}').");
 
             var obsIdx = nextEventIndex++;
             InsertMcpObservationControlEvent(connection, tx, sessionId, pos, obsIdx, f.McpObservationEventId,

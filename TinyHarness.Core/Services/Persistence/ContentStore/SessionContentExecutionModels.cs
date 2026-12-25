@@ -75,14 +75,25 @@ internal sealed record SessionContentPatchFileInput(
 ///     <para>MCP 图片观察事实（可作为事务 A 原子意图或事务 B / 宿主预读终态）。</para>
 ///     <para>MCP image observation fact used as atomic intent in TxA or terminal state in TxB / host pre-read.</para>
 /// </summary>
+/// <summary>
+///     <para>MCP 图片观察中单张图片的不可变身份引用（多图请求必须完整保留全部图片审计）。</para>
+///     <para>Immutable identity reference for a single image in an MCP image observation (multi-image requests must retain all image audits).</para>
+/// </summary>
+internal sealed record SessionContentMcpImageReferenceFact(
+    string InputId,
+    string AttachmentId,
+    int    Number,
+    string Sha256);
+
 internal sealed record SessionContentMcpImageObservationFact(
-    string  ObservationId,
-    string  Key,
-    string  State,
-    string? OutputText   = null,
-    string? InputId      = null,
-    string? AttachmentId = null,
-    string? Sha256       = null);
+    string                                          ObservationId,
+    string                                          Key,
+    string                                          State,
+    string?                                         OutputText   = null,
+    string?                                         InputId      = null,
+    string?                                         AttachmentId = null,
+    string?                                         Sha256       = null,
+    IReadOnlyList<SessionContentMcpImageReferenceFact>? Images   = null);
 
 /// <summary>
 ///     <para>单次增量业务批次提交请求：仅携带本次新增事实，绝不包含历史前缀数组。</para>
@@ -355,6 +366,22 @@ internal sealed record RecordHostMcpImageObservationFact(
     string?                               RunId,
     SessionContentMcpImageObservationFact Observation,
     string                                EventId) : SessionContentFact;
+
+/// <summary>
+///     <para>
+///         会话级不可变控制与审计事实（如脱敏授权审计 <c>permission-grant-event</c>、工作项 <c>work-item</c>、
+///         权限选择/迁移等）；图片观察必须经专用状态机事实写入，不得经此通用控制事实绕过。
+///     </para>
+///     <para>
+///         Session-level immutable control and audit fact (such as redacted <c>permission-grant-event</c>,
+///         <c>work-item</c>, and permission selection/migration); image observations must use dedicated state-machine facts.
+///     </para>
+/// </summary>
+internal sealed record RecordControlEventFact(
+    string EventKind,
+    string PayloadJson,
+    string EventId,
+    long?  Revision = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>从磁盘真实 SQLite 读取的单个工具调用五维状态投影快照。</para>

@@ -347,7 +347,17 @@ internal sealed partial class SessionContentIncrementalStore
         return list;
     }
 
-    private sealed record McpObservationRow(string ObservationId, string Key, string State, string? RunId, string? InvocationId, long CommitPos);
+    private sealed record McpObservationRow(
+        string                                              ObservationId,
+        string                                              Key,
+        string                                              State,
+        string?                                             RunId,
+        string?                                             InvocationId,
+        long                                                CommitPos,
+        string?                                             InputId,
+        string?                                             AttachmentId,
+        string?                                             Sha256,
+        IReadOnlyList<SessionContentMcpImageReferenceFact>? Images);
 
     private static McpObservationRow? ReadLatestMcpObservationById(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string observationId)
@@ -377,7 +387,26 @@ internal sealed partial class SessionContentIncrementalStore
             var state = root.GetProperty("state").GetString() ?? string.Empty;
             var rId   = root.TryGetProperty("runId", out var rEl) && rEl.ValueKind == JsonValueKind.String ? rEl.GetString() : null;
             var iId   = root.TryGetProperty("invocationId", out var iEl) && iEl.ValueKind == JsonValueKind.String ? iEl.GetString() : null;
-            latest = new McpObservationRow(observationId, key, state, rId, iId, cPos);
+            var inId  = root.TryGetProperty("inputId", out var inEl) && inEl.ValueKind == JsonValueKind.String ? inEl.GetString() : null;
+            var attId = root.TryGetProperty("attachmentId", out var attEl) && attEl.ValueKind == JsonValueKind.String ? attEl.GetString() : null;
+            var sha   = root.TryGetProperty("sha256", out var shaEl) && shaEl.ValueKind == JsonValueKind.String ? shaEl.GetString() : null;
+            IReadOnlyList<SessionContentMcpImageReferenceFact>? imgs = null;
+            if (root.TryGetProperty("images", out var imgsEl) && imgsEl.ValueKind == JsonValueKind.Array)
+            {
+                var parsed = new List<SessionContentMcpImageReferenceFact>(imgsEl.GetArrayLength());
+                foreach (var imgEl in imgsEl.EnumerateArray())
+                {
+                    var imgIn  = imgEl.TryGetProperty("inputId", out var e1) ? e1.GetString() ?? string.Empty : string.Empty;
+                    var imgAtt = imgEl.TryGetProperty("attachmentId", out var e2) ? e2.GetString() ?? string.Empty : string.Empty;
+                    var imgNum = imgEl.TryGetProperty("number", out var e3) && e3.TryGetInt32(out var n) ? n : 0;
+                    var imgSha = imgEl.TryGetProperty("sha256", out var e4) ? e4.GetString() ?? string.Empty : string.Empty;
+                    parsed.Add(new SessionContentMcpImageReferenceFact(imgIn, imgAtt, imgNum, imgSha));
+                }
+
+                imgs = parsed;
+            }
+
+            latest = new McpObservationRow(observationId, key, state, rId, iId, cPos, inId, attId, sha, imgs);
         }
 
         return latest;
@@ -481,15 +510,29 @@ internal sealed partial class SessionContentIncrementalStore
         {
             frozenFacts[i] = request.Facts[i] switch
             {
-                SettleToolConfirmedResultFact f when f.PatchFiles is not null =>
-                    f with { PatchFiles = f.PatchFiles.ToArray() },
-                SettleToolUnknownResultFact f when f.PatchFiles is not null =>
-                    f with { PatchFiles = f.PatchFiles.ToArray() },
+                CommitExecutionIntentFact f when f.McpImageObservationIntent?.Images is not null =>
+                    f with { McpImageObservationIntent = FreezeMcpObservation(f.McpImageObservationIntent) },
+                SettleToolKnownNotStartedFact f when f.McpObservationTerminal?.Images is not null =>
+                    f with { McpObservationTerminal = FreezeMcpObservation(f.McpObservationTerminal) },
+                SettleToolConfirmedResultFact f when f.PatchFiles is not null || f.McpObservationTerminal?.Images is not null =>
+                    f with
+                    {
+                        PatchFiles             = f.PatchFiles?.ToArray(),
+                        McpObservationTerminal = FreezeMcpObservation(f.McpObservationTerminal)
+                    },
+                SettleToolUnknownResultFact f when f.PatchFiles is not null || f.McpObservationTerminal?.Images is not null =>
+                    f with
+                    {
+                        PatchFiles             = f.PatchFiles?.ToArray(),
+                        McpObservationTerminal = FreezeMcpObservation(f.McpObservationTerminal)
+                    },
+                RecordHostMcpImageObservationFact f when f.Observation.Images is not null =>
+                    f with { Observation = FreezeMcpObservation(f.Observation)! },
                 AppendProtocolMessageFact f =>
                     f with
                     {
                         DeclaredToolCallIds = f.DeclaredToolCallIds?.ToArray(),
-                        DeclaredTools = f.DeclaredTools?.ToArray()
+                        DeclaredTools       = f.DeclaredTools?.ToArray()
                     },
                 var other => other
             };
@@ -497,6 +540,10 @@ internal sealed partial class SessionContentIncrementalStore
 
         return request with { Facts = frozenFacts };
     }
+
+    private static SessionContentMcpImageObservationFact? FreezeMcpObservation(
+        SessionContentMcpImageObservationFact? obs) =>
+        obs?.Images is null ? obs : obs with { Images = obs.Images.ToArray() };
 
     private static int CountAuthoritativeSlots(IReadOnlyList<SessionContentFact> facts)
     {
@@ -520,6 +567,7 @@ internal sealed partial class SessionContentIncrementalStore
                 RecoverSessionFact                => 1,
                 AcknowledgeInspectionFact         => 1,
                 RecordHostMcpImageObservationFact => 1,
+                RecordControlEventFact            => 1,
                 _                                 => 0
             };
         }
@@ -704,6 +752,12 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendNullableField(buffer, f.RunId);
                     AppendMcpObservation(buffer, f.Observation, f.EventId);
                     break;
+                case RecordControlEventFact f :
+                    AppendField(buffer, f.EventKind);
+                    AppendField(buffer, f.PayloadJson);
+                    AppendField(buffer, f.EventId);
+                    AppendNullableField(buffer, f.Revision?.ToString(CultureInfo.InvariantCulture));
+                    break;
             }
         }
 
@@ -723,6 +777,21 @@ internal sealed partial class SessionContentIncrementalStore
         AppendNullableField(buffer, obs.InputId);
         AppendNullableField(buffer, obs.AttachmentId);
         AppendNullableField(buffer, obs.Sha256);
+        if (obs.Images is { Count: > 0 } images)
+        {
+            AppendField(buffer, images.Count.ToString(CultureInfo.InvariantCulture));
+            foreach (var img in images)
+            {
+                AppendField(buffer, img.InputId);
+                AppendField(buffer, img.AttachmentId);
+                AppendField(buffer, img.Number.ToString(CultureInfo.InvariantCulture));
+                AppendField(buffer, img.Sha256);
+            }
+        }
+        else
+        {
+            AppendField(buffer, "0");
+        }
     }
 
     private static void AppendPatchFiles(ArrayBufferWriter<byte> buffer, IReadOnlyList<SessionContentPatchFileInput>? files)
@@ -808,6 +877,20 @@ internal sealed partial class SessionContentIncrementalStore
             if (obs.InputId is not null) writer.WriteString("inputId", obs.InputId);
             if (obs.AttachmentId is not null) writer.WriteString("attachmentId", obs.AttachmentId);
             if (obs.Sha256 is not null) writer.WriteString("sha256", obs.Sha256);
+            if (obs.Images is { Count: > 0 } images)
+            {
+                writer.WriteStartArray("images");
+                foreach (var img in images)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("inputId", img.InputId);
+                    writer.WriteString("attachmentId", img.AttachmentId);
+                    writer.WriteNumber("number", img.Number);
+                    writer.WriteString("sha256", img.Sha256);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+            }
             writer.WriteEndObject();
         }
         return Encoding.UTF8.GetString(stream.ToArray());

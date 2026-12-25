@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Core.Models.Agent;
 
@@ -113,8 +114,9 @@ public sealed class ToolCallRecord
 ///     <para>Immutable incremental delta carrying the primary snapshot, declaration ordinals, and current-round snapshots without copying prior rounds.</para>
 /// </summary>
 internal sealed record ToolExecutionDelta(
-    ToolCallRecord                PrimaryRecord,
-    int                           PrimaryOrder,
-    IReadOnlyList<ToolCallRecord> RoundRecords,
-    int                           RoundStartOrder,
-    bool                          IsExecutionIntent);
+    ToolCallRecord                         PrimaryRecord,
+    int                                    PrimaryOrder,
+    IReadOnlyList<ToolCallRecord>          RoundRecords,
+    int                                    RoundStartOrder,
+    bool                                   IsExecutionIntent,
+    SessionContentMcpImageObservationFact? McpImageObservationIntent = null);

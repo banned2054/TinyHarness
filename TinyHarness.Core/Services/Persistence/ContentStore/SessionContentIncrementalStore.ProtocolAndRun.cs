@@ -558,6 +558,38 @@ internal sealed partial class SessionContentIncrementalStore
                                          f.RunId, invocationId : null, f.Observation, gateCache);
     }
 
+    private static void ApplyControlEvent(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
+        RecordControlEventFact f)
+    {
+        if (string.IsNullOrWhiteSpace(f.EventKind) || string.IsNullOrWhiteSpace(f.PayloadJson) ||
+            string.IsNullOrWhiteSpace(f.EventId))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                "Control event requires non-empty EventKind, PayloadJson, and EventId.");
+
+        if (string.Equals(f.EventKind, "image-observation", StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                "Image observations must be persisted via dedicated MCP observation facts to enforce state-machine invariants.");
+
+        var evIdx = nextEventIndex++;
+        SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "session_control_event");
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
+            INSERT INTO session_control_event (
+                session_id, commit_position, event_index, event_id, event_kind, revision, payload_json
+            ) VALUES ($sid, $pos, $eidx, $eid, $kind, $rev, $payload);
+            """, "$sid", "$pos", "$eidx", "$eid", "$kind", "$rev", "$payload");
+        cmd[0] = sessionId;
+        cmd[1] = pos;
+        cmd[2] = evIdx;
+        cmd[3] = f.EventId;
+        cmd[4] = f.EventKind;
+        cmd[5] = (object?)f.Revision ?? DBNull.Value;
+        cmd[6] = f.PayloadJson;
+        cmd.ExecuteNonQuery();
+    }
+
     private static void InsertMcpObservationControlEvent(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, int evIdx, string eventId,
         string? runId, string? invocationId, SessionContentMcpImageObservationFact obs, SessionGateCache gateCache)
@@ -566,41 +598,80 @@ internal sealed partial class SessionContentIncrementalStore
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    "MCP image observation requires non-empty ObservationId, Key, and State.");
 
-        if (obs.State is not ("Unknown" or "Completed" or "NotDispatched"))
+        if (obs.State is not ("Unread" or "Unknown" or "Completed" or "Partial" or "Failed" or "NotDispatched"))
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
-                $"Invalid MCP image observation state '{obs.State}'; expected 'Unknown', 'Completed', or 'NotDispatched'.");
+                $"Invalid MCP image observation state '{obs.State}'; expected 'Unread', 'Unknown', 'Completed', 'Partial', 'Failed', or 'NotDispatched'.");
 
         if (obs.OutputText is not null && obs.OutputText.Length > MaxMcpObservationOutputLength)
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.BudgetExceeded,
                 $"MCP image observation OutputText length ({obs.OutputText.Length}) exceeds maximum {MaxMcpObservationOutputLength}.");
 
+        // 校验多图引用的结构合法性与首图字段一致性（兼容合法的 Images == null 单图/旧载荷）。
+        if (obs.Images is not null)
+        {
+            if (obs.Images.Count == 0)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                    $"MCP image observation '{obs.ObservationId}' cannot specify an empty Images list.");
+
+            for (var i = 0; i < obs.Images.Count; i++)
+            {
+                var img = obs.Images[i];
+                if (img is null ||
+                    string.IsNullOrWhiteSpace(img.InputId) ||
+                    string.IsNullOrWhiteSpace(img.AttachmentId) ||
+                    img.Number < 1 ||
+                    string.IsNullOrWhiteSpace(img.Sha256))
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                        $"MCP image observation '{obs.ObservationId}' contains an invalid image reference at index {i}.");
+            }
+
+            var first = obs.Images[0];
+            if ((obs.InputId is not null && !string.Equals(obs.InputId, first.InputId, StringComparison.Ordinal)) ||
+                (obs.AttachmentId is not null && !string.Equals(obs.AttachmentId, first.AttachmentId, StringComparison.Ordinal)) ||
+                (obs.Sha256 is not null && !string.Equals(obs.Sha256, first.Sha256, StringComparison.OrdinalIgnoreCase)))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                    $"MCP image observation '{obs.ObservationId}' top-level image fields contradict Images[0].");
+        }
+
         if (runId is not null && !RunExists(connection, tx, sessionId, runId))
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 $"MCP image observation references non-existent run '{runId}'.");
 
-        // 核验同 ObservationId 的身份不可变性与 Unknown -> Completed | NotDispatched 单向状态机。
+        // 核验同 ObservationId 的身份与多图集合不可变性，以及 Unread/Unknown -> Completed | Partial | Failed | NotDispatched 单向状态机。
         var existing = ReadLatestMcpObservationById(connection, tx, sessionId, obs.ObservationId);
         if (existing is not null)
         {
             if (!string.Equals(existing.Key, obs.Key, StringComparison.Ordinal) ||
                 !string.Equals(existing.RunId, runId, StringComparison.Ordinal) ||
-                !string.Equals(existing.InvocationId, invocationId, StringComparison.Ordinal))
+                !string.Equals(existing.InvocationId, invocationId, StringComparison.Ordinal) ||
+                !string.Equals(existing.InputId, obs.InputId, StringComparison.Ordinal) ||
+                !string.Equals(existing.AttachmentId, obs.AttachmentId, StringComparison.Ordinal) ||
+                !string.Equals(existing.Sha256, obs.Sha256, StringComparison.OrdinalIgnoreCase) ||
+                !McpImageReferencesEqual(existing.Images, obs.Images))
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
-                    $"MCP image observation '{obs.ObservationId}' immutable identity (Key/RunId/InvocationId) cannot be changed.");
+                    $"MCP image observation '{obs.ObservationId}' immutable identity or image references cannot be changed across states.");
 
-            if (existing.State is "Completed" or "NotDispatched")
+            if (existing.State is "Completed" or "Partial" or "Failed" or "NotDispatched")
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
                     $"MCP image observation '{obs.ObservationId}' is already terminal ('{existing.State}') and cannot transition to '{obs.State}'.");
 
-            if (obs.State == "Unknown")
+            if (existing.State == "Unread" && obs.State == "Unread")
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
-                    $"MCP image observation '{obs.ObservationId}' is already 'Unknown' and cannot repeat non-terminal transition.");
+                    $"MCP image observation '{obs.ObservationId}' is already 'Unread' and cannot repeat non-terminal transition.");
+
+            if (existing.State == "Unknown" && obs.State is "Unknown" or "Unread")
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                    $"MCP image observation '{obs.ObservationId}' is already 'Unknown' and cannot transition to '{obs.State}'.");
         }
 
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, eventId, "session_control_event");
@@ -613,6 +684,24 @@ internal sealed partial class SessionContentIncrementalStore
             else
                 gateCache.OpenUnknownMcpObservations.Remove(obs.ObservationId);
         }
+    }
+
+    private static bool McpImageReferencesEqual(
+        IReadOnlyList<SessionContentMcpImageReferenceFact>? a,
+        IReadOnlyList<SessionContentMcpImageReferenceFact>? b)
+    {
+        if (a is null && b is null) return true;
+        if (a is null || b is null || a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (!string.Equals(a[i].InputId, b[i].InputId, StringComparison.Ordinal) ||
+                !string.Equals(a[i].AttachmentId, b[i].AttachmentId, StringComparison.Ordinal) ||
+                a[i].Number != b[i].Number ||
+                !string.Equals(a[i].Sha256, b[i].Sha256, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        return true;
     }
 
     private static void VerifyMcpTerminalMatchesInvocationIntent(
@@ -1101,6 +1190,47 @@ internal sealed partial class SessionContentIncrementalStore
         if (exclusiveUpperProtocolIndex is null && txState is not null)
             txState.OpenTail = result;
         return result;
+    }
+
+    /// <summary>
+    ///     <para>依据权威恢复窗口精确计算物理游标、已隐藏消息数、逻辑完整边界与当前未恢复尾部长度（避免重叠窗口重复统计）。</para>
+    ///     <para>Computes physical cursor, hidden count, logical complete boundary, and unrecovered tail count from authoritative recovery windows without overlap double-counting.</para>
+    /// </summary>
+    internal static (int NextProtocolIndex, int HiddenCount, int LogicalCompleteBoundary, int UnrecoveredTailCount)
+        ReadProtocolCursorState(SqliteConnection connection, string sessionId, int completeProtocolBoundary)
+    {
+        using var tx = connection.BeginTransaction();
+        var windows = ReadRecoveryWindows(connection, tx, sessionId);
+        var maxIdx  = -1;
+        var hidden  = 0;
+        var logicalComplete = 0;
+        var unrecoveredTail = 0;
+
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT protocol_index, created_commit_pos FROM protocol_message WHERE session_id = $sid;";
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var idx = reader.GetInt32(0);
+            var pos = reader.GetInt64(1);
+            if (idx > maxIdx) maxIdx = idx;
+            if (IsRewoundByRecovery(pos, idx, windows))
+            {
+                hidden++;
+            }
+            else if (idx < completeProtocolBoundary)
+            {
+                logicalComplete++;
+            }
+            else
+            {
+                unrecoveredTail++;
+            }
+        }
+
+        return (maxIdx + 1, hidden, logicalComplete, unrecoveredTail);
     }
 
     private static List<(long RecoveryCommitPos, int RewoundBoundary)> ReadRecoveryWindows(

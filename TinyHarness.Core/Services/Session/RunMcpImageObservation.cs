@@ -8,6 +8,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.McpClient;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Core.Services.Session;
@@ -21,7 +22,8 @@ internal sealed class RunMcpImageObservation(
     Func<ChatMessage?> currentUser, Func<string, bool> containsSecret,
     Func<McpImageSelection, CancellationToken, Task<byte[]>> read,
     Func<CancellationToken, Task<bool>> isCurrent, Func<bool> matchesActiveTarget,
-    Func<SessionImageObservation, bool, CancellationToken, Task> save)
+    Func<SessionImageObservation, bool, CancellationToken, Task> save,
+    Func<SessionImageObservation, bool, CancellationToken, Task>? applyConfirmedContext = null)
 {
     private IReadOnlyDictionary<string, ImageObservationSource> _visible = new Dictionary<string, ImageObservationSource>();
     private readonly Dictionary<ToolPreparation, (SessionImageObservation Fact, ToolCallRecord Record)> _pending = new(ReferenceEqualityComparer.Instance);
@@ -123,9 +125,65 @@ internal sealed class RunMcpImageObservation(
     }
 
     /// <summary>
-    ///     <para>在工具意图确认后关联原图，终态以同一观察 ID 覆盖未知状态。</para>
-    ///     <para>Links originals after durable tool intent. Settlement replaces the unknown state under the same ID.</para>
+    ///     <para>构造用于事务 A 原子提交的 MCP 图片观察意图事实，复核待披露文本且完整保留全部图片审计。</para>
+    ///     <para>Builds the atomic MCP image-observation intent fact for Transaction A, rechecking protected content and retaining all image audits.</para>
     /// </summary>
+    internal SessionContentMcpImageObservationFact CreateAtomicIntentFact(ToolPreparation preparation)
+    {
+        var fact = _pending[preparation].Fact;
+        if (ImageObservationText.RefusalReason($"{fact.Question}\n{fact.Background}\n{fact.SourceText}", containsSecret) is not null)
+            throw new InvalidDataException("The selected MCP image text now contains protected content.");
+        if (fact.Images.Length == 0 || fact.Images.Any(img => string.IsNullOrWhiteSpace(img.Sha256)))
+            throw new InvalidDataException("MCP image observation requires at least one valid image reference with SHA-256.");
+        return ToContentObservationFact(fact with
+        {
+            Status = ImageObservationStatus.Unknown,
+            Output = "MCP image outcome pending."
+        });
+    }
+
+    /// <summary>
+    ///     <para>在事务 B 写入前共享执行受保护内容复核、空输出拦截与 Partial/Failed 分流，不提前移除 pending。</para>
+    ///     <para>Runs shared protected-content checks, empty-output sanitization, and Partial/Failed classification before Transaction B without prematurely clearing pending state.</para>
+    /// </summary>
+    internal (SessionImageObservation SanitizedFact, SessionContentMcpImageObservationFact AtomicFact)
+        PrepareAtomicTerminalSettlement(ToolPreparation preparation, ImageObservationStatus status, string output)
+    {
+        var pending = _pending[preparation];
+        var sanitized = SanitizeTerminal(pending.Fact, status, output);
+        return (sanitized, ToContentObservationFact(sanitized));
+    }
+
+    /// <summary>
+    ///     <para>在事务 B 确认落盘后移除 pending 并在需要时推进内存观察上下文与事件通知。</para>
+    ///     <para>Clears pending tracking and advances in-memory observation context and notifications only after Transaction B confirmation.</para>
+    /// </summary>
+    internal async Task ApplyConfirmedAtomicTerminalAsync(
+        ToolPreparation preparation, SessionImageObservation settledFact, bool notify = true)
+    {
+        _pending.Remove(preparation);
+        if (applyConfirmedContext is not null)
+            await applyConfirmedContext(settledFact, notify, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    internal static SessionContentMcpImageObservationFact ToContentObservationFact(SessionImageObservation fact)
+    {
+        var images = fact.Images
+                         .Select(img => new SessionContentMcpImageReferenceFact(
+                                     img.InputId.ToString("N"), img.ImageId.ToString("N"), img.Number, img.Sha256))
+                         .ToArray();
+        var first = images.Length > 0 ? images[0] : null;
+        return new SessionContentMcpImageObservationFact(
+            ObservationId : fact.Id.ToString("N"),
+            Key : fact.Key,
+            State : fact.Status.ToString(),
+            OutputText : fact.Output,
+            InputId : first?.InputId,
+            AttachmentId : first?.AttachmentId,
+            Sha256 : first?.Sha256,
+            Images : images.Length > 0 ? images : null);
+    }
+
     internal Task RecordIntentAsync(ToolPreparation preparation, CancellationToken token)
     {
         var fact = _pending[preparation].Fact;
@@ -147,7 +205,13 @@ internal sealed class RunMcpImageObservation(
     internal async Task FinishAsync(ToolPreparation preparation, ImageObservationStatus status, string output)
     {
         if (!_pending.Remove(preparation, out var pending)) return;
-        var fact = pending.Fact;
+        var sanitized = SanitizeTerminal(pending.Fact, status, output);
+        await save(sanitized, true, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private SessionImageObservation SanitizeTerminal(
+        SessionImageObservation fact, ImageObservationStatus status, string output)
+    {
         if (ImageObservationText.RefusalReason($"{fact.Question}\n{fact.Background}\n{fact.SourceText}", containsSecret) is not null)
             fact = fact with { Question = "[protected content omitted]", Background = null, SourceText = string.Empty };
         if (string.IsNullOrWhiteSpace(output) || ImageObservationText.IsUnsafeToolResult(output, containsSecret))
@@ -157,8 +221,11 @@ internal sealed class RunMcpImageObservation(
         }
         if (output.Length > SessionImageObservation.MaxOutput && status == ImageObservationStatus.Completed)
             status = ImageObservationStatus.Partial;
-        await save(fact with { Status = status, Output = ImageObservationSelection.Bound(output, SessionImageObservation.MaxOutput) },
-                   true, CancellationToken.None).ConfigureAwait(false);
+        return fact with
+        {
+            Status = status,
+            Output = ImageObservationSelection.Bound(output, SessionImageObservation.MaxOutput)
+        };
     }
 
     private SessionImageObservation CreateFact(ImageObservationSelection selection, string? callId)

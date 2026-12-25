@@ -742,6 +742,9 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                 case RecordHostMcpImageObservationFact f :
                     ApplyHostMcpObservation(connection, tx, sessionId, commitPosition, ref nextEventIndex, f, gateCache);
                     break;
+                case RecordControlEventFact f :
+                    ApplyControlEvent(connection, tx, sessionId, commitPosition, ref nextEventIndex, f);
+                    break;
                 default :
                     throw new SessionContentStoreException(
                         SessionContentErrorCategory.IdentityOrOwnershipConflict,

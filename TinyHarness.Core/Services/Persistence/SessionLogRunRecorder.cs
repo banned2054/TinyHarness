@@ -15,7 +15,7 @@ namespace TinyHarness.Core.Services.Persistence;
 ///     <para>将脱敏运行审计和保留原文的本地展示历史追加到所属会话日志。</para>
 ///     <para>Appends redacted run audits and verbatim local display history to the session log.</para>
 /// </summary>
-public sealed class SessionLogRunRecorder : IRunRecorder
+public sealed class SessionLogRunRecorder : IHostImageRunRecorder
 {
     private const    int MaxArtifactBytes = 2 * 1024 * 1024;
     private const    int MaxArtifactsBytes = 4 * 1024 * 1024;
@@ -119,6 +119,10 @@ public sealed class SessionLogRunRecorder : IRunRecorder
     ///     <para>宿主预读使用独立执行标识，不占用助手工具组的序号。</para>
     ///     <para>Host pre-reads use distinct invocation IDs without advancing assistant tool numbering.</para>
     /// </summary>
+    Task IHostImageRunRecorder.RecordHostImagePreparedAsync(
+        ToolPreparation preparation, CancellationToken cancellationToken) =>
+        RecordHostImagePreparedAsync(preparation, cancellationToken);
+
     internal Task RecordHostImagePreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken)
     {
         if (preparation.McpImageApproval is null ||
