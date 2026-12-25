@@ -1,7 +1,7 @@
 # 会话存储统一契约（R1）
 
 > 状态：**R1、R2-A、R2-B 与 R2-C 均已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的契约依据。
-> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-D 与 R3～R6 尚未实施（尚未进入 R2-D）**，未接入生产入口，未修改生产存储行为，未迁移用户数据。
+> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-D 本轮实施与收尾已通过独立复核（仅实施审查），性能优化延期；但原冻结性能准入 3 项写入阈值未通过、零退避 40 次压力对照失败保留，R3～R6 尚未实施，未授权生产切换**（详见 [§9 R2-D 实测结论与架构决策](#r2-d-decisions)）。未接入生产入口，未修改生产存储行为，未迁移用户数据。
 
 - [1. 身份模型、顺序与提交幂等](#1-身份模型顺序与提交幂等) · [2. 不可变事实、工具状态机与事务 A/B](#2-不可变事实工具状态机与事务-ab) · [3. SQLite Schema v3、正文共享与附件](#3-sqlite-schema-v3正文共享与附件)
 - [4. 查询窗口、游标与行版本一致性](#4-查询窗口游标与行版本一致性) · [5. 版本、备份切换、错误分类与旧客户端保护](#5-版本备份切换错误分类与旧客户端保护)
@@ -236,7 +236,7 @@
 1. **复用单业务库（v2 → v3）**：在既有 `session-store.db`（v1/v2 共 10 张组织与墓碑表）上通过单一原子迁移升级至 `schema_version = 3`，增量扩展 **19 张新表**（共 29 张表），**不修改、不 DROP 任何 v1/v2 表及其约束**。
 2. **合并无独立生命周期对象**：`session_summary` 作为 `session` 同事务投影列；权限与审计事件归入 `session_control_event`；逐文件补丁归入 `tool_patch_file`。
 3. **零累计复制**：`session_run` 严禁保存累计 `tool_calls` 数组；每次工具推进仅追加 1 行 `tool_call_event` 并同事务更新 `tool_call` 当前投影与 `row_version`。
-4. **连接与耐久性强制要求**：沿用 `SessionSqlite`（`Pooling=false`、Windows `win32-longpath` VFS）、`PRAGMA foreign_keys = ON`、`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = FULL`、`PRAGMA busy_timeout = 5000`。
+4. **连接与耐久性强制要求**：沿用 `SessionSqlite`（`Pooling=false`、Windows `win32-longpath` VFS）、`PRAGMA foreign_keys = ON`、`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = FULL`、`PRAGMA busy_timeout = 5000`。（R2-D 隔离 v3 写连接另设并核验每连接 `wal_autocheckpoint = 8192` 页以减少提交内同步检查点尾尖峰；不改变上述四项冻结持久性设置，见 R2-D 报告 §2.1。）
 5. **列表缓存隔离**：`session-index.db` 继续作为可重建派生列表缓存保留，禁止写入唯一业务事实。
 
 ### 3.2 v3 新增 19 张表清单与权威边界
@@ -538,6 +538,108 @@
 - **已验证（R2-C 验收范围，通过独立 Review）**：
   - 真实 SQLite 参与者接入 `IContractStorageParticipant`：22 种旧记录、工具矩阵、历史窗口（含按需可见推理读取比对）与双协议 × 压缩 4 组合双后端契约对账全通过；普通宿主指定回归 **265 项全过（0 跳过，含本机本地 SSE HTTP）**，受限环境 `--no-build` 指定子集独立复跑 **22 项全过**（子集结果，非 265 全集）；
   - 全部核心查询的实际 `EXPLAIN QUERY PLAN` 命中索引或主键，无全表/索引 `SCAN`、无临时排序与 `OFFSET`；会话列表具备有界稳定键集分页及 `ix_session_activity_keyset` 支撑索引（见 §3.3），长 Run 分段有界且不遍历全 Run，深段支持位置键直达与反向游标；同值并列深页 VM 步数与浅页一致；窗口总预算流式控制、分块 UTF-8 切片、严格恢复拒绝与展示来源白名单隔离均有自动化断言与先红后绿负测。详见 [专项计划 R2-C 独立复核与验收边界](../session-storage-refactor-plan.md#r2-c-review)。
-- **尚未验证（移交 R2-D～R6）**：
-  1. **R2-D 并发与实测项**：跨会话/两进程写竞争、WAL 峰值与 checkpoint 耗时、总空间占用、短会话与规模样本延迟吞吐实测、win-x64 NativeAOT 发布与离线 smoke、单库与 `session-index.db` 去留决策，以及受限环境全量 265 项回归（均未实施/未验证，尚未进入 R2-D；R2-A 的 284 项独立回归、9 个独立反例与 R2-B 的事务/故障矩阵保持各自既有验收结论，R2-B 延迟超阈值风险待 R2-D 同条件复核）。
-  2. **真实环境项（移交 R3～R6）**：真实历史旧版本二进制程序并发误写、真实 Desktop GUI 滚动帧率/锚点、真实断电/SIGKILL、真实模型与真实用户迁移。
+- **R2-D 实施收尾与准入门禁状态**：见 [§9 R2-D 实测结论与架构决策](#r2-d-decisions)（本轮实施与收尾已通过独立复核，仅实施审查，未发现需继续改代码的问题；原冻结性能准入 3 项写入阈值未通过、零退避 40 次压力对照失败保留，性能优化延期，未授权 R3 或生产切换；`StrictResumePartsSql` 已修复为声明只读 `tc.arguments_content_id` 并校验身份/引用一致性）。
+- **尚未验证（移交 R3～R6）**：
+  1. **真实环境项（移交 R3～R6）**：真实历史旧版本二进制程序并发误写、真实 Desktop GUI 滚动帧率/锚点、真实断电/SIGKILL、真实磁盘满、真实模型与真实用户迁移。
+  2. **受限环境全量指定回归**：本轮 287 项指定回归在普通宿主通过，未声称在受限沙箱完成全量 287 项复跑。
+
+---
+
+<a id="r2-d-decisions"></a>
+## 9. R2-D 实测结论与架构决策
+
+### 9.1 状态与准入边界
+
+- **实施与收尾复核通过（仅实施审查）≠ 原冻结性能准入通过**：R2-D 隔离库实施、两轮性能审查修复与收尾归档已通过独立复核，未发现需继续修改代码的问题；进一步性能优化延期。
+- **准入约束保持不变**：不放宽 `synchronous=FULL (2)`、不放宽原冻结写入阈值、不冒称性能准入通过；3 项原冻结写入门槛仍未通过，独立 `[Explicit]` 零退避 40 次乐观并发压力对照失败保留。**R3 尚未启动，未授权生产切换或用户数据迁移**（生产 `schema_version` 仍为 `2`）。
+
+### 9.2 环境、SQLite 配置与统计口径
+
+- **宿主与构建**：Windows 11 x64（`10.0.26300`）/ `AMD Ryzen 9 8945HX`（32 逻辑处理器），`平衡` 电源计划，`.NET SDK 11.0.101` / `.NET 11.0.1`，`Release` / `net11.0`；`Microsoft.Data.Sqlite 11.0.0`（`e_sqlite3`，`page_size=4096`）。
+- **连接与 PRAGMA 冻结口径**：`Pooling=false`、`DefaultTimeout=5`、`journal_mode=WAL`、`synchronous=FULL (2)`、`busy_timeout=5000`、`foreign_keys=ON`、`wal_autocheckpoint=8192`（约 32 MiB，仅影响 checkpoint 调度、不改变提交持久性）。
+- **统计口径**：
+  - 热读：预热 5 次后 `n=30`，报中位数、范围与 nearest-rank P95；冷开：每项 `n=5` 独立 OS 进程（按 PID + 启动时间去重），报中位数与范围。
+  - 自然关闭写入：单一连续外层 `Stopwatch` 覆盖 store 构造、`CreateSessionAsync`、全量提交循环与自然 `DisposeAsync`（含最后连接自然 checkpoint），计时内无显式诊断 checkpoint。
+  - 跨进程写门禁（`SessionContentWriteFairnessGate`）：基于规范化库路径的 Windows `Local\` 命名内核 `Mutex`（仅限同一 Windows 登录会话，不宣称内核严格 FIFO 保证，交替与有界尾延迟为实测观察结果）；`beginImmediateSql` 与 2W1R 排队指标均**包含门禁等待耗时**。
+
+### 9.3 单库与列表缓存架构决策及依据
+
+1. **单业务库（`session-store.db` v3）**：**保留为首选架构方向、暂不拆库**（当前因原冻结写入阈值未通过保持 R2-D 准入阻塞，不进 R3）。依据：跨会话 2W1R 探索性竞争经 Track 2 公平门禁治理后已全项 MET（`tight` 最大 `47.01 ms`、`paced` P95 `5.24 ms` / 最大 `31.86 ms`、`busy 0/2400`、写锁重叠 `0` 对、checkpoint 后 WAL 为 `0`）；单会话写入超原固定绝对门槛源于 `FULL` 同步提交与冻结 19 表每批约 52–54 WAL 页写入，拆库无法降低单会话每批提交开销，反而破坏项目归属、墓碑与一致性备份。
+2. **独立列表缓存（`session-index.db`）**：**仅在新权威库切换前过渡期保留作可重建派生缓存；切换完成且 R4 列表切到 v3 `ix_session_activity_keyset` 键集分页后废止独立文件、不再双写**。依据：2,000 会话基准中，v3 键集分页热中位 **`0.13 / 0.18 ms`**，独立 `session-index.db` 热查询 **`3.39 ms`**、每次 upsert **`15.36 ms`**（额外独立事务/同步）。当前生产 `session-index.db` 未动。
+
+### 9.4 恢复正常后 8 格复测、读取/空间/并发基线与回归汇总
+
+- **读取与空间（全部 MET）**：
+  - 热读（n=30）与冷开（100 个独立 SQLite 冷进程）**15/15 项冻结阈值全 MET**（`RealLongRun874` 首屏热中位 `0.934 ms`、冷开 `opMs` 中位 `65.89 ms`）。
+  - 空间核算（主库含内部索引，checkpoint 后 WAL 均归 0）：`RealLongRun874` `3.21 MiB`（`<=12 MiB`）、精确 `59.28 MiB` 等价样本（`3,085` 批、`403` `model.request`）含附件 `11.45 MiB`（`<=12 MiB`）、`Single(1x1000)` `4.55 MiB`（`<=35 MiB`）、`Multi(40x50)` `8.99 MiB`（`<=23 MiB`）。
+- **干净环境串行 8 格 × 5 轮自然关闭复测（`FULL=2`，5 MET / 3 UNMET，退出码 1）**：
+
+| 检查项 | 冻结门槛 | 干净环境 5 轮实测中位 [范围] | 判定 |
+| --- | --- | --- | :---: |
+| `Multi(5×50)` 自然 `WriteTotal`（260 批） | `<= 575.00 ms` | **1284.35 ms** [1188.11..1350.58] | **UNMET** |
+| `Single(1×1000)` 自然 `WriteTotal`（1,002 批） | `<= 2106.33 ms` | **3101.05 ms** [2906.53..3146.13] | **UNMET** |
+| 全 8 格提交 P95 中位最大值 | `<= 4.000 ms` | **6.009 ms** | **UNMET** |
+| `Single(1×1000)` / `Single(1×2000)` 漂移比 | `<= 1.25` | **0.8575** / **0.7865** | **MET** |
+| `Single(1×2000)` 进程写增长倍率（1000→2000） | `<= 2.50` | **2.0951** | **MET** |
+| 检查点后 DB+WAL（`Single1000` / `Multi40x50`） | `<= 35 / 23 MiB` | **4.55 MiB** / **8.99 MiB** | **MET** |
+
+  其余成长格自然 `WriteTotal` 5 轮中位：`Single(1×250)` `941.16 ms`、`Single(1×500)` `1609.19 ms`、`Single(1×2000)` `8073.53 ms`、`Multi(10×50)` `2324.23 ms`、`Multi(20×50)` `4338.49 ms`、`Multi(40×50)` `8666.13 ms`。
+- **跨会话 2W1R 探索性竞争基线（干净环境复测，含门禁等待，全项 MET）**：
+  - 空闲 `BEGIN IMMEDIATE` 基线（n=200）：中位 **`0.0078 ms`** / P95 **`0.0150 ms`** / Max `0.0259 ms`。
+  - `tight-unthrottled`（3 轮 × 2 写 × 400 批 + 1 读）：`w0/w1` P95 **`5.882 / 5.847 ms`**，Max **`47.01 ms`**（`<=300 ms`），`>100ms 0%`，`busy 0/2400`，交替 `799/799`（3 轮均 100%），写锁重叠 `0` 对，WAL 峰 `32.28..32.35 MiB`、checkpoint 后全 0。
+  - `paced-jitter-out-of-tx`：`w0/w1` P95 **`5.203 / 5.239 ms`**，Max **`31.86 ms`**（`<=300 ms`），`>100ms 0%`，`busy 0/2400`，交替 `559..581/799`（~72%），写锁重叠 `0` 对，WAL 峰 `32.26..32.28 MiB`、checkpoint 后全 0。
+- **常规回归与 NativeAOT**：全量存储+双协议回归 **287/287 通过（0 失败，0 跳过）**（含 `R2DWriteFairnessTests` 8/8、`R2DConcurrencyAndWalTests` 7/7、`R2DConcurrencyBaselineTests` 1/1、本机本地 SSE）；`win-x64` NativeAOT `TinyHarness.Cli` 与 `TinyHarness.IndexProbe` 均 0 警告完成 `Generating native code` 并通过原生离线 smoke（`TinyHarness.exe help`、`content-native-smoke`、`content-natural-write-total` `walAfter=0, sync=2`）。
+
+### 9.5 同机同窗 JSONL 归因与钉住 WAL 二进制帧诊断
+
+- **同机同窗串行轮转 4 臂归因（2 种负载 × 5 轮 × 4 臂 = 40 次全退出 0，保留首轮与离群样本）**：
+
+| 负载 | 臂 | 提交数 | `WriteTotal` 中位 [范围] (ms) | 单提交 P50 / P95 (ms) | 吞吐 (/s) | 进程写 (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `Multi(5×50)` | `R0-JSONL` | 251 | **612.07** [596.25..746.84] | 1.855 / 2.913 | 410.1 | 1.90 |
+| `Multi(5×50)` | `R2D-SQLite-FULL` | 260 | **856.67** [735.99..1035.49] | 3.012 / 4.501 | 303.5 | 51.01 |
+| `Multi(5×50)` | `MinSQLite-FULL` | 260 | **501.91** [493.29..646.22] | 1.438 / 2.479 | 518.0 | 1.10 |
+| `Multi(5×50)` | `MinSQLite-NORMAL` *(仅同步归因)* | 260 | **85.78** [75.10..92.39] | 0.037 / 0.115 | 3,031.0 | 1.10 |
+| `Single(1×1000)` | `R0-JSONL` | 1,001 | **4517.51** [4173.59..4589.32] | 4.396 / 6.508 | 221.6 | 137.86 |
+| `Single(1×1000)` | `R2D-SQLite-FULL` | 1,002 | **2745.82** [2675.27..2957.57] | 2.352 / 3.559 | 364.9 | 222.61 |
+| `Single(1×1000)` | `MinSQLite-FULL` | 1,002 | **1733.32** [1728.70..1816.62] | 1.418 / 2.474 | 578.1 | 4.18 |
+| `Single(1×1000)` | `MinSQLite-NORMAL` *(仅同步归因)* | 1,002 | **120.54** [118.14..146.31] | 0.037 / 0.111 | 8,312.8 | 4.18 |
+
+  - **观察与口径边界**：① 同机同窗下 `Single(1×1000)` `R2D-SQLite-FULL` 较 `R0-JSONL` 快 **39.2%（`0.608×`）** 且 P95 `3.559 ms < 4.0 ms`；`Multi(5×50)` `R0-JSONL` 本身已 `612.07 ms > 575 ms`，`R2D-SQLite-FULL` 为其 `1.40×`。② 最小单行事务由 `NORMAL` 切至 `FULL` 时 `commit` 阶段均值由 `~0.032 ms` 增至 `~1.63 ms`。③ **不将 `commit` 阶段等同于纯物理 `fsync`，也不将 `MinSQLite-FULL` 当作物理下界**；`MinSQLite-NORMAL` 仅作同步开销归因，绝不用于验收或产品配置；四臂提交数、写入量与 ACID 语义不同，仅作同窗归因参考。
+- **钉住 WAL 二进制帧与表/索引诊断**：直接解析 `-wal` 帧头并遍历 B-tree 内部页映射表/索引（非进程写字节推算）：
+  - `Multi(5×50)`（261 批）：实际 WAL `50,927,352 B` 占进程写 `99.51%`，总计 `12,361` 帧，**稳态末 200 批均值 `51.62` 帧/批**（不同页均值同为 `51.62`，不以四舍五入均值宣称绝对零重复）。
+  - `Single(1×1000)`（1,003 批）：实际 WAL `221,800,232 B` 占进程写 `99.45%`，总计 `53,835` 帧，**稳态末 200 批均值 `53.92` 帧/批**（不同页均值同为 `53.92`）。
+  - 主要表/索引贡献（`Multi` / `Single` 末 200 批均值帧/批）：`protocol_message`（表+4索引）+ `protocol_message_part` `13.48 / 13.59`、`batch_event_slot`（表+2自动索引）`10.55 / 11.26`（其中 `UNIQUE(session_id, event_id)` 5 前缀散落占 `6.46 / 7.04`）、`timeline_entry`（表+4索引）`6.80 / 6.86`、`tool_call_event`（表+自动索引）`6.04 / 6.54`、`tool_call`（表+3自动索引）`5.22 / 5.87`、`content_blob`（SHA-256 随机键）`4.13 / 4.47`、`commit_batch`（表+自动索引）`2.68 / 2.71`、`session` + `ix_session_activity_keyset` `2.00 / 2.00`、`sqlite_schema(page1)` `0.60 / 0.67`。全部约 52–54 页/批均属冻结 v3 schema 契约与调用方 `EventId` 幂等约束，故在不改动冻结 schema/`FULL`/事务粒度前提下停止进一步优化。
+
+### 9.6 已知限制
+
+1. **原冻结写入门槛 3 项未通过**：受当前宿主 `FULL` 同步提交成本与冻结 19 表每批约 52–54 页写入共同制约，进一步性能优化延期。
+2. **零退避 40 次乐观并发压力对照失败保留**：公平写门禁 1:1 交替下，零退避同会话乐观 CAS 因胜者 `fsync`（~2.5 ms）与败者冲突回滚/重读（~0.07 ms）存在相位锁定，独立 `[Explicit]` 用例 `SameSessionTwoProcess_OptimisticZeroBackoff_40Retry_StressComparison` 复现失败（`Operation 11/15 did not commit`）。常规用例 `SameSessionTwoProcess_ExecutionLockMutualExclusion_AndOptimisticContention` 在保留 40 次上限/50 操作/完整断言前提下，由探针在确认父位置冲突后、重读头前做有界递增带抖动退避后 5/5 通过（最大尝试 `1..10`）；该改善仅位于调用方探针，生产同会话并发契约仍须使用 `session-lock`。
+3. **统一 5s 写锁预算的 `<1s` 保守取舍**：`Microsoft.Data.Sqlite` `DefaultTimeout` 最小非无限粒度为 `1s`（`0` 为无限等待），当门禁等待后剩余预算 `< 1,000 ms` 时保守直接返回 `LockConflictOrBusy`（无毒化），避免 provider 二次重试越界或超时后成功；恢复 `PRAGMA` 失败时按「释放 `tx` → 释放门禁 → 关闭未知配置连接」严格顺序执行并保留主/恢复错误。
+
+### 9.7 可复现入口命令
+
+以下为仓库内直接可执行的标准命令（`Release` / `net11.0`，不依赖临时文件）：
+
+```powershell
+# 1. 全量存储 + 双协议常规回归（含本地 SSE，需普通宿主）
+dotnet test TinyHarness.Tests\TinyHarness.Tests.csproj -c Release --filter "FullyQualifiedName~SessionStorage|FullyQualifiedName~SessionResumeProtocolBaselineTests"
+
+# 2. 公平门禁、混合竞争预算与同批跨状态缓存失效专项回归（8 项）
+dotnet test TinyHarness.Tests\TinyHarness.Tests.csproj -c Release --filter "FullyQualifiedName~R2DWriteFairnessTests"
+
+# 3. 跨会话 2W1R 探索性竞争基线与空闲 BEGIN IMMEDIATE 基线
+dotnet test TinyHarness.Tests\TinyHarness.Tests.csproj -c Release --filter "FullyQualifiedName~R2DConcurrencyBaselineTests"
+
+# 4. 8 格 × 5 轮自然关闭 WriteTotal 基准（[Explicit]，按冻结门槛 3 项未达标预期退出码 1）
+dotnet test TinyHarness.Tests\TinyHarness.Tests.csproj -c Release --filter "FullyQualifiedName~R2D_WriteAndGrowth_AtLeastFiveRounds_FullSync" -- NUnit.Explicit=true
+
+# 5. 同会话原零退避 40 次乐观并发压力对照（[Explicit]，如实复现相位锁定失败）
+dotnet test TinyHarness.Tests\TinyHarness.Tests.csproj -c Release --filter "FullyQualifiedName~SameSessionTwoProcess_OptimisticZeroBackoff_40Retry_StressComparison" -- NUnit.Explicit=true
+
+# 6. NativeAOT 离线 smoke（发布 TinyHarness.IndexProbe win-x64 后执行）
+TinyHarness.IndexProbe.exe content-native-smoke <fresh-dir>
+TinyHarness.IndexProbe.exe content-natural-write-total <fresh-dir> 250 5
+```
+
+> **临时探针区分说明**：§9.5 的 4 臂最小 SQLite 同步归因探针与钉住 WAL 二进制帧解析脚本为一次性隔离诊断工具（位于未入库的本地临时目录），不作为仓库常规测试入口。
