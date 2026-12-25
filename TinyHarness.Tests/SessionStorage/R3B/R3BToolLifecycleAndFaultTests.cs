@@ -396,6 +396,403 @@ public sealed class R3BToolLifecycleAndFaultTests
         }
     }
 
+    [Test]
+    public async Task FaultCutpoints_F1_To_F5_PreDispatchCancellationFailureAndLostTxAResponse()
+    {
+        // F1（准备后取消）、F2（批准后 TxA 前取消）、F3（权限拒绝拦截）、F4（TxA 提交前失败）、F5（TxA 响应丢失+重开 CommitId 核对）
+        await AssertPreDispatchCutpointAsync("F1", cancelOnPrepare : true);
+        await AssertPreDispatchCutpointAsync("F2", cancelOnApprove : true);
+        await AssertPreDispatchCutpointAsync("F3", denyApproval : true);
+        await AssertPreDispatchCutpointAsync("F4", failTxABeforeCommit : true);
+        await AssertPreDispatchCutpointAsync("F5", loseTxAResponseAfterCommit : true);
+    }
+
+    [Test]
+    public async Task FaultCutpoints_F6_And_F7_CancelledAfterTxACommitAndInExecutionInterruption()
+    {
+        // F6: TxA 落盘后、派发前观察到取消（CancelledAfterCommit -> 不毒化 -> TxB 收敛 KnownNotStarted -> 外部执行 0 次）
+        {
+            using var ws       = new R2BTestWorkspace("r3b-f6-cancel-after-txa");
+            var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+            var       workDir  = Path.Combine(ws.RootPath, "workspace");
+            Directory.CreateDirectory(workDir);
+
+            var db = new SessionContentDatabase(storeDir);
+            await db.CreateNewAsync(CancellationToken.None);
+            await using var store = new SessionContentIncrementalStore(db);
+
+            var seTool = new ScriptedTool("write_f6", "filesystem.write", "write f6",
+                                          targetPathPrefix : Path.Combine(ws.RootPath, "f6"));
+            var tools = new ToolRegistry([seTool]);
+            var model = new FakeChatClient();
+            model.Enqueue(FakeChatClient.ToolCall("write_f6", "{}", "c_f6"));
+
+            var permissions = new PermissionEngine(workDir, resourcePolicy : new TestResourcePolicy(workDir));
+            permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+            var approver = new ScriptedApprovalProvider(_ => ApprovalResolution.Granted(GrantScope.SingleOperation));
+            using var cts = new CancellationTokenSource();
+            var postCommitCount = 0;
+
+            SessionContentStoreWriter? writer = null;
+            using var host = new ChatSessionHost(
+                workDir,
+                TestModel,
+                CreateOptions(6),
+                model,
+                tools,
+                "You are a test assistant.",
+                permissions : permissions,
+                approver : approver,
+                sessionWriterFactory : sid => writer = new SessionContentStoreWriter(store, sid)
+                {
+                    AfterCommitUncertainHook = () =>
+                    {
+                        postCommitCount++;
+                        // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=Declare+Asst, 3=Prepared, 4=Authorized, 5=TxA
+                        if (postCommitCount == 5)
+                        {
+                            cts.Cancel();
+                            throw new OperationCanceledException(cts.Token);
+                        }
+                    }
+                });
+
+            var run = await host.SubmitTurnAsync("Cancel right after TxA.", cts.Token);
+
+            Assert.That(seTool.ExecuteCount, Is.EqualTo(0), "F6: Tool must not execute when cancelled after TxA before dispatch.");
+            Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Cancelled));
+            Assert.That(writer!.IsHealthy, Is.True, "F6: CancelledAfterCommit must not poison the writer.");
+
+            var snap = await store.ReadSessionSnapshotAsync(host.Session.Id, CancellationToken.None);
+            Assert.That(snap.RequiresInspection, Is.False);
+            Assert.That(snap.CanDispatchSideEffects, Is.True);
+            Assert.That(snap.ToolCalls.Single().Outcome, Is.EqualTo(SessionContentToolOutcome.KnownNotStarted));
+        }
+
+        // 三阶段取消（CancelledDuringExecution）：TxA 事务执行中收到取消异常 -> 结果不确定，毒化写入器且绝不派发副作用
+        {
+            using var ws       = new R2BTestWorkspace("r3b-cancel-during-txa");
+            var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+            var       workDir  = Path.Combine(ws.RootPath, "workspace");
+            Directory.CreateDirectory(workDir);
+
+            var db = new SessionContentDatabase(storeDir);
+            await db.CreateNewAsync(CancellationToken.None);
+            await using var store = new SessionContentIncrementalStore(db);
+
+            var seTool = new ScriptedTool("write_cancel_mid", "filesystem.write", "write cancel mid",
+                                          targetPathPrefix : Path.Combine(ws.RootPath, "cancel-mid"));
+            var tools = new ToolRegistry([seTool]);
+            var model = new FakeChatClient();
+            model.Enqueue(FakeChatClient.ToolCall("write_cancel_mid", "{}", "c_cancel_mid"));
+
+            var permissions = new PermissionEngine(workDir, resourcePolicy : new TestResourcePolicy(workDir));
+            permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+            var approver = new ScriptedApprovalProvider(_ => ApprovalResolution.Granted(GrantScope.SingleOperation));
+            using var cts = new CancellationTokenSource();
+            var batchNum = 0;
+
+            SessionContentStoreWriter? writer = null;
+            using var host = new ChatSessionHost(
+                workDir,
+                TestModel,
+                CreateOptions(6),
+                model,
+                tools,
+                "You are a test assistant.",
+                permissions : permissions,
+                approver : approver,
+                sessionWriterFactory : sid => writer = new SessionContentStoreWriter(store, sid)
+                {
+                    BeforeCommitFaultHook = (_, _) =>
+                    {
+                        batchNum++;
+                        // 1=Sys+Turn+Run, 2=Declare+Asst, 3=Prepared, 4=Authorized, 5=TxA
+                        if (batchNum == 5)
+                            cts.Cancel();
+                    }
+                });
+
+            var run = await host.SubmitTurnAsync("Cancel during TxA execution.", cts.Token);
+
+            Assert.That(seTool.ExecuteCount, Is.EqualTo(0),
+                        "CancelledDuringExecution at TxA must never dispatch the side-effect tool.");
+            Assert.That(writer!.IsHealthy, Is.False,
+                        "CancelledDuringExecution has uncertain outcome and must poison the writer.");
+            Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
+            Assert.That(run.ExecutionRecords, Is.Null,
+                        "Unconfirmed TxA must not advance SessionRun.ExecutionRecords.");
+        }
+
+        // F7: 工具执行中中断（ExecutionIncomplete）-> 外部执行 1 次 -> TxB（CancellationToken.None）保守落盘 UnknownResult
+        {
+            using var ws       = new R2BTestWorkspace("r3b-f7-in-exec");
+            var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+            var       workDir  = Path.Combine(ws.RootPath, "workspace");
+            Directory.CreateDirectory(workDir);
+
+            var db = new SessionContentDatabase(storeDir);
+            await db.CreateNewAsync(CancellationToken.None);
+            await using var store = new SessionContentIncrementalStore(db);
+
+            using var cts = new CancellationTokenSource();
+            var seTool = new ScriptedTool("write_f7", "filesystem.write", "write f7",
+                                          targetPathPrefix : Path.Combine(ws.RootPath, "f7"),
+                                          execute : (_, _) =>
+                                          {
+                                              cts.Cancel();
+                                              return Task.FromResult(new ToolResult
+                                              {
+                                                  Succeeded           = false,
+                                                  ExecutionIncomplete = true,
+                                                  Content             = "interrupted mid-write"
+                                              });
+                                          });
+            var tools = new ToolRegistry([seTool]);
+            var model = new FakeChatClient();
+            model.Enqueue(FakeChatClient.ToolCall("write_f7", "{}", "c_f7"));
+
+            var permissions = new PermissionEngine(workDir, resourcePolicy : new TestResourcePolicy(workDir));
+            permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+            var approver = new ScriptedApprovalProvider(_ => ApprovalResolution.Granted(GrantScope.SingleOperation));
+
+            using var host = new ChatSessionHost(
+                workDir,
+                TestModel,
+                CreateOptions(6),
+                model,
+                tools,
+                "You are a test assistant.",
+                permissions : permissions,
+                approver : approver,
+                sessionWriterFactory : sid => new SessionContentStoreWriter(store, sid));
+
+            var run = await host.SubmitTurnAsync("Interrupt during execution.", cts.Token);
+
+            Assert.That(seTool.ExecuteCount, Is.EqualTo(1));
+            Assert.That(host.InspectionPending, Is.True);
+            var snap = await store.ReadSessionSnapshotAsync(host.Session.Id, CancellationToken.None);
+            Assert.That(snap.RequiresInspection, Is.True);
+            Assert.That(snap.CanDispatchSideEffects, Is.False);
+            Assert.That(snap.ToolCalls.Single().Outcome, Is.EqualTo(SessionContentToolOutcome.UnknownResult));
+        }
+    }
+
+    [Test]
+    public async Task FaultCutpoints_F8_To_F13_TxBFailure_LostTxBResponse_AbnormalExitRecovery_AndAckFailure()
+    {
+        // F8/F9: 工具已返回但 TxB 提交前失败 -> 执行 1 次、同轮后续停止、UI 不发布未确认结果、重开保持 TxA UnknownResult
+        {
+            using var ws       = new R2BTestWorkspace("r3b-f8-f9-txb-fail");
+            var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+            var       workDir  = Path.Combine(ws.RootPath, "workspace");
+            Directory.CreateDirectory(workDir);
+
+            var db = new SessionContentDatabase(storeDir);
+            await db.CreateNewAsync(CancellationToken.None);
+            await using var store = new SessionContentIncrementalStore(db);
+
+            var tool1 = new ScriptedTool("w1", "filesystem.write", "w1", targetPathPrefix : Path.Combine(ws.RootPath, "f9-1"));
+            var tool2 = new ScriptedTool("w2", "filesystem.write", "w2", targetPathPrefix : Path.Combine(ws.RootPath, "f9-2"));
+            var tools = new ToolRegistry([tool1, tool2]);
+            var model = new FakeChatClient();
+            model.Enqueue(
+            [
+                ToolCallDelta(0, "c_f9_1", "w1", "{}"),
+                ToolCallDelta(1, "c_f9_2", "w2", "{}"),
+                new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" }
+            ]);
+
+            var permissions = new PermissionEngine(workDir, resourcePolicy : new TestResourcePolicy(workDir));
+            permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+            var approver = new ScriptedApprovalProvider(_ => ApprovalResolution.Granted(GrantScope.SingleOperation));
+            var sink     = new TestHostEventSink();
+            var batchNum = 0;
+
+            string sessionId;
+            using (var host = new ChatSessionHost(
+                       workDir,
+                       TestModel,
+                       CreateOptions(6),
+                       model,
+                       tools,
+                       "You are a test assistant.",
+                       permissions : permissions,
+                       approver : approver,
+                       events : sink,
+                       sessionWriterFactory : sid => new SessionContentStoreWriter(store, sid)
+                       {
+                           BeforeCommitFaultHook = (_, _) =>
+                           {
+                               batchNum++;
+                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=Declare(2)+Asst, 3=Prep1, 4=Prep2, 5=Auth1, 6=Auth2, 7=TxA1, 8=TxB1
+                               if (batchNum == 8)
+                                   throw new IOException("F9: simulated TxB pre-commit disk failure.");
+                           }
+                       }))
+            {
+                sessionId = host.Session.Id;
+                var run = await host.SubmitTurnAsync("F9 TxB failure.", CancellationToken.None);
+                Assert.That(tool1.ExecuteCount, Is.EqualTo(1));
+                Assert.That(tool2.ExecuteCount, Is.EqualTo(0), "F9: Second tool in round must not run after TxB failure.");
+                Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
+                var toolHistoryFor1 = sink.Events.Where(e => e.Kind == HostEventKind.HistoryItemCompleted)
+                                          .Select(e => TestAssert.TypeOf<SessionHistoryItem>(e.Payload))
+                                          .Where(h => h.Kind == SessionHistoryKind.Tool && h.CallId == "c_f9_1")
+                                          .ToList();
+                Assert.That(toolHistoryFor1, Is.Empty, "F9: Failed TxB must not publish unconfirmed UI history.");
+            }
+
+            // 重开核对：c_f9_1 保持 TxA 的 UnknownResult + 阻断，绝不重放。
+            var reopenedSnap = await store.ReadSessionSnapshotAsync(sessionId, CancellationToken.None);
+            Assert.That(reopenedSnap.RequiresInspection, Is.True);
+            Assert.That(reopenedSnap.CanDispatchSideEffects, Is.False);
+            Assert.That(reopenedSnap.ToolCalls.Single(t => t.CallId == "c_f9_1").Outcome,
+                        Is.EqualTo(SessionContentToolOutcome.UnknownResult));
+        }
+
+        // F10: TxB 已落盘但响应丢失 -> 毒化停写、UI 不发布、重开按 CommitId 只读核对出真实 ConfirmedResult
+        {
+            using var ws       = new R2BTestWorkspace("r3b-f10-txb-lost");
+            var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+            var       workDir  = Path.Combine(ws.RootPath, "workspace");
+            Directory.CreateDirectory(workDir);
+
+            var db = new SessionContentDatabase(storeDir);
+            await db.CreateNewAsync(CancellationToken.None);
+            await using var store = new SessionContentIncrementalStore(db);
+
+            var tool1 = new ScriptedTool("w10", "filesystem.write", "w10", targetPathPrefix : Path.Combine(ws.RootPath, "f10"));
+            var tools = new ToolRegistry([tool1]);
+            var model = new FakeChatClient();
+            model.Enqueue(FakeChatClient.ToolCall("w10", "{}", "c_f10"));
+
+            var permissions = new PermissionEngine(workDir, resourcePolicy : new TestResourcePolicy(workDir));
+            permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+            var approver = new ScriptedApprovalProvider(_ => ApprovalResolution.Granted(GrantScope.SingleOperation));
+            var sink     = new TestHostEventSink();
+            var postNum  = 0;
+            string? lostTxBCommitId = null;
+            string  sessionId;
+            SessionContentStoreWriter? writer = null;
+
+            using (var host = new ChatSessionHost(
+                       workDir,
+                       TestModel,
+                       CreateOptions(6),
+                       model,
+                       tools,
+                       "You are a test assistant.",
+                       permissions : permissions,
+                       approver : approver,
+                       events : sink,
+                       sessionWriterFactory : sid => writer = new SessionContentStoreWriter(store, sid)
+                       {
+                           AfterCommitUncertainHook = () =>
+                           {
+                               postNum++;
+                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=Declare+Asst, 3=Prep, 4=Auth, 5=TxA, 6=TxB
+                               if (postNum == 6)
+                               {
+                                   lostTxBCommitId = writer!.LastSubmittedCommitId;
+                                   throw new IOException("F10: simulated lost response after TxB commit.");
+                               }
+                           }
+                       }))
+            {
+                sessionId = host.Session.Id;
+                var run = await host.SubmitTurnAsync("F10 lost TxB response.", CancellationToken.None);
+                Assert.That(tool1.ExecuteCount, Is.EqualTo(1));
+                Assert.That(writer!.IsHealthy, Is.False);
+                Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
+            }
+
+            // 重开独立 store 按 CommitId 核对磁盘真实终态（F10）并执行 F11/F12 悬空 Run 显式恢复。
+            await using var reopenedStore = new SessionContentIncrementalStore(new SessionContentDatabase(storeDir));
+            Assert.That(lostTxBCommitId, Is.Not.Null);
+            var receipt = await reopenedStore.FindCommitByIdAsync(sessionId, lostTxBCommitId!, CancellationToken.None);
+            Assert.That(receipt, Is.Not.Null, "F10: Reopen CommitId reconciliation must prove TxB landed on disk.");
+
+            var snapBeforeRecover = await reopenedStore.ReadSessionSnapshotAsync(sessionId, CancellationToken.None);
+            Assert.That(snapBeforeRecover.ToolCalls.Single().Outcome, Is.EqualTo(SessionContentToolOutcome.ConfirmedResult));
+            Assert.That(snapBeforeRecover.ActiveRunId, Is.Not.Null,
+                        "F12: Crashed/poisoned run without FinishRun stays active with Status=null (never fabricated).");
+            Assert.That(snapBeforeRecover.Runs.Single().Status, Is.Null);
+
+            using var reopenedWriter = await SessionContentStoreWriter.OpenExistingAsync(reopenedStore, sessionId);
+            await reopenedWriter.RecoverDanglingRunAsync(
+                snapBeforeRecover.ActiveRunId!,
+                snapBeforeRecover.CompleteProtocolBoundary,
+                "recover dangling run after simulated process crash",
+                CancellationToken.None);
+
+            var snapAfterRecover = await reopenedStore.ReadSessionSnapshotAsync(sessionId, CancellationToken.None);
+            Assert.That(snapAfterRecover.ActiveRunId, Is.Null);
+            Assert.That(snapAfterRecover.Runs.Single().IsDetachedByRecovery, Is.True);
+            Assert.That(snapAfterRecover.Runs.Single().Status, Is.Null,
+                        "F12: Recovery detaches dangling run without fabricating terminal status.");
+        }
+
+        // F13: 检查确认提交前失败 -> 仍阻断；重试确认成功 -> 解除阻断且保留历史 UnknownResult
+        {
+            using var ws       = new R2BTestWorkspace("r3b-f13-ack-fail");
+            var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+            var       workDir  = Path.Combine(ws.RootPath, "workspace");
+            Directory.CreateDirectory(workDir);
+
+            var db = new SessionContentDatabase(storeDir);
+            await db.CreateNewAsync(CancellationToken.None);
+            await using var store = new SessionContentIncrementalStore(db);
+
+            var incompleteTool = new ScriptedTool("w13", "filesystem.write", "w13",
+                                                  targetPathPrefix : Path.Combine(ws.RootPath, "f13"),
+                                                  execute : (_, _) => Task.FromResult(new ToolResult
+                                                  {
+                                                      Succeeded           = false,
+                                                      ExecutionIncomplete = true,
+                                                      Content             = "incomplete"
+                                                  }));
+            var tools = new ToolRegistry([incompleteTool]);
+            var model = new FakeChatClient();
+            model.Enqueue(FakeChatClient.ToolCall("w13", "{}", "c_f13"));
+
+            var permissions = new PermissionEngine(workDir, resourcePolicy : new TestResourcePolicy(workDir));
+            permissions.SetApprovalMode(SessionApprovalMode.HumanApproval);
+            var approver = new ScriptedApprovalProvider(_ => ApprovalResolution.Granted(GrantScope.SingleOperation));
+            SessionContentStoreWriter? writer = null;
+
+            using var host = new ChatSessionHost(
+                workDir,
+                TestModel,
+                CreateOptions(6),
+                model,
+                tools,
+                "You are a test assistant.",
+                permissions : permissions,
+                approver : approver,
+                sessionWriterFactory : sid => writer = new SessionContentStoreWriter(store, sid));
+
+            await host.SubmitTurnAsync("Leave unknown result for F13.", CancellationToken.None);
+            Assert.That(host.InspectionPending, Is.True);
+
+            writer!.BeforeCommitFaultHook = (_, _) => throw new IOException("F13: simulated ack commit failure.");
+            Assert.That(
+                async () => await host.AcknowledgeInspectionAsync(CancellationToken.None),
+                Throws.TypeOf<InvalidOperationException>());
+            Assert.That(host.InspectionPending, Is.True, "F13: Failed ack must retain inspection block.");
+
+            var snapStillBlocked = await store.ReadSessionSnapshotAsync(host.Session.Id, CancellationToken.None);
+            Assert.That(snapStillBlocked.RequiresInspection, Is.True);
+
+            writer.BeforeCommitFaultHook = null;
+            await host.AcknowledgeInspectionAsync(CancellationToken.None);
+            Assert.That(host.InspectionPending, Is.False);
+            var snapUnblocked = await store.ReadSessionSnapshotAsync(host.Session.Id, CancellationToken.None);
+            Assert.That(snapUnblocked.RequiresInspection, Is.False);
+            Assert.That(snapUnblocked.ToolCalls.Single().Outcome, Is.EqualTo(SessionContentToolOutcome.UnknownResult));
+        }
+    }
+
     private static async Task AssertPreDispatchCutpointAsync(
         string cutpoint,
         bool   cancelOnPrepare            = false,
