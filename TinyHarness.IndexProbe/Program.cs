@@ -102,6 +102,8 @@ internal static partial class Program
                 "content-side-effect-amp"                                       => 3,
                 "content-profile"                                               => 4,
                 "content-natural-write-total"                                    => 4,
+                "content-read-cold"                                             => 5,
+                "content-read-warm"                                             => 5,
                 _                                                               => 1
             };
             if (args.Length < requiredArgCount)
@@ -132,6 +134,10 @@ internal static partial class Program
                 "content-profile"           => await ContentProfileAsync(
                     args[1], ParsePositive(args, 2, "calls"), ParsePositive(args, 3, "runs"),
                     args.Length >= 5 && args[4] == "1"),
+                "content-read-cold"         => await ContentReadColdAsync(
+                    args[1], args[2], args[3], args[4], entryTimestamp),
+                "content-read-warm"         => await ContentReadWarmAsync(
+                    args[1], args[2], args[3], ParsePositive(args, 4, "repeats")),
                 "sandbox-provision-timeout" => await SandboxProvisionTimeoutAsync(args[1], args[2], args[3],
                                                                                   ParsePositive(args, 4, "milliseconds"),
                                                                                   args[5]),
