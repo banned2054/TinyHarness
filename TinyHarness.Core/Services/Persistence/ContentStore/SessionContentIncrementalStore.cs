@@ -319,7 +319,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     ApplyIncrementalFacts(c, t, frozenRequest.SessionId, pos, frozenRequest.WrittenUtcMs,
                                           frozenRequest.Facts, ref sessionRow, ref activeUnsettled, gateCache);
                     writeFactsTicks = System.Diagnostics.Stopwatch.GetTimestamp() - wf0;
-                });
+                }) with { CanonicalPayloadBytes = canonicalPayload.Length };
             var t5 = System.Diagnostics.Stopwatch.GetTimestamp();
 
             if (stageClock is not null)

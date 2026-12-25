@@ -13,7 +13,8 @@ internal sealed record SessionContentCommitReceipt(
     string SessionId,
     string CommitId,
     long   CommitPosition,
-    bool   WasIdempotentReplay);
+    bool   WasIdempotentReplay,
+    int    CanonicalPayloadBytes = 0);
 
 /// <summary>
 ///     <para>旧 JSONL 源批次的最小风险与确认事实描述，用于确定性来源到 SQLite 目标位置映射。</para>
