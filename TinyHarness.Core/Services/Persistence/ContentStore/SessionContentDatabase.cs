@@ -56,6 +56,12 @@ internal sealed class SessionContentDatabase
     internal const int ExpectedBusyTimeoutMs = 5000;
     internal const int ExpectedProviderTimeoutSeconds = 5;
 
+    /// <summary>
+    ///     <para>v3 写连接自动检查点页数上限（8,192 页约 32 MiB）：保持 <c>synchronous=FULL</c> 不变，避免默认 1,000 页阈值在高页数写入批次中频繁于 <c>COMMIT</c> 内同步执行检查点而放大尾延迟，同时将 WAL 峰值约束在有界范围。</para>
+    ///     <para>Auto-checkpoint page limit for v3 write connections (8,192 pages, ~32 MiB): keeps synchronous=FULL unchanged, avoids frequent synchronous checkpoints inside COMMIT with the default 1,000-page threshold, and bounds WAL growth.</para>
+    /// </summary>
+    internal const int ExpectedWalAutoCheckpointPages = 8192;
+
     private readonly SessionStoreDatabase _v2Database;
     private readonly Lock                 _stateLock = new();
     private          string?              _verifiedStoreIdentity;
@@ -214,6 +220,8 @@ internal sealed class SessionContentDatabase
     internal Task<SqliteConnection> OpenVerifiedV3ConnectionAsync(CancellationToken cancellationToken) =>
         OpenVerifiedV3ConnectionAsync(forceDeepSchemaCheck : false, cancellationToken);
 
+    private const int MinProviderTimeoutGranularityMs = 1000;
+
     /// <summary>
     ///     <para>
     ///         在已核验的 v3 连接上启动 <c>BEGIN IMMEDIATE</c> 写事务，并在事务内重核 v3 元数据、一致的
@@ -225,19 +233,193 @@ internal sealed class SessionContentDatabase
     ///         if the cookie changed).
     ///     </para>
     /// </summary>
-    internal SqliteTransaction BeginVerifiedV3WriteTransaction(SqliteConnection connection)
+    internal SessionContentWriteTransaction BeginVerifiedV3WriteTransaction(
+        SqliteConnection connection,
+        SessionContentCommitStageTimings? stageTimings = null,
+        CancellationToken cancellationToken = default,
+        Action<SqliteConnection, SqliteTransaction?>? restoreBusyTimeoutFaultHook = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
-        var tx = connection.BeginTransaction(deferred : false);
+        // 统一单调时间预算（ExpectedBusyTimeoutMs = 5000ms）：覆盖门禁等待与 SQLite BEGIN IMMEDIATE。
+        // 空闲路径（gateElapsedMs == 0）零额外 PRAGMA、不改动 DefaultTimeout。
+        // 取舍：Microsoft.Data.Sqlite 的 DefaultTimeout 最小非无限粒度为 1s（0 表示无限等待），
+        // 门禁等待后若剩余预算 < 1000ms 无法避免 provider 重试越界或超时后成功，故保守直接返回 LockConflictOrBusy（无毒化）。
+        var beginStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        SessionContentWriteFairnessGate.Lease gateLease = default;
+        SqliteTransaction? tx = null;
+        var loweredBusyTimeout    = false;
+        var savedDefaultTimeout   = connection.DefaultTimeout;
+        var loweredDefaultTimeout = false;
         try
         {
-            VerifyV3OnConnection(connection, tx, forceDeepSchemaCheck : false);
-            return tx;
+            gateLease = SessionContentWriteFairnessGate.Acquire(
+                connection, DatabasePath, ExpectedBusyTimeoutMs, cancellationToken);
+
+            var gateElapsedMs = (int)System.Diagnostics.Stopwatch.GetElapsedTime(beginStart).TotalMilliseconds;
+            var remainingMs   = ExpectedBusyTimeoutMs - gateElapsedMs;
+            if (remainingMs <= 0)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.LockConflictOrBusy,
+                    $"Unified write lock budget ({ExpectedBusyTimeoutMs}ms) exhausted after waiting {gateElapsedMs}ms on cross-process write gate for '{DatabasePath}'.");
+
+            if (gateElapsedMs > 0 && remainingMs < MinProviderTimeoutGranularityMs)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.LockConflictOrBusy,
+                    $"Remaining unified write lock budget ({remainingMs}ms after {gateElapsedMs}ms gate wait) is below provider minimum timeout granularity ({MinProviderTimeoutGranularityMs}ms) for '{DatabasePath}'; conservatively failing with Busy to avoid exceeding {ExpectedBusyTimeoutMs}ms budget.");
+
+            if (gateElapsedMs > 0 && remainingMs < ExpectedBusyTimeoutMs)
+            {
+                SetConnectionBusyTimeout(connection, tx : null, remainingMs);
+                loweredBusyTimeout = true;
+
+                // remainingMs >= 1000，故 boundedSeconds = remainingMs / 1000 >= 1 且 boundedSeconds * 1000 <= remainingMs：
+                // SQLite busy_timeout 返回后 provider 检查 elapsed >= boundedSeconds*1000 立即终止，绝不二次重试越界。
+                var boundedSeconds = remainingMs / 1000;
+                if (boundedSeconds < savedDefaultTimeout)
+                {
+                    connection.DefaultTimeout = boundedSeconds;
+                    loweredDefaultTimeout     = true;
+                }
+            }
+
+            Exception? beginFailure = null;
+            try
+            {
+                tx = connection.BeginTransaction(deferred : false);
+            }
+            catch (Exception ex)
+            {
+                beginFailure = ex;
+            }
+
+            Exception? restoreFailure = null;
+            if (loweredDefaultTimeout)
+            {
+                try
+                {
+                    connection.DefaultTimeout = savedDefaultTimeout;
+                }
+                catch (Exception ex)
+                {
+                    restoreFailure = ex;
+                }
+            }
+
+            if (loweredBusyTimeout)
+            {
+                try
+                {
+                    restoreBusyTimeoutFaultHook?.Invoke(connection, tx);
+                    // BeginTransaction 成功后必须在活跃事务内绑定 tx 执行 PRAGMA busy_timeout 恢复。
+                    SetConnectionBusyTimeout(connection, tx, ExpectedBusyTimeoutMs);
+                }
+                catch (Exception ex)
+                {
+                    restoreFailure = restoreFailure is null
+                        ? ex
+                        : new AggregateException("Multiple failures restoring connection timeout configuration.", restoreFailure, ex);
+                }
+            }
+
+            if (restoreFailure is not null)
+            {
+                // 严格顺序：1) 释放活跃事务；2) 释放跨进程门禁（必须在 Close 触发连接绑定 Mutex 释放之前）；
+                // 3) 关闭配置状态未知的连接禁止复用；最后同时保留主错误与恢复错误。
+                Exception? txDisposeFailure = null;
+                if (tx is not null)
+                {
+                    try
+                    {
+                        tx.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        txDisposeFailure = ex;
+                    }
+                    finally
+                    {
+                        tx = null;
+                    }
+                }
+
+                try
+                {
+                    gateLease.Release();
+                }
+                finally
+                {
+                    gateLease = default;
+                    CloseUnknownConfigConnection(connection);
+                }
+
+                var errors = new List<Exception>(3);
+                if (beginFailure is not null) errors.Add(beginFailure);
+                errors.Add(restoreFailure);
+                if (txDisposeFailure is not null) errors.Add(txDisposeFailure);
+
+                if (errors.Count == 1)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(errors[0]).Throw();
+
+                throw new AggregateException(
+                    $"Write transaction begin/restore failed for '{DatabasePath}'; connection closed because timeout configuration is unknown.",
+                    errors);
+            }
+
+            if (beginFailure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(beginFailure).Throw();
+
+            if (stageTimings is not null)
+                stageTimings.ActiveTxStartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         }
         catch
         {
-            tx.Dispose();
+            // 确保先释放活跃事务再释放跨进程门禁，防止异常路径泄漏 SQLite 写事务。
+            try { tx?.Dispose(); }
+            finally { gateLease.Release(); }
             throw;
+        }
+        finally
+        {
+            if (stageTimings is not null)
+                stageTimings.BeginImmediateSqlTicks = System.Diagnostics.Stopwatch.GetTimestamp() - beginStart;
+        }
+
+        var verifyStart = stageTimings is not null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+        try
+        {
+            VerifyV3OnConnection(connection, tx!, forceDeepSchemaCheck : false);
+            return new SessionContentWriteTransaction(tx!, gateLease);
+        }
+        catch
+        {
+            try { tx!.Dispose(); }
+            finally { gateLease.Release(); }
+            throw;
+        }
+        finally
+        {
+            if (stageTimings is not null)
+                stageTimings.BeginTxMetaVerifyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - verifyStart;
+        }
+    }
+
+    private static void SetConnectionBusyTimeout(SqliteConnection connection, SqliteTransaction? tx, int timeoutMs)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"PRAGMA busy_timeout={timeoutMs};";
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void CloseUnknownConfigConnection(SqliteConnection connection)
+    {
+        try
+        {
+            connection.Close();
+        }
+        catch
+        {
+            // 连接已处于异常状态时尽力关闭以阻止复用；调用方仍会收到主错误与恢复错误。
         }
     }
 
@@ -379,14 +561,14 @@ internal sealed class SessionContentDatabase
             cachedCookie     = _verifiedSchemaCookie;
         }
 
-        if (!TableExists(connection, tx, SessionStoreDatabase.MetaTableName))
-            throw new SessionStoreDatabaseException(
-                $"Isolated v3 database '{DatabasePath}' is missing '{SessionStoreDatabase.MetaTableName}'.");
-
         var currentCookie = ReadPragmaInt64(connection, "PRAGMA schema_version;", tx);
         string verifiedIdentity;
         if (forceDeepSchemaCheck || cachedCookie is null || cachedCookie.Value != currentCookie)
         {
+            if (!TableExists(connection, tx, SessionStoreDatabase.MetaTableName))
+                throw new SessionStoreDatabaseException(
+                    $"Isolated v3 database '{DatabasePath}' is missing '{SessionStoreDatabase.MetaTableName}'.");
+
             verifiedIdentity = SessionContentSchema.VerifyV3Structure(connection, tx, expectedIdentity).StoreIdentity;
         }
         else
@@ -410,6 +592,7 @@ internal sealed class SessionContentDatabase
         using (var pragma = connection.CreateCommand())
         {
             pragma.CommandText = $"PRAGMA busy_timeout={ExpectedBusyTimeoutMs}; " +
+                                 $"PRAGMA wal_autocheckpoint={ExpectedWalAutoCheckpointPages}; " +
                                  "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;";
             pragma.ExecuteNonQuery();
         }
@@ -430,6 +613,11 @@ internal sealed class SessionContentDatabase
         if (busyTimeout != ExpectedBusyTimeoutMs)
             throw new SessionStoreDatabaseException(
                 $"Expected PRAGMA busy_timeout={ExpectedBusyTimeoutMs}, got {busyTimeout}.");
+
+        var walAutoCheckpoint = ReadPragmaInt64(connection, "PRAGMA wal_autocheckpoint;");
+        if (walAutoCheckpoint != ExpectedWalAutoCheckpointPages)
+            throw new SessionStoreDatabaseException(
+                $"Expected PRAGMA wal_autocheckpoint={ExpectedWalAutoCheckpointPages}, got {walAutoCheckpoint}.");
     }
 
     private static void EnsureUpgradableStatus(SessionContentDatabaseAvailability availability)
@@ -551,9 +739,7 @@ internal sealed class SessionContentDatabase
 
     private static long ReadPragmaInt64(SqliteConnection connection, string pragmaSql, SqliteTransaction? tx = null)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = pragmaSql;
+        var cmd = SessionContentCommandCache.Rent(connection, tx, pragmaSql, Array.Empty<string>());
         var scalar = cmd.ExecuteScalar();
         if (scalar is null or DBNull)
             throw new SessionStoreDatabaseException($"PRAGMA '{pragmaSql}' returned no value.");
@@ -570,10 +756,9 @@ internal sealed class SessionContentDatabase
 
     private static bool TableExists(SqliteConnection connection, SqliteTransaction? tx, string tableName)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = $name LIMIT 1;";
-        cmd.Parameters.AddWithValue("$name", tableName);
+        var cmd = SessionContentCommandCache.Rent(
+            connection, tx, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = $name LIMIT 1;", "$name");
+        cmd[0] = tableName;
         return cmd.ExecuteScalar() is not null;
     }
 

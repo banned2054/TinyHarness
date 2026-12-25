@@ -114,13 +114,20 @@ internal static class SessionContentQueryStore
         ORDER BY last_outcome_commit_position ASC;
         """;
 
+    // 声明分段正文只从所属 tool_call 的 arguments_content_id 读取（绝不用 p.content_id 覆盖事实参数引用）；
+    // 15..18 列附加原始引用与事实标识供 C# 核对一致性，前 0..14 列保持原有索引顺序。
     internal const string StrictResumePartsSql = """
         SELECT p.message_id, p.part_index, p.part_kind, b.body_text, p.protocol_item_id,
                p.phase, p.opaque_sha256, p.run_id, p.invocation_id, p.tool_call_id, p.tool_name,
-               p.content_id, b.byte_length, b.sha256, b.source_scope
+               CASE WHEN p.part_kind = 'tool_call_declaration' THEN tc.arguments_content_id ELSE p.content_id END,
+               b.byte_length, b.sha256, b.source_scope,
+               p.content_id, tc.session_id, tc.call_id, tc.tool_name
         FROM protocol_message_part p
         JOIN protocol_message m ON m.session_id = p.session_id AND m.message_id = p.message_id
-        LEFT JOIN content_blob b ON b.session_id = p.session_id AND b.content_id = p.content_id
+        LEFT JOIN tool_call tc ON p.part_kind = 'tool_call_declaration'
+            AND tc.session_id = p.session_id AND tc.run_id = p.run_id AND tc.invocation_id = p.invocation_id
+        LEFT JOIN content_blob b ON b.session_id = p.session_id
+            AND b.content_id = CASE WHEN p.part_kind = 'tool_call_declaration' THEN tc.arguments_content_id ELSE p.content_id END
         WHERE p.session_id = $sid AND m.protocol_index < $boundary
         ORDER BY m.protocol_index ASC, p.part_index ASC;
         """;
@@ -1201,21 +1208,73 @@ internal static class SessionContentQueryStore
                 var partIndex = reader.GetInt32(1);
                 if (!partsByMessage.TryGetValue(mid, out var list))
                     partsByMessage[mid] = list = [];
-                if (partIndex != list.Count || reader.IsDBNull(11) || reader.IsDBNull(3) || reader.IsDBNull(12))
+                if (partIndex != list.Count)
                     throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                                                            $"Protocol message '{mid}' has missing part content or non-contiguous part_index at {partIndex}.");
 
                 var partKind = reader.GetString(2);
                 var sourceScope = reader.IsDBNull(14) ? null : reader.GetString(14);
-                EnsureResumePartScopeAllowed(partKind, sourceScope, mid);
+                var bodyText = reader.IsDBNull(3) ? null : reader.GetString(3);
+                string? outToolCallId;
+                string? outToolName;
 
-                var bodyText = reader.GetString(3);
-                var actualBytes = Encoding.UTF8.GetBytes(bodyText);
-                var actualSha = Convert.ToHexStringLower(SHA256.HashData(actualBytes));
-                if (actualBytes.Length != reader.GetInt32(12) ||
-                    !string.Equals(actualSha, reader.GetString(13), StringComparison.Ordinal))
-                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
-                                                           $"Protocol part content blob '{reader.GetString(11)}' failed byte length or SHA-256 verification.");
+                if (partKind == "tool_call_declaration")
+                {
+                    // 声明必须存在所属 tool_call 事实行（即使外键被外部关闭也不能把丢失事实洗成普通正文）。
+                    if (reader.IsDBNull(16))
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                               $"Tool declaration part '{mid}' at {partIndex} has no associated tool_call fact row.");
+
+                    var rawPartContentId = reader.IsDBNull(15) ? null : reader.GetString(15);
+                    var factArgsContentId = reader.IsDBNull(11) ? null : reader.GetString(11);
+                    var partToolCallId = reader.IsDBNull(9) ? null : reader.GetString(9);
+                    var partToolName = reader.IsDBNull(10) ? null : reader.GetString(10);
+                    var factCallId = reader.GetString(17);
+                    var factToolName = reader.GetString(18);
+
+                    // p.content_id 为 NULL 时委托给事实参数引用；非 NULL 时必须与事实参数引用完全相同，禁止跨调用串换。
+                    if (rawPartContentId is not null &&
+                        !string.Equals(rawPartContentId, factArgsContentId, StringComparison.Ordinal))
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                               $"Tool declaration part '{mid}' at {partIndex} content ref '{rawPartContentId}' diverges from tool_call arguments ref '{factArgsContentId ?? "(null)"}'.");
+
+                    // DDL 允许分段上的 tool_call_id/tool_name 省略为 NULL；非 NULL 时须与所属事实精确一致。
+                    if (partToolCallId is not null && !string.Equals(partToolCallId, factCallId, StringComparison.Ordinal))
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                               $"Tool declaration part '{mid}' tool_call_id '{partToolCallId}' does not match tool_call call_id '{factCallId}'.");
+                    if (partToolName is not null && !string.Equals(partToolName, factToolName, StringComparison.Ordinal))
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                               $"Tool declaration part '{mid}' tool_name '{partToolName}' does not match tool_call tool_name '{factToolName}'.");
+
+                    if (factArgsContentId is null)
+                    {
+                        // 契约允许工具参数本身为 NULL：仅当正文/长度/SHA/来源域也全为 NULL 时按缺失参数原样恢复。
+                        if (bodyText is not null || !reader.IsDBNull(12) || !reader.IsDBNull(13) || sourceScope is not null)
+                            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                                   $"Tool declaration part '{mid}' has inconsistent content columns for NULL arguments ref.");
+                    }
+                    else
+                    {
+                        if (bodyText is null || reader.IsDBNull(12))
+                            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                                   $"Protocol message '{mid}' has missing part content or non-contiguous part_index at {partIndex}.");
+                        EnsureResumePartScopeAllowed(partKind, sourceScope, mid);
+                        VerifyResumePartBodyIntegrity(bodyText, reader.GetInt64(12), reader.GetString(13), factArgsContentId);
+                    }
+
+                    outToolCallId = factCallId;
+                    outToolName = factToolName;
+                }
+                else
+                {
+                    if (bodyText is null || reader.IsDBNull(11) || reader.IsDBNull(12))
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                               $"Protocol message '{mid}' has missing part content or non-contiguous part_index at {partIndex}.");
+                    EnsureResumePartScopeAllowed(partKind, sourceScope, mid);
+                    VerifyResumePartBodyIntegrity(bodyText, reader.GetInt64(12), reader.GetString(13), reader.GetString(11));
+                    outToolCallId = reader.IsDBNull(9) ? null : reader.GetString(9);
+                    outToolName = reader.IsDBNull(10) ? null : reader.GetString(10);
+                }
 
                 list.Add(new SessionContentProtocolPartSnapshot(
                     partIndex,
@@ -1226,8 +1285,8 @@ internal static class SessionContentQueryStore
                     reader.IsDBNull(6) ? null : reader.GetString(6),
                     reader.IsDBNull(7) ? null : reader.GetString(7),
                     reader.IsDBNull(8) ? null : reader.GetString(8),
-                    reader.IsDBNull(9) ? null : reader.GetString(9),
-                    reader.IsDBNull(10) ? null : reader.GetString(10))
+                    outToolCallId,
+                    outToolName)
                 {
                     SourceScope = sourceScope
                 });
@@ -1722,6 +1781,14 @@ internal static class SessionContentQueryStore
             return;
         }
 
+        if (partKind == "tool_call_declaration")
+        {
+            if (sourceScope != "tool_arguments")
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Tool declaration part '{messageId}' has invalid source scope '{sourceScope ?? "(null)"}'; expected 'tool_arguments'.");
+            return;
+        }
+
         if (partKind is "reasoning" or "opaque_reasoning")
         {
             if (sourceScope is not ("assistant_reasoning" or "protocol_opaque"))
@@ -1733,6 +1800,15 @@ internal static class SessionContentQueryStore
         if (sourceScope is "protocol_opaque" or "audit_summary")
             throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                                                    $"Protocol part '{messageId}' ({partKind}) references restricted source scope '{sourceScope}'.");
+    }
+
+    private static void VerifyResumePartBodyIntegrity(string bodyText, long byteLength, string sha256, string contentId)
+    {
+        var actualBytes = Encoding.UTF8.GetBytes(bodyText);
+        var actualSha = Convert.ToHexStringLower(SHA256.HashData(actualBytes));
+        if (actualBytes.Length != byteLength || !string.Equals(actualSha, sha256, StringComparison.Ordinal))
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   $"Protocol part content blob '{contentId}' failed byte length or SHA-256 verification.");
     }
 
     private static int Utf8Bytes(string? text) => text is null ? 0 : Encoding.UTF8.GetByteCount(text);

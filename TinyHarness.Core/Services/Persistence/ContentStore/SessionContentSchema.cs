@@ -218,23 +218,51 @@ internal static partial class SessionContentSchema
         SqliteConnection connection, SqliteTransaction? tx,
         string? expectedStoreIdentity = null, bool requireNormalIsolatedCutoverNone = true)
     {
-        var schemaVersion = ReadMetaString(connection, tx, SessionStoreDatabase.SchemaVersionKey);
+        // 单条索引范围查询读取全部 5 个必需元数据键，保持原有逐项校验顺序与错误消息。
+        var metaValues = new Dictionary<string, string?>(5, StringComparer.Ordinal);
+        var metaCmd = SessionContentCommandCache.Rent(connection, tx, """
+            SELECT key, value FROM store_meta
+            WHERE key IN ($k1, $k2, $k3, $k4, $k5);
+            """, "$k1", "$k2", "$k3", "$k4", "$k5");
+        metaCmd[0] = SessionStoreDatabase.SchemaVersionKey;
+        metaCmd[1] = SessionStoreDatabase.StoreIdentityKey;
+        metaCmd[2] = SessionStoreDatabase.CreatedUtcKey;
+        metaCmd[3] = ContentFormatVersionKey;
+        metaCmd[4] = ContentCutoverStateKey;
+        using (var metaReader = metaCmd.ExecuteReader())
+        {
+            while (metaReader.Read())
+                metaValues[metaReader.GetString(0)] = metaReader.IsDBNull(1) ? null : metaReader.GetString(1);
+        }
+
+        metaValues.TryGetValue(SessionStoreDatabase.SchemaVersionKey, out var schemaVersion);
         if (schemaVersion != "3")
             throw new SessionStoreDatabaseException(
                 $"Expected v3 business database, found schema_version='{schemaVersion ?? "(null)"}'.");
 
-        var storeIdentity = VerifyRequiredV2Metadata(connection, tx);
-        if (expectedStoreIdentity is not null &&
-            !string.Equals(storeIdentity, expectedStoreIdentity, StringComparison.Ordinal))
+        metaValues.TryGetValue(SessionStoreDatabase.StoreIdentityKey, out var storeIdentity);
+        if (!IsLowerHex32(storeIdentity))
             throw new SessionStoreDatabaseException(
-                $"Store identity mismatch: expected '{expectedStoreIdentity}', found '{storeIdentity}'. The database file may have been replaced.");
+                $"Invalid or missing '{SessionStoreDatabase.StoreIdentityKey}' in store_meta: '{storeIdentity ?? "(null)"}'.");
 
-        var contentFormat = ReadMetaString(connection, tx, ContentFormatVersionKey);
+        metaValues.TryGetValue(SessionStoreDatabase.CreatedUtcKey, out var createdUtc);
+        if (string.IsNullOrWhiteSpace(createdUtc) ||
+            !long.TryParse(createdUtc, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            throw new SessionStoreDatabaseException(
+                $"Invalid or missing '{SessionStoreDatabase.CreatedUtcKey}' in store_meta: '{createdUtc ?? "(null)"}'.");
+
+        var verifiedStoreIdentity = storeIdentity!;
+        if (expectedStoreIdentity is not null &&
+            !string.Equals(verifiedStoreIdentity, expectedStoreIdentity, StringComparison.Ordinal))
+            throw new SessionStoreDatabaseException(
+                $"Store identity mismatch: expected '{expectedStoreIdentity}', found '{verifiedStoreIdentity}'. The database file may have been replaced.");
+
+        metaValues.TryGetValue(ContentFormatVersionKey, out var contentFormat);
         if (contentFormat != "1")
             throw new SessionStoreDatabaseException(
                 $"v3 database has invalid '{ContentFormatVersionKey}'='{contentFormat ?? "(null)"}'; expected '1'.");
 
-        var cutoverState = ReadMetaString(connection, tx, ContentCutoverStateKey);
+        metaValues.TryGetValue(ContentCutoverStateKey, out var cutoverState);
         if (cutoverState is not ("None" or "Importing" or "Switching" or "Completed"))
             throw new SessionStoreDatabaseException(
                 $"v3 database has invalid '{ContentCutoverStateKey}'='{cutoverState ?? "(null)"}'.");
@@ -243,7 +271,7 @@ internal static partial class SessionContentSchema
             throw new SessionStoreDatabaseException(
                 $"Isolated v3 database cannot serve normal operations while '{ContentCutoverStateKey}' is '{cutoverState}'; only '{ContentCutoverNone}' is allowed without authority verification.");
 
-        return (storeIdentity, cutoverState);
+        return (verifiedStoreIdentity, cutoverState);
     }
 
     /// <summary>
@@ -269,10 +297,9 @@ internal static partial class SessionContentSchema
 
     internal static string? ReadMetaString(SqliteConnection connection, SqliteTransaction? tx, string key)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = $"SELECT value FROM {SessionStoreDatabase.MetaTableName} WHERE key = $key;";
-        cmd.Parameters.AddWithValue("$key", key);
+        var cmd = SessionContentCommandCache.Rent(connection, tx,
+                                                  $"SELECT value FROM {SessionStoreDatabase.MetaTableName} WHERE key = $key;", "$key");
+        cmd[0] = key;
         return cmd.ExecuteScalar() as string;
     }
 

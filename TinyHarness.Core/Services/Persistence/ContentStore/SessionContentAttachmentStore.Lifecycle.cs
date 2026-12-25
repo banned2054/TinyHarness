@@ -42,7 +42,7 @@ internal sealed partial class SessionContentAttachmentStore
     {
         await using var lease      = await _database.AcquireStoreLeaseAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await _database.OpenVerifiedV3ConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var       tx         = _database.BeginVerifiedV3WriteTransaction(connection);
+        using var       tx         = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
 
         var scan    = ScanOrphanFilesCore(connection, tx);
         var deleted = new List<string>(scan.OrphanPendingFiles.Count + scan.OrphanOriginalFiles.Count);
@@ -70,7 +70,7 @@ internal sealed partial class SessionContentAttachmentStore
         RequireValidHex32(sessionId, nameof(sessionId));
         await using var lease      = await _database.AcquireStoreLeaseAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await _database.OpenVerifiedV3ConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var       tx         = _database.BeginVerifiedV3WriteTransaction(connection);
+        using var       tx         = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
 
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;
@@ -115,7 +115,7 @@ internal sealed partial class SessionContentAttachmentStore
                 $"Controlled session cleanup requires a 'pending' tombstone for '{sessionId}', found '{tombstoneState ?? "(none)"}'.");
 
         // 1. 删除任何文件前，先在 BEGIN IMMEDIATE 核验 DB 中附件路径登记无异常且无跨会话指向本目录。
-        using (var checkTx = _database.BeginVerifiedV3WriteTransaction(connection))
+        using (var checkTx = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken))
         {
             if (ReadTombstoneState(connection, checkTx, sessionId) != "pending")
                 throw new SessionStoreDatabaseException(
@@ -158,7 +158,7 @@ internal sealed partial class SessionContentAttachmentStore
         }
 
         // 2. 在已核验的 v3 BEGIN IMMEDIATE 事务内按外键逆序清理全部 19 张 v3 表并推进墓碑至永久 deleted。
-        using var tx = _database.BeginVerifiedV3WriteTransaction(connection);
+        using var tx = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
         if (ReadTombstoneState(connection, tx, sessionId) != "pending")
             throw new SessionStoreDatabaseException(
                 $"Tombstone state for '{sessionId}' changed before cleanup commit.");

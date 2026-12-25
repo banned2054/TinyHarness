@@ -249,7 +249,7 @@ internal sealed partial class SessionContentAttachmentStore
             }
 
             // 3. 在已核验的 v3 BEGIN IMMEDIATE 写事务内登记 input/attachment、turn 与真实 protocol_message。
-            using var tx = _database.BeginVerifiedV3WriteTransaction(connection);
+            using var tx = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
 
             if (SessionContentBatchCommitter.IsSessionTombstoned(connection, tx, request.SessionId))
                 throw new SessionStoreDatabaseException(
@@ -508,7 +508,7 @@ internal sealed partial class SessionContentAttachmentStore
 
         // 按契约在 BEGIN IMMEDIATE 事务内复用批次公共重放校验并精确核对全部已提交事实（含 protocol_message_part）；
         // 磁盘原件核验在事务外、租约内执行。
-        using (var replayTx = _database.BeginVerifiedV3WriteTransaction(connection))
+        using (var replayTx = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken))
         {
             var existingReceipt = SessionContentBatchCommitter.TryVerifyExistingBatchReplayInTransaction(
                 connection, replayTx, request.SessionId, request.CommitId,
