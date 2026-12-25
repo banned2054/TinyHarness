@@ -157,6 +157,124 @@ public sealed class R3ACoreIncrementalIntegrationTests
     }
 
     [Test]
+    public async Task SingleRunGrowth_TwoScaleFixedPayload_LinearBytesAndEvents_AndZeroOldPrefixRewrite()
+    {
+        const int smallScale  = 30;
+        const int largeScale  = 90;
+        const int prefixCheck = 10;
+
+        var smallMetrics = await RunFixedLengthGrowthAsync(smallScale, prefixCheckpoint : null);
+        var largeMetrics = await RunFixedLengthGrowthAsync(largeScale, prefixCheckpoint : prefixCheck);
+
+        // 1. 单批载荷字节与事件槽保持 O(1) 常数上界，不随规模扩大增长。
+        Assert.That(smallMetrics.MaxBatchFactCount, Is.LessThanOrEqualTo(3));
+        Assert.That(largeMetrics.MaxBatchFactCount, Is.LessThanOrEqualTo(3));
+        Assert.That(smallMetrics.MaxDbEventCount, Is.LessThanOrEqualTo(3));
+        Assert.That(largeMetrics.MaxDbEventCount, Is.LessThanOrEqualTo(3));
+        Assert.That(largeMetrics.MaxBatchCanonicalBytes, Is.LessThanOrEqualTo(smallMetrics.MaxBatchCanonicalBytes + 64),
+                    "Per-batch canonical payload bytes must remain O(1) rather than growing with run length.");
+
+        // 2. 累计载荷字节与事件数随 3x 规模呈线性（~3.0x），而非二次膨胀（~9.0x）。
+        var byteRatio = (double)largeMetrics.TotalCanonicalBytes / smallMetrics.TotalCanonicalBytes;
+        Assert.That(byteRatio, Is.InRange(2.8, 3.2),
+                    $"Total canonical bytes ratio for {largeScale}/{smallScale} calls must be linear (~3.0x), got {byteRatio:F2}x.");
+        Assert.That(smallMetrics.ToolCallEventCount, Is.EqualTo(smallScale * 3));
+        Assert.That(largeMetrics.ToolCallEventCount, Is.EqualTo(largeScale * 3));
+
+        // 3. 旧前缀（前 10 次调用落盘行）在后续 80 次调用后：
+        //    (a) 同一真实写连接上全程激活的 TEMP TRIGGER 未触发任何 UPDATE / DELETE / 同键重插；
+        //    (b) 最终全行快照完全一致。
+        Assert.That(largeMetrics.PrefixVerifiedUnchanged, Is.True);
+        Assert.That(largeMetrics.TempTriggersVerifiedActiveOnWriteConnection, Is.True);
+    }
+
+    [Test]
+    public async Task PrefixMutationTempTriggers_NegativeControl_AbortUpdateDeleteAndReplaceOnRealWriteConnection()
+    {
+        using var ws       = new R2BTestWorkspace("prefix-trigger-negctrl");
+        var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+        var       workDir  = Path.Combine(ws.RootPath, "workspace");
+        Directory.CreateDirectory(workDir);
+
+        var db = new SessionContentDatabase(storeDir);
+        await db.CreateNewAsync(CancellationToken.None);
+        await using var store = new SessionContentIncrementalStore(db);
+
+        var roTool = new CapabilityFakeTool("read_item", "filesystem.read", "read item");
+        var tools  = new ToolRegistry([roTool]);
+        var model  = new FakeChatClient();
+        model.Enqueue(FakeChatClient.ToolCall("read_item", """{"path":"a.txt"}""", "call_nc_1"));
+        model.Enqueue(FakeChatClient.Text("Done."));
+
+        using var host = new ChatSessionHost(
+            workDir,
+            TestModel,
+            CreateOptions(6),
+            model,
+            tools,
+            "You are a test assistant.",
+            sessionWriterFactory : sid => new SessionContentStoreWriter(store, sid));
+
+        var run = await host.SubmitTurnAsync("Seed prefix for negative control.", CancellationToken.None);
+        Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed));
+
+        // 直接在真实写连接上挂载与增长测试相同的 TEMP TRIGGER，逐表验证 UPDATE x=x、DELETE、同键 INSERT OR REPLACE 均被中止。
+        var conn = store.ActiveConnectionForDiagnostics;
+        Assert.That(conn, Is.Not.Null);
+        var sid    = host.Session.Id;
+        var capPos = QueryScalarLong(conn!, "SELECT MAX(commit_position) FROM commit_batch WHERE session_id = $sid;", sid);
+        Assert.That(capPos, Is.GreaterThan(0));
+
+        InstallOldPrefixImmutabilityTempTriggers(conn!, tx : null, sid, capPos);
+
+        // 1. UPDATE x=x（值不变的就地更新）必须被 TEMP TRIGGER 拦截。
+        AssertMutationAbortedByTempTrigger(conn!,
+            "UPDATE commit_batch SET event_count = event_count WHERE session_id = $sid AND commit_position = 1;", sid);
+        AssertMutationAbortedByTempTrigger(conn!,
+            "UPDATE batch_event_slot SET event_table = event_table WHERE session_id = $sid AND commit_position = 1;", sid);
+        AssertMutationAbortedByTempTrigger(conn!,
+            "UPDATE tool_call_event SET event_kind = event_kind WHERE session_id = $sid AND commit_position <= $cap;", sid, capPos);
+        AssertMutationAbortedByTempTrigger(conn!,
+            "UPDATE protocol_message SET role = role WHERE session_id = $sid AND created_commit_pos <= $cap;", sid, capPos);
+
+        // 2. DELETE 旧前缀行必须被 TEMP TRIGGER 拦截。
+        AssertMutationAbortedByTempTrigger(conn!,
+            "DELETE FROM tool_call_event WHERE session_id = $sid AND commit_position <= $cap;", sid, capPos);
+        AssertMutationAbortedByTempTrigger(conn!,
+            "DELETE FROM protocol_message WHERE session_id = $sid AND created_commit_pos <= $cap;", sid, capPos);
+        AssertMutationAbortedByTempTrigger(conn!,
+            "DELETE FROM batch_event_slot WHERE session_id = $sid AND commit_position = 1;", sid);
+        AssertMutationAbortedByTempTrigger(conn!,
+            "DELETE FROM commit_batch WHERE session_id = $sid AND commit_position = 1;", sid);
+
+        // 3. 同键 INSERT OR REPLACE（覆盖重插旧前缀）必须被 TEMP TRIGGER 拦截。
+        AssertMutationAbortedByTempTrigger(conn!, """
+            INSERT OR REPLACE INTO commit_batch (session_id, commit_position, commit_id, event_count, payload_sha256, written_utc)
+            SELECT session_id, commit_position, commit_id, event_count, payload_sha256, written_utc
+            FROM commit_batch WHERE session_id = $sid AND commit_position = 1;
+            """, sid);
+        AssertMutationAbortedByTempTrigger(conn!, """
+            INSERT OR REPLACE INTO batch_event_slot (session_id, commit_position, event_index, event_id, event_table)
+            SELECT session_id, commit_position, event_index, event_id, event_table
+            FROM batch_event_slot WHERE session_id = $sid AND commit_position = 1 LIMIT 1;
+            """, sid);
+        AssertMutationAbortedByTempTrigger(conn!, """
+            INSERT OR REPLACE INTO tool_call_event (
+                session_id, commit_position, event_index, event_id, run_id, invocation_id, event_kind, outcome_after, payload_json
+            )
+            SELECT session_id, commit_position, event_index, event_id, run_id, invocation_id, event_kind, outcome_after, payload_json
+            FROM tool_call_event WHERE session_id = $sid AND commit_position <= $cap LIMIT 1;
+            """, sid, capPos);
+        AssertMutationAbortedByTempTrigger(conn!, """
+            INSERT OR REPLACE INTO protocol_message (
+                session_id, message_id, protocol_index, run_id, role, tool_call_id, tool_name, created_commit_pos, created_event_index, event_id
+            )
+            SELECT session_id, message_id, protocol_index, run_id, role, tool_call_id, tool_name, created_commit_pos, created_event_index, event_id
+            FROM protocol_message WHERE session_id = $sid AND created_commit_pos <= $cap LIMIT 1;
+            """, sid, capPos);
+    }
+
+    [Test]
     public async Task IsolatedSeam_HardBlocksSideEffectToolsAndUnsupportedOperations()
     {
         using var ws       = new R2BTestWorkspace("hard-block-se");
@@ -596,6 +714,289 @@ public sealed class R3ACoreIncrementalIntegrationTests
         Assert.That(run.ExecutionRecords![0].CallId, Is.EqualTo("c1"));
         Assert.That(run.ExecutionRecords[1].CallId, Is.EqualTo("c2"));
         Assert.That(run.HasUnknownSideEffects, Is.True);
+    }
+
+    private static async Task<GrowthMetrics> RunFixedLengthGrowthAsync(int callCount, int? prefixCheckpoint)
+    {
+        using var ws       = new R2BTestWorkspace($"growth-{callCount}");
+        var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
+        var       workDir  = Path.Combine(ws.RootPath, "workspace");
+        Directory.CreateDirectory(workDir);
+
+        var db = new SessionContentDatabase(storeDir);
+        await db.CreateNewAsync(CancellationToken.None);
+        await using var store = new SessionContentIncrementalStore(db);
+
+        var fixedResult = new string('R', 256);
+        var fixedArgs   = """{"payload":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}""";
+
+        PrefixSnapshot?   prefixBefore               = null;
+        string?           sessionId                  = null;
+        SqliteConnection? triggerInstalledConnection = null;
+        var               postTriggerCommitCount     = 0;
+
+        var roTool = new CapabilityFakeTool("read_step", "filesystem.read", "read step", fixedResult);
+
+        var tools = new ToolRegistry([roTool]);
+        var model = new FakeChatClient();
+        for (var i = 1; i <= callCount; i++)
+            model.Enqueue(FakeChatClient.ToolCall("read_step", fixedArgs, $"call_{i:D4}"));
+        model.Enqueue(FakeChatClient.Text("Growth run completed."));
+
+        var observations = new List<SessionContentCommittedBatchObservation>();
+        using var host = new ChatSessionHost(
+            workDir,
+            TestModel,
+            CreateOptions(callCount + 5),
+            model,
+            tools,
+            "You are a test assistant.",
+            sessionWriterFactory : sid =>
+            {
+                sessionId = sid;
+                return new SessionContentStoreWriter(store, sid)
+                {
+                    BeforeCommitFaultHook = (conn, _) =>
+                    {
+                        if (triggerInstalledConnection is null) return;
+                        // 确认第 k+1 次调用首批起至 Run 收尾的全部后续写批次均复用同一已挂载 TEMP TRIGGER 的写连接。
+                        Assert.That(ReferenceEquals(conn, triggerInstalledConnection), Is.True,
+                                    "Write connection must remain the same instance carrying the active TEMP TRIGGERs.");
+                        postTriggerCommitCount++;
+                    },
+                    BatchCommittedObserver = obs =>
+                    {
+                        observations.Add(obs);
+                        // 第 1 批为 System+Turn+Run，每次只读调用固定 3 批（Declare+Assistant, Prepared, ConfirmedResult+Tool）。
+                        // 第 k 次调用最后一批确认落盘后、第 k+1 次调用首批开始前：捕获旧前缀快照并在真实写连接上立即安装 TEMP TRIGGER。
+                        if (prefixCheckpoint is { } k &&
+                            observations.Count == 1 + (k * 3) &&
+                            prefixBefore is null &&
+                            sessionId is not null)
+                        {
+                            prefixBefore = CapturePrefixSnapshot(db, sessionId);
+                            Assert.That(prefixBefore.MaxCommitPosition, Is.EqualTo(obs.CommitPosition),
+                                        "Captured prefix upper commit position must match the confirmed batch position.");
+                            var activeConn = store.ActiveConnectionForDiagnostics;
+                            Assert.That(activeConn, Is.Not.Null);
+                            InstallOldPrefixImmutabilityTempTriggers(activeConn!, tx : null, sid,
+                                                                     prefixBefore.MaxCommitPosition);
+                            triggerInstalledConnection = activeConn;
+                        }
+                    }
+                };
+            });
+
+        var run = await host.SubmitTurnAsync("Run fixed-length read-only growth.", CancellationToken.None);
+        Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(roTool.ExecuteCount, Is.EqualTo(callCount));
+
+        var snapshot = await store.ReadSessionSnapshotAsync(host.Session.Id, CancellationToken.None);
+        var maxDbEventCount = 0;
+        await using (var conn = await db.OpenVerifiedV3ConnectionAsync(CancellationToken.None))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT MAX(event_count) FROM commit_batch WHERE session_id = $sid;";
+            cmd.Parameters.AddWithValue("$sid", host.Session.Id);
+            maxDbEventCount = Convert.ToInt32(cmd.ExecuteScalar());
+        }
+
+        var prefixUnchanged = true;
+        var triggersActive  = false;
+        if (prefixCheckpoint is not null)
+        {
+            Assert.That(prefixBefore, Is.Not.Null);
+            var prefixAfter = CapturePrefixSnapshot(db, host.Session.Id, prefixBefore!.MaxCommitPosition);
+            prefixUnchanged = prefixBefore.EqualsSnapshot(prefixAfter);
+            var expectedRemainingBatches = observations.Count - (1 + (prefixCheckpoint.Value * 3));
+            Assert.That(postTriggerCommitCount, Is.EqualTo(expectedRemainingBatches),
+                        "Every batch after prefix installation (starting from call k+1's first batch) must run under active TEMP TRIGGERs.");
+            triggersActive = triggerInstalledConnection is not null &&
+                             postTriggerCommitCount == expectedRemainingBatches;
+        }
+
+        return new GrowthMetrics(
+            MaxBatchFactCount : observations.Max(o => o.FactCount),
+            MaxDbEventCount : maxDbEventCount,
+            MaxBatchCanonicalBytes : observations.Max(o => o.CanonicalPayloadBytes),
+            TotalCanonicalBytes : observations.Sum(o => (long)o.CanonicalPayloadBytes),
+            ToolCallEventCount : snapshot.ToolCallEventCount,
+            PrefixVerifiedUnchanged : prefixUnchanged,
+            TempTriggersVerifiedActiveOnWriteConnection : triggersActive);
+    }
+
+    private static PrefixSnapshot CapturePrefixSnapshot(
+        SessionContentDatabase db, string sessionId, long? maxCommitPosition = null)
+    {
+        using var conn = db.OpenVerifiedV3ConnectionAsync(CancellationToken.None).GetAwaiter().GetResult();
+        var capPos = maxCommitPosition ?? QueryScalarLong(conn,
+            "SELECT COALESCE(MAX(commit_position), 0) FROM commit_batch WHERE session_id = $sid;", sessionId);
+
+        var batches = QueryRows(conn, """
+            SELECT commit_position, commit_id, event_count, payload_sha256, written_utc
+            FROM commit_batch
+            WHERE session_id = $sid AND commit_position <= $cap
+            ORDER BY commit_position;
+            """, sessionId, capPos);
+
+        var slots = QueryRows(conn, """
+            SELECT commit_position, event_index, event_id, event_table
+            FROM batch_event_slot
+            WHERE session_id = $sid AND commit_position <= $cap
+            ORDER BY commit_position, event_index;
+            """, sessionId, capPos);
+
+        var toolEvents = QueryRows(conn, """
+            SELECT commit_position, event_index, event_id, run_id, invocation_id, event_kind, outcome_after, payload_json
+            FROM tool_call_event
+            WHERE session_id = $sid AND commit_position <= $cap
+            ORDER BY commit_position, event_index;
+            """, sessionId, capPos);
+
+        var messages = QueryRows(conn, """
+            SELECT protocol_index, message_id, role, created_commit_pos, created_event_index, event_id
+            FROM protocol_message
+            WHERE session_id = $sid AND created_commit_pos <= $cap
+            ORDER BY protocol_index;
+            """, sessionId, capPos);
+
+        return new PrefixSnapshot(capPos, batches, slots, toolEvents, messages);
+    }
+
+    private static long QueryScalarLong(SqliteConnection conn, string sql, string sessionId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    private static List<string> QueryRows(SqliteConnection conn, string sql, string sessionId, long capPos)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        cmd.Parameters.AddWithValue("$cap", capPos);
+        using var reader = cmd.ExecuteReader();
+        var rows = new List<string>();
+        while (reader.Read())
+        {
+            var parts = new string[reader.FieldCount];
+            for (var i = 0; i < reader.FieldCount; i++)
+                parts[i] = reader.IsDBNull(i) ? "<NULL>" : Convert.ToString(reader.GetValue(i)) ?? string.Empty;
+            rows.Add(string.Join("|", parts));
+        }
+
+        return rows;
+    }
+
+    private static void InstallOldPrefixImmutabilityTempTriggers(
+        SqliteConnection conn, SqliteTransaction? tx, string sessionId, long capPos)
+    {
+        var escapedSid = sessionId.Replace("'", "''", StringComparison.Ordinal);
+        var ddl = $"""
+            CREATE TEMP TRIGGER trg_test_prefix_no_upd_commit_batch
+            BEFORE UPDATE ON main.commit_batch
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: UPDATE commit_batch'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_del_commit_batch
+            BEFORE DELETE ON main.commit_batch
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: DELETE commit_batch'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_ins_commit_batch
+            BEFORE INSERT ON main.commit_batch
+            WHEN NEW.session_id = '{escapedSid}' AND NEW.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: INSERT/REPLACE commit_batch'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_upd_batch_slot
+            BEFORE UPDATE ON main.batch_event_slot
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: UPDATE batch_event_slot'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_del_batch_slot
+            BEFORE DELETE ON main.batch_event_slot
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: DELETE batch_event_slot'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_ins_batch_slot
+            BEFORE INSERT ON main.batch_event_slot
+            WHEN NEW.session_id = '{escapedSid}' AND NEW.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: INSERT/REPLACE batch_event_slot'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_upd_tool_event
+            BEFORE UPDATE ON main.tool_call_event
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: UPDATE tool_call_event'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_del_tool_event
+            BEFORE DELETE ON main.tool_call_event
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: DELETE tool_call_event'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_ins_tool_event
+            BEFORE INSERT ON main.tool_call_event
+            WHEN NEW.session_id = '{escapedSid}' AND NEW.commit_position <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: INSERT/REPLACE tool_call_event'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_upd_proto_msg
+            BEFORE UPDATE ON main.protocol_message
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.created_commit_pos <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: UPDATE protocol_message'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_del_proto_msg
+            BEFORE DELETE ON main.protocol_message
+            WHEN OLD.session_id = '{escapedSid}' AND OLD.created_commit_pos <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: DELETE protocol_message'); END;
+
+            CREATE TEMP TRIGGER trg_test_prefix_no_ins_proto_msg
+            BEFORE INSERT ON main.protocol_message
+            WHEN NEW.session_id = '{escapedSid}' AND NEW.created_commit_pos <= {capPos}
+            BEGIN SELECT RAISE(ABORT, 'OLD_PREFIX_MUTATION_DETECTED: INSERT/REPLACE protocol_message'); END;
+            """;
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = ddl;
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void AssertMutationAbortedByTempTrigger(
+        SqliteConnection conn, string sql, string sessionId, long? capPos = null)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        if (capPos is not null) cmd.Parameters.AddWithValue("$cap", capPos.Value);
+
+        var ex = Assert.Throws<SqliteException>(() => cmd.ExecuteNonQuery());
+        Assert.That(ex!.Message, Does.Contain("OLD_PREFIX_MUTATION_DETECTED"),
+                    $"Expected TEMP TRIGGER abort for SQL: {sql}");
+    }
+
+    private sealed record GrowthMetrics(
+        int  MaxBatchFactCount,
+        int  MaxDbEventCount,
+        int  MaxBatchCanonicalBytes,
+        long TotalCanonicalBytes,
+        int  ToolCallEventCount,
+        bool PrefixVerifiedUnchanged,
+        bool TempTriggersVerifiedActiveOnWriteConnection);
+
+    private sealed record PrefixSnapshot(
+        long         MaxCommitPosition,
+        List<string> Batches,
+        List<string> Slots,
+        List<string> ToolEvents,
+        List<string> Messages)
+    {
+        public bool EqualsSnapshot(PrefixSnapshot other) =>
+            MaxCommitPosition == other.MaxCommitPosition &&
+            Batches.SequenceEqual(other.Batches, StringComparer.Ordinal) &&
+            Slots.SequenceEqual(other.Slots, StringComparer.Ordinal) &&
+            ToolEvents.SequenceEqual(other.ToolEvents, StringComparer.Ordinal) &&
+            Messages.SequenceEqual(other.Messages, StringComparer.Ordinal);
     }
 
     private sealed class SelectiveApprovalProvider(Func<string, bool> allowCallId) : IApprovalProvider
