@@ -104,6 +104,10 @@ internal static partial class Program
                 "content-natural-write-total"                                    => 4,
                 "content-read-cold"                                             => 5,
                 "content-read-warm"                                             => 5,
+                "content-contend-worker"                                        => 9,
+                "content-lock-holder"                                           => 5,
+                "content-lock-waiter"                                           => 10,
+                "content-native-smoke"                                          => 2,
                 _                                                               => 1
             };
             if (args.Length < requiredArgCount)
@@ -138,6 +142,17 @@ internal static partial class Program
                     args[1], args[2], args[3], args[4], entryTimestamp),
                 "content-read-warm"         => await ContentReadWarmAsync(
                     args[1], args[2], args[3], ParsePositive(args, 4, "repeats")),
+                "content-contend-worker"    => await ContentContendWorkerAsync(
+                    args[1], args[2], args[3], args[4], args[5], args[6],
+                    ParsePositive(args, 7, "iterations"), args[8],
+                    args.Length >= 10 && int.TryParse(args[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out var delayMs)
+                        ? delayMs : 5),
+                "content-lock-holder"       => await ContentLockHolderAsync(
+                    args[1], args[2], args[3], ParsePositive(args, 4, "maxHoldMs")),
+                "content-lock-waiter"       => await ContentLockWaiterAsync(
+                    args[1], args[2], args[3], args[4], args[5], args[6],
+                    long.Parse(args[7], CultureInfo.InvariantCulture), args[8], args[9]),
+                "content-native-smoke"      => await ContentNativeSmokeAsync(args[1]),
                 "sandbox-provision-timeout" => await SandboxProvisionTimeoutAsync(args[1], args[2], args[3],
                                                                                   ParsePositive(args, 4, "milliseconds"),
                                                                                   args[5]),
