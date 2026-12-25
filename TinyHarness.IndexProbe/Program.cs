@@ -98,6 +98,7 @@ internal static partial class Program
                 "catalog-rename"                                                => 4,
                 "cold-read"                                                     => 5,
                 "content-crash-probe"                                           => 5,
+                "core-crash-probe"                                              => 5,
                 "content-write-amp"                                             => 3,
                 "content-side-effect-amp"                                       => 3,
                 "content-profile"                                               => 4,
@@ -129,6 +130,7 @@ internal static partial class Program
                 "sleep"                     => await SleepAsync(ParsePositive(args, 1, "milliseconds")),
                 "cold-read"                 => await ColdReadAsync(args[1], args[2], args[3], args[4], entryTimestamp),
                 "content-crash-probe"       => await ContentCrashProbeAsync(args[1], args[2], args[3], args[4]),
+                "core-crash-probe"          => await CoreCrashProbeAsync(args[1], args[2], args[3], args[4]),
                 "content-write-amp"         => await ContentWriteAmpBenchmarkAsync(
                     args[1], ParsePositive(args, 2, "calls"), args.Length >= 4 ? ParsePositive(args, 3, "runs") : 1),
                 "content-side-effect-amp"   => await ContentSideEffectAmpBenchmarkAsync(
