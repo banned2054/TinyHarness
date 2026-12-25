@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Context;
@@ -6,22 +7,24 @@ using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Persistence.ContentStore;
 
 /// <summary>
 ///     <para>
-///         面向隔离 SQLite v3 写入端的 <see cref="IRunRecorder" /> 实现：仅支持无副作用只读增量路径，
-///         硬阻断副作用授权/结算及未支持的控制记录，并在 SQLite 确认落盘后才推进内存调用状态与实时历史回调。
+///         面向隔离 SQLite v3 写入端的 <see cref="IRunRecorder" /> 实现：覆盖普通只读与副作用工具完整五维生命周期、
+///         事务 B 可靠结算（含逐文件补丁与未知结果阻断）、脱敏授权审计与宿主 MCP 图片预读原子意图/终态，
+///         并在 SQLite 确认落盘后才推进内存调用状态与实时历史回调。
 ///     </para>
 ///     <para>
-///         <see cref="IRunRecorder" /> implementation for the isolated SQLite v3 writer: supports only
-///         side-effect-free read-only incremental paths, hard-blocks side-effect authorization/settlement and
-///         unsupported control records, and advances in-memory state and live history callbacks strictly after
-///         SQLite commit confirmation.
+///         <see cref="IRunRecorder" /> implementation for the isolated SQLite v3 writer covering the full five-dimensional
+///         lifecycle for read-only and side-effect tools, reliable Transaction B settlement (including per-file patches
+///         and unknown-result blocking), redacted grant-event audits, and atomic host MCP image pre-read intent/terminal
+///         transitions with confirm-before-advance projections.
 ///     </para>
 /// </summary>
-internal sealed class SessionContentRunRecorder : IRunRecorder
+internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRecorder, IHostImageRunRecorder
 {
     private readonly SessionContentStoreWriter                               _writer;
     private readonly Func<CancellationToken, Task>                           _commitInitialContext;
@@ -29,16 +32,20 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
     private readonly Func<SessionHistoryItem, CancellationToken, ValueTask>? _historyItemCommitted;
     private readonly Action<Exception>?                                      _historyPublishError;
 
-    private readonly Dictionary<string, ChatToolCall>    _assistantCalls = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string>          _currentInvocationIds = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, PendingTool>     _pendingTools = new(StringComparer.Ordinal);
-    private readonly Dictionary<ToolPreparation, string> _preparationInvocationIds = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<string, string>          _invocationDisplayIds = new(StringComparer.Ordinal);
-    private readonly HashSet<string>                     _preparedInvocations = new(StringComparer.Ordinal);
-    private readonly HashSet<string>                     _completedInvocationIds = new(StringComparer.Ordinal);
-    private readonly HashSet<string>                     _openRoundUnsettledCallIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ChatToolCall>                          _assistantCalls = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string>                                _currentInvocationIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingTool>                           _pendingTools = new(StringComparer.Ordinal);
+    private readonly Dictionary<ToolPreparation, string>                       _preparationInvocationIds = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, string>                                _invocationDisplayIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SessionContentMcpImageObservationFact> _mcpIntentObservations = new(StringComparer.Ordinal);
+    private readonly HashSet<string>                                           _preparedInvocations = new(StringComparer.Ordinal);
+    private readonly HashSet<string>                                           _intentCommittedInvocations = new(StringComparer.Ordinal);
+    private readonly HashSet<string>                                           _hostImageInvocations = new(StringComparer.Ordinal);
+    private readonly HashSet<string>                                           _completedInvocationIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string>                                           _openRoundUnsettledCallIds = new(StringComparer.Ordinal);
 
     private int     _nextInvocationSequence;
+    private int     _nextDeclarationOrdinal;
     private int     _roundIndex;
     private int     _displayFailureCount;
     private string? _lastFinalMessageId;
@@ -82,6 +89,13 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         _confirmedUserCommitPosition = commitPosition;
     }
 
+    internal void MarkIntentCommitted(string invocationId, SessionContentMcpImageObservationFact? mcpIntent)
+    {
+        _intentCommittedInvocations.Add(invocationId);
+        if (mcpIntent is not null)
+            _mcpIntentObservations[invocationId] = mcpIntent;
+    }
+
     public async Task StartAsync(string systemPrompt, string userInput, CancellationToken cancellationToken)
     {
         await _commitInitialContext(cancellationToken).ConfigureAwait(false);
@@ -115,6 +129,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         var hasTools      = toolCalls is { Count: > 0 };
         var currentRound  = _roundIndex;
         var nextSeq       = _nextInvocationSequence;
+        var nextDeclOrd   = _nextDeclarationOrdinal;
         var facts         = new List<SessionContentFact>((toolCalls?.Count ?? 0) + 1);
         var stagedCalls   = new List<(ChatToolCall Call, string InvocationId, string DisplayEntryId)>(toolCalls?.Count ?? 0);
         var declaredParts = new List<SessionContentDeclaredToolPart>(toolCalls?.Count ?? 0);
@@ -125,6 +140,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
             {
                 var call         = toolCalls[i];
                 var invocationId = $"call-{checked(++nextSeq):D8}";
+                var declOrdinal  = checked(nextDeclOrd++);
                 var displayId    = _writer.FormatToolDisplayEntryId(RunId, invocationId);
                 stagedCalls.Add((call, invocationId, displayId));
                 declaredParts.Add(new SessionContentDeclaredToolPart(invocationId, call.Id));
@@ -133,7 +149,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
                     RunId : RunId,
                     InvocationId : invocationId,
                     CallId : call.Id,
-                    DeclarationOrdinal : nextSeq - 1,
+                    DeclarationOrdinal : declOrdinal,
                     RoundIndex : currentRound,
                     ToolName : call.FunctionName,
                     DisplayEntryId : displayId,
@@ -165,23 +181,20 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
             EventId : _writer.NextEventId(),
             DeclaredTools : declaredParts.Count > 0 ? declaredParts : null));
 
-        var receipt = await _writer.CommitRecorderBatchAsync(facts, protocolMessagesAppended : 1, finishedRunId : null,
-                                                             cancellationToken).ConfigureAwait(false);
-
-        // 仅在 SQLite 提交确认后推进调用表、轮次计数与实时历史展示。
-        _nextInvocationSequence = nextSeq;
-        if (hasTools) _roundIndex++;
-        else _lastFinalMessageId = messageId;
-
-        _currentInvocationIds.Clear();
-        _openRoundUnsettledCallIds.Clear();
-        foreach (var (call, invocationId, displayId) in stagedCalls)
+        SessionContentCommitReceipt receipt;
+        try
         {
-            _currentInvocationIds[call.Id]      = invocationId;
-            _assistantCalls[invocationId]       = call;
-            _invocationDisplayIds[invocationId] = displayId;
-            _openRoundUnsettledCallIds.Add(call.Id);
+            receipt = await _writer.CommitRecorderBatchAsync(facts, protocolMessagesAppended : 1, finishedRunId : null,
+                                                             cancellationToken).ConfigureAwait(false);
         }
+        catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+        {
+            ApplyConfirmedAssistantDeclarations(nextSeq, nextDeclOrd, hasTools, messageId, stagedCalls);
+            throw;
+        }
+
+        // 仅在 SQLite 提交确认后推进调用表、声明序号、轮次计数与实时历史展示。
+        ApplyConfirmedAssistantDeclarations(nextSeq, nextDeclOrd, hasTools, messageId, stagedCalls);
 
         var reasoning = ReasoningText(assistantMessage.Reasoning);
         for (var i = 0; i < texts.Count; i++)
@@ -206,6 +219,8 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         var invocationId = GetCurrentInvocationId(preparation.CallId);
         EnsureNotCompleted(invocationId);
 
+        var requiresMcpIntent = preparation.McpImageApproval is not null &&
+                                string.Equals(preparation.Capability, ToolCapabilities.McpCall, StringComparison.Ordinal);
         var fact = new PrepareToolCallFact(
             TurnId : TurnId,
             RunId : RunId,
@@ -214,7 +229,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
             ToolName : preparation.ToolName,
             Capability : preparation.Capability,
             Summary : preparation.Summary,
-            RequiresMcpImageObservationIntent : false,
+            RequiresMcpImageObservationIntent : requiresMcpIntent,
             EventId : _writer.NextEventId());
 
         await _writer.CommitRecorderBatchAsync([fact], protocolMessagesAppended : 0, finishedRunId : null,
@@ -226,42 +241,159 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         _preparedInvocations.Add(invocationId);
     }
 
-    public async Task RecordPermissionAsync(
+    public async Task RecordHostImagePreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(preparation);
+        if (preparation.McpImageApproval is null ||
+            !string.Equals(preparation.Capability, ToolCapabilities.McpCall, StringComparison.Ordinal) ||
+            !preparation.CallId.StartsWith("host-image-", StringComparison.Ordinal))
+            throw new InvalidOperationException("Invalid host image operation.");
+
+        var invocationId = preparation.CallId;
+        EnsureNotCompleted(invocationId);
+        var displayId   = _writer.FormatToolDisplayEntryId(RunId, invocationId);
+        var declOrdinal = _nextDeclarationOrdinal;
+
+        var facts = new SessionContentFact[]
+        {
+            new DeclareToolCallFact(
+                TurnId : TurnId,
+                RunId : RunId,
+                InvocationId : invocationId,
+                CallId : preparation.CallId,
+                DeclarationOrdinal : declOrdinal,
+                RoundIndex : _roundIndex,
+                ToolName : preparation.ToolName,
+                DisplayEntryId : displayId,
+                ArgumentsJson : preparation.Arguments.ToJsonString(),
+                EventId : _writer.NextEventId()),
+            new PrepareToolCallFact(
+                TurnId : TurnId,
+                RunId : RunId,
+                InvocationId : invocationId,
+                CallId : preparation.CallId,
+                ToolName : preparation.ToolName,
+                Capability : preparation.Capability,
+                Summary : preparation.Summary,
+                RequiresMcpImageObservationIntent : true,
+                EventId : _writer.NextEventId())
+        };
+
+        try
+        {
+            await _writer.CommitRecorderBatchAsync(facts, protocolMessagesAppended : 0, finishedRunId : null,
+                                                   cancellationToken).ConfigureAwait(false);
+        }
+        catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+        {
+            ApplyConfirmedHostImagePrepared(invocationId, displayId, declOrdinal + 1, preparation);
+            throw;
+        }
+
+        ApplyConfirmedHostImagePrepared(invocationId, displayId, declOrdinal + 1, preparation);
+    }
+
+    private void ApplyConfirmedAssistantDeclarations(
+        int                                                                  nextSeq,
+        int                                                                  nextDeclOrd,
+        bool                                                                 hasTools,
+        string                                                               messageId,
+        List<(ChatToolCall Call, string InvocationId, string DisplayEntryId)> stagedCalls)
+    {
+        _nextInvocationSequence = nextSeq;
+        _nextDeclarationOrdinal = nextDeclOrd;
+        if (hasTools) _roundIndex++;
+        else _lastFinalMessageId = messageId;
+
+        _currentInvocationIds.Clear();
+        _openRoundUnsettledCallIds.Clear();
+        foreach (var (call, invocationId, displayId) in stagedCalls)
+        {
+            _currentInvocationIds[call.Id]      = invocationId;
+            _assistantCalls[invocationId]       = call;
+            _invocationDisplayIds[invocationId] = displayId;
+            _openRoundUnsettledCallIds.Add(call.Id);
+        }
+    }
+
+    private void ApplyConfirmedHostImagePrepared(
+        string invocationId, string displayId, int nextDeclOrd, ToolPreparation preparation)
+    {
+        _nextDeclarationOrdinal = nextDeclOrd;
+        _hostImageInvocations.Add(invocationId);
+        _invocationDisplayIds[invocationId]    = displayId;
+        _pendingTools[invocationId]            = new PendingTool(null, preparation, null, null);
+        _preparationInvocationIds[preparation] = invocationId;
+        _preparedInvocations.Add(invocationId);
+    }
+
+    public Task RecordPermissionAsync(
         ToolPreparation preparation, PermissionDecision decision, string outcome, CancellationToken cancellationToken)
+    {
+        // 非结构化接口严禁凭 outcome 字符串推断 Ask 结论；仅接受明确 Allow（只读/策略）与 Deny。
+        var status = decision switch
+        {
+            PermissionDecision.Deny  => SessionContentAuthorizationStatus.ExplicitlyDenied,
+            PermissionDecision.Allow => ToolCapabilities.IsReadOnly(preparation.Capability)
+                ? SessionContentAuthorizationStatus.NotRequired
+                : SessionContentAuthorizationStatus.PolicyAutoAllowed,
+            _ => throw new NotSupportedException(
+                     $"Unstructured PermissionDecision.{decision} requires RecordStructuredPermissionAsync.")
+        };
+        var deniedReason = status == SessionContentAuthorizationStatus.ExplicitlyDenied ? outcome : null;
+        return RecordStructuredPermissionAsync(preparation, decision, status, outcome, deniedReason, cancellationToken);
+    }
+
+    public async Task RecordStructuredPermissionAsync(
+        ToolPreparation                    preparation,
+        PermissionDecision                 decision,
+        SessionContentAuthorizationStatus? status,
+        string                             outcome,
+        string?                            deniedReason,
+        CancellationToken                  cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(preparation);
         var invocationId = GetInvocationId(preparation);
         EnsureNotCompleted(invocationId);
 
-        var isReadOnly = ToolCapabilities.IsReadOnly(preparation.Capability);
-        if (decision != PermissionDecision.Deny && !isReadOnly)
-            throw new NotSupportedException(SessionContentStoreWriter.SideEffectBlockedMessage);
-
-        // 严禁凭 outcome 字符串推断授权结论：严格依据结构化 PermissionDecision 与只读能力分类。
-        var status = decision switch
+        // 审批通道不可用（status == null）：只记录审计事实，留待后续 RecordNotStartedAsync 统一结算为 KnownNotStarted。
+        if (status is null)
         {
-            PermissionDecision.Deny  => SessionContentAuthorizationStatus.ExplicitlyDenied,
-            PermissionDecision.Allow => SessionContentAuthorizationStatus.NotRequired,
-            _ => throw new NotSupportedException(
-                     $"Permission decision '{decision}' is not supported on the isolated incremental store seam.")
-        };
+            var audit = new AuditRecord
+            {
+                RunId        = RunId,
+                Kind         = "tool.permission",
+                InvocationId = invocationId,
+                ToolName     = _redactor.Redact(preparation.ToolName),
+                CallId       = _redactor.Redact(preparation.CallId),
+                Capability   = _redactor.Redact(preparation.Capability),
+                Decision     = decision.ToString(),
+                Outcome      = _redactor.Redact(outcome)
+            };
+            var auditJson = JsonSerializer.Serialize(audit, PersistenceJsonContext.Default.AuditRecord);
+            await _writer.CommitRecorderBatchAsync(
+                [new RecordControlEventFact("audit", auditJson, _writer.NextEventId())],
+                protocolMessagesAppended : 0, finishedRunId : null, cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
-        var isDenied = status == SessionContentAuthorizationStatus.ExplicitlyDenied;
+        var isDenied    = status.Value == SessionContentAuthorizationStatus.ExplicitlyDenied;
+        var isHostImage = _hostImageInvocations.Contains(invocationId);
         var facts = new List<SessionContentFact>(2)
         {
             new AuthorizeToolCallFact(
                 TurnId : TurnId,
                 RunId : RunId,
                 InvocationId : invocationId,
-                Status : status,
+                Status : status.Value,
                 Outcome : outcome,
-                DeniedReason : isDenied ? outcome : null,
-                ProtocolExplanationText : isDenied ? outcome : null,
+                DeniedReason : isDenied ? (deniedReason ?? outcome) : null,
+                ProtocolExplanationText : isDenied ? (deniedReason ?? outcome) : null,
                 EventId : _writer.NextEventId())
         };
 
         var protocolAppended = 0;
-        if (isDenied)
+        if (isDenied && !isHostImage)
         {
             var protocolIndex = _writer.PersistedProtocolIndex;
             var isLastInRound = _openRoundUnsettledCallIds.Count == 1 &&
@@ -271,7 +403,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
                 MessageId : _writer.FormatMessageId(protocolIndex),
                 ProtocolIndex : protocolIndex,
                 Role : "Tool",
-                TextContent : outcome,
+                TextContent : deniedReason ?? outcome,
                 ToolCallId : preparation.CallId,
                 ToolName : preparation.ToolName,
                 AdvanceCompleteBoundary : isLastInRound,
@@ -302,27 +434,82 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         }
     }
 
-    public async Task RecordResultAsync(
-        ToolPreparation preparation, ToolResult result, CancellationToken cancellationToken)
+    public Task RecordResultAsync(
+        ToolPreparation preparation, ToolResult result, CancellationToken cancellationToken) =>
+        RecordResultWithMcpTerminalAsync(preparation, result, mcpTerminalOverride : null, cancellationToken);
+
+    internal async Task RecordResultWithMcpTerminalAsync(
+        ToolPreparation                        preparation,
+        ToolResult                             result,
+        SessionContentMcpImageObservationFact? mcpTerminalOverride,
+        CancellationToken                      cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(preparation);
         ArgumentNullException.ThrowIfNull(result);
-
-        // 硬阻断副作用工具、不完整执行及补丁结算。
-        if (!ToolCapabilities.IsReadOnly(preparation.Capability) ||
-            result.ExecutionIncomplete ||
-            result.PatchChanges is { Count: > 0 })
-            throw new NotSupportedException(SessionContentStoreWriter.SideEffectBlockedMessage);
 
         var invocationId = GetInvocationId(preparation);
         EnsureNotCompleted(invocationId);
 
         var pending = _pendingTools.GetValueOrDefault(invocationId)
                    ?? new PendingTool(_assistantCalls.GetValueOrDefault(invocationId), preparation, null, null);
+        var hasUnknownPatch = result.PatchChanges?.Any(change => change.State == PatchChange.UnknownState) == true;
+        var executionUnknown = result.ExecutionIncomplete || hasUnknownPatch;
+        var patchFiles = ConvertPatchFiles(result.PatchChanges);
+        var isHostImage = _hostImageInvocations.Contains(invocationId);
 
-        var facts = new List<SessionContentFact>(2)
+        SessionContentMcpImageObservationFact? mcpTerminal = null;
+        string? mcpTerminalEventId = null;
+        if (!executionUnknown && _mcpIntentObservations.TryGetValue(invocationId, out var mcpIntent))
         {
-            new SettleToolConfirmedResultFact(
+            if (mcpTerminalOverride is not null)
+            {
+                mcpTerminal = mcpTerminalOverride;
+            }
+            else
+            {
+                var rawOutput = result.Content;
+                var isUnsafeOrEmpty = string.IsNullOrWhiteSpace(rawOutput) ||
+                                      ImageObservationText.IsUnsafeToolResult(rawOutput, _redactor.ContainsKnownSecret);
+                var safeOutput = isUnsafeOrEmpty
+                    ? "The MCP image response was empty or contained protected content."
+                    : ImageObservationSelection.Bound(_redactor.Redact(rawOutput), SessionImageObservation.MaxOutput);
+                var state = isUnsafeOrEmpty || !result.Succeeded
+                    ? "Failed"
+                    : result.OutputTruncated || rawOutput.Length > SessionImageObservation.MaxOutput
+                        ? "Partial"
+                        : "Completed";
+                mcpTerminal = mcpIntent with { State = state, OutputText = safeOutput };
+            }
+
+            mcpTerminalEventId = _writer.NextEventId();
+        }
+
+        var facts = new List<SessionContentFact>(2);
+        if (executionUnknown && _intentCommittedInvocations.Contains(invocationId))
+        {
+            facts.Add(new SettleToolUnknownResultFact(
+                TurnId : TurnId,
+                RunId : RunId,
+                InvocationId : invocationId,
+                Succeeded : result.Succeeded ? null : false,
+                ExecutionIncomplete : result.ExecutionIncomplete,
+                OutputIncomplete : result.ExecutionIncomplete || hasUnknownPatch,
+                OutputWarning : result.ExecutionIncomplete
+                    ? "tool execution is incomplete; retained output does not confirm overall completion"
+                    : hasUnknownPatch
+                        ? "patch execution left one or more file outcomes unknown"
+                        : null,
+                Reason : "tool execution is incomplete or left file outcomes unknown",
+                ProtocolResultText : result.Content,
+                UiResultText : result.Content,
+                StdoutText : result.Stdout,
+                StderrText : result.Stderr,
+                PatchFiles : patchFiles,
+                EventId : _writer.NextEventId()));
+        }
+        else
+        {
+            facts.Add(new SettleToolConfirmedResultFact(
                 TurnId : TurnId,
                 RunId : RunId,
                 InvocationId : invocationId,
@@ -334,36 +521,60 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
                 ExitCode : result.ExitCode,
                 TimedOut : result.TimedOut,
                 OutputTruncated : result.OutputTruncated,
-                PatchFiles : null,
-                EventId : _writer.NextEventId())
-        };
+                PatchFiles : patchFiles,
+                EventId : _writer.NextEventId(),
+                McpObservationTerminal : mcpTerminal,
+                McpObservationEventId : mcpTerminalEventId));
+        }
 
-        var protocolIndex = _writer.PersistedProtocolIndex;
-        var isLastInRound = _openRoundUnsettledCallIds.Count == 1 &&
-                            _openRoundUnsettledCallIds.Contains(preparation.CallId);
-        facts.Add(new AppendProtocolMessageFact(
-            RunId : RunId,
-            MessageId : _writer.FormatMessageId(protocolIndex),
-            ProtocolIndex : protocolIndex,
-            Role : "Tool",
-            TextContent : result.Content,
-            ToolCallId : preparation.CallId,
-            ToolName : preparation.ToolName,
-            AdvanceCompleteBoundary : isLastInRound,
-            EventId : _writer.NextEventId(),
-            ToolInvocationId : invocationId));
+        var protocolAppended = 0;
+        if (!isHostImage)
+        {
+            var protocolIndex = _writer.PersistedProtocolIndex;
+            var isLastInRound = _openRoundUnsettledCallIds.Count == 1 &&
+                                _openRoundUnsettledCallIds.Contains(preparation.CallId);
+            facts.Add(new AppendProtocolMessageFact(
+                RunId : RunId,
+                MessageId : _writer.FormatMessageId(protocolIndex),
+                ProtocolIndex : protocolIndex,
+                Role : "Tool",
+                TextContent : result.Content,
+                ToolCallId : preparation.CallId,
+                ToolName : preparation.ToolName,
+                AdvanceCompleteBoundary : isLastInRound,
+                EventId : _writer.NextEventId(),
+                ToolInvocationId : invocationId));
+            protocolAppended = 1;
+        }
 
-        var receipt = await _writer.CommitRecorderBatchAsync(facts, protocolMessagesAppended : 1, finishedRunId : null,
+        SessionContentCommitReceipt receipt;
+        try
+        {
+            receipt = await _writer.CommitRecorderBatchAsync(facts, protocolAppended, finishedRunId : null,
                                                              cancellationToken).ConfigureAwait(false);
+        }
+        catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+        {
+            MarkInvocationSettled(invocationId, preparation.CallId);
+            throw;
+        }
 
         MarkInvocationSettled(invocationId, preparation.CallId);
-        var item = CreateToolHistoryItem(pending, invocationId, result,
-                                         nameof(ToolCallExecutionState.ConfirmedResult),
-                                         outputIncomplete : false, receipt.CommitPosition);
+        var executionState = executionUnknown
+            ? nameof(ToolCallExecutionState.UnknownResult)
+            : nameof(ToolCallExecutionState.ConfirmedResult);
+        var item = CreateToolHistoryItem(pending, invocationId, result, executionState,
+                                         outputIncomplete : executionUnknown, receipt.CommitPosition);
         await PublishHistoryItemAsync(item, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task RecordNotStartedAsync(ToolCallRecord record, CancellationToken cancellationToken)
+    public Task RecordNotStartedAsync(ToolCallRecord record, CancellationToken cancellationToken) =>
+        RecordNotStartedWithMcpTerminalAsync(record, mcpTerminalOverride : null, cancellationToken);
+
+    internal async Task RecordNotStartedWithMcpTerminalAsync(
+        ToolCallRecord                         record,
+        SessionContentMcpImageObservationFact? mcpTerminalOverride,
+        CancellationToken                      cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(record);
         if (record.State != ToolCallExecutionState.KnownNotStarted)
@@ -373,7 +584,8 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         var invocationId = record.InvocationId ?? GetCurrentInvocationId(record.CallId);
         EnsureNotCompleted(invocationId);
 
-        var pending = _pendingTools.GetValueOrDefault(invocationId);
+        var isHostImage = _hostImageInvocations.Contains(invocationId);
+        var pending     = _pendingTools.GetValueOrDefault(invocationId);
         if (pending is null)
         {
             if (!_assistantCalls.TryGetValue(invocationId, out var call))
@@ -383,6 +595,18 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
 
         var reason = record.NotStartedReason ?? record.PreparationError ?? record.Approval ?? "Tool was not started.";
         var facts  = new List<SessionContentFact>(2);
+
+        SessionContentMcpImageObservationFact? mcpNotDispatched = null;
+        string? mcpEventId = null;
+        if (_mcpIntentObservations.TryGetValue(invocationId, out var mcpIntent))
+        {
+            mcpNotDispatched = mcpTerminalOverride ?? mcpIntent with
+            {
+                State      = "NotDispatched",
+                OutputText = ImageObservationSelection.Bound(_redactor.Redact(reason), SessionImageObservation.MaxOutput)
+            };
+            mcpEventId = _writer.NextEventId();
+        }
 
         if (!_preparedInvocations.Contains(invocationId) && !string.IsNullOrWhiteSpace(record.PreparationError))
         {
@@ -402,26 +626,42 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
                 InvocationId : invocationId,
                 NotStartedReason : reason,
                 ProtocolExplanationText : reason,
-                EventId : _writer.NextEventId()));
+                EventId : _writer.NextEventId(),
+                McpObservationTerminal : mcpNotDispatched,
+                McpObservationEventId : mcpEventId));
         }
 
-        var protocolIndex = _writer.PersistedProtocolIndex;
-        var isLastInRound = _openRoundUnsettledCallIds.Count == 1 &&
-                            _openRoundUnsettledCallIds.Contains(record.CallId);
-        facts.Add(new AppendProtocolMessageFact(
-            RunId : RunId,
-            MessageId : _writer.FormatMessageId(protocolIndex),
-            ProtocolIndex : protocolIndex,
-            Role : "Tool",
-            TextContent : reason,
-            ToolCallId : record.CallId,
-            ToolName : record.ToolName,
-            AdvanceCompleteBoundary : isLastInRound,
-            EventId : _writer.NextEventId(),
-            ToolInvocationId : invocationId));
+        var protocolAppended = 0;
+        if (!isHostImage)
+        {
+            var protocolIndex = _writer.PersistedProtocolIndex;
+            var isLastInRound = _openRoundUnsettledCallIds.Count == 1 &&
+                                _openRoundUnsettledCallIds.Contains(record.CallId);
+            facts.Add(new AppendProtocolMessageFact(
+                RunId : RunId,
+                MessageId : _writer.FormatMessageId(protocolIndex),
+                ProtocolIndex : protocolIndex,
+                Role : "Tool",
+                TextContent : reason,
+                ToolCallId : record.CallId,
+                ToolName : record.ToolName,
+                AdvanceCompleteBoundary : isLastInRound,
+                EventId : _writer.NextEventId(),
+                ToolInvocationId : invocationId));
+            protocolAppended = 1;
+        }
 
-        var receipt = await _writer.CommitRecorderBatchAsync(facts, protocolMessagesAppended : 1, finishedRunId : null,
+        SessionContentCommitReceipt receipt;
+        try
+        {
+            receipt = await _writer.CommitRecorderBatchAsync(facts, protocolAppended, finishedRunId : null,
                                                              cancellationToken).ConfigureAwait(false);
+        }
+        catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+        {
+            MarkInvocationSettled(invocationId, record.CallId);
+            throw;
+        }
 
         MarkInvocationSettled(invocationId, record.CallId);
         var item = CreateToolHistoryItem(pending, invocationId, result : null,
@@ -430,15 +670,34 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         await PublishHistoryItemAsync(item, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task RecordGrantEventsAsync(
+        IReadOnlyList<PermissionGrantEventRecord> events, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+        if (events.Count == 0) return;
+
+        var facts = new List<SessionContentFact>(events.Count);
+        foreach (var grantEvent in events)
+        {
+            var redacted = grantEvent with
+            {
+                Targets = grantEvent.Targets.Select(_redactor.Redact).ToArray(),
+                Reason  = _redactor.RedactNullable(grantEvent.Reason)
+            };
+            var json = JsonSerializer.Serialize(redacted,
+                                                PermissionPersistenceJsonContext.Default.PermissionGrantEventRecord);
+            facts.Add(new RecordControlEventFact("permission-grant-event", json, _writer.NextEventId()));
+        }
+
+        await _writer.CommitRecorderBatchAsync(facts, protocolMessagesAppended : 0, finishedRunId : null,
+                                               cancellationToken).ConfigureAwait(false);
+    }
+
     public Task RecordCompactionAsync(ContextChange change, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("Compaction persistence is not supported on the isolated incremental store seam.");
+        throw new NotSupportedException("Compaction persistence is not supported on this incremental store recorder.");
 
     public Task RecordCompactionFailedAsync(CompactionFailureReason reason, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("Compaction failure persistence is not supported on the isolated incremental store seam.");
-
-    public Task RecordGrantEventsAsync(
-        IReadOnlyList<PermissionGrantEventRecord> events, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("Grant-event audit persistence is not supported on the isolated incremental store seam.");
+        throw new NotSupportedException("Compaction failure persistence is not supported on this incremental store recorder.");
 
     public Task RecordModelUsageAsync(
         int? inputTokens, int? outputTokens, string? finishReason, CancellationToken cancellationToken) =>
@@ -448,7 +707,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         AgentResult result, IReadOnlyList<ChatMessage> messages, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(result);
-        if (_writer.IsRunFinished(RunId)) return;
+        if (_writer.IsRunFinished(RunId) || !_writer.IsHealthy) return;
 
         var facts = new List<SessionContentFact>
         {
@@ -470,6 +729,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         _assistantCalls.Clear();
         _currentInvocationIds.Clear();
         _openRoundUnsettledCallIds.Clear();
+        _mcpIntentObservations.Clear();
     }
 
     private void MarkInvocationSettled(string invocationId, string callId)
@@ -477,6 +737,7 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
         _completedInvocationIds.Add(invocationId);
         _pendingTools.Remove(invocationId);
         _assistantCalls.Remove(invocationId);
+        _mcpIntentObservations.Remove(invocationId);
         _openRoundUnsettledCallIds.Remove(callId);
         if (_currentInvocationIds.GetValueOrDefault(callId) == invocationId)
             _currentInvocationIds.Remove(callId);
@@ -496,6 +757,30 @@ internal sealed class SessionContentRunRecorder : IRunRecorder
     {
         if (_completedInvocationIds.Contains(invocationId))
             throw new InvalidOperationException($"Tool invocation '{invocationId}' already has a persisted result.");
+    }
+
+    private static IReadOnlyList<SessionContentPatchFileInput>? ConvertPatchFiles(IReadOnlyList<PatchChange>? changes)
+    {
+        if (changes is not { Count: > 0 }) return null;
+
+        var converted = new SessionContentPatchFileInput[changes.Count];
+        for (var i = 0; i < changes.Count; i++)
+        {
+            var change = changes[i];
+            var op = change.Operation.ToLowerInvariant() switch
+            {
+                "add" or "create"    => SessionContentPatchOperation.Create,
+                "delete" or "remove" => SessionContentPatchOperation.Delete,
+                "rename" or "move"   => SessionContentPatchOperation.Rename,
+                _                    => SessionContentPatchOperation.Modify
+            };
+            var state = string.Equals(change.State, PatchChange.UnknownState, StringComparison.Ordinal)
+                ? SessionContentPatchFileState.Unknown
+                : SessionContentPatchFileState.Confirmed;
+            converted[i] = new SessionContentPatchFileInput(change.Path, op, state, change.Diff);
+        }
+
+        return converted;
     }
 
     private async Task PublishHistoryItemAsync(SessionHistoryItem item, CancellationToken cancellationToken)
