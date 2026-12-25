@@ -150,13 +150,30 @@ internal static class SessionContentBlobStore
         SessionContentBatchCommitter.ValidateSessionId(sessionId);
         ValidateSourceOwnerId(sourceOwnerId);
 
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendLengthPrefixedUtf8(hash, DeterministicKeyDomain);
-        AppendLengthPrefixedUtf8(hash, sessionId);
-        AppendLengthPrefixedUtf8(hash, ToScopeName(scope));
-        AppendLengthPrefixedUtf8(hash, sourceOwnerId);
-        AppendLengthPrefixedUtf8(hash, bodySha256Hex);
-        return "cb-" + Convert.ToHexStringLower(hash.GetHashAndReset());
+        var scopeName = ToScopeName(scope);
+        var totalBytes = 5 * 4 +
+                         StrictUtf8.GetByteCount(DeterministicKeyDomain) + StrictUtf8.GetByteCount(sessionId) +
+                         StrictUtf8.GetByteCount(scopeName) + StrictUtf8.GetByteCount(sourceOwnerId) +
+                         StrictUtf8.GetByteCount(bodySha256Hex);
+
+        byte[]? rented = null;
+        Span<byte> frame = totalBytes <= 1024
+            ? stackalloc byte[1024]
+            : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(totalBytes));
+        try
+        {
+            var offset = 0;
+            offset += WriteLengthPrefixedUtf8(frame[offset..], DeterministicKeyDomain);
+            offset += WriteLengthPrefixedUtf8(frame[offset..], sessionId);
+            offset += WriteLengthPrefixedUtf8(frame[offset..], scopeName);
+            offset += WriteLengthPrefixedUtf8(frame[offset..], sourceOwnerId);
+            offset += WriteLengthPrefixedUtf8(frame[offset..], bodySha256Hex);
+            return "cb-" + Convert.ToHexStringLower(SHA256.HashData(frame[..offset]));
+        }
+        finally
+        {
+            if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     /// <summary>
@@ -178,7 +195,8 @@ internal static class SessionContentBlobStore
         SessionContentSourceScope scope,
         string                    sourceOwnerId,
         string?                   text,
-        long                      createdUtcMs)
+        long                      createdUtcMs,
+        bool                      tombstoneVerifiedInTransaction = false)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(tx);
@@ -187,14 +205,26 @@ internal static class SessionContentBlobStore
         SessionContentBatchCommitter.ValidateSessionId(sessionId);
         ValidateSourceOwnerId(sourceOwnerId);
 
-        if (SessionContentBatchCommitter.IsSessionTombstoned(connection, tx, sessionId))
+        if (!tombstoneVerifiedInTransaction && SessionContentBatchCommitter.IsSessionTombstoned(connection, tx, sessionId))
             throw new SessionStoreDatabaseException(
                 $"Cannot store content blob into tombstoned session '{sessionId}'.");
 
-        byte[] utf8Bytes;
+        int utf8ByteLength;
+        string bodySha256;
         try
         {
-            utf8Bytes = StrictUtf8.GetBytes(text);
+            utf8ByteLength = StrictUtf8.GetByteCount(text);
+            if (utf8ByteLength <= 1024)
+            {
+                Span<byte> stackBuf = stackalloc byte[1024];
+                StrictUtf8.GetBytes(text.AsSpan(), stackBuf[..utf8ByteLength]);
+                bodySha256 = Convert.ToHexStringLower(SHA256.HashData(stackBuf[..utf8ByteLength]));
+            }
+            else
+            {
+                var utf8Bytes = StrictUtf8.GetBytes(text);
+                bodySha256 = Convert.ToHexStringLower(SHA256.HashData(utf8Bytes));
+            }
         }
         catch (EncoderFallbackException ex)
         {
@@ -202,59 +232,53 @@ internal static class SessionContentBlobStore
                 $"Content text for session '{sessionId}' ({scope}/{sourceOwnerId}) contains invalid UTF-16 surrogates.", ex);
         }
 
-        var bodySha256 = Convert.ToHexStringLower(SHA256.HashData(utf8Bytes));
-        var scopeName  = ToScopeName(scope);
-        var contentId  = ComputeDeterministicContentId(sessionId, scope, sourceOwnerId, bodySha256);
+        var scopeName = ToScopeName(scope);
+        var contentId = ComputeDeterministicContentId(sessionId, scope, sourceOwnerId, bodySha256);
 
-        // 主键点查（不扫描整会话、不新增索引）。
-        using (var lookup = connection.CreateCommand())
+        // 热路径直接 INSERT OR IGNORE：新建正文只需 1 次 SQL 往返；命中已有主键（变更行数为 0）时再点查并严格核验同源原文一致性。
+        var insert = SessionContentCommandCache.Rent(connection, tx, """
+            INSERT OR IGNORE INTO content_blob (
+                session_id, content_id, source_scope, source_owner_id, body_text, byte_length, sha256, created_utc
+            ) VALUES ($sid, $cid, $scope, $owner, $body, $len, $sha, $utc);
+            """, "$sid", "$cid", "$scope", "$owner", "$body", "$len", "$sha", "$utc");
+        insert[0] = sessionId;
+        insert[1] = contentId;
+        insert[2] = scopeName;
+        insert[3] = sourceOwnerId;
+        insert[4] = text;
+        insert[5] = utf8ByteLength;
+        insert[6] = bodySha256;
+        insert[7] = createdUtcMs;
+        if (insert.ExecuteNonQuery() == 1)
+            return new SessionContentBlobRef(sessionId, contentId);
+
+        // 主键已存在：点查并严格校验原文、字节长、摘要与归属，任何冲突立即拒绝。
+        var lookup = SessionContentCommandCache.Rent(connection, tx, """
+            SELECT source_scope, source_owner_id, body_text, byte_length, sha256
+            FROM content_blob
+            WHERE session_id = $sid AND content_id = $cid;
+            """, "$sid", "$cid");
+        lookup[0] = sessionId;
+        lookup[1] = contentId;
+        using (var reader = lookup.ExecuteReader())
         {
-            lookup.Transaction = tx;
-            lookup.CommandText = """
-                SELECT source_scope, source_owner_id, body_text, byte_length, sha256
-                FROM content_blob
-                WHERE session_id = $sid AND content_id = $cid;
-                """;
-            lookup.Parameters.AddWithValue("$sid", sessionId);
-            lookup.Parameters.AddWithValue("$cid", contentId);
-            using var reader = lookup.ExecuteReader();
-            if (reader.Read())
-            {
-                var existingScope = reader.GetString(0);
-                var existingOwner = reader.GetString(1);
-                var existingBody  = reader.GetString(2);
-                var existingLen   = reader.GetInt32(3);
-                var existingSha   = reader.GetString(4);
+            if (!reader.Read())
+                throw new SessionStoreDatabaseException(
+                    $"Content blob insert was ignored for ({sessionId}, {contentId}) but no existing row was found.");
 
-                if (!string.Equals(existingScope, scopeName, StringComparison.Ordinal) ||
-                    !string.Equals(existingOwner, sourceOwnerId, StringComparison.Ordinal) ||
-                    existingLen != utf8Bytes.Length ||
-                    !string.Equals(existingSha, bodySha256, StringComparison.Ordinal) ||
-                    !string.Equals(existingBody, text, StringComparison.Ordinal))
-                    throw new SessionStoreDatabaseException(
-                        $"Content blob identity conflict for ({sessionId}, {contentId}): existing row does not match incoming scope, owner, or verbatim bytes.");
+            var existingScope = reader.GetString(0);
+            var existingOwner = reader.GetString(1);
+            var existingBody  = reader.GetString(2);
+            var existingLen   = reader.GetInt32(3);
+            var existingSha   = reader.GetString(4);
 
-                return new SessionContentBlobRef(sessionId, contentId);
-            }
-        }
-
-        using (var insert = connection.CreateCommand())
-        {
-            insert.Transaction = tx;
-            insert.CommandText = """
-                INSERT INTO content_blob (
-                    session_id, content_id, source_scope, source_owner_id, body_text, byte_length, sha256, created_utc
-                ) VALUES ($sid, $cid, $scope, $owner, $body, $len, $sha, $utc);
-                """;
-            insert.Parameters.AddWithValue("$sid", sessionId);
-            insert.Parameters.AddWithValue("$cid", contentId);
-            insert.Parameters.AddWithValue("$scope", scopeName);
-            insert.Parameters.AddWithValue("$owner", sourceOwnerId);
-            insert.Parameters.AddWithValue("$body", text);
-            insert.Parameters.AddWithValue("$len", utf8Bytes.Length);
-            insert.Parameters.AddWithValue("$sha", bodySha256);
-            insert.Parameters.AddWithValue("$utc", createdUtcMs);
-            insert.ExecuteNonQuery();
+            if (!string.Equals(existingScope, scopeName, StringComparison.Ordinal) ||
+                !string.Equals(existingOwner, sourceOwnerId, StringComparison.Ordinal) ||
+                existingLen != utf8ByteLength ||
+                !string.Equals(existingSha, bodySha256, StringComparison.Ordinal) ||
+                !string.Equals(existingBody, text, StringComparison.Ordinal))
+                throw new SessionStoreDatabaseException(
+                    $"Content blob identity conflict for ({sessionId}, {contentId}): existing row does not match incoming scope, owner, or verbatim bytes.");
         }
 
         return new SessionContentBlobRef(sessionId, contentId);
@@ -280,11 +304,12 @@ internal static class SessionContentBlobStore
         string            invocationId,
         string?           protocolResultText,
         string?           uiResultText,
-        long              createdUtcMs)
+        long              createdUtcMs,
+        bool              tombstoneVerifiedInTransaction = false)
     {
         var owner       = FormatToolInvocationOwner(runId, invocationId);
         var protocolRef = PutOrShare(connection, tx, sessionId, SessionContentSourceScope.ToolProtocolResult,
-                                     owner, protocolResultText, createdUtcMs);
+                                     owner, protocolResultText, createdUtcMs, tombstoneVerifiedInTransaction);
         if (uiResultText is null)
             return (protocolRef, null);
 
@@ -293,7 +318,7 @@ internal static class SessionContentBlobStore
             return (protocolRef, protocolRef);
 
         var uiRef = PutOrShare(connection, tx, sessionId, SessionContentSourceScope.ToolUiResult,
-                               owner, uiResultText, createdUtcMs);
+                               owner, uiResultText, createdUtcMs, tombstoneVerifiedInTransaction);
         return (protocolRef, uiRef);
     }
 
@@ -423,12 +448,11 @@ internal static class SessionContentBlobStore
                 $"sourceOwnerId '{sourceOwnerId}' must carry a non-empty scoped prefix (e.g. 'turn:t1' or 'tool:...').");
     }
 
-    private static void AppendLengthPrefixedUtf8(IncrementalHash hash, string value)
+    private static int WriteLengthPrefixedUtf8(Span<byte> destination, string value)
     {
-        var bytes = StrictUtf8.GetBytes(value);
-        Span<byte> lengthPrefix = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(lengthPrefix, bytes.Length);
-        hash.AppendData(lengthPrefix);
-        hash.AppendData(bytes);
+        var byteCount = StrictUtf8.GetByteCount(value);
+        BinaryPrimitives.WriteInt32BigEndian(destination[..4], byteCount);
+        StrictUtf8.GetBytes(value.AsSpan(), destination.Slice(4, byteCount));
+        return byteCount + 4;
     }
 }

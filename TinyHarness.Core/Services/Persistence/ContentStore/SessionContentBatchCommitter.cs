@@ -120,51 +120,110 @@ internal static class SessionContentBatchCommitter
                 $"Session '{sessionId}' is tombstoned (pending or deleted); commits are prohibited.");
 
         if (TryVerifyExistingBatchReplayInTransaction(
-                connection, tx, sessionId, commitId, eventCount, payloadSha) is { } replayReceipt)
+                connection, tx, sessionId, commitId, eventCount, payloadSha, tombstoneAlreadyChecked : true) is { } replayReceipt)
             return replayReceipt;
 
-        var currentHead  = ReadAndVerifySessionCommitHead(connection, tx, sessionId);
-        var nextPosition = checked(currentHead + 1);
+        var currentHead = ReadAndVerifySessionCommitHead(connection, tx, sessionId);
+        return WriteNewBatchCore(connection, tx, sessionId, commitId, eventCount, payloadSha, writtenUtcMs,
+                                 checked(currentHead + 1), writeFacts);
+    }
 
-        using (var insert = connection.CreateCommand())
-        {
-            insert.Transaction = tx;
-            insert.CommandText = """
-                INSERT INTO commit_batch (session_id, commit_position, commit_id, event_count, payload_sha256, written_utc)
-                VALUES ($sid, $pos, $cid, $cnt, $sha, $utc);
-                """;
-            insert.Parameters.AddWithValue("$sid", sessionId);
-            insert.Parameters.AddWithValue("$pos", nextPosition);
-            insert.Parameters.AddWithValue("$cid", commitId);
-            insert.Parameters.AddWithValue("$cnt", eventCount);
-            insert.Parameters.AddWithValue("$sha", payloadSha);
-            insert.Parameters.AddWithValue("$utc", writtenUtcMs);
-            insert.ExecuteNonQuery();
-        }
+    /// <summary>
+    ///     <para>
+    ///         在调用方已于同一 <c>BEGIN IMMEDIATE</c> 事务内完成墓碑与 <c>commit_id</c> 重放检查、并已读取会话行
+    ///         <paramref name="verifiedHeadPosition" /> 的前提下写入新批次：仍核对账本尾与头一致后插入提交账本并推进会话头。
+    ///         专供 <see cref="SessionContentIncrementalStore.CommitBatchAsync" /> 避免同一事务内重复预检。
+    ///     </para>
+    ///     <para>
+    ///         Writes a new batch after the caller already checked tombstone and commit_id replay and read the session head
+    ///         inside the same BEGIN IMMEDIATE transaction; still verifies ledger-tail alignment before inserting and advancing.
+    ///     </para>
+    /// </summary>
+    internal static SessionContentCommitReceipt CommitNewBatchPrecheckedInTransaction(
+        SqliteConnection                                  connection,
+        SqliteTransaction                                 tx,
+        string                                            sessionId,
+        string                                            commitId,
+        int                                               eventCount,
+        string                                            canonicalPayload,
+        string                                            payloadSha256,
+        long                                              writtenUtcMs,
+        long                                              verifiedHeadPosition,
+        Action<SqliteConnection, SqliteTransaction, long> writeFacts)
+    {
+        ArgumentNullException.ThrowIfNull(writeFacts);
+        ValidateSessionId(sessionId);
+        var ledgerTail = ReadLedgerTailPosition(connection, tx, sessionId);
+        if (verifiedHeadPosition != ledgerTail)
+            throw new SessionStoreDatabaseException(
+                $"Session '{sessionId}' commit head drift: session.last_commit_position={verifiedHeadPosition} " +
+                $"does not match commit_batch tail={ledgerTail}.");
 
-        using (var advance = connection.CreateCommand())
-        {
-            advance.Transaction = tx;
-            advance.CommandText = """
-                UPDATE session
-                SET last_commit_position = $pos, updated_utc = $utc, last_activity_utc = $utc
-                WHERE session_id = $sid;
-                """;
-            advance.Parameters.AddWithValue("$pos", nextPosition);
-            advance.Parameters.AddWithValue("$utc", writtenUtcMs);
-            advance.Parameters.AddWithValue("$sid", sessionId);
-            advance.ExecuteNonQuery();
-        }
-
-        writeFacts(connection, tx, nextPosition);
-        VerifyBatchSlotsAndFacts(connection, tx, sessionId, nextPosition, eventCount);
-        return new SessionContentCommitReceipt(sessionId, commitId, nextPosition, WasIdempotentReplay : false);
+        return WriteNewBatchCore(connection, tx, sessionId, commitId, eventCount, payloadSha256, writtenUtcMs,
+                                 checked(verifiedHeadPosition + 1), writeFacts);
     }
 
     /// <summary>
     ///     <para>在事务内为五类权威事件表预留事件槽；无条件拒绝 <c>session_lifecycle</c> 占位槽或未知表名。</para>
     ///     <para>Reserves an event slot inside a transaction for one of the five authoritative fact tables; rejects <c>session_lifecycle</c>.</para>
     /// </summary>
+    private const string InsertCommitBatchSql = """
+        INSERT INTO commit_batch (session_id, commit_position, commit_id, event_count, payload_sha256, written_utc)
+        VALUES ($sid, $pos, $cid, $cnt, $sha, $utc);
+        """;
+
+    private const string AdvanceSessionHeadSql = """
+        UPDATE session
+        SET last_commit_position = $pos, updated_utc = $utc, last_activity_utc = $utc
+        WHERE session_id = $sid;
+        """;
+
+    private const string LedgerTailSql = """
+        SELECT commit_position, typeof(commit_position)
+        FROM commit_batch
+        WHERE session_id = $sid
+        ORDER BY commit_position DESC
+        LIMIT 1;
+        """;
+
+    private static SessionContentCommitReceipt WriteNewBatchCore(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, string commitId,
+        int eventCount, string payloadSha, long writtenUtcMs, long nextPosition,
+        Action<SqliteConnection, SqliteTransaction, long> writeFacts)
+    {
+        var insert = SessionContentCommandCache.Rent(connection, tx, InsertCommitBatchSql,
+                                                     "$sid", "$pos", "$cid", "$cnt", "$sha", "$utc");
+        insert[0] = sessionId;
+        insert[1] = nextPosition;
+        insert[2] = commitId;
+        insert[3] = eventCount;
+        insert[4] = payloadSha;
+        insert[5] = writtenUtcMs;
+        insert.ExecuteNonQuery();
+
+        var advance = SessionContentCommandCache.Rent(connection, tx, AdvanceSessionHeadSql,
+                                                      "$pos", "$utc", "$sid");
+        advance[0] = nextPosition;
+        advance[1] = writtenUtcMs;
+        advance[2] = sessionId;
+        advance.ExecuteNonQuery();
+
+        writeFacts(connection, tx, nextPosition);
+        VerifyBatchSlotsAndFacts(connection, tx, sessionId, nextPosition, eventCount);
+        return new SessionContentCommitReceipt(sessionId, commitId, nextPosition, WasIdempotentReplay : false);
+    }
+
+    private static long ReadLedgerTailPosition(SqliteConnection connection, SqliteTransaction tx, string sessionId)
+    {
+        var tailCmd = SessionContentCommandCache.Rent(connection, tx, LedgerTailSql, "$sid");
+        tailCmd[0] = sessionId;
+        using var reader = tailCmd.ExecuteReader();
+        if (!reader.Read()) return 0L;
+
+        RequireSqliteInteger(reader.GetString(1), "commit_batch.commit_position");
+        return reader.GetInt64(0);
+    }
+
     internal static void ReserveEventSlot(
         SqliteConnection connection, SqliteTransaction tx, string sessionId,
         long commitPosition, int eventIndex, string eventId, string eventTable)
@@ -177,17 +236,15 @@ internal static class SessionContentBatchCommitter
         if (string.IsNullOrWhiteSpace(eventId))
             throw new SessionStoreDatabaseException("eventId cannot be empty.");
 
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             INSERT INTO batch_event_slot (session_id, commit_position, event_index, event_id, event_table)
             VALUES ($sid, $pos, $idx, $eid, $tbl);
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$pos", commitPosition);
-        cmd.Parameters.AddWithValue("$idx", eventIndex);
-        cmd.Parameters.AddWithValue("$eid", eventId);
-        cmd.Parameters.AddWithValue("$tbl", eventTable);
+            """, "$sid", "$pos", "$idx", "$eid", "$tbl");
+        cmd[0] = sessionId;
+        cmd[1] = commitPosition;
+        cmd[2] = eventIndex;
+        cmd[3] = eventId;
+        cmd[4] = eventTable;
         cmd.ExecuteNonQuery();
     }
 
@@ -203,27 +260,52 @@ internal static class SessionContentBatchCommitter
     ///         pre-allocating collections from untrusted counts or accepting SQLite REAL rounding.
     ///     </para>
     /// </summary>
+    private const string VerifyLedgerAndDirection2Sql = """
+        SELECT b.event_count, typeof(b.event_count),
+            (SELECT COUNT(*) FROM tool_call_event WHERE session_id = $sid AND commit_position = $pos),
+            (SELECT COUNT(*) FROM session_control_event WHERE session_id = $sid AND commit_position = $pos),
+            (SELECT COUNT(*) FROM protocol_message WHERE session_id = $sid AND created_commit_pos = $pos),
+            (SELECT COUNT(*) FROM inspection_acknowledgement WHERE session_id = $sid AND commit_position = $pos),
+            (SELECT COUNT(*) FROM context_checkpoint WHERE session_id = $sid AND created_commit_pos = $pos)
+        FROM commit_batch b
+        WHERE b.session_id = $sid AND b.commit_position = $pos;
+        """;
+
+    private const string VerifySlotsWithMatchSql = """
+        SELECT s.event_index, typeof(s.event_index), s.event_id, s.event_table,
+               CASE s.event_table
+                 WHEN 'tool_call_event' THEN (SELECT COUNT(*) FROM tool_call_event f WHERE f.session_id = s.session_id AND f.commit_position = s.commit_position AND f.event_index = s.event_index AND f.event_id = s.event_id)
+                 WHEN 'session_control_event' THEN (SELECT COUNT(*) FROM session_control_event f WHERE f.session_id = s.session_id AND f.commit_position = s.commit_position AND f.event_index = s.event_index AND f.event_id = s.event_id)
+                 WHEN 'protocol_message' THEN (SELECT COUNT(*) FROM protocol_message f WHERE f.session_id = s.session_id AND f.created_commit_pos = s.commit_position AND f.created_event_index = s.event_index AND f.event_id = s.event_id)
+                 WHEN 'inspection_acknowledgement' THEN (SELECT COUNT(*) FROM inspection_acknowledgement f WHERE f.session_id = s.session_id AND f.commit_position = s.commit_position AND f.event_index = s.event_index AND f.event_id = s.event_id)
+                 WHEN 'context_checkpoint' THEN (SELECT COUNT(*) FROM context_checkpoint f WHERE f.session_id = s.session_id AND f.created_commit_pos = s.commit_position AND f.created_event_index = s.event_index AND f.event_id = s.event_id)
+                 ELSE 0 END
+        FROM batch_event_slot s
+        WHERE s.session_id = $sid AND s.commit_position = $pos
+        ORDER BY s.event_index ASC;
+        """;
+
     internal static void VerifyBatchSlotsAndFacts(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long commitPosition, int? expectedEventCount = null)
     {
         long ledgerEventCount;
-        using (var ledgerCmd = connection.CreateCommand())
+        long actualToolEvents, actualControlEvents, actualProtocolMsgs, actualAcks, actualCheckpoints;
+        var ledgerCmd = SessionContentCommandCache.Rent(connection, tx, VerifyLedgerAndDirection2Sql, "$sid", "$pos");
+        ledgerCmd[0] = sessionId;
+        ledgerCmd[1] = commitPosition;
+        using (var ledgerReader = ledgerCmd.ExecuteReader())
         {
-            ledgerCmd.Transaction = tx;
-            ledgerCmd.CommandText = """
-                SELECT event_count, typeof(event_count)
-                FROM commit_batch
-                WHERE session_id = $sid AND commit_position = $pos;
-                """;
-            ledgerCmd.Parameters.AddWithValue("$sid", sessionId);
-            ledgerCmd.Parameters.AddWithValue("$pos", commitPosition);
-            using var reader = ledgerCmd.ExecuteReader();
-            if (!reader.Read())
+            if (!ledgerReader.Read())
                 throw new SessionStoreDatabaseException(
                     $"Commit batch ({sessionId}, pos={commitPosition}) does not exist in commit_batch.");
 
-            RequireSqliteInteger(reader.GetString(1), "commit_batch.event_count");
-            ledgerEventCount = reader.GetInt64(0);
+            RequireSqliteInteger(ledgerReader.GetString(1), "commit_batch.event_count");
+            ledgerEventCount    = ledgerReader.GetInt64(0);
+            actualToolEvents    = ledgerReader.GetInt64(2);
+            actualControlEvents = ledgerReader.GetInt64(3);
+            actualProtocolMsgs  = ledgerReader.GetInt64(4);
+            actualAcks          = ledgerReader.GetInt64(5);
+            actualCheckpoints   = ledgerReader.GetInt64(6);
         }
 
         if (ledgerEventCount <= 0)
@@ -235,85 +317,69 @@ internal static class SessionContentBatchCommitter
                 $"Commit batch ({sessionId}, pos={commitPosition}) ledger event_count={ledgerEventCount} " +
                 $"does not match expected {expectedEventCount.Value}.");
 
-        // 不以不可信 ledgerEventCount 预分配容量，逐行读取并校验严格整型下标。
-        var slots = new List<(long Index, string EventId, string EventTable)>();
-        using (var slotCmd = connection.CreateCommand())
+        // 不以不可信 ledgerEventCount 预分配容量；单条 SQL 内完成方向 1（槽位 → 事实）逐槽精确匹配计数。
+        int expectedToolSlots = 0, expectedControlSlots = 0, expectedProtocolSlots = 0,
+            expectedAckSlots = 0, expectedCheckpointSlots = 0;
+        var slotCount = 0;
+        var slotCmd = SessionContentCommandCache.Rent(connection, tx, VerifySlotsWithMatchSql, "$sid", "$pos");
+        slotCmd[0] = sessionId;
+        slotCmd[1] = commitPosition;
+        using (var reader = slotCmd.ExecuteReader())
         {
-            slotCmd.Transaction = tx;
-            slotCmd.CommandText = """
-                SELECT event_index, typeof(event_index), event_id, event_table
-                FROM batch_event_slot
-                WHERE session_id = $sid AND commit_position = $pos
-                ORDER BY event_index ASC;
-                """;
-            slotCmd.Parameters.AddWithValue("$sid", sessionId);
-            slotCmd.Parameters.AddWithValue("$pos", commitPosition);
-            using var reader = slotCmd.ExecuteReader();
             while (reader.Read())
             {
                 RequireSqliteInteger(reader.GetString(1), "batch_event_slot.event_index");
-                slots.Add((reader.GetInt64(0), reader.GetString(2), reader.GetString(3)));
+                var slotIndex  = reader.GetInt64(0);
+                var eventId    = reader.GetString(2);
+                var eventTable = reader.GetString(3);
+                var matched    = reader.GetInt64(4);
+
+                if (slotIndex != slotCount)
+                    throw new SessionStoreDatabaseException(
+                        $"Commit batch ({sessionId}, pos={commitPosition}) event_index is not contiguous at expected index {slotCount} (got {slotIndex}).");
+
+                switch (eventTable)
+                {
+                    case "tool_call_event"            : expectedToolSlots++; break;
+                    case "session_control_event"      : expectedControlSlots++; break;
+                    case "protocol_message"           : expectedProtocolSlots++; break;
+                    case "inspection_acknowledgement" : expectedAckSlots++; break;
+                    case "context_checkpoint"         : expectedCheckpointSlots++; break;
+                    default :
+                        throw new SessionStoreDatabaseException(
+                            $"Commit batch ({sessionId}, pos={commitPosition}) slot {slotIndex} uses disallowed event_table '{eventTable}' " +
+                            $"(event_id='{eventId}').");
+                }
+
+                if (matched != 1)
+                    throw new SessionStoreDatabaseException(
+                        $"Event slot ({sessionId}, pos={commitPosition}, idx={slotIndex}, table='{eventTable}', id='{eventId}') " +
+                        $"matched {matched} authoritative fact row(s); expected exactly 1.");
+
+                slotCount++;
             }
         }
 
-        if (slots.Count != ledgerEventCount)
+        if (slotCount != ledgerEventCount)
             throw new SessionStoreDatabaseException(
                 $"Commit batch ({sessionId}, pos={commitPosition}) declared event_count={ledgerEventCount} " +
-                $"but recorded {slots.Count} event slot(s).");
+                $"but recorded {slotCount} event slot(s).");
 
-        var slotCountsByTable = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var i = 0; i < slots.Count; i++)
-        {
-            var slot = slots[i];
-            if (slot.Index != i)
-                throw new SessionStoreDatabaseException(
-                    $"Commit batch ({sessionId}, pos={commitPosition}) event_index is not contiguous at expected index {i} (got {slot.Index}).");
+        // 方向 2（事实 → 槽位）：核对五类权威表在该批次内的事实行数与槽位计数精确一致。
+        RequireBatchFactCount("tool_call_event", actualToolEvents, expectedToolSlots, sessionId, commitPosition);
+        RequireBatchFactCount("session_control_event", actualControlEvents, expectedControlSlots, sessionId, commitPosition);
+        RequireBatchFactCount("protocol_message", actualProtocolMsgs, expectedProtocolSlots, sessionId, commitPosition);
+        RequireBatchFactCount("inspection_acknowledgement", actualAcks, expectedAckSlots, sessionId, commitPosition);
+        RequireBatchFactCount("context_checkpoint", actualCheckpoints, expectedCheckpointSlots, sessionId, commitPosition);
+    }
 
-            if (!AllowedAuthoritativeTables.Contains(slot.EventTable))
-                throw new SessionStoreDatabaseException(
-                    $"Commit batch ({sessionId}, pos={commitPosition}) slot {slot.Index} uses disallowed event_table '{slot.EventTable}' " +
-                    $"(event_id='{slot.EventId}').");
-
-            slotCountsByTable[slot.EventTable] = slotCountsByTable.GetValueOrDefault(slot.EventTable) + 1;
-
-            // 方向 1（槽位 → 事实）：每个槽位必须在目标权威事实表中精确匹配 1 行。
-            var matched = slot.EventTable switch
-            {
-                "tool_call_event" => CountMatchingFact(connection, tx,
-                    "SELECT COUNT(*) FROM tool_call_event WHERE session_id = $sid AND commit_position = $pos AND event_index = $idx AND event_id = $eid;",
-                    sessionId, commitPosition, slot.Index, slot.EventId),
-                "session_control_event" => CountMatchingFact(connection, tx,
-                    "SELECT COUNT(*) FROM session_control_event WHERE session_id = $sid AND commit_position = $pos AND event_index = $idx AND event_id = $eid;",
-                    sessionId, commitPosition, slot.Index, slot.EventId),
-                "protocol_message" => CountMatchingFact(connection, tx,
-                    "SELECT COUNT(*) FROM protocol_message WHERE session_id = $sid AND created_commit_pos = $pos AND created_event_index = $idx AND event_id = $eid;",
-                    sessionId, commitPosition, slot.Index, slot.EventId),
-                "inspection_acknowledgement" => CountMatchingFact(connection, tx,
-                    "SELECT COUNT(*) FROM inspection_acknowledgement WHERE session_id = $sid AND commit_position = $pos AND event_index = $idx AND event_id = $eid;",
-                    sessionId, commitPosition, slot.Index, slot.EventId),
-                "context_checkpoint" => CountMatchingFact(connection, tx,
-                    "SELECT COUNT(*) FROM context_checkpoint WHERE session_id = $sid AND created_commit_pos = $pos AND created_event_index = $idx AND event_id = $eid;",
-                    sessionId, commitPosition, slot.Index, slot.EventId),
-                _ => 0
-            };
-
-            if (matched != 1)
-                throw new SessionStoreDatabaseException(
-                    $"Event slot ({sessionId}, pos={commitPosition}, idx={slot.Index}, table='{slot.EventTable}', id='{slot.EventId}') " +
-                    $"matched {matched} authoritative fact row(s); expected exactly 1.");
-        }
-
-        // 方向 2（事实 → 槽位）：核对五类权威事实表在该批次内没有任何未登记槽位的额外事实行。
-        VerifyFactTableBatchCount(connection, tx, sessionId, commitPosition, "tool_call_event", "commit_position",
-                                  slotCountsByTable.GetValueOrDefault("tool_call_event"));
-        VerifyFactTableBatchCount(connection, tx, sessionId, commitPosition, "session_control_event", "commit_position",
-                                  slotCountsByTable.GetValueOrDefault("session_control_event"));
-        VerifyFactTableBatchCount(connection, tx, sessionId, commitPosition, "protocol_message", "created_commit_pos",
-                                  slotCountsByTable.GetValueOrDefault("protocol_message"));
-        VerifyFactTableBatchCount(connection, tx, sessionId, commitPosition, "inspection_acknowledgement", "commit_position",
-                                  slotCountsByTable.GetValueOrDefault("inspection_acknowledgement"));
-        VerifyFactTableBatchCount(connection, tx, sessionId, commitPosition, "context_checkpoint", "created_commit_pos",
-                                  slotCountsByTable.GetValueOrDefault("context_checkpoint"));
+    private static void RequireBatchFactCount(
+        string tableName, long actual, int expectedCount, string sessionId, long commitPosition)
+    {
+        if (actual != expectedCount)
+            throw new SessionStoreDatabaseException(
+                $"Bidirectional slot/fact mismatch for '{tableName}' in batch ({sessionId}, pos={commitPosition}): " +
+                $"expected {expectedCount} row(s), found {actual}.");
     }
 
     /// <summary>
@@ -334,28 +400,27 @@ internal static class SessionContentBatchCommitter
         string            sessionId,
         string            commitId,
         int               expectedEventCount,
-        string            expectedPayloadSha256)
+        string            expectedPayloadSha256,
+        bool              tombstoneAlreadyChecked = false)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(tx);
         ValidateSessionId(sessionId);
 
-        if (IsSessionTombstoned(connection, tx, sessionId))
+        if (!tombstoneAlreadyChecked && IsSessionTombstoned(connection, tx, sessionId))
             throw new SessionStoreDatabaseException(
                 $"Session '{sessionId}' is tombstoned (pending or deleted); replay and commits are prohibited.");
 
         (long Position, long EventCount, string PayloadSha)? existingBatch = null;
-        using (var lookup = connection.CreateCommand())
+        var lookup = SessionContentCommandCache.Rent(connection, tx, """
+            SELECT commit_position, typeof(commit_position), event_count, typeof(event_count), payload_sha256
+            FROM commit_batch
+            WHERE session_id = $sid AND commit_id = $cid;
+            """, "$sid", "$cid");
+        lookup[0] = sessionId;
+        lookup[1] = commitId;
+        using (var reader = lookup.ExecuteReader())
         {
-            lookup.Transaction = tx;
-            lookup.CommandText = """
-                SELECT commit_position, typeof(commit_position), event_count, typeof(event_count), payload_sha256
-                FROM commit_batch
-                WHERE session_id = $sid AND commit_id = $cid;
-                """;
-            lookup.Parameters.AddWithValue("$sid", sessionId);
-            lookup.Parameters.AddWithValue("$cid", commitId);
-            using var reader = lookup.ExecuteReader();
             if (reader.Read())
             {
                 RequireSqliteInteger(reader.GetString(1), "commit_batch.commit_position");
@@ -442,10 +507,9 @@ internal static class SessionContentBatchCommitter
 
     internal static bool IsSessionTombstoned(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT 1 FROM session_tombstone WHERE session_id = $sid LIMIT 1;";
-        cmd.Parameters.AddWithValue("$sid", sessionId);
+        var cmd = SessionContentCommandCache.Rent(connection, tx,
+                                                  "SELECT 1 FROM session_tombstone WHERE session_id = $sid LIMIT 1;", "$sid");
+        cmd[0] = sessionId;
         return cmd.ExecuteScalar() is not null;
     }
 
@@ -463,16 +527,14 @@ internal static class SessionContentBatchCommitter
         SqliteConnection connection, SqliteTransaction tx, string sessionId)
     {
         long sessionHead;
-        using (var headCmd = connection.CreateCommand())
+        var headCmd = SessionContentCommandCache.Rent(connection, tx, """
+            SELECT last_commit_position, typeof(last_commit_position)
+            FROM session
+            WHERE session_id = $sid;
+            """, "$sid");
+        headCmd[0] = sessionId;
+        using (var reader = headCmd.ExecuteReader())
         {
-            headCmd.Transaction = tx;
-            headCmd.CommandText = """
-                SELECT last_commit_position, typeof(last_commit_position)
-                FROM session
-                WHERE session_id = $sid;
-                """;
-            headCmd.Parameters.AddWithValue("$sid", sessionId);
-            using var reader = headCmd.ExecuteReader();
             if (!reader.Read())
                 throw new SessionStoreDatabaseException($"Session '{sessionId}' does not exist.");
 
@@ -484,28 +546,7 @@ internal static class SessionContentBatchCommitter
             throw new SessionStoreDatabaseException(
                 $"Session '{sessionId}' has invalid negative last_commit_position={sessionHead}.");
 
-        // O(log N) 主键尾定位核对：确认 session.last_commit_position 与 commit_batch 账本尾精确一致，无断层。
-        long? ledgerTail = null;
-        using (var tailCmd = connection.CreateCommand())
-        {
-            tailCmd.Transaction = tx;
-            tailCmd.CommandText = """
-                SELECT commit_position, typeof(commit_position)
-                FROM commit_batch
-                WHERE session_id = $sid
-                ORDER BY commit_position DESC
-                LIMIT 1;
-                """;
-            tailCmd.Parameters.AddWithValue("$sid", sessionId);
-            using var reader = tailCmd.ExecuteReader();
-            if (reader.Read())
-            {
-                RequireSqliteInteger(reader.GetString(1), "commit_batch.commit_position");
-                ledgerTail = reader.GetInt64(0);
-            }
-        }
-
-        var expectedTail = ledgerTail ?? 0L;
+        var expectedTail = ReadLedgerTailPosition(connection, tx, sessionId);
         if (sessionHead != expectedTail)
             throw new SessionStoreDatabaseException(
                 $"Session '{sessionId}' commit head drift: session.last_commit_position={sessionHead} does not match commit_batch tail={expectedTail}.");
@@ -520,33 +561,4 @@ internal static class SessionContentBatchCommitter
                 $"Expected SQLite integer storage class for '{columnName}', found '{sqliteType}'.");
     }
 
-    private static long CountMatchingFact(
-        SqliteConnection connection, SqliteTransaction tx, string sql,
-        string sessionId, long commitPosition, long eventIndex, string eventId)
-    {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = sql;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$pos", commitPosition);
-        cmd.Parameters.AddWithValue("$idx", eventIndex);
-        cmd.Parameters.AddWithValue("$eid", eventId);
-        return Convert.ToInt64(cmd.ExecuteScalar());
-    }
-
-    private static void VerifyFactTableBatchCount(
-        SqliteConnection connection, SqliteTransaction tx, string sessionId, long commitPosition,
-        string tableName, string commitPosColumn, int expectedCount)
-    {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = $"SELECT COUNT(*) FROM {tableName} WHERE session_id = $sid AND {commitPosColumn} = $pos;";
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$pos", commitPosition);
-        var actual = Convert.ToInt64(cmd.ExecuteScalar());
-        if (actual != expectedCount)
-            throw new SessionStoreDatabaseException(
-                $"Bidirectional slot/fact mismatch for '{tableName}' in batch ({sessionId}, pos={commitPosition}): " +
-                $"expected {expectedCount} row(s), found {actual}.");
-    }
 }
