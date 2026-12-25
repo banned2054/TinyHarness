@@ -8,41 +8,39 @@ internal sealed partial class SessionContentIncrementalStore
 {
     private static void ApplyDeclareToolCall(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, DeclareToolCallFact f, ref SessionRowState sessionState)
+        long writtenUtcMs, DeclareToolCallFact f, ref SessionRowState sessionState, InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
 
         var owner = SessionContentBlobStore.FormatToolInvocationOwner(f.RunId, f.InvocationId);
         var argsRef = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.ToolArguments, owner, f.ArgumentsJson, writtenUtcMs);
+            connection, tx, sessionId, SessionContentSourceScope.ToolArguments, owner, f.ArgumentsJson, writtenUtcMs, tombstoneVerifiedInTransaction : true);
 
-        using (var tcCmd = connection.CreateCommand())
         {
-            tcCmd.Transaction = tx;
-            tcCmd.CommandText = """
-                INSERT INTO tool_call (
-                    session_id, turn_id, run_id, invocation_id, call_id, declaration_ordinal, round_index,
-                    tool_name, capability, side_effects, display_entry_id, arguments_content_id,
-                    lifecycle, outcome, business_succeeded, authorization_status,
-                    last_outcome_commit_position, row_version
-                ) VALUES (
-                    $sid, $tid, $rid, $iid, $cid, $ord, $rnd,
-                    $tname, NULL, 0, $did, $argCid,
-                    'Declared', 'Pending', NULL, 'None',
-                    $pos, 1
-                );
-                """;
-            tcCmd.Parameters.AddWithValue("$sid", sessionId);
-            tcCmd.Parameters.AddWithValue("$tid", f.TurnId);
-            tcCmd.Parameters.AddWithValue("$rid", f.RunId);
-            tcCmd.Parameters.AddWithValue("$iid", f.InvocationId);
-            tcCmd.Parameters.AddWithValue("$cid", f.CallId);
-            tcCmd.Parameters.AddWithValue("$ord", f.DeclarationOrdinal);
-            tcCmd.Parameters.AddWithValue("$rnd", f.RoundIndex);
-            tcCmd.Parameters.AddWithValue("$tname", f.ToolName);
-            tcCmd.Parameters.AddWithValue("$did", f.DisplayEntryId);
-            tcCmd.Parameters.AddWithValue("$argCid", (object?)argsRef?.ContentId ?? DBNull.Value);
-            tcCmd.Parameters.AddWithValue("$pos", pos);
+            var tcCmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO tool_call (
+                        session_id, turn_id, run_id, invocation_id, call_id, declaration_ordinal, round_index,
+                        tool_name, capability, side_effects, display_entry_id, arguments_content_id,
+                        lifecycle, outcome, business_succeeded, authorization_status,
+                        last_outcome_commit_position, row_version
+                    ) VALUES (
+                        $sid, $tid, $rid, $iid, $cid, $ord, $rnd,
+                        $tname, NULL, 0, $did, $argCid,
+                        'Declared', 'Pending', NULL, 'None',
+                        $pos, 1
+                    );
+                    """, "$sid", "$tid", "$rid", "$iid", "$cid", "$ord", "$rnd", "$tname", "$did", "$argCid", "$pos");
+            tcCmd[0] = sessionId;
+            tcCmd[1] = f.TurnId;
+            tcCmd[2] = f.RunId;
+            tcCmd[3] = f.InvocationId;
+            tcCmd[4] = f.CallId;
+            tcCmd[5] = f.DeclarationOrdinal;
+            tcCmd[6] = f.RoundIndex;
+            tcCmd[7] = f.ToolName;
+            tcCmd[8] = f.DisplayEntryId;
+            tcCmd[9] = (object?)argsRef?.ContentId ?? DBNull.Value;
+            tcCmd[10] = pos;
             tcCmd.ExecuteNonQuery();
         }
 
@@ -51,33 +49,36 @@ internal sealed partial class SessionContentIncrementalStore
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
                             "Declared", "Pending", BuildSimpleJson("callId", f.CallId, "toolName", f.ToolName));
 
-        using (var tlCmd = connection.CreateCommand())
         {
-            tlCmd.Transaction = tx;
-            tlCmd.CommandText = """
-                INSERT INTO timeline_entry (
-                    session_id, display_entry_id, first_commit_position, first_event_index,
-                    last_settled_commit_position, row_version, turn_id, run_id, invocation_id, entry_kind, primary_content_id
-                ) VALUES ($sid, $did, $pos, $eidx, $pos, 1, $tid, $rid, $iid, 'tool', $argCid);
-                """;
-            tlCmd.Parameters.AddWithValue("$sid", sessionId);
-            tlCmd.Parameters.AddWithValue("$did", f.DisplayEntryId);
-            tlCmd.Parameters.AddWithValue("$pos", pos);
-            tlCmd.Parameters.AddWithValue("$eidx", evIdx);
-            tlCmd.Parameters.AddWithValue("$tid", f.TurnId);
-            tlCmd.Parameters.AddWithValue("$rid", f.RunId);
-            tlCmd.Parameters.AddWithValue("$iid", f.InvocationId);
-            tlCmd.Parameters.AddWithValue("$argCid", (object?)argsRef?.ContentId ?? DBNull.Value);
+            var tlCmd = SessionContentCommandCache.Rent(connection, tx, """
+                    INSERT INTO timeline_entry (
+                        session_id, display_entry_id, first_commit_position, first_event_index,
+                        last_settled_commit_position, row_version, turn_id, run_id, invocation_id, entry_kind, primary_content_id
+                    ) VALUES ($sid, $did, $pos, $eidx, $pos, 1, $tid, $rid, $iid, 'tool', $argCid);
+                    """, "$sid", "$did", "$pos", "$eidx", "$tid", "$rid", "$iid", "$argCid");
+            tlCmd[0] = sessionId;
+            tlCmd[1] = f.DisplayEntryId;
+            tlCmd[2] = pos;
+            tlCmd[3] = evIdx;
+            tlCmd[4] = f.TurnId;
+            tlCmd[5] = f.RunId;
+            tlCmd[6] = f.InvocationId;
+            tlCmd[7] = (object?)argsRef?.ContentId ?? DBNull.Value;
             tlCmd.ExecuteNonQuery();
         }
+
+        txState.SetToolCall(f.RunId, new ToolCallRow(
+            f.InvocationId, f.TurnId, f.CallId, f.ToolName, null, false, f.DisplayEntryId,
+            SessionContentToolLifecycle.Declared, SessionContentToolOutcome.Pending,
+            SessionContentAuthorizationStatus.None, false, false, false, 1));
     }
 
     private static void ApplyPrepareToolCall(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        PrepareToolCallFact f, ref SessionRowState sessionState)
+        PrepareToolCallFact f, ref SessionRowState sessionState, InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
-        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
+        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId, txState);
         VerifyToolOwnership(tc, f.TurnId, f.CallId, f.ToolName);
 
         if (tc.Lifecycle != SessionContentToolLifecycle.Declared || tc.Outcome != SessionContentToolOutcome.Pending)
@@ -99,24 +100,22 @@ internal sealed partial class SessionContentIncrementalStore
         var sideEffects = !ToolCapabilities.IsReadOnly(f.Capability);
         var nextVersion = tc.RowVersion + 1;
 
-        using (var upd = connection.CreateCommand())
         {
-            upd.Transaction = tx;
-            upd.CommandText = """
-                UPDATE tool_call
-                SET capability = $cap, side_effects = $se, lifecycle = 'Prepared',
-                    requires_mcp_image_observation_intent = $reqMcp,
-                    last_outcome_commit_position = $pos, row_version = $ver
-                WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                """;
-            upd.Parameters.AddWithValue("$cap", f.Capability);
-            upd.Parameters.AddWithValue("$se", sideEffects ? 1 : 0);
-            upd.Parameters.AddWithValue("$reqMcp", f.RequiresMcpImageObservationIntent ? 1 : 0);
-            upd.Parameters.AddWithValue("$pos", pos);
-            upd.Parameters.AddWithValue("$ver", nextVersion);
-            upd.Parameters.AddWithValue("$sid", sessionId);
-            upd.Parameters.AddWithValue("$rid", f.RunId);
-            upd.Parameters.AddWithValue("$iid", f.InvocationId);
+            var upd = SessionContentCommandCache.Rent(connection, tx, """
+                    UPDATE tool_call
+                    SET capability = $cap, side_effects = $se, lifecycle = 'Prepared',
+                        requires_mcp_image_observation_intent = $reqMcp,
+                        last_outcome_commit_position = $pos, row_version = $ver
+                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                    """, "$cap", "$se", "$reqMcp", "$pos", "$ver", "$sid", "$rid", "$iid");
+            upd[0] = f.Capability;
+            upd[1] = sideEffects ? 1 : 0;
+            upd[2] = f.RequiresMcpImageObservationIntent ? 1 : 0;
+            upd[3] = pos;
+            upd[4] = nextVersion;
+            upd[5] = sessionId;
+            upd[6] = f.RunId;
+            upd[7] = f.InvocationId;
             upd.ExecuteNonQuery();
         }
 
@@ -126,14 +125,23 @@ internal sealed partial class SessionContentIncrementalStore
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
                             "Prepared", "Pending", BuildSimpleJson("capability", f.Capability, "sideEffects", sideEffects ? "true" : "false"));
+
+        txState.SetToolCall(f.RunId, tc with
+        {
+            Capability = f.Capability,
+            SideEffects = sideEffects,
+            Lifecycle = SessionContentToolLifecycle.Prepared,
+            RequiresMcpImageObservationIntent = f.RequiresMcpImageObservationIntent,
+            RowVersion = nextVersion
+        });
     }
 
     private static void ApplyFailToolPreparation(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, FailToolPreparationFact f, ref SessionRowState sessionState)
+        long writtenUtcMs, FailToolPreparationFact f, ref SessionRowState sessionState, InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
-        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
+        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId, txState);
         VerifyToolTurn(tc, f.TurnId);
 
         if (tc.Lifecycle != SessionContentToolLifecycle.Declared || tc.Outcome != SessionContentToolOutcome.Pending)
@@ -147,27 +155,25 @@ internal sealed partial class SessionContentIncrementalStore
 
         var owner    = SessionContentBlobStore.FormatToolInvocationOwner(f.RunId, f.InvocationId);
         var protoRef = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.ToolProtocolResult, owner, f.ProtocolExplanationText, writtenUtcMs);
+            connection, tx, sessionId, SessionContentSourceScope.ToolProtocolResult, owner, f.ProtocolExplanationText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
         var nextVersion = tc.RowVersion + 1;
 
-        using (var upd = connection.CreateCommand())
         {
-            upd.Transaction = tx;
-            upd.CommandText = """
-                UPDATE tool_call
-                SET lifecycle = 'Settled', outcome = 'KnownNotStarted', business_succeeded = NULL,
-                    preparation_error = $err, not_started_reason = $err,
-                    protocol_result_content_id = $protoCid, ui_result_content_id = NULL,
-                    last_outcome_commit_position = $pos, row_version = $ver
-                WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                """;
-            upd.Parameters.AddWithValue("$err", f.PreparationError);
-            upd.Parameters.AddWithValue("$protoCid", (object?)protoRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$pos", pos);
-            upd.Parameters.AddWithValue("$ver", nextVersion);
-            upd.Parameters.AddWithValue("$sid", sessionId);
-            upd.Parameters.AddWithValue("$rid", f.RunId);
-            upd.Parameters.AddWithValue("$iid", f.InvocationId);
+            var upd = SessionContentCommandCache.Rent(connection, tx, """
+                    UPDATE tool_call
+                    SET lifecycle = 'Settled', outcome = 'KnownNotStarted', business_succeeded = NULL,
+                        preparation_error = $err, not_started_reason = $err,
+                        protocol_result_content_id = $protoCid, ui_result_content_id = NULL,
+                        last_outcome_commit_position = $pos, row_version = $ver
+                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                    """, "$err", "$protoCid", "$pos", "$ver", "$sid", "$rid", "$iid");
+            upd[0] = f.PreparationError;
+            upd[1] = (object?)protoRef?.ContentId ?? DBNull.Value;
+            upd[2] = pos;
+            upd[3] = nextVersion;
+            upd[4] = sessionId;
+            upd[5] = f.RunId;
+            upd[6] = f.InvocationId;
             upd.ExecuteNonQuery();
         }
 
@@ -177,14 +183,21 @@ internal sealed partial class SessionContentIncrementalStore
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
                             "KnownNotStarted", "KnownNotStarted", BuildSimpleJson("preparationError", f.PreparationError));
+
+        txState.SetToolCall(f.RunId, tc with
+        {
+            Lifecycle = SessionContentToolLifecycle.Settled,
+            Outcome = SessionContentToolOutcome.KnownNotStarted,
+            RowVersion = nextVersion
+        });
     }
 
     private static void ApplyAuthorizeToolCall(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, AuthorizeToolCallFact f, ref SessionRowState sessionState)
+        long writtenUtcMs, AuthorizeToolCallFact f, ref SessionRowState sessionState, InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
-        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
+        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId, txState);
         VerifyToolTurn(tc, f.TurnId);
 
         if (tc.Lifecycle != SessionContentToolLifecycle.Prepared || tc.Outcome != SessionContentToolOutcome.Pending)
@@ -214,27 +227,25 @@ internal sealed partial class SessionContentIncrementalStore
 
             var owner    = SessionContentBlobStore.FormatToolInvocationOwner(f.RunId, f.InvocationId);
             var protoRef = SessionContentBlobStore.PutOrShare(
-                connection, tx, sessionId, SessionContentSourceScope.ToolProtocolResult, owner, f.ProtocolExplanationText, writtenUtcMs);
+                connection, tx, sessionId, SessionContentSourceScope.ToolProtocolResult, owner, f.ProtocolExplanationText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
 
-            using (var upd = connection.CreateCommand())
             {
-                upd.Transaction = tx;
-                upd.CommandText = """
-                    UPDATE tool_call
-                    SET lifecycle = 'Settled', outcome = 'KnownNotStarted', business_succeeded = NULL,
-                        authorization_status = 'ExplicitlyDenied', approval_outcome = $out,
-                        not_started_reason = $reason, protocol_result_content_id = $protoCid, ui_result_content_id = NULL,
-                        last_outcome_commit_position = $pos, row_version = $ver
-                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                    """;
-                upd.Parameters.AddWithValue("$out", f.Outcome);
-                upd.Parameters.AddWithValue("$reason", f.DeniedReason);
-                upd.Parameters.AddWithValue("$protoCid", (object?)protoRef?.ContentId ?? DBNull.Value);
-                upd.Parameters.AddWithValue("$pos", pos);
-                upd.Parameters.AddWithValue("$ver", nextVersion);
-                upd.Parameters.AddWithValue("$sid", sessionId);
-                upd.Parameters.AddWithValue("$rid", f.RunId);
-                upd.Parameters.AddWithValue("$iid", f.InvocationId);
+                var upd = SessionContentCommandCache.Rent(connection, tx, """
+                        UPDATE tool_call
+                        SET lifecycle = 'Settled', outcome = 'KnownNotStarted', business_succeeded = NULL,
+                            authorization_status = 'ExplicitlyDenied', approval_outcome = $out,
+                            not_started_reason = $reason, protocol_result_content_id = $protoCid, ui_result_content_id = NULL,
+                            last_outcome_commit_position = $pos, row_version = $ver
+                        WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                        """, "$out", "$reason", "$protoCid", "$pos", "$ver", "$sid", "$rid", "$iid");
+                upd[0] = f.Outcome;
+                upd[1] = f.DeniedReason;
+                upd[2] = (object?)protoRef?.ContentId ?? DBNull.Value;
+                upd[3] = pos;
+                upd[4] = nextVersion;
+                upd[5] = sessionId;
+                upd[6] = f.RunId;
+                upd[7] = f.InvocationId;
                 upd.ExecuteNonQuery();
             }
 
@@ -244,25 +255,32 @@ internal sealed partial class SessionContentIncrementalStore
             SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
             InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
                                 "KnownNotStarted", "KnownNotStarted", BuildSimpleJson("deniedReason", f.DeniedReason));
+
+            txState.SetToolCall(f.RunId, tc with
+            {
+                Lifecycle = SessionContentToolLifecycle.Settled,
+                Outcome = SessionContentToolOutcome.KnownNotStarted,
+                AuthorizationStatus = SessionContentAuthorizationStatus.ExplicitlyDenied,
+                RowVersion = nextVersion
+            });
         }
+
         else
         {
-            using (var upd = connection.CreateCommand())
             {
-                upd.Transaction = tx;
-                upd.CommandText = """
-                    UPDATE tool_call
-                    SET lifecycle = 'Authorized', authorization_status = $status, approval_outcome = $out,
-                        last_outcome_commit_position = $pos, row_version = $ver
-                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                    """;
-                upd.Parameters.AddWithValue("$status", f.Status.ToString());
-                upd.Parameters.AddWithValue("$out", f.Outcome);
-                upd.Parameters.AddWithValue("$pos", pos);
-                upd.Parameters.AddWithValue("$ver", nextVersion);
-                upd.Parameters.AddWithValue("$sid", sessionId);
-                upd.Parameters.AddWithValue("$rid", f.RunId);
-                upd.Parameters.AddWithValue("$iid", f.InvocationId);
+                var upd = SessionContentCommandCache.Rent(connection, tx, """
+                        UPDATE tool_call
+                        SET lifecycle = 'Authorized', authorization_status = $status, approval_outcome = $out,
+                            last_outcome_commit_position = $pos, row_version = $ver
+                        WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                        """, "$status", "$out", "$pos", "$ver", "$sid", "$rid", "$iid");
+                upd[0] = f.Status.ToString();
+                upd[1] = f.Outcome;
+                upd[2] = pos;
+                upd[3] = nextVersion;
+                upd[4] = sessionId;
+                upd[5] = f.RunId;
+                upd[6] = f.InvocationId;
                 upd.ExecuteNonQuery();
             }
 
@@ -272,15 +290,23 @@ internal sealed partial class SessionContentIncrementalStore
             SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
             InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
                                 "Authorized", "Pending", BuildSimpleJson("authorizationStatus", f.Status.ToString()));
+
+            txState.SetToolCall(f.RunId, tc with
+            {
+                Lifecycle = SessionContentToolLifecycle.Authorized,
+                AuthorizationStatus = f.Status,
+                RowVersion = nextVersion
+            });
         }
     }
 
     private static void ApplyCommitExecutionIntent(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, CommitExecutionIntentFact f, ref SessionRowState sessionState, SessionGateCache gateCache)
+        long writtenUtcMs, CommitExecutionIntentFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
+        InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
-        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
+        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId, txState);
         VerifyToolOwnership(tc, f.TurnId, f.CallId, f.ToolName);
 
         if (f.Capability is not null && !string.Equals(f.Capability, tc.Capability, StringComparison.Ordinal))
@@ -315,7 +341,7 @@ internal sealed partial class SessionContentIncrementalStore
 
         // 与普通边界推进共用已验证完整协议切点校验（支持同 Run 多轮推进，拒绝负数、回退、越界或未配对工具组内部切点）。
         VerifyAndOptionallyAdvanceCompleteBoundary(connection, tx, sessionId, f.CompleteProtocolBoundary,
-                                                   requireAllRunToolsSettled : false, activeRunUnsettledCount : null, ref sessionState, gateCache);
+                                                   requireAllRunToolsSettled : false, activeRunUnsettledCount : null, ref sessionState, gateCache, txState);
 
         var hasMcpIntent = false;
         if (tc.RequiresMcpImageObservationIntent)
@@ -328,6 +354,7 @@ internal sealed partial class SessionContentIncrementalStore
                     $"Invocation '{f.InvocationId}' requires an atomic MCP image-observation(Unknown) intent in Transaction A.");
             hasMcpIntent = true;
         }
+
         else if (f.McpImageObservationIntent is not null)
         {
             if (string.IsNullOrWhiteSpace(f.McpObservationEventId) ||
@@ -339,24 +366,22 @@ internal sealed partial class SessionContentIncrementalStore
         }
 
         var nextVersion = tc.RowVersion + 1;
-        using (var upd = connection.CreateCommand())
         {
-            upd.Transaction = tx;
-            upd.CommandText = """
-                UPDATE tool_call
-                SET lifecycle = 'IntentCommitted', outcome = 'UnknownResult', business_succeeded = NULL,
-                    has_durable_intent = 1, has_mcp_image_observation_intent = $hasMcp,
-                    pending_inspection_reason = $reason,
-                    last_outcome_commit_position = $pos, row_version = $ver
-                WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                """;
-            upd.Parameters.AddWithValue("$hasMcp", hasMcpIntent ? 1 : 0);
-            upd.Parameters.AddWithValue("$reason", f.PendingInspectionReason);
-            upd.Parameters.AddWithValue("$pos", pos);
-            upd.Parameters.AddWithValue("$ver", nextVersion);
-            upd.Parameters.AddWithValue("$sid", sessionId);
-            upd.Parameters.AddWithValue("$rid", f.RunId);
-            upd.Parameters.AddWithValue("$iid", f.InvocationId);
+            var upd = SessionContentCommandCache.Rent(connection, tx, """
+                    UPDATE tool_call
+                    SET lifecycle = 'IntentCommitted', outcome = 'UnknownResult', business_succeeded = NULL,
+                        has_durable_intent = 1, has_mcp_image_observation_intent = $hasMcp,
+                        pending_inspection_reason = $reason,
+                        last_outcome_commit_position = $pos, row_version = $ver
+                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                    """, "$hasMcp", "$reason", "$pos", "$ver", "$sid", "$rid", "$iid");
+            upd[0] = hasMcpIntent ? 1 : 0;
+            upd[1] = f.PendingInspectionReason;
+            upd[2] = pos;
+            upd[3] = nextVersion;
+            upd[4] = sessionId;
+            upd[5] = f.RunId;
+            upd[6] = f.InvocationId;
             upd.ExecuteNonQuery();
         }
 
@@ -375,14 +400,24 @@ internal sealed partial class SessionContentIncrementalStore
             InsertMcpObservationControlEvent(connection, tx, sessionId, pos, obsIdx, f.McpObservationEventId!,
                                              f.RunId, f.InvocationId, f.McpImageObservationIntent!, gateCache);
         }
+
+        txState.SetToolCall(f.RunId, tc with
+        {
+            Lifecycle = SessionContentToolLifecycle.IntentCommitted,
+            Outcome = SessionContentToolOutcome.UnknownResult,
+            HasDurableIntent = true,
+            HasMcpImageObservationIntent = hasMcpIntent,
+            RowVersion = nextVersion
+        });
     }
 
     private static void ApplySettleKnownNotStarted(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, SettleToolKnownNotStartedFact f, ref SessionRowState sessionState, SessionGateCache gateCache)
+        long writtenUtcMs, SettleToolKnownNotStartedFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
+        InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
-        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
+        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId, txState);
         VerifyToolTurn(tc, f.TurnId);
 
         var allowed =
@@ -401,27 +436,25 @@ internal sealed partial class SessionContentIncrementalStore
 
         var owner    = SessionContentBlobStore.FormatToolInvocationOwner(f.RunId, f.InvocationId);
         var protoRef = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.ToolProtocolResult, owner, f.ProtocolExplanationText, writtenUtcMs);
+            connection, tx, sessionId, SessionContentSourceScope.ToolProtocolResult, owner, f.ProtocolExplanationText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
         var nextVersion = tc.RowVersion + 1;
 
-        using (var upd = connection.CreateCommand())
         {
-            upd.Transaction = tx;
-            upd.CommandText = """
-                UPDATE tool_call
-                SET lifecycle = 'Settled', outcome = 'KnownNotStarted', business_succeeded = NULL,
-                    not_started_reason = $reason, pending_inspection_reason = NULL,
-                    protocol_result_content_id = $protoCid, ui_result_content_id = NULL,
-                    last_outcome_commit_position = $pos, row_version = $ver
-                WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                """;
-            upd.Parameters.AddWithValue("$reason", f.NotStartedReason);
-            upd.Parameters.AddWithValue("$protoCid", (object?)protoRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$pos", pos);
-            upd.Parameters.AddWithValue("$ver", nextVersion);
-            upd.Parameters.AddWithValue("$sid", sessionId);
-            upd.Parameters.AddWithValue("$rid", f.RunId);
-            upd.Parameters.AddWithValue("$iid", f.InvocationId);
+            var upd = SessionContentCommandCache.Rent(connection, tx, """
+                    UPDATE tool_call
+                    SET lifecycle = 'Settled', outcome = 'KnownNotStarted', business_succeeded = NULL,
+                        not_started_reason = $reason, pending_inspection_reason = NULL,
+                        protocol_result_content_id = $protoCid, ui_result_content_id = NULL,
+                        last_outcome_commit_position = $pos, row_version = $ver
+                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                    """, "$reason", "$protoCid", "$pos", "$ver", "$sid", "$rid", "$iid");
+            upd[0] = f.NotStartedReason;
+            upd[1] = (object?)protoRef?.ContentId ?? DBNull.Value;
+            upd[2] = pos;
+            upd[3] = nextVersion;
+            upd[4] = sessionId;
+            upd[5] = f.RunId;
+            upd[6] = f.InvocationId;
             upd.ExecuteNonQuery();
         }
 
@@ -449,6 +482,7 @@ internal sealed partial class SessionContentIncrementalStore
             InsertMcpObservationControlEvent(connection, tx, sessionId, pos, obsIdx, f.McpObservationEventId,
                                              f.RunId, f.InvocationId, f.McpObservationTerminal, gateCache);
         }
+
         else if (f.McpObservationTerminal is not null)
         {
             if (string.IsNullOrWhiteSpace(f.McpObservationEventId))
@@ -464,14 +498,22 @@ internal sealed partial class SessionContentIncrementalStore
             InsertMcpObservationControlEvent(connection, tx, sessionId, pos, obsIdx, f.McpObservationEventId,
                                              f.RunId, f.InvocationId, f.McpObservationTerminal, gateCache);
         }
+
+        txState.SetToolCall(f.RunId, tc with
+        {
+            Lifecycle = SessionContentToolLifecycle.Settled,
+            Outcome = SessionContentToolOutcome.KnownNotStarted,
+            RowVersion = nextVersion
+        });
     }
 
     private static void ApplySettleConfirmedResult(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, SettleToolConfirmedResultFact f, ref SessionRowState sessionState, SessionGateCache gateCache)
+        long writtenUtcMs, SettleToolConfirmedResultFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
+        InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
-        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
+        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId, txState);
         VerifyToolTurn(tc, f.TurnId);
 
         if (tc.Lifecycle == SessionContentToolLifecycle.Settled)
@@ -491,6 +533,7 @@ internal sealed partial class SessionContentIncrementalStore
                     SessionContentErrorCategory.IdentityOrOwnershipConflict,
                     $"Invocation '{f.InvocationId}' is missing required MCP image-observation intent.");
         }
+
         else if (tc.Lifecycle is not (SessionContentToolLifecycle.Prepared or SessionContentToolLifecycle.Authorized))
         {
             throw new SessionContentStoreException(
@@ -506,41 +549,39 @@ internal sealed partial class SessionContentIncrementalStore
 
         var owner = SessionContentBlobStore.FormatToolInvocationOwner(f.RunId, f.InvocationId);
         var (protoRef, uiRef) = SessionContentBlobStore.PutToolResults(
-            connection, tx, sessionId, f.RunId, f.InvocationId, f.ProtocolResultText, f.UiResultText, writtenUtcMs);
+            connection, tx, sessionId, f.RunId, f.InvocationId, f.ProtocolResultText, f.UiResultText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
         var stdoutRef = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.ToolStdout, owner, f.StdoutText, writtenUtcMs);
+            connection, tx, sessionId, SessionContentSourceScope.ToolStdout, owner, f.StdoutText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
         var stderrRef = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.ToolStderr, owner, f.StderrText, writtenUtcMs);
+            connection, tx, sessionId, SessionContentSourceScope.ToolStderr, owner, f.StderrText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
 
         InsertPatchFiles(connection, tx, sessionId, f.RunId, f.InvocationId, f.PatchFiles, writtenUtcMs);
 
         var nextVersion = tc.RowVersion + 1;
-        using (var upd = connection.CreateCommand())
         {
-            upd.Transaction = tx;
-            upd.CommandText = """
-                UPDATE tool_call
-                SET lifecycle = 'Settled', outcome = 'ConfirmedResult', business_succeeded = $ok,
-                    pending_inspection_reason = NULL,
-                    protocol_result_content_id = $protoCid, ui_result_content_id = $uiCid,
-                    stdout_content_id = $outCid, stderr_content_id = $errCid,
-                    exit_code = $exitCode, timed_out = $timedOut, output_truncated = $trunc,
-                    last_outcome_commit_position = $pos, row_version = $ver
-                WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                """;
-            upd.Parameters.AddWithValue("$ok", f.Succeeded ? 1 : 0);
-            upd.Parameters.AddWithValue("$protoCid", (object?)protoRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$uiCid", (object?)uiRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$outCid", (object?)stdoutRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$errCid", (object?)stderrRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$exitCode", (object?)f.ExitCode ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$timedOut", f.TimedOut ? 1 : 0);
-            upd.Parameters.AddWithValue("$trunc", f.OutputTruncated ? 1 : 0);
-            upd.Parameters.AddWithValue("$pos", pos);
-            upd.Parameters.AddWithValue("$ver", nextVersion);
-            upd.Parameters.AddWithValue("$sid", sessionId);
-            upd.Parameters.AddWithValue("$rid", f.RunId);
-            upd.Parameters.AddWithValue("$iid", f.InvocationId);
+            var upd = SessionContentCommandCache.Rent(connection, tx, """
+                    UPDATE tool_call
+                    SET lifecycle = 'Settled', outcome = 'ConfirmedResult', business_succeeded = $ok,
+                        pending_inspection_reason = NULL,
+                        protocol_result_content_id = $protoCid, ui_result_content_id = $uiCid,
+                        stdout_content_id = $outCid, stderr_content_id = $errCid,
+                        exit_code = $exitCode, timed_out = $timedOut, output_truncated = $trunc,
+                        last_outcome_commit_position = $pos, row_version = $ver
+                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                    """, "$ok", "$protoCid", "$uiCid", "$outCid", "$errCid", "$exitCode", "$timedOut", "$trunc", "$pos", "$ver", "$sid", "$rid", "$iid");
+            upd[0] = f.Succeeded ? 1 : 0;
+            upd[1] = (object?)protoRef?.ContentId ?? DBNull.Value;
+            upd[2] = (object?)uiRef?.ContentId ?? DBNull.Value;
+            upd[3] = (object?)stdoutRef?.ContentId ?? DBNull.Value;
+            upd[4] = (object?)stderrRef?.ContentId ?? DBNull.Value;
+            upd[5] = (object?)f.ExitCode ?? DBNull.Value;
+            upd[6] = f.TimedOut ? 1 : 0;
+            upd[7] = f.OutputTruncated ? 1 : 0;
+            upd[8] = pos;
+            upd[9] = nextVersion;
+            upd[10] = sessionId;
+            upd[11] = f.RunId;
+            upd[12] = f.InvocationId;
             upd.ExecuteNonQuery();
         }
 
@@ -569,6 +610,7 @@ internal sealed partial class SessionContentIncrementalStore
             InsertMcpObservationControlEvent(connection, tx, sessionId, pos, obsIdx, f.McpObservationEventId,
                                              f.RunId, f.InvocationId, f.McpObservationTerminal, gateCache);
         }
+
         else if (f.McpObservationTerminal is not null)
         {
             if (string.IsNullOrWhiteSpace(f.McpObservationEventId))
@@ -584,14 +626,22 @@ internal sealed partial class SessionContentIncrementalStore
             InsertMcpObservationControlEvent(connection, tx, sessionId, pos, obsIdx, f.McpObservationEventId,
                                              f.RunId, f.InvocationId, f.McpObservationTerminal, gateCache);
         }
+
+        txState.SetToolCall(f.RunId, tc with
+        {
+            Lifecycle = SessionContentToolLifecycle.Settled,
+            Outcome = SessionContentToolOutcome.ConfirmedResult,
+            RowVersion = nextVersion
+        });
     }
 
     private static void ApplySettleUnknownResult(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, SettleToolUnknownResultFact f, ref SessionRowState sessionState, SessionGateCache gateCache)
+        long writtenUtcMs, SettleToolUnknownResultFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
+        InTransactionWriteState txState)
     {
-        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState);
-        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId);
+        RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
+        var tc = ReadToolCallRow(connection, tx, sessionId, f.RunId, f.InvocationId, txState);
         VerifyToolTurn(tc, f.TurnId);
 
         if (tc.Lifecycle != SessionContentToolLifecycle.IntentCommitted || !tc.HasDurableIntent)
@@ -610,41 +660,39 @@ internal sealed partial class SessionContentIncrementalStore
 
         var owner = SessionContentBlobStore.FormatToolInvocationOwner(f.RunId, f.InvocationId);
         var (protoRef, uiRef) = SessionContentBlobStore.PutToolResults(
-            connection, tx, sessionId, f.RunId, f.InvocationId, f.ProtocolResultText, f.UiResultText, writtenUtcMs);
+            connection, tx, sessionId, f.RunId, f.InvocationId, f.ProtocolResultText, f.UiResultText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
         var stdoutRef = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.ToolStdout, owner, f.StdoutText, writtenUtcMs);
+            connection, tx, sessionId, SessionContentSourceScope.ToolStdout, owner, f.StdoutText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
         var stderrRef = SessionContentBlobStore.PutOrShare(
-            connection, tx, sessionId, SessionContentSourceScope.ToolStderr, owner, f.StderrText, writtenUtcMs);
+            connection, tx, sessionId, SessionContentSourceScope.ToolStderr, owner, f.StderrText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
 
         InsertPatchFiles(connection, tx, sessionId, f.RunId, f.InvocationId, f.PatchFiles, writtenUtcMs);
 
         var nextVersion = tc.RowVersion + 1;
-        using (var upd = connection.CreateCommand())
         {
-            upd.Transaction = tx;
-            upd.CommandText = """
-                UPDATE tool_call
-                SET lifecycle = 'Settled', outcome = 'UnknownResult', business_succeeded = $ok,
-                    pending_inspection_reason = $reason,
-                    protocol_result_content_id = $protoCid, ui_result_content_id = $uiCid,
-                    stdout_content_id = $outCid, stderr_content_id = $errCid,
-                    output_incomplete = $outInc, output_warning = $warn,
-                    last_outcome_commit_position = $pos, row_version = $ver
-                WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                """;
-            upd.Parameters.AddWithValue("$ok", f.Succeeded is null ? DBNull.Value : (f.Succeeded.Value ? 1 : 0));
-            upd.Parameters.AddWithValue("$reason", f.Reason);
-            upd.Parameters.AddWithValue("$protoCid", (object?)protoRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$uiCid", (object?)uiRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$outCid", (object?)stdoutRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$errCid", (object?)stderrRef?.ContentId ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$outInc", (f.ExecutionIncomplete || f.OutputIncomplete) ? 1 : 0);
-            upd.Parameters.AddWithValue("$warn", (object?)f.OutputWarning ?? DBNull.Value);
-            upd.Parameters.AddWithValue("$pos", pos);
-            upd.Parameters.AddWithValue("$ver", nextVersion);
-            upd.Parameters.AddWithValue("$sid", sessionId);
-            upd.Parameters.AddWithValue("$rid", f.RunId);
-            upd.Parameters.AddWithValue("$iid", f.InvocationId);
+            var upd = SessionContentCommandCache.Rent(connection, tx, """
+                    UPDATE tool_call
+                    SET lifecycle = 'Settled', outcome = 'UnknownResult', business_succeeded = $ok,
+                        pending_inspection_reason = $reason,
+                        protocol_result_content_id = $protoCid, ui_result_content_id = $uiCid,
+                        stdout_content_id = $outCid, stderr_content_id = $errCid,
+                        output_incomplete = $outInc, output_warning = $warn,
+                        last_outcome_commit_position = $pos, row_version = $ver
+                    WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
+                    """, "$ok", "$reason", "$protoCid", "$uiCid", "$outCid", "$errCid", "$outInc", "$warn", "$pos", "$ver", "$sid", "$rid", "$iid");
+            upd[0] = f.Succeeded is null ? DBNull.Value : (f.Succeeded.Value ? 1 : 0);
+            upd[1] = f.Reason;
+            upd[2] = (object?)protoRef?.ContentId ?? DBNull.Value;
+            upd[3] = (object?)uiRef?.ContentId ?? DBNull.Value;
+            upd[4] = (object?)stdoutRef?.ContentId ?? DBNull.Value;
+            upd[5] = (object?)stderrRef?.ContentId ?? DBNull.Value;
+            upd[6] = (f.ExecutionIncomplete || f.OutputIncomplete) ? 1 : 0;
+            upd[7] = (object?)f.OutputWarning ?? DBNull.Value;
+            upd[8] = pos;
+            upd[9] = nextVersion;
+            upd[10] = sessionId;
+            upd[11] = f.RunId;
+            upd[12] = f.InvocationId;
             upd.ExecuteNonQuery();
         }
 
@@ -671,29 +719,34 @@ internal sealed partial class SessionContentIncrementalStore
             InsertMcpObservationControlEvent(connection, tx, sessionId, pos, obsIdx, f.McpObservationEventId,
                                              f.RunId, f.InvocationId, f.McpObservationTerminal, gateCache);
         }
+
+        txState.SetToolCall(f.RunId, tc with
+        {
+            Lifecycle = SessionContentToolLifecycle.Settled,
+            Outcome = SessionContentToolOutcome.UnknownResult,
+            RowVersion = nextVersion
+        });
     }
 
     private static void InsertToolCallEvent(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, int evIdx,
         string eventId, string runId, string invocationId, string eventKind, string outcomeAfter, string payloadJson)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             INSERT INTO tool_call_event (
                 session_id, commit_position, event_index, event_id, run_id, invocation_id,
                 event_kind, outcome_after, payload_json
             ) VALUES ($sid, $pos, $eidx, $eid, $rid, $iid, $kind, $out, $payload);
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$pos", pos);
-        cmd.Parameters.AddWithValue("$eidx", evIdx);
-        cmd.Parameters.AddWithValue("$eid", eventId);
-        cmd.Parameters.AddWithValue("$rid", runId);
-        cmd.Parameters.AddWithValue("$iid", invocationId);
-        cmd.Parameters.AddWithValue("$kind", eventKind);
-        cmd.Parameters.AddWithValue("$out", outcomeAfter);
-        cmd.Parameters.AddWithValue("$payload", payloadJson);
+            """, "$sid", "$pos", "$eidx", "$eid", "$rid", "$iid", "$kind", "$out", "$payload");
+        cmd[0] = sessionId;
+        cmd[1] = pos;
+        cmd[2] = evIdx;
+        cmd[3] = eventId;
+        cmd[4] = runId;
+        cmd[5] = invocationId;
+        cmd[6] = eventKind;
+        cmd[7] = outcomeAfter;
+        cmd[8] = payloadJson;
         cmd.ExecuteNonQuery();
     }
 
@@ -711,7 +764,7 @@ internal sealed partial class SessionContentIncrementalStore
                                                        $"Patch file at index {i} has empty TargetPath.");
             var diffOwner = $"{SessionContentBlobStore.FormatToolInvocationOwner(runId, invocationId)}:file:{i}";
             var diffRef   = SessionContentBlobStore.PutOrShare(
-                connection, tx, sessionId, SessionContentSourceScope.ToolPatchDiff, diffOwner, pf.DiffText, writtenUtcMs);
+                connection, tx, sessionId, SessionContentSourceScope.ToolPatchDiff, diffOwner, pf.DiffText, writtenUtcMs, tombstoneVerifiedInTransaction : true);
 
             using var cmd = connection.CreateCommand();
             cmd.Transaction = tx;
@@ -751,22 +804,20 @@ internal sealed partial class SessionContentIncrementalStore
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string displayEntryId,
         long settledPos, long rowVersion, string? summary, string? primaryContentId)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             UPDATE timeline_entry
             SET last_settled_commit_position = $pos,
                 row_version = $ver,
                 summary_text = COALESCE($sum, summary_text),
                 primary_content_id = COALESCE($cid, primary_content_id)
             WHERE session_id = $sid AND display_entry_id = $did;
-            """;
-        cmd.Parameters.AddWithValue("$pos", settledPos);
-        cmd.Parameters.AddWithValue("$ver", rowVersion);
-        cmd.Parameters.AddWithValue("$sum", (object?)summary ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$cid", (object?)primaryContentId ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$did", displayEntryId);
+            """, "$pos", "$ver", "$sum", "$cid", "$sid", "$did");
+        cmd[0] = settledPos;
+        cmd[1] = rowVersion;
+        cmd[2] = summary;
+        cmd[3] = primaryContentId;
+        cmd[4] = sessionId;
+        cmd[5] = displayEntryId;
         cmd.ExecuteNonQuery();
     }
 

@@ -11,9 +11,8 @@ internal sealed partial class SessionContentIncrementalStore
     private static void ApplyStartTurnWithUserMessage(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
         long writtenUtcMs, StartTurnWithUserMessageFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
-        InTransactionWriteState? txState = null)
+        InTransactionWriteState txState)
     {
-        txState ??= new InTransactionWriteState();
         var expectedTurnOrder = ReadNextTurnOrder(connection, tx, sessionId);
         if (f.TurnOrder != expectedTurnOrder)
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
@@ -108,9 +107,8 @@ internal sealed partial class SessionContentIncrementalStore
     private static void ApplyStartRun(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos,
         long writtenUtcMs, StartRunFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
-        InTransactionWriteState? txState = null)
+        InTransactionWriteState txState)
     {
-        txState ??= new InTransactionWriteState();
         if (sessionState.ActiveRunId is not null)
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
@@ -158,9 +156,8 @@ internal sealed partial class SessionContentIncrementalStore
     private static void ApplyAppendProtocolMessage(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
         long writtenUtcMs, AppendProtocolMessageFact f, ref SessionRowState sessionState, int? activeRunUnsettledCount,
-        SessionGateCache gateCache, InTransactionWriteState? txState = null)
+        SessionGateCache gateCache, InTransactionWriteState txState)
     {
-        txState ??= new InTransactionWriteState();
         if (f.Role is "Assistant" or "Tool")
         {
             if (string.IsNullOrWhiteSpace(f.RunId))
@@ -362,9 +359,8 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static void ApplyFinishRun(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
-        long writtenUtcMs, FinishRunFact f, ref SessionRowState sessionState, InTransactionWriteState? txState = null)
+        long writtenUtcMs, FinishRunFact f, ref SessionRowState sessionState, InTransactionWriteState txState)
     {
-        txState ??= new InTransactionWriteState();
         RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
         if (string.IsNullOrWhiteSpace(f.Status))
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
@@ -413,9 +409,8 @@ internal sealed partial class SessionContentIncrementalStore
     private static void ApplyRecoverSession(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
         RecoverSessionFact f, ref SessionRowState sessionState, SessionGateCache gateCache,
-        InTransactionWriteState? txState = null)
+        InTransactionWriteState txState)
     {
-        txState ??= new InTransactionWriteState();
         if (string.IsNullOrWhiteSpace(f.Reason))
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
                                                    "Recovery reason cannot be empty.");

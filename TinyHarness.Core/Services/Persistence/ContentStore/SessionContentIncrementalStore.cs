@@ -680,59 +680,60 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         SessionGateCache                  gateCache)
     {
         var nextEventIndex = 0;
+        var txState        = new InTransactionWriteState();
 
         foreach (var fact in facts)
         {
             switch (fact)
             {
                 case StartTurnWithUserMessageFact f :
-                    ApplyStartTurnWithUserMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache);
+                    ApplyStartTurnWithUserMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache, txState);
                     if (f.InitialRunId is not null) activeRunUnsettledCount = 0;
                     break;
                 case StartRunFact f :
-                    ApplyStartRun(connection, tx, sessionId, commitPosition, writtenUtcMs, f, ref sessionState, gateCache);
+                    ApplyStartRun(connection, tx, sessionId, commitPosition, writtenUtcMs, f, ref sessionState, gateCache, txState);
                     activeRunUnsettledCount = 0;
                     break;
                 case DeclareToolCallFact f :
-                    ApplyDeclareToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState);
+                    ApplyDeclareToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, txState);
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount++;
                     break;
                 case PrepareToolCallFact f :
-                    ApplyPrepareToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, f, ref sessionState);
+                    ApplyPrepareToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, f, ref sessionState, txState);
                     break;
                 case FailToolPreparationFact f :
-                    ApplyFailToolPreparation(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState);
+                    ApplyFailToolPreparation(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, txState);
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount = Math.Max(0, activeRunUnsettledCount.Value - 1);
                     break;
                 case AuthorizeToolCallFact f :
-                    ApplyAuthorizeToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState);
+                    ApplyAuthorizeToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, txState);
                     if (f.Status == SessionContentAuthorizationStatus.ExplicitlyDenied && activeRunUnsettledCount is not null)
                         activeRunUnsettledCount = Math.Max(0, activeRunUnsettledCount.Value - 1);
                     break;
                 case CommitExecutionIntentFact f :
-                    ApplyCommitExecutionIntent(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache);
+                    ApplyCommitExecutionIntent(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache, txState);
                     break;
                 case SettleToolKnownNotStartedFact f :
-                    ApplySettleKnownNotStarted(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache);
+                    ApplySettleKnownNotStarted(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache, txState);
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount = Math.Max(0, activeRunUnsettledCount.Value - 1);
                     break;
                 case SettleToolConfirmedResultFact f :
-                    ApplySettleConfirmedResult(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache);
+                    ApplySettleConfirmedResult(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache, txState);
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount = Math.Max(0, activeRunUnsettledCount.Value - 1);
                     break;
                 case SettleToolUnknownResultFact f :
-                    ApplySettleUnknownResult(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache);
+                    ApplySettleUnknownResult(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache, txState);
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount = Math.Max(0, activeRunUnsettledCount.Value - 1);
                     break;
                 case AppendProtocolMessageFact f :
-                    ApplyAppendProtocolMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, activeRunUnsettledCount, gateCache);
+                    ApplyAppendProtocolMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, activeRunUnsettledCount, gateCache, txState);
                     break;
                 case FinishRunFact f :
-                    ApplyFinishRun(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState);
+                    ApplyFinishRun(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, txState);
                     activeRunUnsettledCount = 0;
                     break;
                 case RecoverSessionFact f :
-                    ApplyRecoverSession(connection, tx, sessionId, commitPosition, ref nextEventIndex, f, ref sessionState, gateCache);
+                    ApplyRecoverSession(connection, tx, sessionId, commitPosition, ref nextEventIndex, f, ref sessionState, gateCache, txState);
                     activeRunUnsettledCount = 0;
                     break;
                 case AcknowledgeInspectionFact f :
