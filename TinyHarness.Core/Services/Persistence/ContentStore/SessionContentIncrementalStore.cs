@@ -54,6 +54,18 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
     internal SessionContentDatabase Database => _database;
 
     /// <summary>
+    ///     <para>当前已打开的活跃连接（未打开时为 <c>null</c>）；仅供隔离诊断探针挂载原生 profiling。</para>
+    ///     <para>The currently open active connection, or null when not yet opened; used only by isolated diagnostic probes for native profiling.</para>
+    /// </summary>
+    internal SqliteConnection? ActiveConnectionForDiagnostics => _activeConnection;
+
+    /// <summary>
+    ///     <para>可选的单次提交分段计时接收器；仅由隔离性能诊断探针设置，正常存储操作保持 <c>null</c>。</para>
+    ///     <para>Optional per-commit stage-timing sink set only by isolated performance probes; null during normal operation.</para>
+    /// </summary>
+    internal SessionContentCommitStageTimings? CommitStageTimings { get; set; }
+
+    /// <summary>
     ///     <para>写入器是否因不确定提交结果或事务中取消而进入毒化停写态。</para>
     ///     <para>Whether this writer is poisoned after an uncertain commit outcome or mid-commit cancellation.</para>
     /// </summary>
@@ -145,7 +157,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         try
         {
             var connection = await EnsureActiveConnectionAsync(cancellationToken).ConfigureAwait(false);
-            using var tx   = _database.BeginVerifiedV3WriteTransaction(connection);
+            using var tx   = _database.BeginVerifiedV3WriteTransaction(connection, stageTimings : null, cancellationToken);
             using var cmd  = connection.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
@@ -192,6 +204,10 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         Action<SqliteConnection, SqliteTransaction>? beforeCommitFaultHook = null,
         Action?                                      afterCommitUncertainHook = null)
     {
+        var stageClock = CommitStageTimings;
+        stageClock?.Reset();
+        var stageStart = System.Diagnostics.Stopwatch.GetTimestamp();
+
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureNotPoisoned();
@@ -214,9 +230,15 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         var canonicalPayload   = BuildCanonicalBatchPayload(frozenRequest);
         var expectedPayloadSha = SessionContentBatchCommitter.ComputeSha256Hex(canonicalPayload);
 
+        if (stageClock is not null)
+            stageClock.PrepareTicks = System.Diagnostics.Stopwatch.GetTimestamp() - stageStart;
+
         try
         {
+            var gateStart = System.Diagnostics.Stopwatch.GetTimestamp();
             await _connectionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (stageClock is not null)
+                stageClock.GateWaitTicks = System.Diagnostics.Stopwatch.GetTimestamp() - gateStart;
         }
         catch (OperationCanceledException oce)
         {
@@ -233,13 +255,24 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         try
         {
             EnsureNotPoisoned();
+            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var connection = await EnsureActiveConnectionAsync(cancellationToken).ConfigureAwait(false);
-            using var tx   = _database.BeginVerifiedV3WriteTransaction(connection);
+            using var tx   = _database.BeginVerifiedV3WriteTransaction(connection, stageClock, cancellationToken);
+            var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             var gateCache  = RefreshGateCacheForDataVersion(connection, tx, frozenRequest.SessionId);
+            var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            if (stageClock is not null)
+            {
+                stageClock.OpenAndBeginTicks = t1 - t0;
+                stageClock.DataVersionTicks  = t2 - t1;
+            }
 
             // 1. 先检查已有 CommitId 重放（含 ExpectedParentPosition、槽与五类事实双向校验）。
             var existingReplay = SessionContentBatchCommitter.TryVerifyExistingBatchReplayInTransaction(
                 connection, tx, frozenRequest.SessionId, frozenRequest.CommitId, expectedSlotCount, expectedPayloadSha);
+            if (stageClock is not null)
+                stageClock.ReplayPrecheckTicks = System.Diagnostics.Stopwatch.GetTimestamp() - t2;
             if (existingReplay is not null)
             {
                 if (frozenRequest.ExpectedParentPosition is { } expectedParent &&
@@ -252,6 +285,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
             }
 
             // 2. 新提交核对提交头与 ExpectedParentPosition（乐观并发父位置竞争检查）。
+            var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
             var sessionRow = ReadSessionRow(connection, tx, frozenRequest.SessionId);
             if (frozenRequest.ExpectedParentPosition is { } parentPos &&
                 sessionRow.LastCommitPosition != parentPos)
@@ -260,18 +294,48 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     $"Parent commit position conflict for session '{frozenRequest.SessionId}': expected {parentPos}, actual {sessionRow.LastCommitPosition}.");
 
             var activeUnsettled = ResolveInitialUnsettledCount(connection, tx, frozenRequest.SessionId, sessionRow);
-            receipt = SessionContentBatchCommitter.CommitBatchInTransaction(
+            var t4 = System.Diagnostics.Stopwatch.GetTimestamp();
+            long writeFactsTicks = 0;
+            receipt = SessionContentBatchCommitter.CommitNewBatchPrecheckedInTransaction(
                 connection,
                 tx,
                 frozenRequest.SessionId,
                 frozenRequest.CommitId,
                 expectedSlotCount,
                 canonicalPayload,
+                expectedPayloadSha,
                 frozenRequest.WrittenUtcMs,
-                (c, t, pos) => ApplyIncrementalFacts(c, t, frozenRequest.SessionId, pos, frozenRequest.WrittenUtcMs,
-                                                     frozenRequest.Facts, ref sessionRow, ref activeUnsettled, gateCache));
+                sessionRow.LastCommitPosition,
+                (c, t, pos) =>
+                {
+                    if (stageClock is null)
+                    {
+                        ApplyIncrementalFacts(c, t, frozenRequest.SessionId, pos, frozenRequest.WrittenUtcMs,
+                                              frozenRequest.Facts, ref sessionRow, ref activeUnsettled, gateCache);
+                        return;
+                    }
 
-            beforeCommitFaultHook?.Invoke(connection, tx);
+                    var wf0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    ApplyIncrementalFacts(c, t, frozenRequest.SessionId, pos, frozenRequest.WrittenUtcMs,
+                                          frozenRequest.Facts, ref sessionRow, ref activeUnsettled, gateCache);
+                    writeFactsTicks = System.Diagnostics.Stopwatch.GetTimestamp() - wf0;
+                });
+            var t5 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            if (stageClock is not null)
+            {
+                stageClock.SessionAndParentTicks = t4 - t3;
+                stageClock.CommitBodyTicks       = t5 - t4;
+                stageClock.WriteFactsTicks       = writeFactsTicks;
+            }
+
+            if (beforeCommitFaultHook is not null)
+            {
+                var hookStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                beforeCommitFaultHook(connection, tx);
+                if (stageClock is not null)
+                    stageClock.BeforeCommitHookTicks = System.Diagnostics.Stopwatch.GetTimestamp() - hookStart;
+            }
 
             if (cancellationToken.IsCancellationRequested)
                 throw new SessionContentStoreException(
@@ -279,9 +343,17 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     $"Commit '{frozenRequest.CommitId}' was cancelled during execution before commit.");
 
             enteredCommitPhase = true;
+            var txCommitStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (stageClock is not null)
+                stageClock.TxCommitStartTimestamp = txCommitStart;
             try
             {
                 tx.Commit();
+                if (stageClock is not null)
+                {
+                    stageClock.TxCommitEndTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+                    stageClock.TxCommitTicks = stageClock.TxCommitEndTimestamp - txCommitStart;
+                }
                 committed = true;
                 _unsettledCache = sessionRow.ActiveRunId is not null && activeUnsettled is not null
                     ? (frozenRequest.SessionId, sessionRow.ActiveRunId, receipt.CommitPosition, activeUnsettled.Value)
@@ -307,6 +379,10 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                 MarkPoisoned();
                 CloseActiveConnectionUnsafe();
             }
+            else if (_activeConnection is { State: not System.Data.ConnectionState.Open })
+            {
+                CloseActiveConnectionUnsafe();
+            }
             throw;
         }
         catch (Exception ex)
@@ -317,7 +393,8 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                 MarkPoisoned();
                 CloseActiveConnectionUnsafe();
             }
-            else if (ex is SqliteException or IOException)
+            else if (ex is SqliteException or IOException or AggregateException ||
+                     _activeConnection is { State: not System.Data.ConnectionState.Open })
             {
                 CloseActiveConnectionUnsafe();
             }
@@ -499,9 +576,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
     private SessionGateCache RefreshGateCacheForDataVersion(
         SqliteConnection connection, SqliteTransaction tx, string sessionId)
     {
-        using var dvCmd = connection.CreateCommand();
-        dvCmd.Transaction = tx;
-        dvCmd.CommandText = "PRAGMA data_version;";
+        var dvCmd = SessionContentCommandCache.Rent(connection, tx, "PRAGMA data_version;");
         var dv = Convert.ToInt64(dvCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
 
         if (_gateCache.TryGetValue(sessionId, out var existing) && existing.DataVersion == dv)
@@ -584,14 +659,12 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
             cached.CommitPos == sessionState.LastCommitPosition)
             return cached.UnsettledCount;
 
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             SELECT COUNT(*) FROM tool_call
             WHERE session_id = $sid AND run_id = $rid AND lifecycle != 'Settled';
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$rid", sessionState.ActiveRunId);
+            """, "$sid", "$rid");
+        cmd[0] = sessionId;
+        cmd[1] = sessionState.ActiveRunId;
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
@@ -703,6 +776,28 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         int     CompleteProtocolBoundary,
         long    AcknowledgedThroughCommitPosition,
         string? ActiveRunId);
+
+    private sealed class InTransactionWriteState
+    {
+        public (string TurnId, string RunId)? VerifiedActiveRun;
+        public Dictionary<(string RunId, string InvocationId), ToolCallRow>? ToolCalls;
+        public int? NextProtocolIndex;
+        public OpenProtocolTail? OpenTail;
+
+        public void SetToolCall(string runId, ToolCallRow row)
+        {
+            ToolCalls ??= new Dictionary<(string, string), ToolCallRow>();
+            ToolCalls[(runId, row.InvocationId)] = row;
+        }
+
+        public bool TryGetToolCall(string runId, string invocationId, out ToolCallRow row)
+        {
+            if (ToolCalls is not null && ToolCalls.TryGetValue((runId, invocationId), out row!))
+                return true;
+            row = null!;
+            return false;
+        }
+    }
 
     private sealed record ToolCallRow(
         string                            InvocationId,

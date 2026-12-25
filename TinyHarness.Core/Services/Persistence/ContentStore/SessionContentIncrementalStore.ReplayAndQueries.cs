@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -53,15 +54,13 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static SessionRowState ReadSessionRow(SqliteConnection connection, SqliteTransaction tx, string sessionId)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             SELECT workspace_root, initial_model_id, last_commit_position,
                    complete_protocol_boundary, acknowledged_through_commit_position, active_run_id
             FROM session
             WHERE session_id = $sid;
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
+            """, "$sid");
+        cmd[0] = sessionId;
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
             throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
@@ -91,27 +90,29 @@ internal sealed partial class SessionContentIncrementalStore
     }
 
     private static ToolCallRow ReadToolCallRow(
-        SqliteConnection connection, SqliteTransaction tx, string sessionId, string runId, string invocationId)
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, string runId, string invocationId,
+        InTransactionWriteState? txState = null)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+        if (txState is not null && txState.TryGetToolCall(runId, invocationId, out var cached))
+            return cached;
+
+        var cmd = SessionContentCommandCache.Rent(connection, tx, """
             SELECT turn_id, call_id, tool_name, capability, side_effects, display_entry_id,
                    lifecycle, outcome, authorization_status, has_durable_intent,
                    requires_mcp_image_observation_intent, has_mcp_image_observation_intent, row_version
             FROM tool_call
             WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-            """;
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        cmd.Parameters.AddWithValue("$rid", runId);
-        cmd.Parameters.AddWithValue("$iid", invocationId);
+            """, "$sid", "$rid", "$iid");
+        cmd[0] = sessionId;
+        cmd[1] = runId;
+        cmd[2] = invocationId;
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
             throw new SessionContentStoreException(
                 SessionContentErrorCategory.IdentityOrOwnershipConflict,
                 $"Unknown tool invocation ({sessionId}, {runId}, {invocationId}).");
 
-        return new ToolCallRow(
+        var row = new ToolCallRow(
             invocationId,
             reader.GetString(0),
             reader.GetString(1),
@@ -126,6 +127,8 @@ internal sealed partial class SessionContentIncrementalStore
             reader.GetInt32(10) == 1,
             reader.GetInt32(11) == 1,
             reader.GetInt64(12));
+        txState?.SetToolCall(runId, row);
+        return row;
     }
 
     private static IReadOnlyList<SessionContentRunSnapshot> ReadRunSnapshots(
@@ -526,246 +529,267 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static string BuildCanonicalBatchPayload(SessionContentBatchRequest request)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendField(hash, CanonicalBatchDomain);
-        AppendField(hash, request.SessionId);
-        AppendField(hash, request.ExpectedParentPosition?.ToString(CultureInfo.InvariantCulture) ?? "<any>");
-        AppendField(hash, request.Facts.Count.ToString(CultureInfo.InvariantCulture));
+        var buffer = new ArrayBufferWriter<byte>(4096);
+        AppendField(buffer, CanonicalBatchDomain);
+        AppendField(buffer, request.SessionId);
+        AppendField(buffer, request.ExpectedParentPosition?.ToString(CultureInfo.InvariantCulture) ?? "<any>");
+        AppendField(buffer, request.Facts.Count.ToString(CultureInfo.InvariantCulture));
 
         foreach (var fact in request.Facts)
         {
-            AppendField(hash, fact.GetType().Name);
+            AppendField(buffer, fact.GetType().Name);
             switch (fact)
             {
                 case StartTurnWithUserMessageFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.TurnOrder.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.UserText);
-                    AppendField(hash, f.MessageId);
-                    AppendField(hash, f.ProtocolIndex.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.DisplayEntryId);
-                    AppendField(hash, f.EventId);
-                    AppendNullableField(hash, f.InitialRunId);
-                    AppendNullableField(hash, f.InitialRunOrder?.ToString(CultureInfo.InvariantCulture));
-                    AppendNullableField(hash, f.InitialModelSelectionRevision?.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.TurnOrder.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.UserText);
+                    AppendField(buffer, f.MessageId);
+                    AppendField(buffer, f.ProtocolIndex.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.DisplayEntryId);
+                    AppendField(buffer, f.EventId);
+                    AppendNullableField(buffer, f.InitialRunId);
+                    AppendNullableField(buffer, f.InitialRunOrder?.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.InitialModelSelectionRevision?.ToString(CultureInfo.InvariantCulture));
                     break;
                 case StartRunFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.RunOrder.ToString(CultureInfo.InvariantCulture));
-                    AppendNullableField(hash, f.ModelSelectionRevision?.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.RunOrder.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.ModelSelectionRevision?.ToString(CultureInfo.InvariantCulture));
                     break;
                 case DeclareToolCallFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendField(hash, f.CallId);
-                    AppendField(hash, f.DeclarationOrdinal.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.RoundIndex.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.ToolName);
-                    AppendField(hash, f.DisplayEntryId);
-                    AppendNullableField(hash, f.ArgumentsJson);
-                    AppendField(hash, f.EventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendField(buffer, f.CallId);
+                    AppendField(buffer, f.DeclarationOrdinal.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.RoundIndex.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.ToolName);
+                    AppendField(buffer, f.DisplayEntryId);
+                    AppendNullableField(buffer, f.ArgumentsJson);
+                    AppendField(buffer, f.EventId);
                     break;
                 case PrepareToolCallFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendField(hash, f.CallId);
-                    AppendField(hash, f.ToolName);
-                    AppendField(hash, f.Capability);
-                    AppendField(hash, f.Summary);
-                    AppendField(hash, f.RequiresMcpImageObservationIntent ? "1" : "0");
-                    AppendField(hash, f.EventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendField(buffer, f.CallId);
+                    AppendField(buffer, f.ToolName);
+                    AppendField(buffer, f.Capability);
+                    AppendField(buffer, f.Summary);
+                    AppendField(buffer, f.RequiresMcpImageObservationIntent ? "1" : "0");
+                    AppendField(buffer, f.EventId);
                     break;
                 case FailToolPreparationFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendField(hash, f.PreparationError);
-                    AppendNullableField(hash, f.ProtocolExplanationText);
-                    AppendField(hash, f.EventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendField(buffer, f.PreparationError);
+                    AppendNullableField(buffer, f.ProtocolExplanationText);
+                    AppendField(buffer, f.EventId);
                     break;
                 case AuthorizeToolCallFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendField(hash, f.Status.ToString());
-                    AppendField(hash, f.Outcome);
-                    AppendNullableField(hash, f.DeniedReason);
-                    AppendNullableField(hash, f.ProtocolExplanationText);
-                    AppendField(hash, f.EventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendField(buffer, f.Status.ToString());
+                    AppendField(buffer, f.Outcome);
+                    AppendNullableField(buffer, f.DeniedReason);
+                    AppendNullableField(buffer, f.ProtocolExplanationText);
+                    AppendField(buffer, f.EventId);
                     break;
                 case CommitExecutionIntentFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendField(hash, f.CallId);
-                    AppendField(hash, f.ToolName);
-                    AppendNullableField(hash, f.Capability);
-                    AppendField(hash, f.CompleteProtocolBoundary.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.PendingInspectionReason);
-                    AppendField(hash, f.EventId);
-                    AppendMcpObservation(hash, f.McpImageObservationIntent, f.McpObservationEventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendField(buffer, f.CallId);
+                    AppendField(buffer, f.ToolName);
+                    AppendNullableField(buffer, f.Capability);
+                    AppendField(buffer, f.CompleteProtocolBoundary.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.PendingInspectionReason);
+                    AppendField(buffer, f.EventId);
+                    AppendMcpObservation(buffer, f.McpImageObservationIntent, f.McpObservationEventId);
                     break;
                 case SettleToolKnownNotStartedFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendField(hash, f.NotStartedReason);
-                    AppendNullableField(hash, f.ProtocolExplanationText);
-                    AppendField(hash, f.EventId);
-                    AppendMcpObservation(hash, f.McpObservationTerminal, f.McpObservationEventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendField(buffer, f.NotStartedReason);
+                    AppendNullableField(buffer, f.ProtocolExplanationText);
+                    AppendField(buffer, f.EventId);
+                    AppendMcpObservation(buffer, f.McpObservationTerminal, f.McpObservationEventId);
                     break;
                 case SettleToolConfirmedResultFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendField(hash, f.Succeeded ? "1" : "0");
-                    AppendNullableField(hash, f.ProtocolResultText);
-                    AppendNullableField(hash, f.UiResultText);
-                    AppendNullableField(hash, f.StdoutText);
-                    AppendNullableField(hash, f.StderrText);
-                    AppendNullableField(hash, f.ExitCode?.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.TimedOut ? "1" : "0");
-                    AppendField(hash, f.OutputTruncated ? "1" : "0");
-                    AppendPatchFiles(hash, f.PatchFiles);
-                    AppendField(hash, f.EventId);
-                    AppendMcpObservation(hash, f.McpObservationTerminal, f.McpObservationEventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendField(buffer, f.Succeeded ? "1" : "0");
+                    AppendNullableField(buffer, f.ProtocolResultText);
+                    AppendNullableField(buffer, f.UiResultText);
+                    AppendNullableField(buffer, f.StdoutText);
+                    AppendNullableField(buffer, f.StderrText);
+                    AppendNullableField(buffer, f.ExitCode?.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.TimedOut ? "1" : "0");
+                    AppendField(buffer, f.OutputTruncated ? "1" : "0");
+                    AppendPatchFiles(buffer, f.PatchFiles);
+                    AppendField(buffer, f.EventId);
+                    AppendMcpObservation(buffer, f.McpObservationTerminal, f.McpObservationEventId);
                     break;
                 case SettleToolUnknownResultFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.InvocationId);
-                    AppendNullableField(hash, f.Succeeded is null ? null : (f.Succeeded.Value ? "1" : "0"));
-                    AppendField(hash, f.ExecutionIncomplete ? "1" : "0");
-                    AppendField(hash, f.OutputIncomplete ? "1" : "0");
-                    AppendNullableField(hash, f.OutputWarning);
-                    AppendField(hash, f.Reason);
-                    AppendNullableField(hash, f.ProtocolResultText);
-                    AppendNullableField(hash, f.UiResultText);
-                    AppendNullableField(hash, f.StdoutText);
-                    AppendNullableField(hash, f.StderrText);
-                    AppendPatchFiles(hash, f.PatchFiles);
-                    AppendField(hash, f.EventId);
-                    AppendMcpObservation(hash, f.McpObservationTerminal, f.McpObservationEventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.InvocationId);
+                    AppendNullableField(buffer, f.Succeeded is null ? null : (f.Succeeded.Value ? "1" : "0"));
+                    AppendField(buffer, f.ExecutionIncomplete ? "1" : "0");
+                    AppendField(buffer, f.OutputIncomplete ? "1" : "0");
+                    AppendNullableField(buffer, f.OutputWarning);
+                    AppendField(buffer, f.Reason);
+                    AppendNullableField(buffer, f.ProtocolResultText);
+                    AppendNullableField(buffer, f.UiResultText);
+                    AppendNullableField(buffer, f.StdoutText);
+                    AppendNullableField(buffer, f.StderrText);
+                    AppendPatchFiles(buffer, f.PatchFiles);
+                    AppendField(buffer, f.EventId);
+                    AppendMcpObservation(buffer, f.McpObservationTerminal, f.McpObservationEventId);
                     break;
                 case AppendProtocolMessageFact f :
-                    AppendNullableField(hash, f.RunId);
-                    AppendField(hash, f.MessageId);
-                    AppendField(hash, f.ProtocolIndex.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.Role);
-                    AppendNullableField(hash, f.TextContent);
-                    AppendNullableField(hash, f.ToolCallId);
-                    AppendNullableField(hash, f.ToolName);
-                    AppendField(hash, f.DeclaredToolCallIds is null ? "0" : f.DeclaredToolCallIds.Count.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.RunId);
+                    AppendField(buffer, f.MessageId);
+                    AppendField(buffer, f.ProtocolIndex.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.Role);
+                    AppendNullableField(buffer, f.TextContent);
+                    AppendNullableField(buffer, f.ToolCallId);
+                    AppendNullableField(buffer, f.ToolName);
+                    AppendField(buffer, f.DeclaredToolCallIds is null ? "0" : f.DeclaredToolCallIds.Count.ToString(CultureInfo.InvariantCulture));
                     if (f.DeclaredToolCallIds is not null)
-                        foreach (var id in f.DeclaredToolCallIds) AppendField(hash, id);
-                    AppendField(hash, f.DeclaredTools is null ? "0" : f.DeclaredTools.Count.ToString(CultureInfo.InvariantCulture));
+                        foreach (var id in f.DeclaredToolCallIds) AppendField(buffer, id);
+                    AppendField(buffer, f.DeclaredTools is null ? "0" : f.DeclaredTools.Count.ToString(CultureInfo.InvariantCulture));
                     if (f.DeclaredTools is not null)
                         foreach (var dt in f.DeclaredTools)
                         {
-                            AppendField(hash, dt.InvocationId);
-                            AppendField(hash, dt.CallId);
+                            AppendField(buffer, dt.InvocationId);
+                            AppendField(buffer, dt.CallId);
                         }
-                    AppendNullableField(hash, f.ToolInvocationId);
-                    AppendNullableField(hash, f.TurnIdForTimeline);
-                    AppendNullableField(hash, f.DisplayEntryId);
-                    AppendNullableField(hash, f.TimelineEntryKind);
-                    AppendField(hash, f.AdvanceCompleteBoundary ? "1" : "0");
-                    AppendField(hash, f.EventId);
+                    AppendNullableField(buffer, f.ToolInvocationId);
+                    AppendNullableField(buffer, f.TurnIdForTimeline);
+                    AppendNullableField(buffer, f.DisplayEntryId);
+                    AppendNullableField(buffer, f.TimelineEntryKind);
+                    AppendField(buffer, f.AdvanceCompleteBoundary ? "1" : "0");
+                    AppendField(buffer, f.EventId);
                     break;
                 case FinishRunFact f :
-                    AppendField(hash, f.TurnId);
-                    AppendField(hash, f.RunId);
-                    AppendField(hash, f.Status);
-                    AppendNullableField(hash, f.ErrorRedacted);
-                    AppendNullableField(hash, f.FinalMessageId);
-                    AppendField(hash, f.Steps.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.ToolExecutions.ToString(CultureInfo.InvariantCulture));
-                    AppendNullableField(hash, f.CompletionAuditEventId);
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.RunId);
+                    AppendField(buffer, f.Status);
+                    AppendNullableField(buffer, f.ErrorRedacted);
+                    AppendNullableField(buffer, f.FinalMessageId);
+                    AppendField(buffer, f.Steps.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.ToolExecutions.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.CompletionAuditEventId);
                     break;
                 case RecoverSessionFact f :
-                    AppendField(hash, f.PreviousRunId);
-                    AppendField(hash, f.RewoundToProtocolBoundary.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.Reason);
-                    AppendField(hash, f.EventId);
+                    AppendField(buffer, f.PreviousRunId);
+                    AppendField(buffer, f.RewoundToProtocolBoundary.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.Reason);
+                    AppendField(buffer, f.EventId);
                     break;
                 case AcknowledgeInspectionFact f :
-                    AppendField(hash, f.AcknowledgementId);
-                    AppendField(hash, f.AcknowledgedThroughCommitPosition.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.AcknowledgedUtcMs.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, f.EventId);
+                    AppendField(buffer, f.AcknowledgementId);
+                    AppendField(buffer, f.AcknowledgedThroughCommitPosition.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.AcknowledgedUtcMs.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.EventId);
                     break;
                 case RecordHostMcpImageObservationFact f :
-                    AppendNullableField(hash, f.RunId);
-                    AppendMcpObservation(hash, f.Observation, f.EventId);
+                    AppendNullableField(buffer, f.RunId);
+                    AppendMcpObservation(buffer, f.Observation, f.EventId);
                     break;
             }
         }
 
-        return Convert.ToHexStringLower(hash.GetHashAndReset());
+        return Convert.ToHexStringLower(SHA256.HashData(buffer.WrittenSpan));
     }
 
     private static void AppendMcpObservation(
-        IncrementalHash hash, SessionContentMcpImageObservationFact? obs, string? eventId)
+        ArrayBufferWriter<byte> buffer, SessionContentMcpImageObservationFact? obs, string? eventId)
     {
-        AppendField(hash, obs is null ? "0" : "1");
-        AppendNullableField(hash, eventId);
+        AppendField(buffer, obs is null ? "0" : "1");
+        AppendNullableField(buffer, eventId);
         if (obs is null) return;
-        AppendField(hash, obs.ObservationId);
-        AppendField(hash, obs.Key);
-        AppendField(hash, obs.State);
-        AppendNullableField(hash, obs.OutputText);
-        AppendNullableField(hash, obs.InputId);
-        AppendNullableField(hash, obs.AttachmentId);
-        AppendNullableField(hash, obs.Sha256);
+        AppendField(buffer, obs.ObservationId);
+        AppendField(buffer, obs.Key);
+        AppendField(buffer, obs.State);
+        AppendNullableField(buffer, obs.OutputText);
+        AppendNullableField(buffer, obs.InputId);
+        AppendNullableField(buffer, obs.AttachmentId);
+        AppendNullableField(buffer, obs.Sha256);
     }
 
-    private static void AppendPatchFiles(IncrementalHash hash, IReadOnlyList<SessionContentPatchFileInput>? files)
+    private static void AppendPatchFiles(ArrayBufferWriter<byte> buffer, IReadOnlyList<SessionContentPatchFileInput>? files)
     {
-        AppendField(hash, files is null ? "0" : files.Count.ToString(CultureInfo.InvariantCulture));
+        AppendField(buffer, files is null ? "0" : files.Count.ToString(CultureInfo.InvariantCulture));
         if (files is null) return;
         foreach (var pf in files)
         {
-            AppendField(hash, pf.TargetPath);
-            AppendField(hash, pf.Operation.ToString());
-            AppendField(hash, pf.State.ToString());
-            AppendNullableField(hash, pf.DiffText);
+            AppendField(buffer, pf.TargetPath);
+            AppendField(buffer, pf.Operation.ToString());
+            AppendField(buffer, pf.State.ToString());
+            AppendNullableField(buffer, pf.DiffText);
         }
     }
 
-    private static void AppendNullableField(IncrementalHash hash, string? value)
+    private static void AppendNullableField(ArrayBufferWriter<byte> buffer, string? value)
     {
         if (value is null)
         {
-            AppendField(hash, "N");
+            AppendField(buffer, "N");
             return;
         }
-        AppendField(hash, "S");
-        AppendField(hash, value);
+        AppendField(buffer, "S");
+        AppendField(buffer, value);
     }
 
-    private static void AppendField(IncrementalHash hash, string value)
+    private static void AppendField(ArrayBufferWriter<byte> buffer, string value)
     {
-        var bytes = StrictUtf8.GetBytes(value);
-        Span<byte> prefix = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(prefix, bytes.Length);
-        hash.AppendData(prefix);
-        hash.AppendData(bytes);
+        var byteCount = StrictUtf8.GetByteCount(value);
+        var span = buffer.GetSpan(byteCount + 4);
+        BinaryPrimitives.WriteInt32BigEndian(span[..4], byteCount);
+        StrictUtf8.GetBytes(value.AsSpan(), span.Slice(4, byteCount));
+        buffer.Advance(byteCount + 4);
     }
 
-    private static string BuildSimpleJson(params string[] keyValuePairs)
+    private static string BuildSimpleJson(string key1, string value1) => BuildSimpleJsonCore(key1, value1, null, null);
+
+    private static string BuildSimpleJson(string key1, string value1, string key2, string value2) =>
+        BuildSimpleJsonCore(key1, value1, key2, value2);
+
+    private static string BuildSimpleJson(params string[] keyValuePairs) =>
+        BuildSimpleJsonCore(keyValuePairs);
+
+    private static string BuildSimpleJsonCore(string key1, string value1, string? key2, string? value2)
     {
-        using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream))
+        var writerBuffer = new ArrayBufferWriter<byte>(160);
+        using (var writer = new Utf8JsonWriter(writerBuffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteString(key1, value1);
+            if (key2 is not null) writer.WriteString(key2, value2);
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(writerBuffer.WrittenSpan);
+    }
+
+    private static string BuildSimpleJsonCore(string[] keyValuePairs)
+    {
+        var writerBuffer = new ArrayBufferWriter<byte>(160);
+        using (var writer = new Utf8JsonWriter(writerBuffer))
         {
             writer.WriteStartObject();
             for (var i = 0; i + 1 < keyValuePairs.Length; i += 2)
                 writer.WriteString(keyValuePairs[i], keyValuePairs[i + 1]);
             writer.WriteEndObject();
         }
-        return Encoding.UTF8.GetString(stream.ToArray());
+        return Encoding.UTF8.GetString(writerBuffer.WrittenSpan);
     }
 
     private static string BuildMcpObservationJson(
@@ -791,20 +815,24 @@ internal sealed partial class SessionContentIncrementalStore
 
     private static int ReadNextTurnOrder(SqliteConnection connection, SqliteTransaction tx, string sessionId)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT COALESCE(MAX(turn_order) + 1, 0) FROM session_turn WHERE session_id = $sid;";
-        cmd.Parameters.AddWithValue("$sid", sessionId);
+        var cmd = SessionContentCommandCache.Rent(
+            connection, tx, "SELECT COALESCE(MAX(turn_order) + 1, 0) FROM session_turn WHERE session_id = $sid;", "$sid");
+        cmd[0] = sessionId;
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
-    private static int ReadNextProtocolIndex(SqliteConnection connection, SqliteTransaction tx, string sessionId)
+    private static int ReadNextProtocolIndex(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, InTransactionWriteState? txState = null)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT COALESCE(MAX(protocol_index) + 1, 0) FROM protocol_message WHERE session_id = $sid;";
-        cmd.Parameters.AddWithValue("$sid", sessionId);
-        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        if (txState?.NextProtocolIndex is { } cached)
+            return cached;
+
+        var cmd = SessionContentCommandCache.Rent(
+            connection, tx, "SELECT COALESCE(MAX(protocol_index) + 1, 0) FROM protocol_message WHERE session_id = $sid;", "$sid");
+        cmd[0] = sessionId;
+        var next = Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        if (txState is not null) txState.NextProtocolIndex = next;
+        return next;
     }
 
     private static long CountRows(SqliteConnection connection, SqliteTransaction tx, string tableName, string sessionId)
