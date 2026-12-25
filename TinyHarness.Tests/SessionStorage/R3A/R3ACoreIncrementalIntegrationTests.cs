@@ -275,9 +275,9 @@ public sealed class R3ACoreIncrementalIntegrationTests
     }
 
     [Test]
-    public async Task IsolatedSeam_HardBlocksSideEffectToolsAndUnsupportedOperations()
+    public async Task IsolatedSeam_BlocksSideEffectWithoutStructuredAuthorizationAndUnsupportedOperations()
     {
-        using var ws       = new R2BTestWorkspace("hard-block-se");
+        using var ws       = new R2BTestWorkspace("block-unauth-se");
         var       storeDir = Path.Combine(ws.RootPath, "isolated-store");
         var       workDir  = Path.Combine(ws.RootPath, "workspace");
         Directory.CreateDirectory(workDir);
@@ -300,23 +300,23 @@ public sealed class R3ACoreIncrementalIntegrationTests
             model,
             tools,
             "You are a test assistant.",
+            permissions : null,
             sessionWriterFactory : sid => writer = new SessionContentStoreWriter(store, sid));
 
-        var run = await host.SubmitTurnAsync("Attempt side effect on isolated seam.", CancellationToken.None);
+        var run = await host.SubmitTurnAsync("Attempt side effect without structured authorization.", CancellationToken.None);
 
         Assert.That(writeTool.ExecuteCount, Is.EqualTo(0),
-                    "Isolated incremental seam must hard-block real side-effect tool execution.");
+                    "Side-effect tool without structured authorization must never execute.");
         Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
-        Assert.That(run.Result?.Error, Does.Contain("hard-blocked"));
         Assert.That(run.ExecutionRecords, Is.Null,
-                    "Blocked side-effect attempt must not advance SessionRun.ExecutionRecords.");
+                    "Rejected side-effect attempt must not advance SessionRun.ExecutionRecords.");
         Assert.That(run.HasUnknownSideEffects, Is.False);
 
         var snapshot = await store.ReadSessionSnapshotAsync(host.Session.Id, CancellationToken.None);
         Assert.That(snapshot.RequiresInspection, Is.False);
         Assert.That(snapshot.ToolCalls.Single().HasDurableIntent, Is.False);
 
-        // 核对未支持操作均明确安全拒绝。
+        // 核对未支持操作（压缩持久化与非增量旧意图接口）均明确安全拒绝。
         var recorder = writer!.CreateRunRecorder(host.Session.Id, Guid.NewGuid().ToString("N"),
                                                  Guid.NewGuid().ToString("N"),
                                                  _ => Task.CompletedTask, null);
@@ -325,9 +325,6 @@ public sealed class R3ACoreIncrementalIntegrationTests
             Throws.TypeOf<NotSupportedException>());
         Assert.That(
             async () => await recorder.RecordCompactionFailedAsync(CompactionFailureReason.EmptySummary, CancellationToken.None),
-            Throws.TypeOf<NotSupportedException>());
-        Assert.That(
-            async () => await recorder.RecordGrantEventsAsync([], CancellationToken.None),
             Throws.TypeOf<NotSupportedException>());
         Assert.That(
             async () => await writer.CommitExecutionIntentAsync(host.Session, new ConversationContext(), CancellationToken.None),

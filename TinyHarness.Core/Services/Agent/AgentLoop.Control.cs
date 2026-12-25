@@ -2,6 +2,7 @@ using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Agent;
@@ -125,28 +126,58 @@ public sealed partial class AgentLoop
         int roundAssistantIndex, HashSet<string> recorded, Dictionary<string, string> refusals,
         CancellationToken persistenceToken, bool swallowPersistenceErrors)
     {
-        var pendingPersistence = new List<ToolCallRecord>(calls.Count);
+        var deferUntilConfirmed = _recorder is SessionContentRunRecorder;
+        var pendingPersistence  = new List<(RoundCall Item, ToolCallRecord Record, string Reason)>(calls.Count);
         foreach (var item in calls)
         {
             var record  = records[item.Call.Id];
             var refused = refusals.TryGetValue(item.Call.Id, out var refusalReason) ? refusalReason : null;
             var reason  = refused ?? deferredReason;
-            if (!HasRoundToolResultInContext(item.Call.Id, roundAssistantIndex))
-                _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
 
-            if (recorded.Contains(item.Call.Id)) continue;
+            if (!deferUntilConfirmed)
+            {
+                if (!HasRoundToolResultInContext(item.Call.Id, roundAssistantIndex))
+                    _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
 
-            record.State              =   ToolCallExecutionState.KnownNotStarted;
-            record.NotStartedReason ??= reason;
-            if (_recorder is not null) pendingPersistence.Add(record);
+                if (recorded.Contains(item.Call.Id)) continue;
+
+                record.State              =   ToolCallExecutionState.KnownNotStarted;
+                record.NotStartedReason ??= reason;
+                if (_recorder is not null) pendingPersistence.Add((item, record, reason));
+                continue;
+            }
+
+            if (recorded.Contains(item.Call.Id))
+            {
+                if (!HasRoundToolResultInContext(item.Call.Id, roundAssistantIndex))
+                    _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
+                continue;
+            }
+
+            pendingPersistence.Add((item, record, reason));
         }
 
         string? persistenceWarning = null;
-        foreach (var record in pendingPersistence)
+        foreach (var (item, record, reason) in pendingPersistence)
         {
+            var snapshot = record.Snapshot();
+            if (deferUntilConfirmed)
+            {
+                snapshot.State              =   ToolCallExecutionState.KnownNotStarted;
+                snapshot.NotStartedReason ??= reason;
+            }
+
             if (!swallowPersistenceErrors)
             {
-                await _recorder!.RecordNotStartedAsync(record.Snapshot(), persistenceToken).ConfigureAwait(false);
+                await _recorder!.RecordNotStartedAsync(snapshot, persistenceToken).ConfigureAwait(false);
+                if (deferUntilConfirmed)
+                {
+                    record.State              =   ToolCallExecutionState.KnownNotStarted;
+                    record.NotStartedReason ??= reason;
+                    if (!HasRoundToolResultInContext(item.Call.Id, roundAssistantIndex))
+                        _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
+                }
+
                 NotifyConfirmedToolDelta(record);
                 recorded.Add(record.CallId);
                 continue;
@@ -154,7 +185,15 @@ public sealed partial class AgentLoop
 
             try
             {
-                await _recorder!.RecordNotStartedAsync(record.Snapshot(), persistenceToken).ConfigureAwait(false);
+                await _recorder!.RecordNotStartedAsync(snapshot, persistenceToken).ConfigureAwait(false);
+                if (deferUntilConfirmed)
+                {
+                    record.State              =   ToolCallExecutionState.KnownNotStarted;
+                    record.NotStartedReason ??= reason;
+                    if (!HasRoundToolResultInContext(item.Call.Id, roundAssistantIndex))
+                        _context.Append(ChatMessage.Tool(item.Call.FunctionName, item.Call.Id, reason));
+                }
+
                 NotifyConfirmedToolDelta(record);
                 recorded.Add(record.CallId);
             }

@@ -3,6 +3,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Agent;
@@ -21,7 +22,7 @@ public sealed partial class AgentLoop
             await vision.RegisterInputAsync(input, token).ConfigureAwait(false);
         if (McpImages is not { } images || await images.RegisterAsync(input, token).ConfigureAwait(false) is not { } preparation)
             return;
-        if (_permissions is null || _recorder is not SessionLogRunRecorder recorder ||
+        if (_permissions is null || _recorder is not IHostImageRunRecorder recorder ||
             (_executionCheckpoint is null && _incrementalExecutionCheckpoint is null))
             throw new InvalidOperationException("MCP image pre-read requires human approval and durable tool recording.");
 
@@ -63,8 +64,13 @@ public sealed partial class AgentLoop
             await WaitForControlAsync(token).ConfigureAwait(false);
             await RecheckAsync(token).ConfigureAwait(false);
             record.State = ToolCallExecutionState.UnknownResult;
-            await CommitExecutionIntentCheckpointAsync(record, _toolCallRecords.Count - 1, token).ConfigureAwait(false);
-            await images.RecordIntentAsync(preparation, token).ConfigureAwait(false);
+            var atomicMcpIntent = _recorder is SessionContentRunRecorder
+                ? images.CreateAtomicIntentFact(preparation)
+                : null;
+            await CommitExecutionIntentCheckpointAsync(record, _toolCallRecords.Count - 1, token, atomicMcpIntent)
+               .ConfigureAwait(false);
+            if (atomicMcpIntent is null)
+                await images.RecordIntentAsync(preparation, token).ConfigureAwait(false);
             await PublishEventAsync(HostEventKind.ToolStarted, preparation, token).ConfigureAwait(false);
             await RecheckAsync(token).ConfigureAwait(false);
             executing = true;
@@ -89,7 +95,18 @@ public sealed partial class AgentLoop
         catch
         {
             _budget.ToolStarted();
-            await images.FinishAsync(preparation, ImageObservationStatus.Unknown, "MCP image outcome unknown.").ConfigureAwait(false);
+            if (recorder is SessionContentRunRecorder)
+            {
+                var (unknownFact, _) = images.PrepareAtomicTerminalSettlement(
+                    preparation, ImageObservationStatus.Unknown, "MCP image outcome unknown.");
+                await images.ApplyConfirmedAtomicTerminalAsync(preparation, unknownFact, notify : true)
+                            .ConfigureAwait(false);
+            }
+            else
+            {
+                await images.FinishAsync(preparation, ImageObservationStatus.Unknown, "MCP image outcome unknown.")
+                            .ConfigureAwait(false);
+            }
             throw;
         }
 
@@ -102,8 +119,24 @@ public sealed partial class AgentLoop
 
         _budget.ToolStarted();
         result = ProtectImageResult(result);
-        await recorder.RecordResultAsync(preparation, result, CancellationToken.None).ConfigureAwait(false);
-        await FinishMcpImageAsync(preparation, record, result).ConfigureAwait(false);
+        if (recorder is SessionContentRunRecorder contentRecorder)
+        {
+            var status = result.ExecutionIncomplete ? ImageObservationStatus.Unknown :
+                !result.Succeeded ? ImageObservationStatus.Failed :
+                result.OutputTruncated ? ImageObservationStatus.Partial : ImageObservationStatus.Completed;
+            var (settledFact, atomicTerminal) = images.PrepareAtomicTerminalSettlement(preparation, status, result.Content);
+            await contentRecorder.RecordResultWithMcpTerminalAsync(
+                preparation, result, result.ExecutionIncomplete ? null : atomicTerminal, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (!result.ExecutionIncomplete) record.State = ToolCallExecutionState.ConfirmedResult;
+            await images.ApplyConfirmedAtomicTerminalAsync(preparation, settledFact, notify : true).ConfigureAwait(false);
+        }
+        else
+        {
+            await recorder.RecordResultAsync(preparation, result, CancellationToken.None).ConfigureAwait(false);
+            await FinishMcpImageAsync(preparation, record, result).ConfigureAwait(false);
+        }
+
         NotifyConfirmedToolDelta(record);
         await PublishEventAsync(HostEventKind.ToolFinished, new ToolExecutionOutcome(preparation, result),
                                 CancellationToken.None).ConfigureAwait(false);
@@ -121,13 +154,27 @@ public sealed partial class AgentLoop
     {
         record.State = ToolCallExecutionState.KnownNotStarted;
         record.NotStartedReason = result.Content;
-        if (_recorder is not null)
+        if (_recorder is SessionContentRunRecorder contentRecorder && McpImages is not null)
         {
-            await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None).ConfigureAwait(false);
+            var (settledFact, atomicTerminal) = McpImages.PrepareAtomicTerminalSettlement(
+                preparation, ImageObservationStatus.NotDispatched, result.Content);
+            await contentRecorder.RecordNotStartedWithMcpTerminalAsync(
+                record.Snapshot(), atomicTerminal, CancellationToken.None).ConfigureAwait(false);
             NotifyConfirmedToolDelta(record);
+            await McpImages.ApplyConfirmedAtomicTerminalAsync(preparation, settledFact, notify : true)
+                           .ConfigureAwait(false);
         }
-        if (McpImages is not null)
-            await McpImages.FinishAsync(preparation, ImageObservationStatus.NotDispatched, result.Content).ConfigureAwait(false);
+        else
+        {
+            if (_recorder is not null)
+            {
+                await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None).ConfigureAwait(false);
+                NotifyConfirmedToolDelta(record);
+            }
+            if (McpImages is not null)
+                await McpImages.FinishAsync(preparation, ImageObservationStatus.NotDispatched, result.Content)
+                               .ConfigureAwait(false);
+        }
         await PublishEventAsync(HostEventKind.ToolFinished, new ToolExecutionOutcome(preparation, result),
                                 CancellationToken.None).ConfigureAwait(false);
     }

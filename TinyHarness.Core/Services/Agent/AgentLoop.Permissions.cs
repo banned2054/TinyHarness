@@ -6,6 +6,7 @@ using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
@@ -93,7 +94,9 @@ public sealed partial class AgentLoop
                         matchedConfirmationId: evaluation.MatchedConfirmationId);
                     var ruleApproval = $"allow (persistent-rule {matchedRuleId} {evaluation.MatchedRuleRevision})";
                     records[preparation.CallId].Approval = ruleApproval;
-                    await RecordPermissionAsync(preparation, evaluation, ruleApproval, cancellationToken)
+                    await RecordPermissionAsync(preparation, evaluation, ruleApproval,
+                                                SessionContentAuthorizationStatus.PolicyAutoAllowed, null,
+                                                cancellationToken)
                        .ConfigureAwait(false);
                     await PublishResolutionAsync(ApprovalResolution.Granted(GrantScope.SingleOperation),
                                                  cancellationToken).ConfigureAwait(false);
@@ -115,7 +118,11 @@ public sealed partial class AgentLoop
                     ? $"allow ({spent.Scope} grant {spent.GrantId})"
                     : "allow";
                 records[preparation.CallId].Approval = approval;
-                await RecordPermissionAsync(preparation, evaluation, approval, cancellationToken).ConfigureAwait(false);
+                var allowStatus = ToolCapabilities.IsReadOnly(preparation.Capability)
+                    ? SessionContentAuthorizationStatus.NotRequired
+                    : SessionContentAuthorizationStatus.PolicyAutoAllowed;
+                await RecordPermissionAsync(preparation, evaluation, approval, allowStatus, null, cancellationToken)
+                   .ConfigureAwait(false);
                 await PublishResolutionAsync(new ApprovalResolution(ApprovalResolutionKind.Granted, grant?.Scope, null),
                                              cancellationToken).ConfigureAwait(false);
                 return new AuthorizationOutcome(true, string.Empty, dispatch);
@@ -125,7 +132,9 @@ public sealed partial class AgentLoop
             {
                 var reason = $"{evaluation.Reason} Denied: {preparation.Summary}";
                 records[preparation.CallId].Approval = reason;
-                await RecordPermissionAsync(preparation, evaluation, reason, cancellationToken).ConfigureAwait(false);
+                await RecordPermissionAsync(preparation, evaluation, reason,
+                                            SessionContentAuthorizationStatus.ExplicitlyDenied, reason,
+                                            cancellationToken).ConfigureAwait(false);
                 await PublishResolutionAsync(ApprovalResolution.Denied(evaluation.Reason), cancellationToken)
                    .ConfigureAwait(false);
                 return AuthorizationOutcome.Denied(reason, persistedAsDenied : true);
@@ -307,7 +316,9 @@ public sealed partial class AgentLoop
                                                                   cancellationToken).ConfigureAwait(false);
 
                         records[preparation.CallId].Approval = approval;
-                        await RecordPermissionAsync(preparation, evaluation, approval, cancellationToken)
+                        await RecordPermissionAsync(preparation, evaluation, approval,
+                                                    SessionContentAuthorizationStatus.ExplicitlyAllowed, null,
+                                                    cancellationToken)
                            .ConfigureAwait(false);
                         await PublishResolutionAsync(ApprovalResolution.Granted(scope), cancellationToken)
                            .ConfigureAwait(false);
@@ -321,7 +332,9 @@ public sealed partial class AgentLoop
                         var reason =
                             $"Permission denied by the approver: {resolution.Reason ?? preparation.Summary}";
                         records[preparation.CallId].Approval = reason;
-                        await RecordPermissionAsync(preparation, evaluation, reason, cancellationToken)
+                        await RecordPermissionAsync(preparation, evaluation, reason,
+                                                    SessionContentAuthorizationStatus.ExplicitlyDenied, reason,
+                                                    cancellationToken)
                            .ConfigureAwait(false);
                         await PublishResolutionAsync(resolution, cancellationToken).ConfigureAwait(false);
                         return AuthorizationOutcome.Denied(reason, persistedAsDenied : true);
@@ -508,7 +521,8 @@ public sealed partial class AgentLoop
     {
         var reason = $"Approval unavailable; the operation was not executed: {detail}";
         records[preparation.CallId].Approval = reason;
-        await RecordPermissionAsync(preparation, evaluation, reason, cancellationToken).ConfigureAwait(false);
+        await RecordPermissionAsync(preparation, evaluation, reason, structuredStatus : null, deniedReason : null,
+                                    cancellationToken).ConfigureAwait(false);
         await PublishResolutionAsync(ApprovalResolution.Unavailable(detail), cancellationToken).ConfigureAwait(false);
         return AuthorizationOutcome.Denied(reason) with { Unavailable = true };
     }
@@ -530,10 +544,18 @@ public sealed partial class AgentLoop
     }
 
     private async Task RecordPermissionAsync(
-        ToolPreparation   preparation, PermissionEvaluation evaluation, string outcome,
-        CancellationToken cancellationToken)
+        ToolPreparation                    preparation,
+        PermissionEvaluation               evaluation,
+        string                             outcome,
+        SessionContentAuthorizationStatus? structuredStatus,
+        string?                            deniedReason,
+        CancellationToken                  cancellationToken)
     {
-        if (_recorder is not null)
+        if (_recorder is IStructuredAuthorizationRunRecorder structured)
+            await structured.RecordStructuredPermissionAsync(
+                preparation, evaluation.Decision, structuredStatus, outcome, deniedReason, cancellationToken)
+               .ConfigureAwait(false);
+        else if (_recorder is not null)
             await _recorder.RecordPermissionAsync(preparation, evaluation.Decision, outcome, cancellationToken)
                            .ConfigureAwait(false);
     }

@@ -9,6 +9,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
@@ -926,10 +927,22 @@ public sealed partial class AgentLoop
                         record.State = ToolCallExecutionState.UnknownResult;
                         try
                         {
+                            SessionContentMcpImageObservationFact? atomicMcpIntent = null;
                             if (record.SideEffects)
+                            {
+                                if (item.RoundCall.Preparation!.McpImageApproval is not null &&
+                                    McpImages is not null &&
+                                    _recorder is SessionContentRunRecorder)
+                                    atomicMcpIntent = McpImages.CreateAtomicIntentFact(item.RoundCall.Preparation!);
+
                                 await CommitExecutionIntentCheckpointAsync(record, roundRecordStartIndex,
-                                                                           cancellationToken).ConfigureAwait(false);
-                            if (item.RoundCall.Preparation!.McpImageApproval is not null && McpImages is not null)
+                                                                           cancellationToken, atomicMcpIntent)
+                                   .ConfigureAwait(false);
+                            }
+
+                            if (atomicMcpIntent is null &&
+                                item.RoundCall.Preparation!.McpImageApproval is not null &&
+                                McpImages is not null)
                                 await McpImages.RecordIntentAsync(item.RoundCall.Preparation, cancellationToken)
                                                .ConfigureAwait(false);
                             await PublishEventAsync(HostEventKind.ToolStarted, item.RoundCall.Preparation!,
@@ -1016,8 +1029,10 @@ public sealed partial class AgentLoop
                             // 防止提交后的复检取消把它留在 KnownNotStarted 而绕过落盘失败后的检查阻断。
                             record.State = ToolCallExecutionState.UnknownResult;
                             CountDispatch();
-                            _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
-                                                             committed.Content));
+                            var deferRuleCancelContext = _recorder is SessionContentRunRecorder;
+                            if (!deferRuleCancelContext)
+                                _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
+                                                                 committed.Content));
                             reason        = committed.Content;
                             dispatchCalls = dispatchCalls[1..];
                             if (_recorder is not null)
@@ -1025,6 +1040,9 @@ public sealed partial class AgentLoop
                                 {
                                     await _recorder.RecordResultAsync(item.RoundCall.Preparation!, committed,
                                                                       CancellationToken.None).ConfigureAwait(false);
+                                    if (deferRuleCancelContext)
+                                        _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName,
+                                                                         item.RoundCall.Call.Id, committed.Content));
                                 }
                                 catch (Exception ex)
                                 {
@@ -1206,17 +1224,34 @@ public sealed partial class AgentLoop
                         CountDispatch();
                         result       = ex.Result;
                         if (item.RoundCall.Preparation!.McpImageApproval is not null && McpImages is not null)
-                            await McpImages.FinishAsync(item.RoundCall.Preparation, ImageObservationStatus.Unknown, result.Content)
-                                            .ConfigureAwait(false);
+                        {
+                            if (_recorder is SessionContentRunRecorder)
+                            {
+                                var (unknownFact, _) = McpImages.PrepareAtomicTerminalSettlement(
+                                    item.RoundCall.Preparation, ImageObservationStatus.Unknown, result.Content);
+                                await McpImages.ApplyConfirmedAtomicTerminalAsync(
+                                    item.RoundCall.Preparation, unknownFact, notify : true).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await McpImages.FinishAsync(item.RoundCall.Preparation, ImageObservationStatus.Unknown, result.Content)
+                                               .ConfigureAwait(false);
+                            }
+                        }
                         record.State = ToolCallExecutionState.UnknownResult;
-                        _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
-                                                         result.Content));
+                        var deferExecCancelContext = _recorder is SessionContentRunRecorder;
+                        if (!deferExecCancelContext)
+                            _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
+                                                             result.Content));
                         string? persistenceWarning = null;
                         if (_recorder is not null)
                             try
                             {
                                 await _recorder.RecordResultAsync(item.RoundCall.Preparation!, result,
                                                                   CancellationToken.None).ConfigureAwait(false);
+                                if (deferExecCancelContext)
+                                    _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName,
+                                                                     item.RoundCall.Call.Id, result.Content));
                             }
                             catch (Exception writeError)
                             {
@@ -1267,20 +1302,36 @@ public sealed partial class AgentLoop
 
                     if (result.ConfirmedNotDispatched && result.CanceledWithKnownOutcome)
                     {
-                        record.State            = ToolCallExecutionState.KnownNotStarted;
-                        record.NotStartedReason = result.Content;
-                        _context.Append(ChatMessage.Tool(record.ToolName, record.CallId, result.Content));
+                        var deferNotStartedUntilConfirmed = _recorder is SessionContentRunRecorder;
+                        if (!deferNotStartedUntilConfirmed)
+                        {
+                            record.State            = ToolCallExecutionState.KnownNotStarted;
+                            record.NotStartedReason = result.Content;
+                            _context.Append(ChatMessage.Tool(record.ToolName, record.CallId, result.Content));
+                        }
+
                         string? persistenceWarning = null;
                         if (_recorder is not null && !roundNotStartedRecorded.Contains(record.CallId))
                             try
                             {
-                                await _recorder.RecordNotStartedAsync(record.Snapshot(), CancellationToken.None)
+                                var snapshot = record.Snapshot();
+                                snapshot.State            = ToolCallExecutionState.KnownNotStarted;
+                                snapshot.NotStartedReason = result.Content;
+                                await _recorder.RecordNotStartedAsync(snapshot, CancellationToken.None)
                                                .ConfigureAwait(false);
+                                if (deferNotStartedUntilConfirmed)
+                                {
+                                    record.State            = ToolCallExecutionState.KnownNotStarted;
+                                    record.NotStartedReason = result.Content;
+                                    _context.Append(ChatMessage.Tool(record.ToolName, record.CallId, result.Content));
+                                }
+
                                 NotifyConfirmedToolDelta(record);
                                 roundNotStartedRecorded.Add(record.CallId);
                             }
                             catch (Exception ex)
                             {
+                                // 增量路径落盘失败时绝不伪造内存已完成配对，保持事务 A 的 UnknownResult 阻断。
                                 persistenceWarning = ex.Message;
                             }
 
@@ -1331,16 +1382,38 @@ public sealed partial class AgentLoop
                         ImageObservationText.IsUnsafeToolResult(result.Content, IsImageCredential))
                         result = result with { Succeeded = false, Content = "The auxiliary observation result was withheld because it contained protected content." };
 
-                    // 副作用已发生，先保留结果再写审计，避免审计失败抹去结果或诱发重放。
-                    _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
-                                                     result.Content));
+                    var deferContextAppendUntilConfirmed = _recorder is SessionContentRunRecorder;
+                    // 旧 JSONL 路径保留先追加内存上下文再写审计的既有行为；增量路径须在事务 B 确认后才推进上下文，
+                    // 防止事务 B 失败或响应丢失时未确认工具结果在内存中伪造出已完成协议边界。
+                    if (!deferContextAppendUntilConfirmed)
+                        _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
+                                                         result.Content));
+                    Models.Persistence.SessionImageObservation? confirmedMcpObservation = null;
                     // 持久化确认失败时仍保持 UnknownResult，调用链立即结束且后续工具不会启动。
                     if (_recorder is not null)
                         try
                         {
                             // 工具结果已产生，结果落盘不接受运行取消令牌，避免已提交文件状态丢失。
-                            await _recorder.RecordResultAsync(item.RoundCall.Preparation!, result, CancellationToken.None)
-                                           .ConfigureAwait(false);
+                            if (_recorder is SessionContentRunRecorder contentRecorder &&
+                                item.RoundCall.Preparation!.McpImageApproval is not null &&
+                                McpImages is not null)
+                            {
+                                var obsStatus = result.ExecutionIncomplete ? ImageObservationStatus.Unknown :
+                                    !result.Succeeded ? ImageObservationStatus.Failed :
+                                    result.OutputTruncated ? ImageObservationStatus.Partial : ImageObservationStatus.Completed;
+                                var (settledFact, atomicTerminal) = McpImages.PrepareAtomicTerminalSettlement(
+                                    item.RoundCall.Preparation!, obsStatus, result.Content);
+                                await contentRecorder.RecordResultWithMcpTerminalAsync(
+                                    item.RoundCall.Preparation!, result,
+                                    result.ExecutionIncomplete ? null : atomicTerminal, CancellationToken.None)
+                                    .ConfigureAwait(false);
+                                confirmedMcpObservation = settledFact;
+                            }
+                            else
+                            {
+                                await _recorder.RecordResultAsync(item.RoundCall.Preparation!, result, CancellationToken.None)
+                                               .ConfigureAwait(false);
+                            }
                         }
                         catch (Exception ex)
                         {
@@ -1367,8 +1440,25 @@ public sealed partial class AgentLoop
                             }).ConfigureAwait(false);
                         }
 
+                    if (deferContextAppendUntilConfirmed)
+                        _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
+                                                         result.Content));
+
                     if (item.RoundCall.Preparation.McpImageApproval is not null && McpImages is not null)
-                        await FinishMcpImageAsync(item.RoundCall.Preparation, record, result).ConfigureAwait(false);
+                    {
+                        if (_recorder is SessionContentRunRecorder)
+                        {
+                            if (!result.ExecutionIncomplete) record.State = ToolCallExecutionState.ConfirmedResult;
+                            if (confirmedMcpObservation is not null)
+                                await McpImages.ApplyConfirmedAtomicTerminalAsync(
+                                    item.RoundCall.Preparation, confirmedMcpObservation, notify : true)
+                                    .ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await FinishMcpImageAsync(item.RoundCall.Preparation, record, result).ConfigureAwait(false);
+                        }
+                    }
 
                     if (result.ExecutionIncomplete ||
                         result.PatchChanges?.Any(change => change.State == PatchChange.UnknownState) == true)
@@ -2384,8 +2474,13 @@ public sealed partial class AgentLoop
 
         // 只记录已有结论：不再为了日志重新求值。派发路径此刻可能正持有规则锁，
         // 重新求值会再次加载并等待同一把锁，还会把已保存规则误记成 Ask。
-        await _recorder.RecordPermissionAsync(preparation, PermissionDecision.Allow, outcome, cancellationToken)
-                       .ConfigureAwait(false);
+        if (_recorder is IStructuredAuthorizationRunRecorder structured)
+            await structured.RecordStructuredPermissionAsync(
+                preparation, PermissionDecision.Allow, SessionContentAuthorizationStatus.ExplicitlyAllowed,
+                outcome, null, cancellationToken).ConfigureAwait(false);
+        else
+            await _recorder.RecordPermissionAsync(preparation, PermissionDecision.Allow, outcome, cancellationToken)
+                           .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -2500,7 +2595,8 @@ public sealed partial class AgentLoop
     }
 
     private Task CommitExecutionIntentCheckpointAsync(
-        ToolCallRecord record, int roundRecordStartIndex, CancellationToken cancellationToken)
+        ToolCallRecord record, int roundRecordStartIndex, CancellationToken cancellationToken,
+        SessionContentMcpImageObservationFact? mcpImageObservationIntent = null)
     {
         if (_incrementalExecutionCheckpoint is not null)
         {
@@ -2513,7 +2609,8 @@ public sealed partial class AgentLoop
                 : roundRecordStartIndex;
             return _incrementalExecutionCheckpoint(
                 new ToolExecutionDelta(record.Snapshot(), primaryOrder, roundSnapshots, roundRecordStartIndex,
-                                       IsExecutionIntent : true),
+                                       IsExecutionIntent : true,
+                                       McpImageObservationIntent : mcpImageObservationIntent),
                 cancellationToken);
         }
 

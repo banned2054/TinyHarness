@@ -575,13 +575,13 @@ public sealed partial class ChatSessionHost : IDisposable
         IReadOnlyList<Guid> newOriginals = [];
         try
         {
-            if (initialProjection is null && _sessionWriter is SessionStoreWriter)
+            if (initialProjection is null && _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter)
                 imageAvailability = ResolveImageAssistance(assistance, out visionTarget);
             if (images is not null)
             {
                 if (!imageAvailability.IsAvailable)
                     throw new InvalidOperationException(imageAvailability.Message);
-                if (_sessionWriter is not SessionStoreWriter imageWriter)
+                if (_sessionWriter is not SessionStoreWriter and not IIncrementalSessionStoreWriter)
                     throw new InvalidOperationException("图片输入需要持久化会话。");
                 EnsureImageInputIsNew(images.Input.Id);
                 imageInput = new SessionImageInputFact(SessionImageInputFact.SchemaName, turnId, null,
@@ -594,7 +594,14 @@ public sealed partial class ChatSessionHost : IDisposable
                                                     ComposeRunTools(run, null).Values.Select(tool => tool.Definition).ToArray(),
                                                     AgentLoop.BuildPermissionNotice(_permissions, RecordedApprovalMode()));
                 }
-                newOriginals = await imageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false);
+                newOriginals = _sessionWriter switch
+                {
+                    SessionStoreWriter legacyImageWriter =>
+                        await legacyImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
+                    IIncrementalSessionStoreWriter incrementalImageWriter =>
+                        await incrementalImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
+                    _ => throw new InvalidOperationException("图片输入需要持久化会话。")
+                };
             }
         }
         catch
@@ -665,6 +672,11 @@ public sealed partial class ChatSessionHost : IDisposable
             {
                 if (!imageWriter.IsHealthy) PersistenceWarning = ex.Message;
                 await imageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
+            }
+            else if (_sessionWriter is IIncrementalSessionStoreWriter incrementalImageWriter)
+            {
+                if (!incrementalImageWriter.IsHealthy) PersistenceWarning = ex.Message;
+                await incrementalImageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
             }
             throw;
         }
@@ -899,9 +911,42 @@ public sealed partial class ChatSessionHost : IDisposable
                 Session.InspectionAcknowledgedUtc = acknowledgedUtc;
                 Session.PendingInspectionReason   = null;
             }
-            else if (_sessionWriter is IIncrementalSessionStoreWriter)
+            else if (_sessionWriter is IIncrementalSessionStoreWriter incrementalWriter)
             {
-                throw new NotSupportedException(SessionContentStoreWriter.SideEffectBlockedMessage);
+                if (!incrementalWriter.IsHealthy)
+                {
+                    PersistenceWarning = incrementalWriter.WriteFailure ??
+                                         "The isolated session store is poisoned after an earlier write failure.";
+                    throw new InvalidOperationException(
+                        "Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.");
+                }
+
+                try
+                {
+                    await incrementalWriter.CommitInspectionAcknowledgementAsync(
+                        Session, acknowledgedUtc, CancellationToken.None).ConfigureAwait(false);
+                    PersistenceWarning = null;
+                }
+                catch (SessionContentStoreException ex) when (
+                    ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+                {
+                    // 检查确认已落盘后才观察到取消：先同步已确认投影与阻断状态，再抛出取消异常。
+                    PersistenceWarning                = null;
+                    Session.InspectionAcknowledgedUtc = acknowledgedUtc;
+                    Session.PendingInspectionReason   = null;
+                    _inspectionNote                   = null;
+                    _permissions?.SetNonReadOnlyBlock(null);
+                    throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    PersistenceWarning = ex.Message;
+                    throw new InvalidOperationException(
+                        "Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.", ex);
+                }
+
+                Session.InspectionAcknowledgedUtc = acknowledgedUtc;
+                Session.PendingInspectionReason   = null;
             }
             else
             {
@@ -936,14 +981,28 @@ public sealed partial class ChatSessionHost : IDisposable
                             "were not reliably saved; inspect the workspace before continuing.";
         if (_sessionWriter is IIncrementalSessionStoreWriter incrementalWriter)
         {
-            // 隔离无副作用接缝硬阻断副作用意图提交，且绝不修改内存投影。
+            // 事务 A：原子提交副作用执行意图与已验证完整协议边界；确认后才推进内存投影。
             var boundary = ChatHistoryInvariants.LastCompleteBoundary(_context.Messages);
+            if (boundary < 0)
+                throw new InvalidOperationException(
+                    "Execution intent was not reliably saved; the tool was not started. " +
+                    "The conversation tail is not at a valid protocol boundary.");
             try
             {
                 await incrementalWriter.CommitExecutionIntentDeltaAsync(
                     Session, run, delta, boundary, pendingReason, cancellationToken).ConfigureAwait(false);
                 run.ApplyConfirmedExecutionDeltas(delta.RoundRecords, delta.RoundStartOrder);
                 PersistenceWarning = null;
+            }
+            catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledBeforeExecution)
+            {
+                throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+            }
+            catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+            {
+                // TxA 已落盘但随后观察到取消：推进已确认投影并抛出取消异常，由主循环在派发前以 TxB 收敛为 KnownNotStarted。
+                run.ApplyConfirmedExecutionDeltas(delta.RoundRecords, delta.RoundStartOrder);
+                throw new OperationCanceledException(ex.Message, ex, cancellationToken);
             }
             catch (Exception ex)
             {
@@ -1257,9 +1316,8 @@ public sealed partial class ChatSessionHost : IDisposable
         SessionRun run, SessionRunControl control, RunEventCorrelator? events, CancellationToken cancellationToken,
         bool exposeInspect)
     {
-        // 外部调用一律非只读且必须经权限引擎派发：引擎缺失、硬拒绝非只读能力或处于隔离无副作用接缝时不注册任何外部工具。
+        // 外部调用一律非只读且必须经权限引擎派发：引擎缺失或硬拒绝非只读能力时不注册任何外部工具。
         if (_mcpTools is null || _permissions is null || _permissions.DeniesNonReadOnlyCapabilities) return null;
-        if (_sessionWriter is IIncrementalSessionStoreWriter) return null;
         if (InspectionPending || Session.PermissionMigrationPending) return null;
 
         var reserved = new List<string>(_tools.Keys);
