@@ -162,7 +162,10 @@ public sealed partial class ChatSessionHost
                                            availability.Route == ImageInputRoute.OnDemand, commit,
                                            state => events?.PublishAsync(new HostEvent { Kind = HostEventKind.RunControlChanged,
                                                Payload = state }, token) ?? ValueTask.CompletedTask, token),
-                                       () => registerScopedSecret?.Invoke(key));
+                                       () => registerScopedSecret?.Invoke(key),
+                                       _sessionWriter is IIncrementalSessionStoreWriter visionWriter
+                                           ? (visionReq, token) => visionWriter.CommitVisionModelRequestAsync(visionReq, token)
+                                           : null);
 
         IChatCompletionClient CreateClient() =>
             CreateImageClientForTests?.Invoke(profile, model) ??

@@ -101,9 +101,9 @@ internal static partial class Program
                 {
                     var targetBatch = cutpoint switch
                     {
-                        "f8"         => 6,  // 1=Sys+Turn+Run, 2=Declare+Asst, 3=Prep, 4=Auth, 5=TxA, 6=TxB
-                        "f11-before" => 10, // 1=Sys+Turn+Run, 2=Decl(2)+Asst, 3-4=Prep, 5-6=Auth, 7=TxA1, 8=TxB1, 9=TxA2, 10=TxB2+Boundary
-                        "f12-before" => 8,  // 1..6=tool, 7=FinalAsst, 8=FinishRun
+                        "f8"         => 7,  // 1=Sys+Turn+Run, 2=ModelReq1, 3=Declare+Asst, 4=Prep, 5=Auth, 6=TxA, 7=TxB
+                        "f11-before" => 11, // 1=Sys+Turn+Run, 2=ModelReq1, 3=Decl(2)+Asst, 4-5=Prep, 6-7=Auth, 8=TxA1, 9=TxB1, 10=TxA2, 11=TxB2+Boundary
+                        "f12-before" => 10, // 1..7=tool, 8=ModelReq2, 9=FinalAsst, 10=FinishRun
                         _            => -1
                     };
                     writer.BeforeCommitFaultHook = (_, _) =>
@@ -116,8 +116,8 @@ internal static partial class Program
                 {
                     var targetBatch = cutpoint switch
                     {
-                        "f11-after" => 10,
-                        "f12-after" => 8,
+                        "f11-after" => 11,
+                        "f12-after" => 10,
                         _           => -1
                     };
                     writer.AfterCommitUncertainHook = () =>

@@ -563,8 +563,8 @@ public sealed partial class ChatSessionHost : IDisposable
         RestoreUndispatchedImageExclusions();
         var turnId = NewId();
         var run = new SessionRun(NewId(), Session.Id, turnId, modelSelection: Session.ModelSelection);
-        var initialProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter currentImageWriter
-            ? CreateImageProjection(currentImageWriter, run.ModelSelection!.ContinuationEpoch)
+        var initialProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter
+            ? CreateImageProjection(_sessionWriter, run.ModelSelection!.ContinuationEpoch)
             : null;
         var assistance = Volatile.Read(ref _imageAssistance);
         FrozenVisionTarget? visionTarget = null;
@@ -824,7 +824,7 @@ public sealed partial class ChatSessionHost : IDisposable
     ///     <para>历史仅重放已完成运行的原图；失败或未结算运行保留本地事实和模型文字占位。</para>
     ///     <para>Replays originals only from completed historical runs; failed or interrupted runs retain local facts and text placeholders.</para>
     /// </summary>
-    private UserImageRequestProjection CreateImageProjection(SessionStoreWriter writer, long epoch, SessionRun? activeRun = null)
+    private UserImageRequestProjection CreateImageProjection(ISessionStoreWriter writer, long epoch, SessionRun? activeRun = null)
     {
         var excluded = new HashSet<Guid>();
         var incompleteRuns = new HashSet<string>(StringComparer.Ordinal);
@@ -847,7 +847,12 @@ public sealed partial class ChatSessionHost : IDisposable
         {
             if (BeforeImageReadForTests is { } beforeRead)
                 await beforeRead(image, cancellationToken).ConfigureAwait(false);
-            return await writer.ReadImageAsync(image, cancellationToken).ConfigureAwait(false);
+            return writer switch
+            {
+                SessionStoreWriter legacyWriter => await legacyWriter.ReadImageAsync(image, cancellationToken).ConfigureAwait(false),
+                IIncrementalSessionStoreWriter incWriter => await incWriter.ReadImageAsync(image, cancellationToken).ConfigureAwait(false),
+                _ => throw new InvalidOperationException("Image input requires a persistent session.")
+            };
         }
     }
 
@@ -1220,6 +1225,8 @@ public sealed partial class ChatSessionHost : IDisposable
                                                          PublishHistoryItemAsync);
         _activeRecorder = recorder;
         if (recorder is SessionLogRunRecorder logRecorder) logRecorder.InitialImageInput = imageInput?.Input;
+        if (recorder is SessionContentRunRecorder contentRecorder)
+            contentRecorder.AttachRuntimeContext(Session, _context, imageInput?.Input);
         var permissions = _permissions;
         if (RecordedApprovalMode() is { } mode)
         {
@@ -1265,8 +1272,8 @@ public sealed partial class ChatSessionHost : IDisposable
             PublishImageInspection     = exposeInspect,
             ContainsImageReplayCredential = externalToolSet is McpRunToolSet credentialTools
                 ? credentialTools.ContainsCredential : _eventRedactor is { } knownSecrets ? knownSecrets.ContainsKnownSecret : null,
-            ImageProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter imageWriter
-                ? CreateImageProjection(imageWriter, run.ModelSelection!.ContinuationEpoch, run)
+            ImageProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter
+                ? CreateImageProjection(_sessionWriter, run.ModelSelection!.ContinuationEpoch, run)
                 : null,
 #if DEBUG
             DiagnosticRunId            = run.Id,

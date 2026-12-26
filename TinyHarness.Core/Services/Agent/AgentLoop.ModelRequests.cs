@@ -110,7 +110,8 @@ public sealed partial class AgentLoop
     /// </param>
     private async Task<ChatMessage> RequestAssistantMessageAsync(
         ChatCompletionRequest request,               CancellationToken cancellationToken,
-        int                   estimatedPromptTokens, bool              publishTextDeltas)
+        int                   estimatedPromptTokens, bool              publishTextDeltas,
+        bool                  isRetry = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _control?.CheckPersistence();
@@ -241,7 +242,10 @@ public sealed partial class AgentLoop
         }
         finally
         {
-            var progress = observation.Snapshot(outcome, streamedText && outcome != "completed");
+            var progress = observation.Snapshot(outcome, streamedText && outcome != "completed") with
+            {
+                IsRetry = isRetry
+            };
             try
             {
                 if (_recorder is not null)

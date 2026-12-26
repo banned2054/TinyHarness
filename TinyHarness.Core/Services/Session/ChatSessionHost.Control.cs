@@ -6,6 +6,7 @@ using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Core.Services.Session;
 
@@ -54,11 +55,11 @@ public sealed partial class ChatSessionHost
         var control = Volatile.Read(ref _activeControl)
                    ?? throw new InvalidOperationException("No active run; submit a new turn.");
         var amendmentId = Guid.NewGuid().ToString("N");
-        var imageWriter = _sessionWriter as SessionStoreWriter;
+        var supportsImages = _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter;
         SessionImageInputFact? imageInput = null;
         if (images is not null)
         {
-            if (control.ImageAvailability is not { IsAvailable: true } || imageWriter is null)
+            if (control.ImageAvailability is not { IsAvailable: true } || !supportsImages)
                 throw new InvalidOperationException(control.ImageAvailability?.Message ?? "The active run cannot accept images.");
             if (control.ImageAvailability.Route == ImageInputRoute.Native)
                 UserImageRequestProjection.ValidateImageBytes([images.Input]);
@@ -89,7 +90,14 @@ public sealed partial class ChatSessionHost
                     if (images is not null && imageInput is not null)
                     {
                         EnsureImageInputIsNew(images.Input.Id);
-                        newOriginals = await imageWriter!.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false);
+                        newOriginals = _sessionWriter switch
+                        {
+                            SessionStoreWriter legacyImageWriter =>
+                                await legacyImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
+                            IIncrementalSessionStoreWriter incrementalImageWriter =>
+                                await incrementalImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
+                            _ => throw new InvalidOperationException("The active run cannot accept images.")
+                        };
                         records.Add(imageInput.ToRecord());
                     }
                     records.Add(AmendmentRecord(amendment));
@@ -97,9 +105,12 @@ public sealed partial class ChatSessionHost
                         records.Add(UserHistoryRecord(control.Run, amendment.DisplayText, imageInput?.Input));
                     appended = await _sessionWriter.AppendRecordsAsync(records, cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (imageWriter is not null && newOriginals.Count > 0)
+                catch (Exception ex) when (supportsImages && newOriginals.Count > 0)
                 {
-                    await imageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
+                    if (_sessionWriter is SessionStoreWriter legacyImageWriter)
+                        await legacyImageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
+                    else if (_sessionWriter is IIncrementalSessionStoreWriter incrementalImageWriter)
+                        await incrementalImageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
                     throw;
                 }
 
@@ -113,7 +124,7 @@ public sealed partial class ChatSessionHost
 
     private SessionRunControl CreateRunControl(SessionRun run, CancellationToken cancellationToken) =>
         new(run, ApplyAmendmentAsync, cancellationToken,
-            deferAmendmentHistory : _sessionWriter is SessionStoreWriter && _recorderFactory is null,
+            deferAmendmentHistory : _sessionWriter is (SessionStoreWriter or IIncrementalSessionStoreWriter) && _recorderFactory is null,
             persistenceFailure : GetRunPersistenceFailure);
 
     private string? GetRunPersistenceFailure()

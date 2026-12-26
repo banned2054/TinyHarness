@@ -489,7 +489,7 @@ public sealed partial class AgentLoop
                 try
                 {
                     assistant = await RequestAssistantMessageAsync(request, cancellationToken, estimatedPromptTokens,
-                                                                   true).ConfigureAwait(false);
+                                                                   true, emptyResponseRetries > 0).ConfigureAwait(false);
                     emptyResponseRetries = 0;
                 }
                 catch (EmptyModelResponseException ex) when (emptyResponseRetries < MaxEmptyModelResponseRetries)

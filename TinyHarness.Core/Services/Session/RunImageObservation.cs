@@ -14,6 +14,24 @@ using TinyHarness.Core.Services.Runtime;
 
 namespace TinyHarness.Core.Services.Session;
 
+/// <summary>
+///     <para>单次辅助视觉模型请求的用量与结果记录。</para>
+///     <para>Usage and outcome record for a single auxiliary vision model request.</para>
+/// </summary>
+internal sealed record VisionModelRequestRecord(
+    string      RunId,
+    string      ObservationId,
+    string      ModelId,
+    ChatApiKind ChatApi,
+    string      Outcome,
+    long        StartedUtcMs,
+    long        EndedUtcMs,
+    int?        InputTokens,
+    int?        CachedInputTokens,
+    int?        OutputTokens,
+    int?        ReasoningTokens,
+    int         EstimatedBudgetTokens);
+
 internal sealed class RunImageObservation(
     string runId, UserProfile profile, UserProfileModel model, ImageInputRoute route, RunBudget budget,
     ConversationContext context, Func<IChatCompletionClient> createClient,
@@ -22,7 +40,8 @@ internal sealed class RunImageObservation(
     Func<SessionImageObservation, bool, CancellationToken, Task> save,
     Func<string?> dispatchBlock, Func<string, bool> containsSecret,
     Func<ChatMessage?> currentUser, string networkIdentity,
-    Func<Action, CancellationToken, Task<bool>> commitDispatch, Func<IDisposable?> registerSecret) : IDisposable
+    Func<Action, CancellationToken, Task<bool>> commitDispatch, Func<IDisposable?> registerSecret,
+    Func<VisionModelRequestRecord, CancellationToken, Task>? recordVisionRequest = null) : IDisposable
 {
     internal const string UnknownPreReadReason =
         "An auxiliary image pre-read has an unknown result. Check the target before allowing further disclosure.";
@@ -133,6 +152,9 @@ internal sealed class RunImageObservation(
         var previews = ImmutableArray.CreateBuilder<ImageObservationPreview>();
         IChatCompletionClient? client = null;
         RunBudget.RequestCharge? charge = null;
+        StreamAccumulator? visionResponses = null;
+        long visionStartedUtcMs = 0;
+        var visionOutcome = "failed";
         try
         {
             budget.CheckRequest(estimated);
@@ -204,6 +226,7 @@ internal sealed class RunImageObservation(
                 if ((dispatchDenied = dispatchBlock() ?? RefuseApprovalText()) is not null) return;
                 charge = budget.BeginRequest(estimated);
                 deadline.CancelAfter(TimeSpan.FromSeconds(90));
+                visionStartedUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 dispatched = true;
                 move = stream.MoveNextAsync();
             }
@@ -215,6 +238,7 @@ internal sealed class RunImageObservation(
                 return await FinishAsync(ImageObservationStatus.NotDispatched, dispatchDenied).ConfigureAwait(false);
 
             var responses = new StreamAccumulator();
+            visionResponses = responses;
             var ended = false;
             var bounded = false;
             while (await move.ConfigureAwait(false))
@@ -259,6 +283,7 @@ internal sealed class RunImageObservation(
             var partial = bounded || responses.FinishReason == "length" ||
                           selection.Sources.Any(source => !HasObservation(source.Reference));
             if (partial) output = "[Coverage is incomplete or unconfirmed.]\n" + output;
+            visionOutcome = "completed";
             return await FinishAsync(partial ? ImageObservationStatus.Partial : ImageObservationStatus.Completed, output)
                .ConfigureAwait(false);
 
@@ -272,6 +297,7 @@ internal sealed class RunImageObservation(
         }
         catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
+            visionOutcome = "cancelled";
             await FinishAsync(dispatched ? ImageObservationStatus.Unknown : ImageObservationStatus.NotDispatched,
                               "The image observation was cancelled.").ConfigureAwait(false);
             if (!dispatched && callId is not null) throw new ImageObservationNotStartedException(cancellationToken, ex);
@@ -279,6 +305,7 @@ internal sealed class RunImageObservation(
         }
         catch (RunBudgetExceededException ex)
         {
+            visionOutcome = "budget limit reached";
             await FinishAsync(dispatched ? ImageObservationStatus.Unknown : ImageObservationStatus.NotDispatched,
                               "The run budget prevented a completed image observation.").ConfigureAwait(false);
             ex.ToolKnownNotStarted = !dispatched;
@@ -311,8 +338,38 @@ internal sealed class RunImageObservation(
         }
         finally
         {
-            charge?.Dispose();
-            (client as IDisposable)?.Dispose();
+            try
+            {
+                if (dispatched && recordVisionRequest is not null)
+                {
+                    var endedUtcMs = Math.Max(visionStartedUtcMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    var rec = new VisionModelRequestRecord(
+                        runId, fact.Id.ToString("N"), model.Id, profile.ChatApi, visionOutcome,
+                        visionStartedUtcMs, endedUtcMs,
+                        visionResponses?.InputTokens, visionResponses?.CachedInputTokens,
+                        visionResponses?.OutputTokens, visionResponses?.ReasoningTokens,
+                        estimated);
+                    try
+                    {
+                        await recordVisionRequest(rec, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception recordEx) when (string.Equals(visionOutcome, "completed", StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"Failed to persist vision model request record for observation '{rec.ObservationId}' in run '{rec.RunId}': {recordEx.Message}",
+                            recordEx);
+                    }
+                    catch
+                    {
+                        // 非完成路径（例如取消、超时或预算超限）不覆盖主异常。
+                    }
+                }
+            }
+            finally
+            {
+                charge?.Dispose();
+                (client as IDisposable)?.Dispose();
+            }
         }
 
         async Task<(SessionImageObservation, bool)> FinishAsync(ImageObservationStatus status, string output)

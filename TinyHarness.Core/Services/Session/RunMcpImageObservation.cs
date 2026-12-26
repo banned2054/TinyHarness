@@ -181,7 +181,17 @@ internal sealed class RunMcpImageObservation(
             InputId : first?.InputId,
             AttachmentId : first?.AttachmentId,
             Sha256 : first?.Sha256,
-            Images : images.Length > 0 ? images : null);
+            Images : images.Length > 0 ? images : null,
+            Profile : fact.Profile,
+            Model : fact.Model,
+            Endpoint : fact.Endpoint,
+            Protocol : fact.Protocol,
+            ToolCallId : fact.ToolCallId,
+            McpInvocationId : fact.McpInvocationId,
+            McpMapping : fact.McpMapping,
+            Question : fact.Question,
+            Background : fact.Background,
+            SourceText : fact.SourceText);
     }
 
     internal Task RecordIntentAsync(ToolPreparation preparation, CancellationToken token)
