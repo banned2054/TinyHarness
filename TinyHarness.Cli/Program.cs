@@ -56,6 +56,11 @@ internal static class Program
         if (OperatingSystem.IsWindows() && args is [TinyHarness.Core.Services.Runtime.WindowsJobProcess.ConsoleHostArgument])
             return TinyHarness.Core.Services.Runtime.WindowsJobProcess.RunConsoleHost();
 
+#if DEBUG
+        if (args.Length > 0 && args[0] == IsolatedV3CliRunner.ProbeArgument)
+            return await IsolatedV3CliRunner.RunProbeAsync(args[1..]).ConfigureAwait(false);
+#endif
+
         ModelRequestDiagnosticLog.Initialize();
         try
         {
