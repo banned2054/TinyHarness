@@ -43,6 +43,11 @@ internal static class Program
         if (args.Contains("--offline-smoke", StringComparer.Ordinal))
             return OfflineSmoke.RunAsync().GetAwaiter().GetResult();
 
+#if DEBUG
+        if (args.Length > 0 && args[0] == R3DV3Probe.ProbeArgument)
+            return R3DV3Probe.RunAsync(args[1..]).GetAwaiter().GetResult();
+#endif
+
         ProjectInstructionDiagnosticLog.Initialize();
         // 沙箱细节与模型请求/重试观测仅在 Debug 构建记录；项目规则元数据在两种配置中均可诊断。
         SandboxDiagnosticLog.Initialize();
