@@ -1784,6 +1784,197 @@ public sealed class DesktopLongRunGroupPagingTests
         return (manager, page, catalog, oldGroup, oldIds);
     }
 
+    /// <summary>
+    ///     <para>
+    ///         主时间线在缩小目录上限产生多段后，反向补读抵达真实第 1 条时 HasEarlierHistory 必须精确为 false
+    ///         并停止请求，随后可正常正向回到真实尾部（HasLaterHistory 为 false）。
+    ///     </para>
+    ///     <para>
+    ///         On the main timeline under a shrunk catalog cap producing multiple segments, reaching the true first
+    ///         entry sets HasEarlierHistory to false and stops, then reversing reaches the true tail with HasLaterHistory false.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task MainTimeline_ShrunkCatalogCap_TrueEndsStopAndReverse()
+    {
+        const int catalogCap = 40;
+        const int totalItems = 300;
+        var tempRoot = CreateTempRoot("th-r4a-main-ends");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000f006";
+            var session   = new ChatSession(sessionId, tempRoot, Model, FixedUtc);
+            var context   = new ConversationContext();
+            context.Append(ChatMessage.System("R4-A main timeline true bounds test."));
+            var turn = new SessionTurn("turn-1", "Main timeline", FixedUtc);
+            var run  = new SessionRun("run-1", sessionId, turn.Id, FixedUtc);
+            session.AddTurn(turn);
+            turn.AddRun(run);
+            var expectedIds = new List<string>(totalItems);
+            using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+            {
+                await writer.CommitAsync(session, context, CancellationToken.None);
+                for (var start = 1; start <= totalItems; start += 10)
+                {
+                    var records = new SessionLogRecord[10];
+                    for (var i = 0; i < 10; i++)
+                    {
+                        var item = new SessionHistoryItem
+                        {
+                            Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                            Kind = SessionHistoryKind.Final, Text = $"msg-{start + i}"
+                        };
+                        records[i] = new SessionLogRecord(
+                            string.Empty, "history",
+                            JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+                    }
+
+                    var appended = await writer.AppendRecordsAsync(records, CancellationToken.None);
+                    foreach (var rec in appended) expectedIds.Add(rec.Id);
+                }
+            }
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with
+            {
+                FullTimelineRecords = 50,
+                WindowRecords       = 60,
+                WindowTopLevelItems = 60
+            };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var catalog = page.CatalogForTests!;
+            await catalog.TestRebuildWithEntryCapAsync(catalogCap, CancellationToken.None);
+            Assert.That(catalog.HasRelocatableEarlier, Is.True);
+
+            var steps = 0;
+            while (page.HasEarlierHistory && steps++ < 40)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 0, 5000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+
+            Assert.That(page.HasEarlierHistory, Is.False, "抵达真实第 1 条后 HasEarlierHistory 必须为 false。");
+            Assert.That(page.HasLaterHistory, Is.True);
+            Assert.That(page.Items.OfType<MessageItemViewModel>().Any(m => m.Id == expectedIds[0]), Is.True);
+            Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(catalogCap));
+
+            steps = 0;
+            while (page.HasLaterHistory && steps++ < 40)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 4500, 5000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+
+            Assert.That(page.HasLaterHistory, Is.False, "回到真实尾部后 HasLaterHistory 必须为 false。");
+            Assert.That(page.HasEarlierHistory, Is.True);
+            Assert.That(page.Items.OfType<MessageItemViewModel>().Any(m => m.Id == expectedIds[^1]), Is.True);
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>组内异步补读在途期间折叠该组，迟到结果必须被安全丢弃且不污染已折叠组。</para>
+    ///     <para>Collapsing a group while an async in-group read is in flight discards the late result cleanly without mutating the collapsed group.</para>
+    /// </summary>
+    [Test]
+    public async Task CollapseWhileGroupReadInFlight_DiscardsLateResult()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-collapse-late");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000f003";
+            await SeedSingleRunProcessAsync(storeRoot, sessionId, 90, bodyLength: 48);
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 30 };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+            var initialIds = group.Items.OfType<MessageItemViewModel>().Select(m => m.Id).ToArray();
+            var initialFirst = group.MountedFirstPosition;
+
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            page.CatalogForTests!.TestPageGate = async token =>
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+            };
+
+            group.ToggleCommand.Execute(null); // expand
+            page.UpdateViewport(new TimelineViewport(500, 0, 2000, null, null,
+                                                     [new GroupViewportSnapshot("run-1", 0, 1500, 500)]));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // 异步读取在途时折叠组，随后放行。
+            group.ToggleCommand.Execute(null); // collapse
+            Assert.That(group.IsExpanded, Is.False);
+            release.TrySetResult();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(group.MountedFirstPosition, Is.EqualTo(initialFirst));
+            Assert.That(group.Items.OfType<MessageItemViewModel>().Select(m => m.Id).ToArray(),
+                        Is.EqualTo(initialIds), "折叠后的迟到补读不得改写已挂载内容。");
+            Assert.That(page.HistoryNotice, Is.Empty);
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>翻页替换后即使视口几何保持完全相同，GroupWindowRevision 仍驱动后续自动上报与补读。</para>
+    ///     <para>Even when geometry stays identical after a page swap, GroupWindowRevision drives the next viewport report and backfill.</para>
+    /// </summary>
+    [Test]
+    public async Task IdenticalGeometryGroupPaging_AdvancesRevisionAndContinues()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-same-geom");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000f004";
+            await SeedSingleRunProcessAsync(storeRoot, sessionId, 100, bodyLength: 40);
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 30 };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+            var rev0 = page.GroupWindowRevision;
+            group.ToggleCommand.Execute(null);
+            Assert.That(page.GroupWindowRevision, Is.GreaterThan(rev0));
+
+            var rev1 = page.GroupWindowRevision;
+            var first1 = group.MountedFirstPosition;
+            page.UpdateViewport(new TimelineViewport(500, 0, 2000, null, null,
+                                                     [new GroupViewportSnapshot("run-1", 0, 1500, 500)]));
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(group.MountedFirstPosition, Is.Not.EqualTo(first1));
+            Assert.That(page.GroupWindowRevision, Is.GreaterThan(rev1));
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
     private static BottomFollowScrollViewer CreateRealTimelineViewer(SessionViewModel page)
     {
         var itemsControl = new ItemsControl
