@@ -704,6 +704,397 @@ public sealed class DesktopLongRunGroupPagingTests
         }
     }
 
+    /// <summary>
+    ///     <para>
+    ///         真实生产绑定 + 真实 JSONL 目录 + 真实滚轮驱动 Headless 集成验收：前后长消息 + 两个展开长组。
+    ///         滚动进入目标组后仅自动补读该组、远端视口外组保持不动且不劫持主时间线或追底；按稳定逻辑键重找控件
+    ///         测得锚点相对 Y 偏差 ≤ 1 DIP；局部末端不开启追底。
+    ///     </para>
+    ///     <para>
+    ///         Real-binding, real-catalog, real-wheel-driven Headless integration test: long messages before/between/after
+    ///         two expanded long groups. Scrolling into the target group auto-pages only that group while the off-screen
+    ///         group stays untouched and never hijacks the timeline or bottom-follow; re-locating the anchor by stable key
+    ///         measures delta ≤ 1 DIP; a local group end never enables following.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Headless_RealScroll_TwoExpandedGroupsWithLargeMessages_TargetsOnlyVisibleGroup_AndAnchorWithin1Dip()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-real-2g");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000f002";
+            await SeedTwoLongGroupsWithLargeMessagesAsync(storeRoot, sessionId,
+                                                          beforeMessages: 25, groupAItems: 120,
+                                                          middleMessages: 40, groupBItems: 120,
+                                                          afterMessages: 25);
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 30 };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var groupA = page.Items.OfType<ProcessGroupItemViewModel>().Single(g => g.RunId == "run-a");
+            var groupB = page.Items.OfType<ProcessGroupItemViewModel>().Single(g => g.RunId == "run-b");
+            Assert.That(groupA.HasEarlierItems, Is.True);
+            Assert.That(groupB.HasEarlierItems, Is.True);
+
+            var groupBInitialIds = groupB.Items.OfType<MessageItemViewModel>().Select(m => m.Id).ToArray();
+            var groupBInitialFirst = groupB.MountedFirstPosition;
+
+            await HeadlessSession.Value.Dispatch(() =>
+            {
+                var viewer = CreateRealTimelineViewer(page);
+                var window = new Window { Width = 800, Height = 500, Content = viewer };
+                window.Show();
+                try
+                {
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    Assert.That(window.GetVisualDescendants().OfType<BottomFollowScrollViewer>().Count(), Is.EqualTo(1));
+
+                    // 展开两个长组，均保持默认尾部驻留 30 项。
+                    groupA.ToggleCommand.Execute(null);
+                    groupB.ToggleCommand.Execute(null);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+
+                    // 确认 Group A 确实位于前段长消息之后（非时间线顶部 0 位置）。
+                    var groupAView = FindGroupView(viewer, "run-a");
+                    Assert.That(groupAView, Is.Not.Null);
+                    var groupATopFromContent = viewer.Offset.Y + groupAView!.TranslatePoint(default, viewer)!.Value.Y;
+                    Assert.That(groupATopFromContent, Is.GreaterThan(2_000), "Group A 前方应有大段消息。");
+
+                    // 使用测试门控暂停 Group A 的真实异步读取，以便在真实补读提交前捕获稳定锚点。
+                    var readEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var readRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var blockNext   = true;
+                    page.CatalogForTests!.TestPageGate = async token =>
+                    {
+                        if (!blockNext) return;
+                        blockNext = false;
+                        readEntered.TrySetResult();
+                        await readRelease.Task.WaitAsync(token);
+                    };
+
+                    var groupABeforeFirst = groupA.MountedFirstPosition;
+                    // 滚动进入 Group A 顶部附近（Group B 仍在下方视口外）。
+                    viewer.Offset = new Vector(0, Math.Max(0, groupATopFromContent + 400));
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+
+                    PumpUntil(window, () => readEntered.Task.IsCompleted, TimeSpan.FromSeconds(10), layoutEachTick: false);
+                    Assert.That(readEntered.Task.IsCompleted, Is.True, "真实滚动进入 Group A 后必须自动发起补读。");
+
+                    // 在真实页提交前捕获 Group A 内可见消息的稳定逻辑键与相对 Y。
+                    var anchorView = viewer.GetVisualDescendants().OfType<MessageView>()
+                                           .FirstOrDefault(v => v.DataContext is MessageItemViewModel msg &&
+                                                                groupA.Items.Contains(msg) &&
+                                                                v.TranslatePoint(default, viewer) is { Y: >= 10 } p &&
+                                                                p.Y < viewer.Viewport.Height - 20);
+                    Assert.That(anchorView, Is.Not.Null, "真实补读提交前必须存在 Group A 内可见锚点消息。");
+                    var anchorId      = ((MessageItemViewModel)anchorView!.DataContext!).Id;
+                    var anchorYBefore = anchorView.TranslatePoint(default, viewer)!.Value.Y;
+
+                    // 放行真实异步读取并等待补读提交 + 锚点补偿完成。
+                    readRelease.TrySetResult();
+                    PumpUntil(window, () => !Equals(groupA.MountedFirstPosition, groupABeforeFirst),
+                              TimeSpan.FromSeconds(10), layoutEachTick: false);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    PumpUntil(window, () => page.HistoryPumpCompletion.IsCompleted,
+                              TimeSpan.FromSeconds(10), layoutEachTick: false);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+
+                    Assert.That(groupA.MountedFirstPosition, Is.Not.EqualTo(groupABeforeFirst),
+                                "真实滚轮进入 Group A 后必须自动触发 Group A 更早补读。");
+                    Assert.That(groupA.Items.Count, Is.LessThanOrEqualTo(30));
+                    Assert.That(groupA.HasLaterItems, Is.True, "Group A 远端尾部应已按驻留预算淘汰。");
+
+                    // 远端视口外的 Group B 必须保持原样未被劫持。
+                    Assert.That(groupB.MountedFirstPosition, Is.EqualTo(groupBInitialFirst),
+                                "视口外的 Group B 不得被 Group A 的滚动触发补读。");
+                    Assert.That(groupB.Items.OfType<MessageItemViewModel>().Select(m => m.Id).ToArray(),
+                                Is.EqualTo(groupBInitialIds));
+
+                    // 按稳定逻辑键重找控件（兼容 Reset 容器重建），无条件核对真实翻页后的锚点偏差 ≤ 1 DIP。
+                    var rebound = viewer.GetVisualDescendants().OfType<MessageView>()
+                                        .FirstOrDefault(v => v.DataContext is MessageItemViewModel msg &&
+                                                             msg.Id == anchorId);
+                    Assert.That(rebound, Is.Not.Null, $"补读后必须能按稳定键 {anchorId} 重新找到锚点控件。");
+                    var anchorYAfter = rebound!.TranslatePoint(default, viewer)!.Value.Y;
+                    var anchorDelta  = Math.Abs(anchorYAfter - anchorYBefore);
+                    TestContext.Out.WriteLine($"RealScroll GroupA anchor delta={anchorDelta:F3} DIP (before={anchorYBefore:F2}, after={anchorYAfter:F2}, movedFirst={groupABeforeFirst}->{groupA.MountedFirstPosition})");
+                    Assert.That(anchorDelta, Is.LessThanOrEqualTo(1.0));
+
+                    // 处于局部中段的 Group A 可见时，HasLaterHistory 必须为 true，禁止追底。
+                    Assert.That(page.HasLaterHistory, Is.True, "可见 Group A 尚有更晚条目时不得开启追底。");
+
+                    // 向下滚至 Group A 局部末端，验证自动向更晚方向补读并恢复至 Group A 尾部。
+                    var groupAMiddleLast = groupA.MountedLastPosition;
+                    var groupAEnd        = FindGroupView(viewer, "run-a");
+                    Assert.That(groupAEnd, Is.Not.Null);
+                    var groupAEndPoint   = groupAEnd!.TranslatePoint(default, viewer);
+                    Assert.That(groupAEndPoint, Is.Not.Null);
+                    var localBottomTarget = Math.Max(0, viewer.Offset.Y + groupAEndPoint!.Value.Y +
+                                                        groupAEnd!.Bounds.Height - viewer.Viewport.Height + 10);
+                    viewer.Offset = new Vector(0, localBottomTarget);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    PumpUntil(window, () => page.HistoryPumpCompletion.IsCompleted, TimeSpan.FromSeconds(10), layoutEachTick: false);
+                    if (groupA.HasLaterItems && Equals(groupA.MountedLastPosition, groupAMiddleLast))
+                    {
+                        Wheel(window, viewer, -2);
+                        PumpUntil(window, () => !Equals(groupA.MountedLastPosition, groupAMiddleLast) ||
+                                                !groupA.HasLaterItems,
+                                  TimeSpan.FromSeconds(10), layoutEachTick: false);
+                        PumpUntil(window, () => page.HistoryPumpCompletion.IsCompleted, TimeSpan.FromSeconds(10), layoutEachTick: false);
+                    }
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    Assert.That(groupA.MountedLastPosition, Is.Not.EqualTo(groupAMiddleLast),
+                                "真实滚轮至 Group A 局部末端后必须自动向更晚方向补读。");
+                    Assert.That(groupB.MountedFirstPosition, Is.EqualTo(groupBInitialFirst),
+                                "双向补读 Group A 期间，视口外的 Group B 仍保持不动。");
+
+                    // 滚到时间线真实尾部（此时 Group A 在上方视口外）：不得劫持底部 HasLaterHistory。
+                    var trueBottom = Math.Max(0, viewer.Extent.Height - viewer.Viewport.Height);
+                    viewer.Offset = new Vector(0, trueBottom);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    PumpUntil(window, () => page.HistoryPumpCompletion.IsCompleted, TimeSpan.FromSeconds(10), layoutEachTick: false);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+
+                    Assert.That(page.HasLaterHistory, Is.False,
+                                "滑到真实尾部后，上方视口外的 Group A 不得继续劫持追底状态。");
+                    return true;
+                }
+                finally
+                {
+                    window.Content = null;
+                    window.Close();
+                    Dispatcher.UIThread.RunJobs();
+                }
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         缩小目录上限制造多段（含超过 64 次淘汰合并）的单 Run 真实日志：验证 Desktop 组内逻辑计数精确、
+    ///         双向自动补读跨全部段抵达真实首尾并正确停止／反向继续、已落盘早段条目可淘汰、按稳定键（含工具键）
+    ///         可重定位，且主时间线在真实首端不会误报仍有更早历史。
+    ///     </para>
+    ///     <para>
+    ///         On a real single-run log under a shrunk catalog cap forcing merged segments, verifies exact Desktop
+    ///         group logical counting, bidirectional auto-paging stopping cleanly at true ends and reversing, eviction
+    ///         of persisted earlier-segment items, stable-key relocation (including tool keys), and accurate main-timeline
+    ///         HasEarlierHistory at the true earliest row.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task SingleRun_ShrunkCatalogCap_MultiSegment_GroupPagingCountRelocateAndBounds()
+    {
+        const int catalogCap = 40;
+        const int totalItems = 900;
+        var tempRoot = CreateTempRoot("th-r4a-desktop-multiseg");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000f005";
+            var session   = new ChatSession(sessionId, tempRoot, Model, FixedUtc);
+            var context   = new ConversationContext();
+            context.Append(ChatMessage.System("R4-A multi-segment single-run test."));
+            var turn = new SessionTurn("turn-1", "Multi-segment run", FixedUtc);
+            var run  = new SessionRun("run-1", sessionId, turn.Id, FixedUtc);
+            session.AddTurn(turn);
+            turn.AddRun(run);
+
+            var expectedLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
+            var processIds          = new List<string>();
+            var intentRecords       = new List<ToolCallRecord>();
+            for (var toolNum = 1; toolNum <= totalItems / 20; toolNum++)
+            {
+                intentRecords.Add(new ToolCallRecord
+                {
+                    CallId       = $"call-{toolNum}",
+                    InvocationId = $"inv-{toolNum}",
+                    ToolName     = "read_file",
+                    Capability   = "fs.read",
+                    SideEffects  = true,
+                    Summary      = $"tool {toolNum}",
+                    State        = ToolCallExecutionState.UnknownResult
+                });
+            }
+            run.RecordExecutionIntent(intentRecords.ToArray());
+            using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+            {
+                await writer.CommitAsync(session, context, CancellationToken.None);
+                for (var start = 1; start <= totalItems; start += 10)
+                {
+                    var records = new SessionLogRecord[10];
+                    for (var i = 0; i < 10; i++)
+                    {
+                        var idx = start + i;
+                        SessionHistoryItem item;
+                        if (idx % 20 == 0)
+                        {
+                            var toolNum = idx / 20;
+                            var callId  = $"call-{toolNum}";
+                            var invId   = $"inv-{toolNum}";
+                            item = new SessionHistoryItem
+                            {
+                                Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                                Kind = SessionHistoryKind.Tool, CallId = callId, InvocationId = invId,
+                                ToolName = "read_file", Capability = "fs.read", Summary = $"tool {toolNum}",
+                                State = "ConfirmedResult", Succeeded = true
+                            };
+                            expectedLogicalKeys.Add($"{run.Id}:{invId}");
+                        }
+                        else
+                        {
+                            item = new SessionHistoryItem
+                            {
+                                Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                                Kind = SessionHistoryKind.Process, Text = $"proc-{idx}"
+                            };
+                        }
+
+                        records[i] = new SessionLogRecord(
+                            string.Empty, "history",
+                            JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+                    }
+
+                    var appended = await writer.AppendRecordsAsync(records, CancellationToken.None);
+                    for (var i = 0; i < appended.Count; i++)
+                    {
+                        var idx = start + i;
+                        if (idx % 20 != 0)
+                        {
+                            processIds.Add(appended[i].Id);
+                            expectedLogicalKeys.Add(appended[i].Id);
+                        }
+                    }
+                }
+            }
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 50, WindowRecords = 200 };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            // 缩小目录上限触发多段淘汰与 >64 合并，然后通过真实组内分页验证跨段语义。
+            var catalog = page.CatalogForTests!;
+            await catalog.TestRebuildWithEntryCapAsync(catalogCap, CancellationToken.None);
+            Assert.That(catalog.EntryCount, Is.LessThanOrEqualTo(catalogCap));
+            Assert.That(catalog.RelocatableSegmentCount, Is.LessThanOrEqualTo(64));
+
+            var group = page.Items.OfType<ProcessGroupItemViewModel>().Single(g => g.RunId == run.Id);
+            group.ToggleCommand.Execute(null);
+
+            // 反向遍历到真实最早记录（跨全部合并段）。
+            var seenReverse = new HashSet<string>(StringComparer.Ordinal);
+            void CollectKeys()
+            {
+                Assert.That(group.Items.Count, Is.LessThanOrEqualTo(50));
+                Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(catalogCap));
+                Assert.That(page.KnownCatalogFactCount, Is.LessThanOrEqualTo(page.ResidentRecordCount),
+                            "已落盘事实集合必须严格受限于仍挂载条目，不得随遍历历史无界增长。");
+                foreach (var child in group.Items)
+                {
+                    if (child is MessageItemViewModel msg) seenReverse.Add(msg.Id);
+                    else if (child is ToolActivityItemViewModel tool) seenReverse.Add(tool.CallId);
+                }
+            }
+
+            CollectKeys();
+            var steps = 0;
+            while (group.HasEarlierItems && steps++ < 80)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 0, 5000, null, null,
+                                                         [new GroupViewportSnapshot(run.Id, 0, 4000, 500)]));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                CollectKeys();
+            }
+
+            Assert.That(group.LogicalItemCount, Is.EqualTo(expectedLogicalKeys.Count),
+                        "Desktop 组头逻辑计数必须包含最早合并段并精确去重工具。");
+            Assert.That(group.HasEarlierItems, Is.False, "到达最早第 1 条后不得继续报有更早记录。");
+            Assert.That(group.HasLaterItems, Is.True, "停在最早端时必须报有更晚记录。");
+            Assert.That(seenReverse.Contains(processIds[0]), Is.True, "最早合并段首条进程记录必须可达。");
+            Assert.That(seenReverse.Contains($"{run.Id}:inv-1"), Is.True, "最早合并段工具记录必须可达。");
+
+            // 反向回滚至真实尾部，验证可逆向继续并在真实末尾精确停止。
+            var seenForward = new HashSet<string>(StringComparer.Ordinal);
+            void CollectForwardKeys()
+            {
+                Assert.That(group.Items.Count, Is.LessThanOrEqualTo(50));
+                Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(catalogCap));
+                Assert.That(page.KnownCatalogFactCount, Is.LessThanOrEqualTo(page.ResidentRecordCount),
+                            "正向回遍历期间已落盘事实集合必须保持有界。");
+                foreach (var child in group.Items)
+                {
+                    if (child is MessageItemViewModel msg) seenForward.Add(msg.Id);
+                    else if (child is ToolActivityItemViewModel tool) seenForward.Add(tool.CallId);
+                }
+            }
+
+            CollectForwardKeys();
+            steps = 0;
+            while (group.HasLaterItems && steps++ < 80)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 4500, 5000, null, null,
+                                                         [new GroupViewportSnapshot(run.Id, -4000, 500, 500)]));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                CollectForwardKeys();
+            }
+
+            Assert.That(group.HasLaterItems, Is.False, "回到真实尾部后必须停止更晚补读。");
+            Assert.That(group.HasEarlierItems, Is.True);
+            Assert.That(seenForward.Contains(processIds[^1]), Is.True);
+            Assert.That(seenReverse.SetEquals(expectedLogicalKeys), Is.True, "反向遍历必须覆盖全部去重逻辑条目。");
+            Assert.That(seenForward.SetEquals(expectedLogicalKeys), Is.True, "正向遍历必须覆盖全部去重逻辑条目。");
+
+            // 验证从尾部按稳定键重定位到最早合并段（进程 + 工具）且不突破驻留预算；再经下一页淘汰证明已落盘保护有效。
+            Assert.That(await page.ReloadGroupAroundKeyAsync(run.Id, processIds[0]), Is.True);
+            Assert.That(group.Items.OfType<MessageItemViewModel>().Any(m => m.Id == processIds[0]), Is.True);
+            Assert.That(group.Items.Count, Is.LessThanOrEqualTo(50));
+            Assert.That(group.HasEarlierItems, Is.False);
+            Assert.That(group.HasLaterItems, Is.True);
+
+            Assert.That(await page.ReloadGroupAroundKeyAsync(run.Id, $"{run.Id}:inv-1"), Is.True);
+            Assert.That(group.Items.OfType<ToolActivityItemViewModel>().Any(t => t.CallId == $"{run.Id}:inv-1"), Is.True);
+            Assert.That(group.Items.Count, Is.LessThanOrEqualTo(50));
+
+            // 确认重定位读回的早段已落盘条目不被误保护：继续向更晚翻页后应被正常淘汰出驻留集合。
+            for (var i = 0; i < 4 && group.HasLaterItems; i++)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 4500, 5000, null, null,
+                                                         [new GroupViewportSnapshot(run.Id, -4000, 500, 500)]));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            Assert.That(group.Items.OfType<MessageItemViewModel>().Any(m => m.Id == processIds[0]), Is.False,
+                        "早段已落盘条目在远离视口后必须被正常淘汰。");
+            Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(catalogCap));
+            Assert.That(page.KnownCatalogFactCount, Is.LessThanOrEqualTo(page.ResidentRecordCount));
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
     private static async Task<(DesktopSessionManager Manager, SessionViewModel Page, SessionHistoryCatalog Catalog,
         ProcessGroupItemViewModel OldGroup, List<string> OldIds)>
         SeedMountedOldSegmentGroupAsync(string tempRoot, string sessionId)
