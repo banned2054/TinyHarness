@@ -12,11 +12,26 @@ public partial class MessageView : UserControl
 {
     private CancellationTokenSource? _copyCancellation;
 
+    private void TraceMessage(TraceKind kind)
+    {
+        if (DataContext is MessageItemViewModel message)
+            HistoryTrace.Item(kind, message, message.IsReasoningExpanded, Bounds.Height, this);
+    }
+
+    private void OnMarkdownSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (HistoryTrace.Enabled && sender is MarkdownRenderer { DataContext: MessageItemViewModel message })
+            HistoryTrace.Item(TraceKind.MarkdownSize, message, message.IsReasoningExpanded, e.NewSize.Height, this);
+    }
+
     public MessageView()
     {
         InitializeComponent();
+        if (HistoryTrace.Enabled)
+            AttachedToVisualTree += (_, _) => TraceMessage(TraceKind.Attach);
         DetachedFromVisualTree += (_, _) =>
         {
+            if (HistoryTrace.Enabled) TraceMessage(TraceKind.Detach);
             _copyCancellation?.Cancel();
             DetachMarkdownRenderer();
         };

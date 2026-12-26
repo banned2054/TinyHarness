@@ -92,7 +92,7 @@
                             <ContentControl.ContentTemplate>
                                 <DataTemplate x:DataType="vm:MessageItemViewModel">
                                     <StackPanel Classes="assistant-body" Margin="0,10,0,16" Spacing="7">
-                                        <md:MarkdownRenderer MarkdownBuilder="{Binding MarkdownBuilder}" />
+                                        <md:MarkdownRenderer MarkdownBuilder="{Binding MarkdownBuilder}" SizeChanged="OnMarkdownSizeChanged" />
                                         <!-- 底部元信息行：复制按钮居左、时间随行；过程组内的中间条目不显示
                                              （HasResponseMetadata）。复制取整轮可见正文，见 TurnCopyText。 -->
                                         <StackPanel Classes="assistant-message-meta" Orientation="Horizontal" Spacing="4"

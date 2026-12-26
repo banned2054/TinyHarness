@@ -28,6 +28,86 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         _messageStates = [];
 
     private readonly HashSet<ConversationItemViewModel> _observedItems = [];
+    private readonly HashSet<string> _expandedMessages = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _expandedTools = new(StringComparer.Ordinal);
+    private readonly HashSet<(Type, long, string?)> _expandedSegments = [];
+
+    // 只保存日志坐标和 DIP，不引用已淘汰的控件、正文或 ViewModel。
+    private readonly Dictionary<long, double> _measuredRows = [];
+    private readonly Dictionary<long, double> _earlierHeights = [];
+    private readonly Dictionary<long, double> _laterHeights = [];
+    private double _earlierHeight;
+    private double _laterHeight;
+    internal double EarlierSpacerHeight { get; private set; }
+    internal double LaterSpacerHeight { get; private set; }
+    internal event Action<bool>? MeasuringWindow;
+
+    internal void MeasureWindow(bool evictLater)
+    {
+        _measuredRows.Clear();
+        if (IsExpanded) MeasuringWindow?.Invoke(evictLater);
+    }
+
+    internal void MeasureRow(ConversationItemViewModel item, double height)
+    {
+        if (item.Seq < 0 || !double.IsFinite(height) || height <= 0) return;
+        var key = LogOrderKey(item.Seq, item.RecordIndex);
+        // 正文和思考投影共享日志坐标。
+        _measuredRows[key] = _measuredRows.GetValueOrDefault(key) + height;
+    }
+
+    internal void ReserveRow(ConversationItemViewModel item, bool later)
+    {
+        var key = LogOrderKey(item.Seq, item.RecordIndex);
+        if (!_measuredRows.Remove(key, out var height)) return;
+        if (later)
+        {
+            if (_laterHeights.TryAdd(key, height)) _laterHeight += height;
+        }
+        else if (_earlierHeights.TryAdd(key, height)) _earlierHeight += height;
+    }
+
+    internal void ReleaseRow(ConversationItemViewModel item)
+    {
+        var key = LogOrderKey(item.Seq, item.RecordIndex);
+        if (_earlierHeights.Remove(key, out var before)) _earlierHeight -= before;
+        if (_laterHeights.Remove(key, out var after)) _laterHeight -= after;
+    }
+
+    private void PublishSpacers()
+    {
+        if (!HasEarlierItems) _earlierHeights.Clear();
+        if (!HasLaterItems) _laterHeights.Clear();
+        if (_earlierHeights.Count == 0) _earlierHeight = 0;
+        if (_laterHeights.Count == 0) _laterHeight = 0;
+        if (EarlierSpacerHeight != _earlierHeight)
+        {
+            EarlierSpacerHeight = Math.Max(0, _earlierHeight);
+            OnPropertyChanged(nameof(EarlierSpacerHeight));
+        }
+        if (LaterSpacerHeight != _laterHeight)
+        {
+            LaterSpacerHeight = Math.Max(0, _laterHeight);
+            OnPropertyChanged(nameof(LaterSpacerHeight));
+        }
+    }
+
+    internal void RememberExpansion(ConversationItemViewModel item)
+    {
+        // 只保存展开选择，不保留被淘汰的正文、工具结果或控件。
+        if (item is MessageItemViewModel { ProcessReasoningExpanded: true } message)
+            _expandedMessages.Add(message.Id);
+        if (item is ToolActivityItemViewModel { IsExpanded: true } tool)
+            _expandedTools.Add(tool.CallId);
+    }
+
+    internal void RestoreExpansion(ConversationItemViewModel item)
+    {
+        if (item is MessageItemViewModel message && _expandedMessages.Remove(message.Id))
+            message.RestoreProcessReasoningExpansion();
+        if (item is ToolActivityItemViewModel tool && _expandedTools.Remove(tool.CallId))
+            tool.IsExpanded = true;
+    }
 
     private readonly List<((Type ItemType, long Seq, string? Id) Old,
         (Type ItemType, long Seq, string? Id) New)> _replacedIdentities = [];
@@ -134,6 +214,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         _hasLaterItems    = hasLater;
         _mountedFirst     = mountedFirst;
         _mountedLast      = mountedLast;
+        PublishSpacers();
 
         if (rangeChanged)
         {
@@ -744,8 +825,11 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
             (ProcessSegmentItemViewModel Segment, bool Expanded, bool UserToggled, bool AutoExpanded)>();
         foreach (var segment in SegmentedItems.OfType<ProcessSegmentItemViewModel>())
         foreach (var item in segment.Items)
-            previous[SegmentIdentity(item)] =
-                (segment, segment.IsExpanded, segment.UserToggled, segment.AutoExpandedForRunning);
+        {
+            var identity = SegmentIdentity(item);
+            previous[identity] = (segment, segment.IsExpanded, segment.UserToggled, segment.AutoExpandedForRunning);
+            if (segment.UserToggled && segment.IsExpanded) _expandedSegments.Add(identity);
+        }
 
         if (change is
             {
@@ -784,7 +868,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         }
 
         AppendSegment(adjacent);
-        ConversationProjection.Synchronize(SegmentedItems, desired);
+        ConversationProjection.SynchronizeWindow(SegmentedItems, desired);
         _segmentsStale = false;
 
         void AppendSegment(List<ConversationItemViewModel>? items)
@@ -797,7 +881,9 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
             var                          autoExpanded = false;
             foreach (var item in items)
             {
-                if (!previous.TryGetValue(SegmentIdentity(item), out var state)) continue;
+                var identity = SegmentIdentity(item);
+                if (_expandedSegments.Remove(identity)) userToggled = expanded = true;
+                if (!previous.TryGetValue(identity, out var state)) continue;
 
                 expanded     |= state.Expanded;
                 userToggled  |= state.UserToggled;

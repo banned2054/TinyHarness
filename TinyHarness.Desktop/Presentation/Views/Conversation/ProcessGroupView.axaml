@@ -34,18 +34,22 @@
                     <DataTemplate x:DataType="vm:ProcessGroupItemViewModel">
                         <Border Margin="7,8,0,8" Padding="14,0,0,0" BorderThickness="1,0,0,0"
                                 BorderBrush="{DynamicResource SubtleBorderBrush}">
-                            <ItemsControl ItemsSource="{Binding SegmentedItems}">
-                                <ItemsControl.DataTemplates>
-                                    <DataTemplate DataType="vm:ProcessSegmentItemViewModel"
-                                                  x:DataType="vm:ProcessSegmentItemViewModel">
-                                        <conversation:ProcessSegmentView />
-                                    </DataTemplate>
-                                    <DataTemplate DataType="vm:MessageItemViewModel"
-                                                  x:DataType="vm:MessageItemViewModel">
-                                        <conversation:MessageView />
-                                    </DataTemplate>
-                                </ItemsControl.DataTemplates>
-                            </ItemsControl>
+                            <StackPanel>
+                                <Border Height="{Binding EarlierSpacerHeight}" IsHitTestVisible="False" />
+                                <ItemsControl ItemsSource="{Binding SegmentedItems}">
+                                    <ItemsControl.DataTemplates>
+                                        <DataTemplate DataType="vm:ProcessSegmentItemViewModel"
+                                                      x:DataType="vm:ProcessSegmentItemViewModel">
+                                            <conversation:ProcessSegmentView />
+                                        </DataTemplate>
+                                        <DataTemplate DataType="vm:MessageItemViewModel"
+                                                      x:DataType="vm:MessageItemViewModel">
+                                            <conversation:MessageView />
+                                        </DataTemplate>
+                                    </ItemsControl.DataTemplates>
+                                </ItemsControl>
+                                <Border Height="{Binding LaterSpacerHeight}" IsHitTestVisible="False" />
+                            </StackPanel>
                         </Border>
                     </DataTemplate>
                 </ContentControl.ContentTemplate>

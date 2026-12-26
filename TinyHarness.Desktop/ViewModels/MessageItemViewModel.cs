@@ -96,6 +96,11 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         IsInProcessGroup       = true;
     }
 
+    internal bool ProcessReasoningExpanded => (_processReasoningProjection ?? this).IsReasoningExpanded;
+
+    internal void RestoreProcessReasoningExpansion() =>
+        (_processReasoningProjection ?? this).IsReasoningExpanded = true;
+
     public string Id { get; }
 
     public MessageRole Role { get; }
@@ -148,6 +153,7 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         private set
         {
             if (!SetProperty(ref _isReasoningExpanded, value)) return;
+            HistoryTrace.Item(TraceKind.Reasoning, this, value);
 
             OnPropertyChanged(nameof(ReasoningDisplayText));
             OnPropertyChanged(nameof(ReasoningBodyContent));

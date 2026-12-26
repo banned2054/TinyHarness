@@ -20,6 +20,32 @@ namespace TinyHarness.Desktop.Tests;
 [TestFixture]
 public sealed class DesktopHistoryProjectionTests
 {
+    /// <summary>
+    ///     <para>四百行窗口往返翻页时，集合通知只涉及进出窗口的两百行。</para>
+    ///     <para>Paging a 400-row window in either direction only notifies the 200 entering and leaving rows.</para>
+    /// </summary>
+    [Test]
+    public void SlidingWindowKeepsSharedRowsOutOfNotifications()
+    {
+        var rows = Enumerable.Range(0, 600)
+                             .Select(i => new ProcessGroupItemViewModel(i, $"run-{i}", null, false)).ToArray();
+        var current = new ConversationCollection(rows[..400]);
+        var changes = new List<NotifyCollectionChangedEventArgs>();
+        current.CollectionChanged += (_, change) => changes.Add(change);
+        foreach (var start in new[] { 200, 0 })
+        {
+            changes.Clear();
+            var desired = rows[start..(start + 400)];
+            ConversationProjection.SynchronizeWindow(current, desired);
+            Assert.That(current, Is.EqualTo(desired));
+            Assert.That(changes, Has.Count.EqualTo(2));
+            var removed = changes.Single(c => c.Action == NotifyCollectionChangedAction.Remove);
+            var added = changes.Single(c => c.Action == NotifyCollectionChangedAction.Add);
+            Assert.That(removed.OldItems, Is.EqualTo(start == 200 ? rows[..200] : rows[400..]));
+            Assert.That(added.NewItems, Is.EqualTo(start == 200 ? rows[400..] : rows[..200]));
+        }
+    }
+
     [Test]
     public void EmptyLiveGroupCompletesBatchAndAcceptsLaterItems()
     {

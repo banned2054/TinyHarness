@@ -168,6 +168,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
         set
         {
             if (!SetProperty(ref _isExpanded, value)) return;
+            HistoryTrace.Item(TraceKind.Segment, this, value);
             if (_isGrouped) OnPropertyChanged(nameof(ExpandedContent));
         }
     }
@@ -268,7 +269,7 @@ public sealed class ProcessSegmentItemViewModel : ConversationItemViewModel
     /// </remarks>
     internal void UpdateItems(IReadOnlyList<ConversationItemViewModel> items)
     {
-        SummaryTraversalCount += ConversationProjection.Synchronize(Items, items);
+        SummaryTraversalCount += ConversationProjection.SynchronizeWindow(Items, items);
         RefreshSummary();
         RefreshPresentation();
     }

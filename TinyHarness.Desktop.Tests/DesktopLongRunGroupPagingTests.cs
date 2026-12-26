@@ -37,6 +37,71 @@ public sealed class DesktopLongRunGroupPagingTests
 {
     private static readonly DateTimeOffset FixedUtc = new(2026, 12, 26, 0, 0, 0, TimeSpan.Zero);
 
+    /// <summary>
+    ///     <para>回放单格滚轮后过程组变高的视口序列，只有主动反向滚动才允许翻回。</para>
+    ///     <para>Replays group growth after one wheel notch and permits reversal only on deliberate scrolling.</para>
+    /// </summary>
+    [Test]
+    public async Task OneNotch_GroupGrowthPreservesVisibleRowAndDoesNotReverse()
+    {
+        var root = CreateTempRoot("th-wheel-growth");
+        try
+        {
+            var store = CreateStoreRoot(root);
+            const string id = "0000000000000000000000000000e874";
+            var expected = await SeedLongRun874Async(store, id, firstReasoning: "expanded");
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, store, root, id);
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+            var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+            group.ToggleCommand.Execute(null);
+            for (var i = 0; i < 6 && group.HasEarlierItems; i++)
+            {
+                page.UpdateViewport(new TimelineViewport(396, 0, 13307, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            Assert.That(group.HasEarlierItems, Is.False);
+            Assert.That(group.Items.Count, Is.EqualTo(400));
+            var first = (MessageItemViewModel)group.Items[0];
+            Assert.That(first.Id, Is.EqualTo(expected[0].Id));
+            first.GetProcessReasoningProjection()!.ToggleReasoningCommand.Execute(null);
+            ((ToolActivityItemViewModel)group.Items[1]).ToggleDetailsCommand.Execute(null);
+            var anchor = group.Items[20];
+            var key = ConversationItemViewModel.LogOrderKey(anchor.Seq, anchor.RecordIndex);
+            var before = group.MountedLastPosition;
+            var revision = page.GroupWindowRevision;
+
+            async Task Report(double offset, double extent, double top, double height, int input)
+            {
+                page.UpdateViewport(new TimelineViewport(396, offset, extent, null, null,
+                                                         [new GroupViewportSnapshot("run-1", top, top + height, 396)])
+                {
+                    InputDirection = input,
+                    VisibleRows = new HashSet<long> { key }
+                });
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            await Report(12911, 13307, -411, 799, 1);
+            Assert.That(group.HasEarlierItems && group.HasLaterItems, Is.True);
+            Assert.That(group.MountedLastPosition, Is.Not.EqualTo(before));
+            Assert.That(group.Items.Contains(anchor), Is.True);
+            await Report(13208, 14878, -708, 2370, 0);
+            Assert.That(page.GroupWindowRevision, Is.EqualTo(revision + 1));
+            Assert.That(group.Items.Contains(anchor), Is.True);
+            await Report(13158, 14878, -658, 2370, -1);
+            Assert.That(page.GroupWindowRevision, Is.EqualTo(revision + 2));
+            Assert.That(((MessageItemViewModel)group.Items[0]).GetProcessReasoningProjection()!.IsReasoningExpanded, Is.True);
+            Assert.That(((ToolActivityItemViewModel)group.Items[1]).IsExpanded, Is.True);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     private static readonly SessionModelIdentity Model =
         new("offline", "https://offline.invalid/v1", ChatApiKind.ChatCompletions);
 
@@ -717,8 +782,10 @@ public sealed class DesktopLongRunGroupPagingTests
     ///         measures delta ≤ 1 DIP; a local group end never enables following.
     ///     </para>
     /// </summary>
-    [Test]
-    public async Task Headless_RealScroll_TwoExpandedGroupsWithLargeMessages_TargetsOnlyVisibleGroup_AndAnchorWithin1Dip()
+    [TestCase(30)]
+    [TestCase(100)]
+    public async Task Headless_RealScroll_TwoExpandedGroupsWithLargeMessages_TargetsOnlyVisibleGroup_AndAnchorWithin1Dip(
+        int groupBudget)
     {
         var tempRoot = CreateTempRoot("th-r4a-real-2g");
         try
@@ -726,13 +793,13 @@ public sealed class DesktopLongRunGroupPagingTests
             var storeRoot = CreateStoreRoot(tempRoot);
             var sessionId = "0000000000000000000000000000f002";
             await SeedTwoLongGroupsWithLargeMessagesAsync(storeRoot, sessionId,
-                                                          beforeMessages: 25, groupAItems: 120,
+                                                          beforeMessages: 25, groupAItems: Math.Max(120, groupBudget * 2),
                                                           middleMessages: 40, groupBItems: 120,
                                                           afterMessages: 25);
 
             await using var manager = new DesktopSessionManager();
             var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
-            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 30 };
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = groupBudget };
             page.IsSelected = true;
             await page.EnsureHistoryLoadedAsync();
             await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
@@ -756,7 +823,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     Dispatcher.UIThread.RunJobs();
                     Assert.That(window.GetVisualDescendants().OfType<BottomFollowScrollViewer>().Count(), Is.EqualTo(1));
 
-                    // 展开两个长组，均保持默认尾部驻留 30 项。
+                    // 大窗口覆盖原先达到重置阈值的分页路径。
                     groupA.ToggleCommand.Execute(null);
                     groupB.ToggleCommand.Execute(null);
                     window.UpdateLayout();
@@ -798,6 +865,14 @@ public sealed class DesktopLongRunGroupPagingTests
                     Assert.That(anchorView, Is.Not.Null, "真实补读提交前必须存在 Group A 内可见锚点消息。");
                     var anchorId      = ((MessageItemViewModel)anchorView!.DataContext!).Id;
                     var anchorYBefore = anchorView.TranslatePoint(default, viewer)!.Value.Y;
+                    var renderer = anchorView.GetVisualDescendants().OfType<LiveMarkdown.Avalonia.MarkdownRenderer>().Single();
+                    var detached = 0;
+                    anchorView.DetachedFromVisualTree += (_, _) => detached++;
+                    var resets = 0;
+                    groupA.SegmentedItems.CollectionChanged += (_, change) =>
+                    {
+                        if (change.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset) resets++;
+                    };
 
                     // 放行真实异步读取并等待补读提交 + 锚点补偿完成。
                     readRelease.TrySetResult();
@@ -812,8 +887,10 @@ public sealed class DesktopLongRunGroupPagingTests
 
                     Assert.That(groupA.MountedFirstPosition, Is.Not.EqualTo(groupABeforeFirst),
                                 "真实滚轮进入 Group A 后必须自动触发 Group A 更早补读。");
-                    Assert.That(groupA.Items.Count, Is.LessThanOrEqualTo(30));
+                    Assert.That(groupA.Items.Count, Is.LessThanOrEqualTo(groupBudget));
                     Assert.That(groupA.HasLaterItems, Is.True, "Group A 远端尾部应已按驻留预算淘汰。");
+                    Assert.That(groupA.LaterSpacerHeight, Is.GreaterThan(0));
+                    var reservedTail = groupA.LaterSpacerHeight;
 
                     // 远端视口外的 Group B 必须保持原样未被劫持。
                     Assert.That(groupB.MountedFirstPosition, Is.EqualTo(groupBInitialFirst),
@@ -821,11 +898,15 @@ public sealed class DesktopLongRunGroupPagingTests
                     Assert.That(groupB.Items.OfType<MessageItemViewModel>().Select(m => m.Id).ToArray(),
                                 Is.EqualTo(groupBInitialIds));
 
-                    // 按稳定逻辑键重找控件（兼容 Reset 容器重建），无条件核对真实翻页后的锚点偏差 ≤ 1 DIP。
+                    // 相同位置不足以证明控件复用，必须保持挂载和实例身份。
                     var rebound = viewer.GetVisualDescendants().OfType<MessageView>()
                                         .FirstOrDefault(v => v.DataContext is MessageItemViewModel msg &&
                                                              msg.Id == anchorId);
                     Assert.That(rebound, Is.Not.Null, $"补读后必须能按稳定键 {anchorId} 重新找到锚点控件。");
+                    Assert.That(detached, Is.Zero, "重叠窗口中的阅读行不能被卸载。");
+                    Assert.That(rebound, Is.SameAs(anchorView));
+                    Assert.That(rebound!.GetVisualDescendants().OfType<LiveMarkdown.Avalonia.MarkdownRenderer>().Single(),
+                                Is.SameAs(renderer));
                     var anchorYAfter = rebound!.TranslatePoint(default, viewer)!.Value.Y;
                     var anchorDelta  = Math.Abs(anchorYAfter - anchorYBefore);
                     TestContext.Out.WriteLine($"RealScroll GroupA anchor delta={anchorDelta:F3} DIP (before={anchorYBefore:F2}, after={anchorYAfter:F2}, movedFirst={groupABeforeFirst}->{groupA.MountedFirstPosition})");
@@ -840,6 +921,9 @@ public sealed class DesktopLongRunGroupPagingTests
                     Assert.That(groupAEnd, Is.Not.Null);
                     var groupAEndPoint   = groupAEnd!.TranslatePoint(default, viewer);
                     Assert.That(groupAEndPoint, Is.Not.Null);
+                    var measuredHeight = groupAEnd!.Bounds.Height;
+                    Assert.That(groupAEnd.GetVisualDescendants().OfType<Border>()
+                                         .Any(b => Math.Abs(b.Bounds.Height - reservedTail) <= 1), Is.True);
                     var localBottomTarget = Math.Max(0, viewer.Offset.Y + groupAEndPoint!.Value.Y +
                                                         groupAEnd!.Bounds.Height - viewer.Viewport.Height + 10);
                     viewer.Offset = new Vector(0, localBottomTarget);
@@ -858,6 +942,11 @@ public sealed class DesktopLongRunGroupPagingTests
                     Dispatcher.UIThread.RunJobs();
                     Assert.That(groupA.MountedLastPosition, Is.Not.EqualTo(groupAMiddleLast),
                                 "真实滚轮至 Group A 局部末端后必须自动向更晚方向补读。");
+                    Assert.That(resets, Is.Zero, "双向滑动窗口不能重置整组展示集合。");
+                    Assert.That(groupA.EarlierSpacerHeight, Is.GreaterThan(0));
+                    Assert.That(groupA.LaterSpacerHeight, Is.LessThan(reservedTail));
+                    Assert.That(groupAEnd.Bounds.Height, Is.EqualTo(measuredHeight).Within(1),
+                                "已测量的同一段内容往返翻页后应保持滚动空间。");
                     Assert.That(groupB.MountedFirstPosition, Is.EqualTo(groupBInitialFirst),
                                 "双向补读 Group A 期间，视口外的 Group B 仍保持不动。");
 
@@ -2258,7 +2347,7 @@ public sealed class DesktopLongRunGroupPagingTests
     }
 
     private static async Task<List<ExpectedEntry>> SeedLongRun874Async(
-        string storeRoot, string sessionId, int extraBodyBytes = 0)
+        string storeRoot, string sessionId, int extraBodyBytes = 0, string? firstReasoning = null)
     {
         var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
         var context = new ConversationContext();
@@ -2300,7 +2389,7 @@ public sealed class DesktopLongRunGroupPagingTests
                 var item = new SessionHistoryItem
                 {
                     Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
-                    Kind = SessionHistoryKind.Process, Text = procText
+                    Kind = SessionHistoryKind.Process, Text = procText, Reasoning = pos == 1 ? firstReasoning : null
                 };
                 var appendedProc = await writer.AppendRecordsAsync(
                     [new SessionLogRecord(string.Empty, "history",

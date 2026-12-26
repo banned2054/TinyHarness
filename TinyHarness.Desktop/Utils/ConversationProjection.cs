@@ -12,6 +12,50 @@ namespace TinyHarness.Desktop.Utils;
 internal static class ConversationProjection
 {
     /// <summary>
+    ///     <para>按引用保留顺序不变的重叠行，仅通知窗口差异。真实重排沿用通用同步。</para>
+    ///     <para>Retains shared rows in order and reports only window differences. Reorders use general synchronization.</para>
+    /// </summary>
+    internal static int SynchronizeWindow(ObservableCollection<ConversationItemViewModel> current,
+                                           IReadOnlyList<ConversationItemViewModel> desired)
+    {
+        if (current is not ConversationCollection window || current.Count == 0 || desired.Count == 0)
+            return Synchronize(current, desired);
+
+        var positions = new Dictionary<ConversationItemViewModel, int>(current.Count, ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < current.Count; i++) positions.Add(current[i], i);
+
+        // 先验证全部交集的相对顺序，再从尾部处理各缺口，避免前插改变尚未处理的下标。
+        var shared = new List<(int Old, int New)>();
+        for (var i = 0; i < desired.Count; i++)
+        {
+            if (!positions.TryGetValue(desired[i], out var old)) continue;
+            if (shared.Count > 0 && old <= shared[^1].Old) return Synchronize(current, desired);
+            shared.Add((old, i));
+        }
+        if (shared.Count == 0) return Synchronize(current, desired);
+
+        var oldEnd = current.Count;
+        var newEnd = desired.Count;
+        var visits = oldEnd + newEnd;
+        for (var i = shared.Count - 1; i >= -1; i--)
+        {
+            var (old, next) = i >= 0 ? shared[i] : (-1, -1);
+            var removed = oldEnd - old - 1;
+            var added   = newEnd - next - 1;
+            if (removed == 1 && added == 1)
+                window[old + 1] = desired[next + 1];
+            else
+            {
+                if (removed > 0) window.RemoveRows(old + 1, removed);
+                if (added > 0) window.InsertRows(old + 1, desired, next + 1, added);
+            }
+            oldEnd = old;
+            newEnd = next;
+        }
+        return visits;
+    }
+
+    /// <summary>
     ///     <para>
     ///         按目标顺序同步集合。小变更保留逐项通知，大规模重排使用一次重置通知。
     ///     </para>
@@ -106,6 +150,31 @@ internal sealed class ConversationCollection : ObservableCollection<Conversation
     internal ConversationCollection() { }
 
     internal ConversationCollection(IEnumerable<ConversationItemViewModel> items) : base(items) { }
+
+    internal void RemoveRows(int index, int count)
+    {
+        CheckReentrancy();
+        var rows = (List<ConversationItemViewModel>)Items;
+        var removed = rows.GetRange(index, count);
+        rows.RemoveRange(index, count);
+        NotifyRows(NotifyCollectionChangedAction.Remove, removed, index);
+    }
+
+    internal void InsertRows(int index, IReadOnlyList<ConversationItemViewModel> source, int start, int count)
+    {
+        CheckReentrancy();
+        var added = new ConversationItemViewModel[count];
+        for (var i = 0; i < count; i++) added[i] = source[start + i];
+        ((List<ConversationItemViewModel>)Items).InsertRange(index, added);
+        NotifyRows(NotifyCollectionChangedAction.Add, added, index);
+    }
+
+    private void NotifyRows(NotifyCollectionChangedAction action, System.Collections.IList rows, int index)
+    {
+        OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+        OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+        OnCollectionChanged(new NotifyCollectionChangedEventArgs(action, rows, index));
+    }
 
     internal void ReplaceAll(IReadOnlyList<ConversationItemViewModel> desired)
     {

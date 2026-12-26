@@ -54,6 +54,18 @@ internal sealed class HistoryTrace : IDisposable
 
     internal static void Initialize() => Initialize(Environment.GetEnvironmentVariable("TINYHARNESS_HISTORY_TRACE"));
 
+    internal static int Instance(object? value) =>
+        value is null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(value);
+
+    internal static void Item(TraceKind kind, ViewModels.ConversationItemViewModel item,
+                              bool expanded = false, double height = 0, object? owner = null)
+    {
+        if (!Enabled) return;
+        Record(new TraceEvent(kind, InstanceId: Instance(item), Owner: Instance(owner),
+                              Row: ViewModels.ConversationItemViewModel.LogOrderKey(item.Seq, item.RecordIndex),
+                              Expanded: expanded, Height: height));
+    }
+
     internal static void Initialize(string? directory) => Current = Open(directory);
 
     internal static void Record(TraceEvent entry) => Current?.Enqueue(entry);
@@ -113,6 +125,20 @@ internal sealed class HistoryTrace : IDisposable
             json.WriteBoolean("following", e.Following);
             json.WriteBoolean("has_later", e.HasLater);
             json.WriteNumber("source", e.Source);
+            json.WriteNumber("instance", e.InstanceId);
+            json.WriteNumber("owner", e.Owner);
+            json.WriteNumber("row", e.Row);
+            json.WriteNumber("first", e.First);
+            json.WriteNumber("last", e.Last);
+            json.WriteNumber("revision", e.Revision);
+            json.WriteNumber("delta", Finite(e.Delta));
+            json.WriteNumber("height", Finite(e.Height));
+            json.WriteBoolean("expanded", e.Expanded);
+            if (e.Kind == TraceKind.GroupBounds)
+            {
+                json.WriteNumber("earlier_spacer", e.EarlierSpacer);
+                json.WriteNumber("later_spacer", e.LaterSpacer);
+            }
             json.WriteEndObject();
         }
         await _stream.WriteAsync(buffer.WrittenMemory);
@@ -136,11 +162,18 @@ internal sealed class HistoryTrace : IDisposable
     }
 }
 
-internal enum TraceKind { Selection, Catalog, Fresh, Page, Projection, FirstPage, FirstLayout, StableLayout, Layout, Scroll, Summary }
+internal enum TraceKind
+{
+    Selection, Catalog, Fresh, Page, Projection, FirstPage, FirstLayout, StableLayout, Layout, Scroll, Summary,
+    Wheel, Anchor, Rebind, LostAnchor, GroupBounds, GroupRequest, GroupRead, GroupCommit, Evict,
+    Reasoning, Segment, Tool, Group, Attach, Detach, MarkdownSize
+}
 
 internal readonly record struct TraceEvent(
     TraceKind Kind, long Timestamp = 0, long Session = 0, long Selection = 0, int Direction = 0,
     double DurationMs = 0, long Bytes = 0, int Count = 0, long AllocatedBytes = 0,
     int Gc0 = 0, int Gc1 = 0, int Gc2 = 0, double Offset = 0, double Extent = 0,
     double Viewport = 0, double AnchorY = 0, bool AnchorValid = false, bool Following = false,
-    bool HasLater = false, int Source = 0, long ProcessAllocatedBytes = 0, long HeapBytes = 0);
+    bool HasLater = false, int Source = 0, long ProcessAllocatedBytes = 0, long HeapBytes = 0,
+    int InstanceId = 0, int Owner = 0, long Row = 0, long First = 0, long Last = 0, int Revision = 0,
+    double Delta = 0, double Height = 0, bool Expanded = false, double EarlierSpacer = 0, double LaterSpacer = 0);

@@ -497,6 +497,24 @@ public sealed class DesktopBottomFollowTests
     }
 
     [Test]
+    public void ShrinkAboveReaderDoesNotSubtractFrameworkClampTwice()
+    {
+        Run(window =>
+        {
+            var t = BuildTimeline(window, headerHeight: 1500, tailHeight: 400);
+            Wheel(window, t.Viewer, 6);
+            var before = t.Viewer.Offset.Y;
+            var y = t.Anchor.TranslatePoint(default, t.Viewer)!.Value.Y;
+            var shrink = Bottom(t.Viewer) - before + 233;
+            t.Header.Height -= shrink;
+            window.UpdateLayout();
+            Drain();
+            Assert.That(t.Viewer.Offset.Y, Is.EqualTo(before - shrink).Within(1));
+            Assert.That(t.Anchor.TranslatePoint(default, t.Viewer)!.Value.Y, Is.EqualTo(y).Within(1));
+        });
+    }
+
+    [Test]
     public void ContentInsertedAboveReadingPositionKeepsVisibleContentStable()
     {
         Run(window =>

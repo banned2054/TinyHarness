@@ -211,7 +211,9 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
         get => _isExpanded;
         set
         {
-            if (SetProperty(ref _isExpanded, value)) OnPropertyChanged(nameof(ExpandedContent));
+            if (!SetProperty(ref _isExpanded, value)) return;
+            HistoryTrace.Item(TraceKind.Tool, this, value);
+            OnPropertyChanged(nameof(ExpandedContent));
         }
     }
 
