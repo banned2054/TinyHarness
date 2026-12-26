@@ -214,8 +214,8 @@ public sealed class R3BImageAndCrashRecoveryTests
             model.Enqueue(FakeChatClient.Text("unreachable"));
             var approver = new McpApprover();
             var batchNum = 0;
-            // 1=Sys+Turn+Run, 2=Unread(HostMcpObs), 3=HostImagePrepared(Decl+Prep), 4=Authorized, 5=Audit/Grant, 6=TxA, 7=TxB
-            var targetBatch = failPhase switch { "prep" => 3, "auth" => 4, "txa" => 6, "txb" => 7, _ => -1 };
+            // ChangeApprovalModeAsync 已在挂钩前落盘 System；挂钩后：1=Turn+Run+ImageInput, 2=Unread(HostMcpObs), 3=HostImagePrepared(Decl+Prep), 4=Authorized, 5=TxA, 6=TxB
+            var targetBatch = failPhase switch { "prep" => 3, "auth" => 4, "txa" => 5, "txb" => 6, _ => -1 };
 
             using var host = CreateMcpPreReadHost(fixture, store, model, approver, "images-v1", [], out var getWriter);
             await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
@@ -949,8 +949,8 @@ public sealed class R3BImageAndCrashRecoveryTests
             {
                 BeforeCommitFaultHook = (_, _) =>
                 {
-                    // 1=Sys+Turn+Run, 2=Decl+Asst, 3=Prep, 4=Auth, 5=TxA, 6=TxB
-                    if (++batchNum == 6)
+                    // 1=Sys+Turn+Run, 2=ModelReq, 3=Decl+Asst, 4=Prep, 5=Auth, 6=TxA, 7=TxB
+                    if (++batchNum == 7)
                         throw new IOException("Simulated TxB failure on single-tool round.");
                 }
             });
@@ -1037,8 +1037,8 @@ public sealed class R3BImageAndCrashRecoveryTests
             {
                 BeforeCommitFaultHook = (_, _) =>
                 {
-                    // 1=Sys+Turn+Run, 2=Decl+Asst, 3=Prep, 4=Auth, 5=TxA, 6=RecordNotStarted
-                    if (++batchNum == 6)
+                    // 1=Sys+Turn+Run, 2=ModelReq, 3=Decl+Asst, 4=Prep, 5=Auth, 6=TxA, 7=RecordNotStarted
+                    if (++batchNum == 7)
                         throw new IOException("Simulated RecordNotStarted failure after TxA.");
                 }
             });

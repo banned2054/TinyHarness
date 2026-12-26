@@ -316,16 +316,13 @@ public sealed class R3ACoreIncrementalIntegrationTests
         Assert.That(snapshot.RequiresInspection, Is.False);
         Assert.That(snapshot.ToolCalls.Single().HasDurableIntent, Is.False);
 
-        // 核对未支持操作（压缩持久化与非增量旧意图接口）均明确安全拒绝。
+        // 核对未绑定上下文的压缩调用与非增量旧意图接口均明确安全拒绝。
         var recorder = writer!.CreateRunRecorder(host.Session.Id, Guid.NewGuid().ToString("N"),
                                                  Guid.NewGuid().ToString("N"),
                                                  _ => Task.CompletedTask, null);
         Assert.That(
             async () => await recorder.RecordCompactionAsync(new ContextChange(100, 50), CancellationToken.None),
-            Throws.TypeOf<NotSupportedException>());
-        Assert.That(
-            async () => await recorder.RecordCompactionFailedAsync(CompactionFailureReason.EmptySummary, CancellationToken.None),
-            Throws.TypeOf<NotSupportedException>());
+            Throws.TypeOf<InvalidOperationException>());
         Assert.That(
             async () => await writer.CommitExecutionIntentAsync(host.Session, new ConversationContext(), CancellationToken.None),
             Throws.TypeOf<NotSupportedException>());
@@ -368,7 +365,8 @@ public sealed class R3ACoreIncrementalIntegrationTests
                     BeforeCommitFaultHook = (_, _) =>
                     {
                         batchAttempt++;
-                        if (batchAttempt == 4)
+                        // 1=Sys+Turn+Run, 2=ModelReq, 3=Declare+Asst, 4=Prepared, 5=ToolResult
+                        if (batchAttempt == 5)
                         {
                             seqBeforeFailure = writer!.CommitSequence;
                             throw new IOException("Simulated pre-commit failure on read-only tool result.");
@@ -382,7 +380,7 @@ public sealed class R3ACoreIncrementalIntegrationTests
 
         Assert.That(roTool.ExecuteCount, Is.EqualTo(1));
         Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
-        Assert.That(seqBeforeFailure, Is.EqualTo(3));
+        Assert.That(seqBeforeFailure, Is.EqualTo(4));
         Assert.That(run.ExecutionRecords, Is.Null);
 
         var toolHistoryEvents = sink.Events

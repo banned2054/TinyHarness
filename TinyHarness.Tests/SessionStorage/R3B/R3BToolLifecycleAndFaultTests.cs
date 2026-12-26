@@ -352,8 +352,8 @@ public sealed class R3BToolLifecycleAndFaultTests
                        BeforeCommitFaultHook = (_, _) =>
                        {
                            batchCount++;
-                           // 1=Sys+Turn+Run, 2=Declare+Asst, 3=Prepared, 4=Authorized, 5=GrantEvents（TxA 之前）
-                           if (batchCount == 5)
+                           // 1=Sys+Turn+Run, 2=ModelReq, 3=Declare+Asst, 4=Prepared, 5=Authorized, 6=GrantEvents（TxA 之前）
+                           if (batchCount == 6)
                                throw new IOException("Simulated failure persisting required grant-event audit.");
                        }
                    }))
@@ -448,8 +448,8 @@ public sealed class R3BToolLifecycleAndFaultTests
                     AfterCommitUncertainHook = () =>
                     {
                         postCommitCount++;
-                        // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=Declare+Asst, 3=Prepared, 4=Authorized, 5=TxA
-                        if (postCommitCount == 5)
+                        // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=ModelReq, 3=Declare+Asst, 4=Prepared, 5=Authorized, 6=TxA
+                        if (postCommitCount == 6)
                         {
                             cts.Cancel();
                             throw new OperationCanceledException(cts.Token);
@@ -625,8 +625,8 @@ public sealed class R3BToolLifecycleAndFaultTests
                            BeforeCommitFaultHook = (_, _) =>
                            {
                                batchNum++;
-                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=Declare(2)+Asst, 3=Prep1, 4=Prep2, 5=Auth1, 6=Auth2, 7=TxA1, 8=TxB1
-                               if (batchNum == 8)
+                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=ModelReq, 3=Declare(2)+Asst, 4=Prep1, 5=Prep2, 6=Auth1, 7=Auth2, 8=TxA1, 9=TxB1
+                               if (batchNum == 9)
                                    throw new IOException("F9: simulated TxB pre-commit disk failure.");
                            }
                        }))
@@ -691,8 +691,8 @@ public sealed class R3BToolLifecycleAndFaultTests
                            AfterCommitUncertainHook = () =>
                            {
                                postNum++;
-                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=Declare+Asst, 3=Prep, 4=Auth, 5=TxA, 6=TxB
-                               if (postNum == 6)
+                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=ModelReq, 3=Declare+Asst, 4=Prep, 5=Auth, 6=TxA, 7=TxB
+                               if (postNum == 7)
                                {
                                    lostTxBCommitId = writer!.LastSubmittedCommitId;
                                    throw new IOException("F10: simulated lost response after TxB commit.");
@@ -848,24 +848,24 @@ public sealed class R3BToolLifecycleAndFaultTests
                            ? _ =>
                            {
                                committedNum++;
-                               // 1=Sys+Turn+Run, 2=Declare+Asst, 3=Prepared, 4=Authorized
-                               if (cancelOnPrepare && committedNum == 3) cts.Cancel();
-                               if (cancelOnApprove && committedNum == 4) cts.Cancel();
+                               // 1=Sys+Turn+Run, 2=ModelReq, 3=Declare+Asst, 4=Prepared, 5=Authorized
+                               if (cancelOnPrepare && committedNum == 4) cts.Cancel();
+                               if (cancelOnApprove && committedNum == 5) cts.Cancel();
                            }
                            : null,
                        BeforeCommitFaultHook = failTxABeforeCommit
                            ? (_, _) =>
                            {
                                batchAttempt++;
-                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=Declare+Asst, 3=Prep, 4=Auth, 5=TxA
-                               if (batchAttempt == 5) throw new IOException("F4: simulated TxA pre-commit failure.");
+                               // SingleOperation 无 GrantEvents 批次：1=Sys+Turn+Run, 2=ModelReq, 3=Declare+Asst, 4=Prep, 5=Auth, 6=TxA
+                               if (batchAttempt == 6) throw new IOException("F4: simulated TxA pre-commit failure.");
                            }
                            : null,
                        AfterCommitUncertainHook = loseTxAResponseAfterCommit
                            ? () =>
                            {
                                postCommit++;
-                               if (postCommit == 5)
+                               if (postCommit == 6)
                                {
                                    lostCommitId = writer!.LastSubmittedCommitId;
                                    throw new IOException("F5: simulated lost response after TxA commit.");
