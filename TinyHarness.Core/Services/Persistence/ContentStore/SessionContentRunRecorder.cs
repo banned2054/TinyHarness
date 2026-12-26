@@ -2,11 +2,14 @@ using System.Diagnostics;
 using System.Text.Json;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
+using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Persistence.ContentStore;
@@ -49,8 +52,11 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
     private int     _roundIndex;
     private int     _displayFailureCount;
     private string? _lastFinalMessageId;
-    private string? _confirmedUserDisplayId;
-    private long    _confirmedUserCommitPosition;
+    private string?              _confirmedUserDisplayId;
+    private long                 _confirmedUserCommitPosition;
+    private ChatSession?         _session;
+    private ConversationContext? _context;
+    private UserImageInput?      _initialImageInput;
 
     internal SessionContentRunRecorder(
         SessionContentStoreWriter                               writer,
@@ -83,6 +89,14 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
     public string  RunId          { get; }
     public string? DisplayWarning { get; private set; }
 
+    internal void AttachRuntimeContext(
+        ChatSession session, ConversationContext context, UserImageInput? initialImageInput = null)
+    {
+        _session           = session;
+        _context           = context;
+        _initialImageInput = initialImageInput;
+    }
+
     internal void NotifyInitialUserCommitted(string displayEntryId, long commitPosition)
     {
         _confirmedUserDisplayId      = displayEntryId;
@@ -103,8 +117,9 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
 
         var userItem = NewHistoryItem(SessionHistoryKind.User, userInput) with
         {
-            Id       = _confirmedUserDisplayId,
-            Sequence = _confirmedUserCommitPosition
+            Id         = _confirmedUserDisplayId,
+            Sequence   = _confirmedUserCommitPosition,
+            ImageInput = _initialImageInput
         };
         await PublishHistoryItemAsync(userItem, cancellationToken).ConfigureAwait(false);
     }
@@ -167,6 +182,32 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         var assistantDisplayId = texts.Count > 0
             ? _writer.FormatAssistantDisplayEntryId(RunId, protocolIndex, 0)
             : null;
+        var textItemParts = assistantMessage.TextItems is { Count: > 0 } rawTextItems
+            ? rawTextItems.Select(t => new SessionContentAssistantTextItemPart(t.Text, t.MessageId, t.Phase)).ToArray()
+            : null;
+        var reasoningParts = assistantMessage.Reasoning is { Count: > 0 } rawReasoning
+            ? rawReasoning.Select(r => new SessionContentReasoningPart(
+                                      r.Text,
+                                      r.ProtectedData,
+                                      r.ItemId,
+                                      r.ProtectedData is not null || r.ItemId is not null
+                                          ? PersistedReasoning.ComputeOpaqueHash(r.ProtectedData, r.ItemId).ToLowerInvariant()
+                                          : null)).ToArray()
+            : null;
+        var visibleReasoning = ReasoningText(assistantMessage.Reasoning);
+        List<SessionContentDisplayEntryPart>? additionalDisplayEntries = null;
+        if (texts.Count > 1)
+        {
+            additionalDisplayEntries = new List<SessionContentDisplayEntryPart>(texts.Count - 1);
+            for (var i = 1; i < texts.Count; i++)
+            {
+                var itemKind = texts[i].IsAnswer(hasTools) ? SessionHistoryKind.Final : SessionHistoryKind.Process;
+                additionalDisplayEntries.Add(new SessionContentDisplayEntryPart(
+                    _writer.FormatAssistantDisplayEntryId(RunId, protocolIndex, i),
+                    itemKind,
+                    i));
+            }
+        }
 
         facts.Add(new AppendProtocolMessageFact(
             RunId : RunId,
@@ -179,7 +220,11 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
             TimelineEntryKind : assistantDisplayId is null ? null : primaryKind,
             AdvanceCompleteBoundary : !hasTools,
             EventId : _writer.NextEventId(),
-            DeclaredTools : declaredParts.Count > 0 ? declaredParts : null));
+            DeclaredTools : declaredParts.Count > 0 ? declaredParts : null,
+            TextItems : textItemParts,
+            ReasoningParts : reasoningParts,
+            VisibleReasoningText : visibleReasoning,
+            AdditionalDisplayEntries : additionalDisplayEntries));
 
         SessionContentCommitReceipt receipt;
         try
@@ -693,15 +738,88 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                                                cancellationToken).ConfigureAwait(false);
     }
 
-    public Task RecordCompactionAsync(ContextChange change, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("Compaction persistence is not supported on this incremental store recorder.");
+    public Task RecordCompactionAsync(ContextChange change, CancellationToken cancellationToken)
+    {
+        if (_context is null)
+            throw new InvalidOperationException(
+                "Compaction persistence requires an attached ConversationContext on SessionContentRunRecorder.");
+        return _writer.CommitCompactionCheckpointAsync(_context, change, cancellationToken);
+    }
 
-    public Task RecordCompactionFailedAsync(CompactionFailureReason reason, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("Compaction failure persistence is not supported on this incremental store recorder.");
+    public async Task RecordCompactionFailedAsync(CompactionFailureReason reason, CancellationToken cancellationToken)
+    {
+        // 仅记录脱敏固定原因，绝不包含模型正文或凭据。
+        var audit = new AuditRecord
+        {
+            RunId   = RunId,
+            Kind    = "context.compaction-failed",
+            Outcome = reason.ToString()
+        };
+        var json = JsonSerializer.Serialize(audit, PersistenceJsonContext.Default.AuditRecord);
+        await _writer.CommitRecorderBatchAsync(
+            [new RecordControlEventFact("audit", json, _writer.NextEventId())],
+            protocolMessagesAppended : 0, finishedRunId : null, cancellationToken).ConfigureAwait(false);
+    }
 
     public Task RecordModelUsageAsync(
         int? inputTokens, int? outputTokens, string? finishReason, CancellationToken cancellationToken) =>
+        // 按 (session_id, request_id) 在 RecordModelRequestAsync 单次落库，不与 model_usage 重复计费。
         Task.CompletedTask;
+
+    public async Task RecordModelRequestAsync(ModelRequestProgress progress, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+        var outcome      = string.IsNullOrWhiteSpace(progress.Outcome) ? "failed" : progress.Outcome;
+        var requestKind  = progress.SummaryRequest ? "compaction" : progress.IsRetry ? "retry" : "primary";
+        var modelInfo    = _session?.ModelSelection?.Model ?? _session?.InitialModel;
+        var modelId      = modelInfo?.ModelId ?? "unknown";
+        var protocol     = modelInfo?.ChatApi == ChatApiKind.Responses ? "responses" : "chat-completions";
+        var endedUtcMs   = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var startedUtcMs = Math.Max(0, endedUtcMs - Math.Max(0, progress.ElapsedMilliseconds));
+        var trust        = ClassifyUsageTrustLevel(outcome, progress.InputTokens, progress.CachedInputTokens,
+                                                   progress.OutputTokens, progress.ReasoningTokens);
+
+        var fact = new RecordModelRequestFact(
+            RequestId : $"{RunId}:req:{progress.RequestNumber:D6}",
+            RunId : RunId,
+            RequestKind : requestKind,
+            ModelId : modelId,
+            Protocol : protocol,
+            Outcome : outcome,
+            StartedUtcMs : startedUtcMs,
+            EndedUtcMs : endedUtcMs,
+            RawInputTokens : progress.InputTokens,
+            RawCachedInputTokens : progress.CachedInputTokens,
+            RawOutputTokens : progress.OutputTokens,
+            RawReasoningTokens : progress.ReasoningTokens,
+            UsageTrustLevel : trust,
+            EstimatedBudgetTokens : progress.EstimatedInputTokens > 0 ? progress.EstimatedInputTokens : null,
+            AuditEventId : _writer.NextEventId());
+
+        await _writer.CommitRecorderBatchAsync(
+            [fact], protocolMessagesAppended : 0, finishedRunId : null, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static string ClassifyUsageTrustLevel(
+        string outcome, int? inputTokens, int? cachedInputTokens, int? outputTokens, int? reasoningTokens)
+    {
+        // 异常或负值/超界（如 output=308, reasoning=309 或 cached > input）保留原始值并标记 inconsistent。
+        if (inputTokens is < 0 ||
+            cachedInputTokens is < 0 ||
+            outputTokens is < 0 ||
+            reasoningTokens is < 0 ||
+            (cachedInputTokens is not null && (inputTokens is null || cachedInputTokens > inputTokens)) ||
+            (reasoningTokens is not null && (outputTokens is null || reasoningTokens > outputTokens)))
+            return "inconsistent";
+
+        if (inputTokens is null && cachedInputTokens is null && outputTokens is null && reasoningTokens is null)
+            return "missing";
+
+        if (!string.Equals(outcome, "completed", StringComparison.Ordinal))
+            return "partial";
+
+        return inputTokens is not null && outputTokens is not null ? "verified" : "partial";
+    }
 
     public async Task CompleteAsync(
         AgentResult result, IReadOnlyList<ChatMessage> messages, CancellationToken cancellationToken)
@@ -719,7 +837,12 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 FinalMessageId : _lastFinalMessageId,
                 Steps : result.Steps,
                 ToolExecutions : result.ToolExecutions,
-                CompletionAuditEventId : _writer.NextEventId())
+                CompletionAuditEventId : _writer.NextEventId(),
+                InputTokens : result.InputTokens,
+                OutputTokens : result.OutputTokens,
+                BudgetJson : result.Budget is null
+                    ? null
+                    : JsonSerializer.Serialize(result.Budget, SessionLogJsonContext.Default.RunBudgetSnapshot))
         };
 
         await _writer.CommitRecorderBatchAsync(facts, protocolMessagesAppended : 0, finishedRunId : RunId,

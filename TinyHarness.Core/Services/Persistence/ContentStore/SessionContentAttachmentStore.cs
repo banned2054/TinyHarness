@@ -611,7 +611,7 @@ internal sealed partial class SessionContentAttachmentStore
         lock (_poisonLock) _isWritePoisoned = true;
     }
 
-    private static async Task<byte[]> ReadBoundedVerifiedFileAsync(
+    internal static async Task<byte[]> ReadBoundedVerifiedFileAsync(
         string fullPath, string mimeType, int expectedLength, string expectedSha256, CancellationToken cancellationToken)
     {
         if (expectedLength is <= 0 or > UserImageInput.MaxImageBytes)

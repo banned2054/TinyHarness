@@ -1194,6 +1194,51 @@ internal static class SessionContentQueryStore
             throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                                                    $"Session '{sessionId}' has invalid boundary/ack watermark ({completeBoundary}, {ackPos}, {lastCommitPos}).");
 
+        // 核对 session.acknowledged_through_commit_position 与权威 inspection_acknowledgement 一致。
+        using (var ackCmd = connection.CreateCommand())
+        {
+            ackCmd.Transaction = readTx;
+            ackCmd.CommandText = """
+                SELECT COALESCE(MAX(acknowledged_through_commit_position), 0)
+                FROM inspection_acknowledgement
+                WHERE session_id = $sid;
+                """;
+            ackCmd.Parameters.AddWithValue("$sid", sessionId);
+            var authAckPos = Convert.ToInt64(ackCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            if (authAckPos != ackPos)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Session '{sessionId}' acknowledged_through_commit_position ({ackPos}) diverges from inspection_acknowledgement ({authAckPos}).");
+        }
+
+        // 读取 session.recovered 恢复窗口，用于过滤已被逻辑回退的物理协议行。
+        var recoveryWindows = new List<(long RecoveryCommitPos, int RewoundBoundary)>();
+        using (var winCmd = connection.CreateCommand())
+        {
+            winCmd.Transaction = readTx;
+            winCmd.CommandText = """
+                SELECT commit_position, payload_json
+                FROM session_control_event
+                WHERE session_id = $sid AND event_kind = 'audit'
+                ORDER BY commit_position ASC, event_index ASC;
+                """;
+            winCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var wr = winCmd.ExecuteReader();
+            while (wr.Read())
+            {
+                var json = wr.GetString(1);
+                if (!json.Contains("session.recovered", StringComparison.Ordinal)) continue;
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("event", out var ev) &&
+                    ev.GetString() == "session.recovered" &&
+                    doc.RootElement.TryGetProperty("rewoundBoundary", out var rb) &&
+                    int.TryParse(rb.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var bound))
+                {
+                    recoveryWindows.Add((wr.GetInt64(0), bound));
+                }
+            }
+        }
+
         var partsByMessage = new Dictionary<string, List<SessionContentProtocolPartSnapshot>>(StringComparer.Ordinal);
         using (var partCmd = connection.CreateCommand())
         {
@@ -1294,6 +1339,22 @@ internal static class SessionContentQueryStore
         }
 
         var messages = new List<SessionContentProtocolMessageSnapshot>();
+        var physicalCount = 0;
+        var createdCommitPosByMessageId = new Dictionary<string, long>(StringComparer.Ordinal);
+        using (var cposCmd = connection.CreateCommand())
+        {
+            cposCmd.Transaction = readTx;
+            cposCmd.CommandText = """
+                SELECT message_id, created_commit_pos
+                FROM protocol_message
+                WHERE session_id = $sid AND protocol_index < $boundary;
+                """;
+            cposCmd.Parameters.AddWithValue("$sid", sessionId);
+            cposCmd.Parameters.AddWithValue("$boundary", completeBoundary);
+            using var cr = cposCmd.ExecuteReader();
+            while (cr.Read()) createdCommitPosByMessageId[cr.GetString(0)] = cr.GetInt64(1);
+        }
+
         using (var msgCmd = connection.CreateCommand())
         {
             msgCmd.Transaction = readTx;
@@ -1305,9 +1366,22 @@ internal static class SessionContentQueryStore
             {
                 var mid = reader.GetString(0);
                 var protocolIndex = reader.GetInt32(1);
-                if (protocolIndex != messages.Count || !partsByMessage.TryGetValue(mid, out var parts) || parts.Count == 0)
+                if (protocolIndex != physicalCount || !partsByMessage.TryGetValue(mid, out var parts) || parts.Count == 0)
                     throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                                                            $"Strict resume boundary {completeBoundary} has missing protocol message or part at index {protocolIndex} ({mid}).");
+                physicalCount++;
+
+                // 先校验物理序号连续，再过滤已被 session.recovered 回退窗口覆盖的逻辑回退行。
+                var createdPos = createdCommitPosByMessageId.TryGetValue(mid, out var cp) ? cp : 0L;
+                var rewound = false;
+                foreach (var (recPos, bound) in recoveryWindows)
+                    if (recPos > createdPos && protocolIndex >= bound)
+                    {
+                        rewound = true;
+                        break;
+                    }
+                if (rewound) continue;
+
                 messages.Add(new SessionContentProtocolMessageSnapshot(
                     mid,
                     protocolIndex,
@@ -1320,15 +1394,48 @@ internal static class SessionContentQueryStore
             }
         }
 
-        if (messages.Count != completeBoundary)
+        if (physicalCount != completeBoundary)
             throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
-                                                   $"Strict resume expected {completeBoundary} boundary messages but found {messages.Count}; refusing silent truncation.");
+                                                   $"Strict resume expected {completeBoundary} boundary messages but found {physicalCount}; refusing silent truncation.");
 
         var corruptedTools = ScalarCountWhere(connection, readTx,
             "SELECT COUNT(*) FROM tool_call WHERE session_id = $sid AND outcome = 'Corrupted';", sessionId);
         if (corruptedTools > 0)
             throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                                                    $"Session '{sessionId}' contains {corruptedTools} Corrupted tool projection row(s).");
+
+        // 核对 tool_call 与不可变 tool_call_event 一致（反洗白）。
+        var authToolEvents = SessionContentIncrementalStore.ReadAuthoritativeToolEventSummaries(connection, readTx, sessionId);
+        using (var tcCmd = connection.CreateCommand())
+        {
+            tcCmd.Transaction = readTx;
+            tcCmd.CommandText = """
+                SELECT run_id, invocation_id, side_effects, outcome, last_outcome_commit_position
+                FROM tool_call
+                WHERE session_id = $sid;
+                """;
+            tcCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var tr = tcCmd.ExecuteReader();
+            while (tr.Read())
+            {
+                var rid     = tr.GetString(0);
+                var iid     = tr.GetString(1);
+                var se      = tr.GetInt32(2) == 1;
+                var outcome = tr.GetString(3);
+                var lastPos = tr.GetInt64(4);
+                if (!authToolEvents.TryGetValue((rid, iid), out var auth) ||
+                    !string.Equals(auth.LatestOutcomeAfter, outcome, StringComparison.Ordinal) ||
+                    lastPos != auth.LatestCommitPosition ||
+                    (auth.SawPrepared && se != auth.PreparedSideEffects) ||
+                    (!auth.SawPrepared && se) ||
+                    (se && string.Equals(outcome, "ConfirmedResult", StringComparison.Ordinal) && !auth.SawIntentCommitted))
+                {
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Tool call ({rid}, {iid}) projection diverges from immutable tool_call_event ledger.");
+                }
+            }
+        }
 
         var unsettled = new List<string>();
         using (var unkCmd = connection.CreateCommand())
@@ -1341,6 +1448,10 @@ internal static class SessionContentQueryStore
             while (reader.Read())
                 unsettled.Add(reader.GetString(0));
         }
+
+        // 纳入未确认的 Unknown 宿主图片预读观察阻断（复用权威实现，查询真实 event_kind = 'image-observation'）。
+        unsettled.AddRange(
+            SessionContentIncrementalStore.ReadUnacknowledgedHostMcpObservations(connection, readTx, sessionId, ackPos));
 
         return new SessionContentStrictResumeSnapshot(
             sessionId, workspaceRoot, initialModelId, lastCommitPos,
@@ -1789,11 +1900,19 @@ internal static class SessionContentQueryStore
             return;
         }
 
-        if (partKind is "reasoning" or "opaque_reasoning")
+        if (partKind == "reasoning")
         {
-            if (sourceScope is not ("assistant_reasoning" or "protocol_opaque"))
+            if (sourceScope != "assistant_reasoning")
                 throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
-                                                       $"Protocol reasoning part '{messageId}' ({partKind}) has invalid source scope '{sourceScope ?? "(null)"}'.");
+                                                       $"Protocol reasoning part '{messageId}' has invalid source scope '{sourceScope ?? "(null)"}'; expected 'assistant_reasoning'.");
+            return;
+        }
+
+        if (partKind == "opaque_reasoning")
+        {
+            if (sourceScope != "protocol_opaque")
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Protocol opaque_reasoning part '{messageId}' has invalid source scope '{sourceScope ?? "(null)"}'; expected 'protocol_opaque'.");
             return;
         }
 

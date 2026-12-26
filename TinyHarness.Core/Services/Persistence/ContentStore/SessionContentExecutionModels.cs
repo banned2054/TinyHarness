@@ -72,10 +72,6 @@ internal sealed record SessionContentPatchFileInput(
     string?                      DiffText = null);
 
 /// <summary>
-///     <para>MCP 图片观察事实（可作为事务 A 原子意图或事务 B / 宿主预读终态）。</para>
-///     <para>MCP image observation fact used as atomic intent in TxA or terminal state in TxB / host pre-read.</para>
-/// </summary>
-/// <summary>
 ///     <para>MCP 图片观察中单张图片的不可变身份引用（多图请求必须完整保留全部图片审计）。</para>
 ///     <para>Immutable identity reference for a single image in an MCP image observation (multi-image requests must retain all image audits).</para>
 /// </summary>
@@ -85,15 +81,82 @@ internal sealed record SessionContentMcpImageReferenceFact(
     int    Number,
     string Sha256);
 
+/// <summary>
+///     <para>MCP 图片观察事实（可作为事务 A 原子意图或事务 B / 宿主预读终态）。</para>
+///     <para>MCP image observation fact used as atomic intent in TxA or terminal state in TxB / host pre-read.</para>
+/// </summary>
 internal sealed record SessionContentMcpImageObservationFact(
-    string                                          ObservationId,
-    string                                          Key,
-    string                                          State,
-    string?                                         OutputText   = null,
-    string?                                         InputId      = null,
-    string?                                         AttachmentId = null,
-    string?                                         Sha256       = null,
-    IReadOnlyList<SessionContentMcpImageReferenceFact>? Images   = null);
+    string                                              ObservationId,
+    string                                              Key,
+    string                                              State,
+    string?                                             OutputText      = null,
+    string?                                             InputId         = null,
+    string?                                             AttachmentId    = null,
+    string?                                             Sha256          = null,
+    IReadOnlyList<SessionContentMcpImageReferenceFact>? Images          = null,
+    string?                                             Profile         = null,
+    string?                                             Model           = null,
+    string?                                             Endpoint        = null,
+    string?                                             Protocol        = null,
+    string?                                             ToolCallId      = null,
+    string?                                             McpInvocationId = null,
+    string?                                             McpMapping      = null,
+    string?                                             Question        = null,
+    string?                                             Background      = null,
+    string?                                             SourceText      = null,
+    string?                                             CreatedUtc      = null);
+
+/// <summary>
+///     <para>单张外部图片附件的不可变登记元数据。</para>
+///     <para>Immutable registration metadata for one external image attachment.</para>
+/// </summary>
+internal sealed record SessionContentImageAttachmentInput(
+    string AttachmentId,
+    string RelativePath,
+    string MimeType,
+    int    ByteLength,
+    string Sha256);
+
+/// <summary>
+///     <para>含单图或多图的用户图片输入事实（含 <c>SessionImageInputFact</c> 完整元数据 JSON 及全部附件行）。</para>
+///     <para>Single- or multi-image user input fact carrying serialized <c>SessionImageInputFact</c> metadata and all attachment rows.</para>
+/// </summary>
+internal sealed record SessionContentImageInputFact(
+    string                                            InputId,
+    int                                               ModelEpoch,
+    string                                            MetadataJson,
+    IReadOnlyList<SessionContentImageAttachmentInput> Attachments);
+
+/// <summary>
+///     <para>Assistant 协议消息中的有序文本分段（保留协议项 ID 与 phase）。</para>
+///     <para>Ordered text item within an Assistant protocol message preserving protocol item ID and phase.</para>
+/// </summary>
+internal sealed record SessionContentAssistantTextItemPart(
+    string  Text,
+    string? ProtocolMessageId = null,
+    string? Phase             = null);
+
+/// <summary>
+///     <para>Assistant 协议消息中的推理分段（严格区分可读思考与受保护 opaque 载荷）。</para>
+///     <para>Reasoning entry within an Assistant protocol message separating readable thinking from protected opaque payloads.</para>
+/// </summary>
+internal sealed record SessionContentReasoningPart(
+    string? Text,
+    string? ProtectedData,
+    string? ItemId,
+    string? OpaqueSha256 = null);
+
+/// <summary>
+///     <para>压缩检查点中单条保留用户原话片段引用（绑定稳定消息身份、偏移单位与截取子串 SHA-256）。</para>
+///     <para>Single retained user-message span in a compaction checkpoint bound to message identity, offset unit, and excerpt SHA-256.</para>
+/// </summary>
+internal sealed record SessionContentRetainedSpanInput(
+    string MessageId,
+    int    ProtocolIndex,
+    string OffsetUnit,
+    int    StartOffset,
+    int    EndOffset,
+    string ExcerptSha256);
 
 /// <summary>
 ///     <para>单次增量业务批次提交请求：仅携带本次新增事实，绝不包含历史前缀数组。</para>
@@ -117,16 +180,17 @@ internal abstract record SessionContentFact;
 ///     <para>Creates a user turn with its real <c>protocol_message</c>, verbatim content, and timeline entry (optionally starting a run in the same batch).</para>
 /// </summary>
 internal sealed record StartTurnWithUserMessageFact(
-    string TurnId,
-    int    TurnOrder,
-    string UserText,
-    string MessageId,
-    int    ProtocolIndex,
-    string DisplayEntryId,
-    string EventId,
-    string? InitialRunId                  = null,
-    int?    InitialRunOrder               = null,
-    long?   InitialModelSelectionRevision = null) : SessionContentFact;
+    string                        TurnId,
+    int                           TurnOrder,
+    string                        UserText,
+    string                        MessageId,
+    int                           ProtocolIndex,
+    string                        DisplayEntryId,
+    string                        EventId,
+    string?                       InitialRunId                  = null,
+    int?                          InitialRunOrder               = null,
+    long?                         InitialModelSelectionRevision = null,
+    SessionContentImageInputFact? ImageInput                    = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>在同一批次内为已有 Turn 开启新 Run（须与同批真实业务事实共提，不制造占位槽）。</para>
@@ -297,29 +361,43 @@ internal sealed record SessionContentDeclaredToolPart(
     string CallId);
 
 /// <summary>
+///     <para>协议消息的附加展示时间线分段（用于多段 Assistant 文本逐条写入 <c>timeline_entry</c>）。</para>
+///     <para>Additional display timeline entry for a protocol message (persists each Assistant text item as its own <c>timeline_entry</c>).</para>
+/// </summary>
+internal sealed record SessionContentDisplayEntryPart(
+    string DisplayEntryId,
+    string TimelineEntryKind,
+    int    TextItemIndex);
+
+/// <summary>
 ///     <para>追加规范协议消息并在全部工具配齐时推进完整协议边界。</para>
 ///     <para>Appends a canonical protocol message and advances the complete protocol boundary only when paired.</para>
 /// </summary>
 internal sealed record AppendProtocolMessageFact(
-    string?                                        RunId,
-    string                                         MessageId,
-    int                                            ProtocolIndex,
-    string                                         Role,
-    string?                                        TextContent,
-    string?                                        ToolCallId              = null,
-    string?                                        ToolName                = null,
-    IReadOnlyList<string>?                         DeclaredToolCallIds     = null,
-    string?                                        TurnIdForTimeline       = null,
-    string?                                        DisplayEntryId          = null,
-    string?                                        TimelineEntryKind       = null,
-    bool                                           AdvanceCompleteBoundary = false,
-    string                                         EventId                 = "",
-    IReadOnlyList<SessionContentDeclaredToolPart>? DeclaredTools           = null,
-    string?                                        ToolInvocationId        = null) : SessionContentFact;
+    string?                                             RunId,
+    string                                              MessageId,
+    int                                                 ProtocolIndex,
+    string                                              Role,
+    string?                                             TextContent,
+    string?                                             ToolCallId               = null,
+    string?                                             ToolName                 = null,
+    IReadOnlyList<string>?                              DeclaredToolCallIds      = null,
+    string?                                             TurnIdForTimeline        = null,
+    string?                                             DisplayEntryId           = null,
+    string?                                             TimelineEntryKind        = null,
+    bool                                                AdvanceCompleteBoundary  = false,
+    string                                              EventId                  = "",
+    IReadOnlyList<SessionContentDeclaredToolPart>?      DeclaredTools            = null,
+    string?                                             ToolInvocationId         = null,
+    IReadOnlyList<SessionContentAssistantTextItemPart>? TextItems                = null,
+    IReadOnlyList<SessionContentReasoningPart>?         ReasoningParts           = null,
+    string?                                             VisibleReasoningText     = null,
+    string?                                             ImageInputId             = null,
+    IReadOnlyList<SessionContentDisplayEntryPart>?      AdditionalDisplayEntries = null) : SessionContentFact;
 
 /// <summary>
-///     <para>Run 收尾事实：记录终态、统计与最终消息引用（绝不覆盖更早的工具终态，不接受已结束/已脱离 Run）。</para>
-///     <para>Run completion fact recording terminal status, counters, and final message reference without overwriting tool outcomes.</para>
+///     <para>Run 收尾事实：记录终态、统计、用量汇总与最终消息引用（绝不覆盖更早的工具终态，不接受已结束/已脱离 Run）。</para>
+///     <para>Run completion fact recording terminal status, counters, usage totals, and final message reference without overwriting tool outcomes.</para>
 /// </summary>
 internal sealed record FinishRunFact(
     string  TurnId,
@@ -329,7 +407,69 @@ internal sealed record FinishRunFact(
     string? FinalMessageId,
     int     Steps,
     int     ToolExecutions,
-    string? CompletionAuditEventId = null) : SessionContentFact;
+    string? CompletionAuditEventId = null,
+    long?   InputTokens            = null,
+    long?   OutputTokens           = null,
+    string? BudgetJson             = null) : SessionContentFact;
+
+/// <summary>
+///     <para>登记含图输入及全部外部附件行（与同批 <c>run-amendment</c> 等真实事件共提）。</para>
+///     <para>Registers a user image input and all external attachment rows alongside an authoritative event in the same batch.</para>
+/// </summary>
+internal sealed record RecordImageInputFact(
+    SessionContentImageInputFact ImageInput) : SessionContentFact;
+
+/// <summary>
+///     <para>
+///         写入上下文压缩检查点（<c>context_checkpoint</c>、<c>context_checkpoint_retained_span</c> 与
+///         <c>compaction_summary</c> 正文），将旧 <c>active</c> 检查点推进为 <c>superseded</c>，
+///         绝不删除或改写原始 <c>protocol_message</c>。
+///     </para>
+///     <para>
+///         Records a context compaction checkpoint (<c>context_checkpoint</c>, <c>context_checkpoint_retained_span</c>,
+///         and <c>compaction_summary</c> blob), superseding any prior <c>active</c> checkpoint without deleting or
+///         rewriting original <c>protocol_message</c> rows.
+///     </para>
+/// </summary>
+internal sealed record RecordCompactionCheckpointFact(
+    string                                         CheckpointId,
+    int                                            FoldStartMessageIndex,
+    int                                            FoldEndMessageIndex,
+    long?                                          ModelSelectionRevision,
+    string                                         SummaryText,
+    IReadOnlyList<SessionContentRetainedSpanInput> RetainedSpans,
+    string                                         EventId,
+    string?                                        AuditEventId = null,
+    int?                                           BeforeTokens = null,
+    int?                                           AfterTokens  = null) : SessionContentFact;
+
+/// <summary>
+///     <para>
+///         写入单次可观测模型请求明细（<c>model_request</c>，按 <c>(session_id, request_id)</c> 去重），
+///         原始用量缺失保持 <c>NULL</c>、异常 usage 原样保留并标记 <c>inconsistent</c>，预算估算独立存储。
+///     </para>
+///     <para>
+///         Records one observable model request row (<c>model_request</c>, deduplicated by <c>(session_id, request_id)</c>),
+///         keeping missing usage as <c>NULL</c>, preserving inconsistent raw usage verbatim with <c>inconsistent</c>
+///         trust level, and storing estimated budget tokens separately.
+///     </para>
+/// </summary>
+internal sealed record RecordModelRequestFact(
+    string  RequestId,
+    string? RunId,
+    string  RequestKind,
+    string  ModelId,
+    string  Protocol,
+    string  Outcome,
+    long    StartedUtcMs,
+    long    EndedUtcMs,
+    int?    RawInputTokens,
+    int?    RawCachedInputTokens,
+    int?    RawOutputTokens,
+    int?    RawReasoningTokens,
+    string  UsageTrustLevel,
+    int?    EstimatedBudgetTokens,
+    string  AuditEventId) : SessionContentFact;
 
 /// <summary>
 ///     <para>
@@ -455,3 +595,13 @@ internal sealed record SessionContentSessionSnapshot(
     int                                            ProtocolMessageCount,
     int                                            ToolCallEventCount,
     int                                            TimelineEntryCount);
+
+/// <summary>
+///     <para>补充输入受理时原子写入的用户时间线展示条目（不占 <c>batch_event_slot</c> 槽位）。</para>
+///     <para>User timeline entry written atomically when a run amendment is accepted (does not consume a <c>batch_event_slot</c>).</para>
+/// </summary>
+internal sealed record RecordAmendmentTimelineEntryFact(
+    string  TurnId,
+    string  DisplayEntryId,
+    string  UserText,
+    string? ImageInputId = null) : SessionContentFact;

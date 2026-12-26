@@ -125,6 +125,13 @@ public sealed record ModelRequestProgress(
     /// </summary>
     [JsonIgnore]
     public bool ToolCallTrackingOverflowed { get; init; }
+
+    /// <summary>
+    ///     <para>本次请求是否为空响应重试；仅用于内部请求分类，不写入旧 JSONL 审计载荷。</para>
+    ///     <para>Whether this request is an empty-response retry; used internally for request classification and omitted from legacy JSONL payloads.</para>
+    /// </summary>
+    [JsonIgnore]
+    internal bool IsRetry { get; init; }
 }
 
 /// <summary>
