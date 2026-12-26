@@ -1095,6 +1095,610 @@ public sealed class DesktopLongRunGroupPagingTests
         }
     }
 
+    /// <summary>
+    ///     <para>
+    ///         混排消息与尾部已满组跨多段时，从旧段中途观察若其后仍有位于旧段的主时间线消息，
+    ///         即使驻留部分全部属于已满组，HasLaterHistory 也不得误清为 false，且正向补读必须能读回全部消息。
+    ///     </para>
+    ///     <para>
+    ///         With mixed main-timeline messages inside earlier segments and a capped group occupying the resident
+    ///         tail, viewing mid-earlier-segment must keep HasLaterHistory true when non-group messages remain after
+    ///         the mounted end inside earlier segments, and forward paging must read them back completely.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task MixedSegments_CappedGroupAtTail_DoesNotHideEarlierSegmentMessagesAfterLocalWindow()
+    {
+        const int catalogCap = 40;
+        var tempRoot = CreateTempRoot("th-r4a-mixed-later");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000f007";
+            var session   = new ChatSession(sessionId, tempRoot, Model, FixedUtc);
+            var context   = new ConversationContext();
+            context.Append(ChatMessage.System("R4-A mixed segments later-flag test."));
+            var turnA = new SessionTurn("turn-a", "Turn A", FixedUtc);
+            var runA  = new SessionRun("run-a", sessionId, turnA.Id, FixedUtc);
+            var turnB = new SessionTurn("turn-b", "Turn B", FixedUtc);
+            var runB  = new SessionRun("run-b", sessionId, turnB.Id, FixedUtc);
+            session.AddTurn(turnA);
+            turnA.AddRun(runA);
+            session.AddTurn(turnB);
+            turnB.AddRun(runB);
+
+            var middleFinalIds = new List<string>();
+            using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+            {
+                await writer.CommitAsync(session, context, CancellationToken.None);
+
+                async Task AppendAsync(string turnId, string runId, string kind, int count, string prefix,
+                                       List<string>? capture = null)
+                {
+                    var records = new SessionLogRecord[count];
+                    for (var i = 0; i < count; i++)
+                    {
+                        var item = new SessionHistoryItem
+                        {
+                            Id = string.Empty, SessionId = sessionId, TurnId = turnId, RunId = runId,
+                            Kind = kind, Text = $"{prefix}-{i + 1}"
+                        };
+                        records[i] = new SessionLogRecord(
+                            string.Empty, "history",
+                            JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+                    }
+
+                    var appended = await writer.AppendRecordsAsync(records, CancellationToken.None);
+                    if (capture is not null)
+                        foreach (var rec in appended) capture.Add(rec.Id);
+                }
+
+                // 旧段内：前段消息 -> run-a -> 中段非组消息(位于旧段内) -> run-b 前段
+                // 驻留尾段(40条)：100% 属于已满组 run-b。
+                await AppendAsync("turn-a", "run-a", SessionHistoryKind.Final, 20, "before");
+                await AppendAsync("turn-a", "run-a", SessionHistoryKind.Process, 20, "runa");
+                await AppendAsync("turn-a", "run-a", SessionHistoryKind.Final, 20, "middle", middleFinalIds);
+                await AppendAsync("turn-b", "run-b", SessionHistoryKind.Process, 60, "runb");
+            }
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with
+            {
+                FullTimelineRecords = 30,
+                WindowRecords       = 30,
+                WindowTopLevelItems = 30,
+                GroupItems          = 25
+            };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var catalog = page.CatalogForTests!;
+            await catalog.TestRebuildWithEntryCapAsync(catalogCap, CancellationToken.None);
+            Assert.That(catalog.HasRelocatableEarlier, Is.True);
+
+            // 反向滚动到前段（使 _windowLast 处于旧段中段，早于 middleFinalIds）。
+            var steps = 0;
+            while (page.HasEarlierHistory && steps++ < 40)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 0, 5000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+
+            Assert.That(page.HasEarlierHistory, Is.False);
+            Assert.That(page.HasLaterHistory, Is.True,
+                        "旧段中途向后仍有非组消息时，即使驻留尾段全属满组也不得误判到达真实底部。");
+
+            // 正向读回全部中段非组消息，直至真实末尾（同时监听集合变化，避免主泵单轮连读两页跳过采样）。
+            var seenMiddle = new HashSet<string>(StringComparer.Ordinal);
+            void CaptureMiddle()
+            {
+                foreach (var msg in page.Items.OfType<MessageItemViewModel>())
+                    if (middleFinalIds.Contains(msg.Id)) seenMiddle.Add(msg.Id);
+            }
+
+            page.Items.CollectionChanged += (_, _) => CaptureMiddle();
+            CaptureMiddle();
+            steps = 0;
+            while (page.HasLaterHistory && steps++ < 40)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 4500, 5000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                CaptureMiddle();
+            }
+
+            Assert.That(page.HasLaterHistory, Is.False);
+            Assert.That(seenMiddle.Count, Is.EqualTo(middleFinalIds.Count),
+                        "从旧段中途向后补读必须完整找回旧段内的全部非组消息。");
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         旧段内长组位于组头且仍有 later 时，另一页引入超过 64 个其他组或目录版本变化（追加新记录）后，
+    ///         仍挂载的原组在刷新与重新展开后必须保持精确逻辑计数与 HasLaterItems=true，并可正常向后读回完整组内容。
+    ///     </para>
+    ///     <para>
+    ///         When a long group residing entirely inside earlier segments sits at its head with remaining later items,
+    ///         evicting Core's snapshot with over 64 other runs and advancing the catalog version must preserve the
+    ///         mounted group's exact count and HasLaterItems across refresh/re-expand, allowing forward paging to its end.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task MountedOldSegmentGroup_SurvivesAbove64OtherRunsAndVersionChange_KeepsCountAndLater()
+    {
+        const int catalogCap = 40;
+        const int oldGroupCount = 50;
+        const int otherRunCount = 70;
+        var tempRoot = CreateTempRoot("th-r4a-mounted-summary");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000f008";
+            var session   = new ChatSession(sessionId, tempRoot, Model, FixedUtc);
+            var context   = new ConversationContext();
+            context.Append(ChatMessage.System("R4-A mounted group summary persistence test."));
+            var oldTurn = new SessionTurn("turn-old", "Old group turn", FixedUtc);
+            var oldRun  = new SessionRun("run-old", sessionId, oldTurn.Id, FixedUtc);
+            session.AddTurn(oldTurn);
+            oldTurn.AddRun(oldRun);
+            var otherRunIds = new List<string>(otherRunCount);
+            for (var r = 1; r <= otherRunCount; r++)
+            {
+                var turn = new SessionTurn($"turn-{r:D2}", $"Turn {r}", FixedUtc);
+                var run  = new SessionRun($"run-{r:D2}", sessionId, turn.Id, FixedUtc);
+                session.AddTurn(turn);
+                turn.AddRun(run);
+                otherRunIds.Add(run.Id);
+            }
+
+            var oldIds = new List<string>(oldGroupCount);
+            using var writer = new SessionStoreWriter(storeRoot, sessionId);
+            await writer.CommitAsync(session, context, CancellationToken.None);
+
+            // run-old 50 条完全位于旧段；随后写入 70 个其他 Run（各 1 条）形成驻留尾段与超过 64 个其他组。
+            var oldRecords = new SessionLogRecord[oldGroupCount];
+            for (var i = 0; i < oldGroupCount; i++)
+            {
+                var item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = oldTurn.Id, RunId = oldRun.Id,
+                    Kind = SessionHistoryKind.Process, Text = $"old-{i + 1}"
+                };
+                oldRecords[i] = new SessionLogRecord(
+                    string.Empty, "history",
+                    JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+            }
+            foreach (var rec in await writer.AppendRecordsAsync(oldRecords, CancellationToken.None))
+                oldIds.Add(rec.Id);
+
+            var otherRecords = new SessionLogRecord[otherRunCount];
+            for (var r = 1; r <= otherRunCount; r++)
+            {
+                var item = new SessionHistoryItem
+                {
+                    Id = string.Empty, SessionId = sessionId, TurnId = $"turn-{r:D2}", RunId = $"run-{r:D2}",
+                    Kind = SessionHistoryKind.Process, Text = $"other-{r:D2}"
+                };
+                otherRecords[r - 1] = new SessionLogRecord(
+                    string.Empty, "history",
+                    JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+            }
+            await writer.AppendRecordsAsync(otherRecords, CancellationToken.None);
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with
+            {
+                FullTimelineRecords = 300,
+                WindowRecords       = 300,
+                WindowTopLevelItems = 200,
+                GroupItems          = 20
+            };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var catalog = page.CatalogForTests!;
+            await catalog.TestRebuildWithEntryCapAsync(catalogCap, CancellationToken.None);
+            Assert.That(catalog.HasRelocatableEarlier, Is.True);
+
+            // 将 run-old 重定位到组头（完全位于旧段，且仍有后续条目）。
+            Assert.That(await page.ReloadGroupAroundKeyAsync("run-old", oldIds[0]), Is.True);
+            var oldGroup = page.Items.OfType<ProcessGroupItemViewModel>().Single(g => g.RunId == "run-old");
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(oldGroupCount));
+            Assert.That(oldGroup.HasEarlierItems, Is.False);
+            Assert.That(oldGroup.HasLaterItems, Is.True);
+            Assert.That(oldGroup.Items.Count, Is.LessThanOrEqualTo(20));
+
+            // 模拟另一页加载超过 64 个未缓存其他组，将 run-old 从 Core 的 64 项快照缓存中挤出。
+            var evictorRunIds = Enumerable.Range(71, 70).Select(i => $"other-page-run-{i:D2}").ToArray();
+            await catalog.EnsureRunRangeSummariesAsync(evictorRunIds, CancellationToken.None);
+            Assert.That(catalog.TryGetExactRunRange("run-old", oldGroup.MountedFirstPosition,
+                                                    oldGroup.MountedLastPosition, out _),
+                        Is.False, "前置条件：run-old 应已被超过 64 个其他 Run 挤出 Core 摘要快照。");
+
+            // 折叠再展开触发 OnGroupExpansionChanged -> RefreshGroupRange：不得覆写为 0 / HasLater=false。
+            oldGroup.ToggleCommand.Execute(null); // expand or collapse
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(oldGroupCount),
+                        "其他 70 个 Run 挤出 Core 摘要后，仍挂载旧段组计数不得丢失。");
+            Assert.That(oldGroup.HasLaterItems, Is.True, "仍挂载旧段组不得丢失 HasLaterItems 入口。");
+            Assert.That(oldGroup.HasEarlierItems, Is.False);
+
+            // 追加新记录推进 CatalogVersion（清空 Core 摘要快照），再刷新/重展开并向后读完 run-old。
+            var appended = new SessionHistoryItem
+            {
+                Id = string.Empty, SessionId = sessionId, TurnId = "turn-70", RunId = "run-70",
+                Kind = SessionHistoryKind.Process, Text = "other-70-tail"
+            };
+            await writer.AppendRecordsAsync(
+                [new SessionLogRecord(string.Empty, "history",
+                    JsonSerializer.SerializeToElement(appended, SessionHistoryJsonContext.Default.SessionHistoryItem))],
+                CancellationToken.None);
+            var oldVersion = catalog.CatalogVersion;
+            await catalog.EnsureFreshAsync(CancellationToken.None);
+            Assert.That(catalog.CatalogVersion, Is.GreaterThan(oldVersion));
+
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(oldGroupCount),
+                        "目录版本变化后，仍挂载旧段组计数必须保持精确。");
+            Assert.That(oldGroup.HasLaterItems, Is.True);
+
+            var seenOld = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var msg in oldGroup.Items.OfType<MessageItemViewModel>()) seenOld.Add(msg.Id);
+            var steps = 0;
+            while (oldGroup.HasLaterItems && steps++ < 20)
+            {
+                page.UpdateViewport(new TimelineViewport(500, 4500, 5000, null, null,
+                                                         [new GroupViewportSnapshot("run-old", -4000, 500, 500)]));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                foreach (var msg in oldGroup.Items.OfType<MessageItemViewModel>()) seenOld.Add(msg.Id);
+            }
+
+            Assert.That(oldGroup.HasLaterItems, Is.False);
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(oldGroupCount));
+            Assert.That(seenOld.Contains(oldIds[^1]), Is.True, "版本变化与 70 Run 淘汰后仍须能向后读到组尾。");
+            Assert.That(page.MountedGroupSummaryCount,
+                        Is.LessThanOrEqualTo(page.Items.OfType<ProcessGroupItemViewModel>().Count()));
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         后台组摘要刷新在途时切会话再切回（A→B→A），必须取消旧代次读取、不丢弃新代次需求、
+    ///         不把取消暴露为错误，且新代次完成后准确回填摘要。
+    ///     </para>
+    ///     <para>
+    ///         Switching away and back (A→B→A) during a background mounted-group summary refresh cancels the stale
+    ///         read, preserves the new generation's demand, never surfaces cancellation as an error, and commits the
+    ///         fresh summary when the new generation completes.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task MountedGroupSummaryRefresh_SwitchABA_CancelsStaleAndServesNewGeneration()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-summary-aba");
+        try
+        {
+            var (manager, page, catalog, oldGroup, _) = await SeedMountedOldSegmentGroupAsync(tempRoot, "0000000000000000000000000000f009");
+            await using var _ = manager;
+
+            var firstEntered  = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationToken firstToken = default;
+            var callCount = 0;
+            catalog.TestSummaryGate = async token =>
+            {
+                var call = Interlocked.Increment(ref callCount);
+                if (call == 1)
+                {
+                    firstToken = token;
+                    firstEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    return;
+                }
+
+                secondEntered.TrySetResult();
+                await secondRelease.Task.WaitAsync(token);
+            };
+
+            // 代次 A 触发后台刷新并阻塞在门控上。
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // 模拟 A -> B 切走：旧代次读取必须收到取消信号。
+            page.CancelViewportLoads();
+            Assert.That(firstToken.IsCancellationRequested, Is.True, "切会话必须取消在途旧代次摘要读取。");
+
+            // 模拟 B -> A 切回并再次展开：新代次需求不得被旧任务丢弃。
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await secondEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            secondRelease.TrySetResult();
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(Volatile.Read(ref callCount), Is.EqualTo(2));
+            Assert.That(page.HistoryNotice, Is.EqualTo(catalog.TruncationNotice ?? string.Empty),
+                        "取消旧代次不得写入错误提示（仅保留既有目录截断说明）。");
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(50));
+            Assert.That(oldGroup.HasLaterItems, Is.True);
+            Assert.That(catalog.TryGetExactRunRange("run-old", oldGroup.MountedFirstPosition,
+                                                    oldGroup.MountedLastPosition, out var refreshed),
+                        Is.True, "新代次完成后必须回填当前版本精确摘要。");
+            Assert.That(refreshed.LogicalCount, Is.EqualTo(50));
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>同代次后台摘要刷新在途时到达的新需求必须标脏并在当前轮次后补跑一次，不得丢失。</para>
+    ///     <para>A new same-generation summary demand arriving while a refresh is in flight sets dirty and runs once more without dropping.</para>
+    /// </summary>
+    [Test]
+    public async Task MountedGroupSummaryRefresh_SameGenerationReentry_RerunsLatestDemand()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-summary-reentry");
+        try
+        {
+            var (manager, page, catalog, oldGroup, _) = await SeedMountedOldSegmentGroupAsync(tempRoot, "0000000000000000000000000000f00a");
+            await using var _ = manager;
+
+            var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var callCount = 0;
+            catalog.TestSummaryGate = async token =>
+            {
+                var call = Interlocked.Increment(ref callCount);
+                if (call == 1)
+                {
+                    firstEntered.TrySetResult();
+                    await firstRelease.Task.WaitAsync(token);
+                    return;
+                }
+
+                secondEntered.TrySetResult();
+            };
+
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // 同代次在途期间新增挂载组并再次触发刷新需求：第二轮必须按最新挂载集合补跑一次。
+            page.Items.Add(new ProcessGroupItemViewModel(999_999, "run-extra", null, isRunning: false));
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+
+            firstRelease.TrySetResult();
+            await secondEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(Volatile.Read(ref callCount), Is.EqualTo(2), "同代次在途新需求不得被丢弃。");
+            Assert.That(page.HistoryNotice, Is.EqualTo(catalog.TruncationNotice ?? string.Empty));
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(50));
+            Assert.That(oldGroup.HasLaterItems, Is.True);
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         后台摘要刷新失败时必须保留已确认挂载摘要、向 HistoryNotice 上报错误并停止自动重试；
+    ///         直到视口变化解除失败标记后才允许重新刷新并清除错误提示。
+    ///     </para>
+    ///     <para>
+    ///         When background summary refresh fails, confirmed mounted summaries stay intact, HistoryNotice surfaces
+    ///         the error, automatic retry stops, and a subsequent viewport change retries and clears the notice.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task MountedGroupSummaryRefresh_Failure_PreservesConfirmedSummary_ReportsNotice_AndStopsSpinning()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-summary-fail");
+        try
+        {
+            var (manager, page, catalog, oldGroup, _) = await SeedMountedOldSegmentGroupAsync(tempRoot, "0000000000000000000000000000f00b");
+            await using var _ = manager;
+
+            var callCount = 0;
+            var shouldFail = true;
+            catalog.TestSummaryGate = _ =>
+            {
+                Interlocked.Increment(ref callCount);
+                if (shouldFail) throw new SessionStoreException("summary read failed");
+                return Task.CompletedTask;
+            };
+
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(Volatile.Read(ref callCount), Is.EqualTo(1));
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(50), "刷新失败不得破坏已确认挂载摘要。");
+            Assert.That(oldGroup.HasLaterItems, Is.True);
+            Assert.That(page.HasHistoryNotice, Is.True);
+            Assert.That(page.HistoryNotice, Does.Contain("summary read failed"));
+
+            // 未解除失败标记前再次触发展开不得自动空转重试。
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(Volatile.Read(ref callCount), Is.EqualTo(1), "失败后不得自动空转重试。");
+
+            // 视口变化解除失败标记后允许重试并清除错误提示。
+            shouldFail = false;
+            page.UpdateViewport(new TimelineViewport(500, 0, 5000, null, null, []));
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(Volatile.Read(ref callCount), Is.GreaterThanOrEqualTo(2));
+            Assert.That(page.HistoryNotice, Does.Not.Contain("summary read failed"), "重试成功后应清除历史错误提示。");
+            Assert.That(page.HistoryNotice, Is.EqualTo(catalog.TruncationNotice ?? string.Empty));
+            Assert.That(oldGroup.LogicalItemCount, Is.EqualTo(50));
+            Assert.That(oldGroup.HasLaterItems, Is.True);
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         前台翻页失败后，已在途的后台组摘要刷新成功不得清掉前台错误提示；
+    ///         且前台失败标记仍独立保持阻断直至视口变化重试。
+    ///     </para>
+    ///     <para>
+    ///         After a foreground paging failure, a late-completing background summary refresh succeeding must not
+    ///         clear the foreground error notice, and foreground paging stays paused independently.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task ForegroundFailure_ThenLateSummarySuccess_KeepsForegroundErrorAndBlock()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-interleave-fg-fail");
+        try
+        {
+            var (manager, page, catalog, oldGroup, _) =
+                await SeedMountedOldSegmentGroupAsync(tempRoot, "0000000000000000000000000000f00c");
+            await using var _ = manager;
+
+            var summaryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var summaryRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            catalog.TestSummaryGate = async token =>
+            {
+                summaryEntered.TrySetResult();
+                await summaryRelease.Task.WaitAsync(token);
+            };
+
+            var pageCallCount = 0;
+            catalog.TestPageGate = _ =>
+            {
+                Interlocked.Increment(ref pageCallCount);
+                throw new SessionStoreException("foreground page failed");
+            };
+
+            // 先启动在途后台组摘要刷新，再触发前台组内翻页失败。
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await summaryEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            page.UpdateViewport(new TimelineViewport(500, 4500, 5000, null, null,
+                                                     [new GroupViewportSnapshot("run-old", -4000, 500, 500)]));
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(Volatile.Read(ref pageCallCount), Is.EqualTo(1));
+            Assert.That(page.HistoryNotice, Does.Contain("foreground page failed"));
+
+            // 放行迟到的后台摘要刷新使其成功：不得清掉前台错误提示，也不得解除前台阻断。
+            summaryRelease.TrySetResult();
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(page.HistoryNotice, Does.Contain("foreground page failed"),
+                        "后台摘要刷新成功不得清除前台翻页错误提示。");
+            await page.PumpHistoryAsync();
+            Assert.That(Volatile.Read(ref pageCallCount), Is.EqualTo(1),
+                        "前台失败阻断不得因后台摘要成功而被解除。");
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         后台组摘要刷新失败后，前台翻页必须仍可正常继续且不得清掉摘要错误提示；
+    ///         直到后台摘要刷新重试成功后才清除摘要错误提示。
+    ///     </para>
+    ///     <para>
+    ///         After a background summary refresh failure, foreground paging continues normally without clearing the
+    ///         summary error notice; the summary notice clears only when summary refresh retries and succeeds.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task SummaryFailure_ThenForegroundSuccess_AllowsForegroundAndKeepsSummaryErrorUntilSummaryRetry()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-interleave-sum-fail");
+        try
+        {
+            var (manager, page, catalog, oldGroup, _) =
+                await SeedMountedOldSegmentGroupAsync(tempRoot, "0000000000000000000000000000f00d");
+            await using var _ = manager;
+
+            var summaryFail = true;
+            catalog.TestSummaryGate = _ =>
+                summaryFail ? throw new SessionStoreException("summary read failed") : Task.CompletedTask;
+
+            // 触发后台摘要失败。
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(page.HistoryNotice, Does.Contain("summary read failed"));
+
+            // 前台组内向后翻页必须未被后台摘要失败阻断，且成功后不得清掉摘要错误提示。
+            var initialLast = oldGroup.MountedLastPosition;
+            page.UpdateViewport(new TimelineViewport(500, 4500, 5000, null, null,
+                                                     [new GroupViewportSnapshot("run-old", -4000, 500, 500)]));
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(oldGroup.MountedLastPosition, Is.Not.EqualTo(initialLast),
+                        "单独后台摘要失败不得阻断前台正常翻页。");
+            Assert.That(page.HistoryNotice, Does.Contain("summary read failed"),
+                        "前台翻页成功不得清除后台摘要错误提示。");
+
+            // 视口变化解除摘要失败停机标记后再触发展开，使后台摘要重试成功并清除摘要错误提示。
+            summaryFail = false;
+            var evictor = Enumerable.Range(200, 70).Select(i => $"evictor-sum-{i:D2}").ToArray();
+            await catalog.EnsureRunRangeSummariesAsync(evictor, CancellationToken.None);
+            page.UpdateViewport(new TimelineViewport(500, 0, 5000, null, null, []));
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            oldGroup.ToggleCommand.Execute(null);
+            oldGroup.ToggleCommand.Execute(null);
+            if (!oldGroup.IsExpanded) oldGroup.ToggleCommand.Execute(null);
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(page.HistoryNotice, Does.Not.Contain("summary read failed"),
+                        "后台摘要重试成功后应清除摘要错误提示。");
+            Assert.That(page.HistoryNotice, Is.EqualTo(catalog.TruncationNotice ?? string.Empty));
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
     private static async Task<(DesktopSessionManager Manager, SessionViewModel Page, SessionHistoryCatalog Catalog,
         ProcessGroupItemViewModel OldGroup, List<string> OldIds)>
         SeedMountedOldSegmentGroupAsync(string tempRoot, string sessionId)
