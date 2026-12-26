@@ -219,7 +219,7 @@ internal sealed partial class SessionContentIncrementalStore
         return map;
     }
 
-    private sealed record AuthoritativeToolEventSummary(
+    internal sealed record AuthoritativeToolEventSummary(
         string LatestEventKind,
         string LatestOutcomeAfter,
         bool   SawIntentCommitted,
@@ -227,8 +227,8 @@ internal sealed partial class SessionContentIncrementalStore
         bool   PreparedSideEffects,
         long   LatestCommitPosition);
 
-    private static Dictionary<(string RunId, string InvocationId), AuthoritativeToolEventSummary>
-        ReadAuthoritativeToolEventSummaries(SqliteConnection connection, SqliteTransaction tx, string sessionId)
+    internal static Dictionary<(string RunId, string InvocationId), AuthoritativeToolEventSummary>
+        ReadAuthoritativeToolEventSummaries(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
     {
         var map = new Dictionary<(string, string), AuthoritativeToolEventSummary>();
         using var cmd = connection.CreateCommand();
@@ -357,7 +357,14 @@ internal sealed partial class SessionContentIncrementalStore
         string?                                             InputId,
         string?                                             AttachmentId,
         string?                                             Sha256,
-        IReadOnlyList<SessionContentMcpImageReferenceFact>? Images);
+        IReadOnlyList<SessionContentMcpImageReferenceFact>? Images,
+        string?                                             ToolCallId      = null,
+        string?                                             McpInvocationId = null,
+        string?                                             McpMapping      = null,
+        string?                                             Profile         = null,
+        string?                                             Model           = null,
+        string?                                             Endpoint        = null,
+        string?                                             Protocol        = null);
 
     private static McpObservationRow? ReadLatestMcpObservationById(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string observationId)
@@ -406,7 +413,17 @@ internal sealed partial class SessionContentIncrementalStore
                 imgs = parsed;
             }
 
-            latest = new McpObservationRow(observationId, key, state, rId, iId, cPos, inId, attId, sha, imgs);
+            var toolCallId      = root.TryGetProperty("toolCallId", out var tcEl) && tcEl.ValueKind == JsonValueKind.String ? tcEl.GetString() : null;
+            var mcpInvocationId = root.TryGetProperty("mcpInvocationId", out var miEl) && miEl.ValueKind == JsonValueKind.String ? miEl.GetString() : null;
+            var mcpMapping      = root.TryGetProperty("mcpMapping", out var mmEl) && mmEl.ValueKind == JsonValueKind.String ? mmEl.GetString() : null;
+            var profile         = root.TryGetProperty("profile", out var pfEl) && pfEl.ValueKind == JsonValueKind.String ? pfEl.GetString() : null;
+            var model           = root.TryGetProperty("model", out var mdEl) && mdEl.ValueKind == JsonValueKind.String ? mdEl.GetString() : null;
+            var endpoint        = root.TryGetProperty("endpoint", out var epEl) && epEl.ValueKind == JsonValueKind.String ? epEl.GetString() : null;
+            var protocol        = root.TryGetProperty("protocol", out var ptEl) && ptEl.ValueKind == JsonValueKind.String ? ptEl.GetString() : null;
+
+            latest = new McpObservationRow(
+                observationId, key, state, rId, iId, cPos, inId, attId, sha, imgs,
+                toolCallId, mcpInvocationId, mcpMapping, profile, model, endpoint, protocol);
         }
 
         return latest;
@@ -439,16 +456,16 @@ internal sealed partial class SessionContentIncrementalStore
         return null;
     }
 
-    private static IReadOnlyList<string> ReadUnacknowledgedHostMcpObservations(
-        SqliteConnection connection, SqliteTransaction tx, string sessionId, long ackThroughPos) =>
+    internal static IReadOnlyList<string> ReadUnacknowledgedHostMcpObservations(
+        SqliteConnection connection, SqliteTransaction? tx, string sessionId, long ackThroughPos) =>
         ReadUnacknowledgedMcpObservationsCore(connection, tx, sessionId, ackThroughPos, hostOnly : true);
 
     private static IReadOnlyList<string> ReadUnacknowledgedAnyMcpObservations(
-        SqliteConnection connection, SqliteTransaction tx, string sessionId, long ackThroughPos) =>
+        SqliteConnection connection, SqliteTransaction? tx, string sessionId, long ackThroughPos) =>
         ReadUnacknowledgedMcpObservationsCore(connection, tx, sessionId, ackThroughPos, hostOnly : false);
 
     private static IReadOnlyList<string> ReadUnacknowledgedMcpObservationsCore(
-        SqliteConnection connection, SqliteTransaction tx, string sessionId, long ackThroughPos, bool hostOnly)
+        SqliteConnection connection, SqliteTransaction? tx, string sessionId, long ackThroughPos, bool hostOnly)
     {
         var latestByObsId = new Dictionary<string, (string State, long CommitPos)>(StringComparer.Ordinal);
         using var cmd = connection.CreateCommand();
@@ -532,8 +549,16 @@ internal sealed partial class SessionContentIncrementalStore
                     f with
                     {
                         DeclaredToolCallIds = f.DeclaredToolCallIds?.ToArray(),
-                        DeclaredTools       = f.DeclaredTools?.ToArray()
+                        DeclaredTools       = f.DeclaredTools?.ToArray(),
+                        TextItems           = f.TextItems?.ToArray(),
+                        ReasoningParts      = f.ReasoningParts?.ToArray()
                     },
+                StartTurnWithUserMessageFact f when f.ImageInput is not null =>
+                    f with { ImageInput = f.ImageInput with { Attachments = f.ImageInput.Attachments.ToArray() } },
+                RecordImageInputFact f =>
+                    f with { ImageInput = f.ImageInput with { Attachments = f.ImageInput.Attachments.ToArray() } },
+                RecordCompactionCheckpointFact f =>
+                    f with { RetainedSpans = f.RetainedSpans.ToArray() },
                 var other => other
             };
         }
@@ -568,6 +593,9 @@ internal sealed partial class SessionContentIncrementalStore
                 AcknowledgeInspectionFact         => 1,
                 RecordHostMcpImageObservationFact => 1,
                 RecordControlEventFact            => 1,
+                RecordImageInputFact              => 0,
+                RecordCompactionCheckpointFact f  => f.AuditEventId is not null ? 2 : 1,
+                RecordModelRequestFact            => 1,
                 _                                 => 0
             };
         }
@@ -599,6 +627,7 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendNullableField(buffer, f.InitialRunId);
                     AppendNullableField(buffer, f.InitialRunOrder?.ToString(CultureInfo.InvariantCulture));
                     AppendNullableField(buffer, f.InitialModelSelectionRevision?.ToString(CultureInfo.InvariantCulture));
+                    AppendImageInput(buffer, f.ImageInput);
                     break;
                 case StartRunFact f :
                     AppendField(buffer, f.TurnId);
@@ -725,6 +754,33 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendNullableField(buffer, f.TimelineEntryKind);
                     AppendField(buffer, f.AdvanceCompleteBoundary ? "1" : "0");
                     AppendField(buffer, f.EventId);
+                    AppendField(buffer, f.TextItems is null ? "0" : f.TextItems.Count.ToString(CultureInfo.InvariantCulture));
+                    if (f.TextItems is not null)
+                        foreach (var ti in f.TextItems)
+                        {
+                            AppendField(buffer, ti.Text);
+                            AppendNullableField(buffer, ti.ProtocolMessageId);
+                            AppendNullableField(buffer, ti.Phase);
+                        }
+                    AppendField(buffer, f.ReasoningParts is null ? "0" : f.ReasoningParts.Count.ToString(CultureInfo.InvariantCulture));
+                    if (f.ReasoningParts is not null)
+                        foreach (var rp in f.ReasoningParts)
+                        {
+                            AppendNullableField(buffer, rp.Text);
+                            AppendNullableField(buffer, rp.ProtectedData);
+                            AppendNullableField(buffer, rp.ItemId);
+                            AppendNullableField(buffer, rp.OpaqueSha256);
+                        }
+                    AppendNullableField(buffer, f.VisibleReasoningText);
+                    AppendNullableField(buffer, f.ImageInputId);
+                    AppendField(buffer, f.AdditionalDisplayEntries is null ? "0" : f.AdditionalDisplayEntries.Count.ToString(CultureInfo.InvariantCulture));
+                    if (f.AdditionalDisplayEntries is not null)
+                        foreach (var ade in f.AdditionalDisplayEntries)
+                        {
+                            AppendField(buffer, ade.DisplayEntryId);
+                            AppendField(buffer, ade.TimelineEntryKind);
+                            AppendField(buffer, ade.TextItemIndex.ToString(CultureInfo.InvariantCulture));
+                        }
                     break;
                 case FinishRunFact f :
                     AppendField(buffer, f.TurnId);
@@ -735,6 +791,9 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.Steps.ToString(CultureInfo.InvariantCulture));
                     AppendField(buffer, f.ToolExecutions.ToString(CultureInfo.InvariantCulture));
                     AppendNullableField(buffer, f.CompletionAuditEventId);
+                    AppendNullableField(buffer, f.InputTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.OutputTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.BudgetJson);
                     break;
                 case RecoverSessionFact f :
                     AppendField(buffer, f.PreviousRunId);
@@ -757,6 +816,53 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.PayloadJson);
                     AppendField(buffer, f.EventId);
                     AppendNullableField(buffer, f.Revision?.ToString(CultureInfo.InvariantCulture));
+                    break;
+                case RecordImageInputFact f :
+                    AppendImageInput(buffer, f.ImageInput);
+                    break;
+                case RecordCompactionCheckpointFact f :
+                    AppendField(buffer, f.CheckpointId);
+                    AppendField(buffer, f.FoldStartMessageIndex.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.FoldEndMessageIndex.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.ModelSelectionRevision?.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.SummaryText);
+                    AppendField(buffer, f.RetainedSpans.Count.ToString(CultureInfo.InvariantCulture));
+                    foreach (var sp in f.RetainedSpans)
+                    {
+                        AppendField(buffer, sp.MessageId);
+                        AppendField(buffer, sp.ProtocolIndex.ToString(CultureInfo.InvariantCulture));
+                        AppendField(buffer, sp.OffsetUnit);
+                        AppendField(buffer, sp.StartOffset.ToString(CultureInfo.InvariantCulture));
+                        AppendField(buffer, sp.EndOffset.ToString(CultureInfo.InvariantCulture));
+                        AppendField(buffer, sp.ExcerptSha256);
+                    }
+                    AppendField(buffer, f.EventId);
+                    AppendNullableField(buffer, f.AuditEventId);
+                    AppendNullableField(buffer, f.BeforeTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.AfterTokens?.ToString(CultureInfo.InvariantCulture));
+                    break;
+                case RecordModelRequestFact f :
+                    AppendField(buffer, f.RequestId);
+                    AppendNullableField(buffer, f.RunId);
+                    AppendField(buffer, f.RequestKind);
+                    AppendField(buffer, f.ModelId);
+                    AppendField(buffer, f.Protocol);
+                    AppendField(buffer, f.Outcome);
+                    AppendField(buffer, f.StartedUtcMs.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.EndedUtcMs.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.RawInputTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.RawCachedInputTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.RawOutputTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendNullableField(buffer, f.RawReasoningTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.UsageTrustLevel);
+                    AppendNullableField(buffer, f.EstimatedBudgetTokens?.ToString(CultureInfo.InvariantCulture));
+                    AppendField(buffer, f.AuditEventId);
+                    break;
+                case RecordAmendmentTimelineEntryFact f :
+                    AppendField(buffer, f.TurnId);
+                    AppendField(buffer, f.DisplayEntryId);
+                    AppendField(buffer, f.UserText);
+                    AppendNullableField(buffer, f.ImageInputId);
                     break;
             }
         }
@@ -792,6 +898,17 @@ internal sealed partial class SessionContentIncrementalStore
         {
             AppendField(buffer, "0");
         }
+        AppendNullableField(buffer, obs.Profile);
+        AppendNullableField(buffer, obs.Model);
+        AppendNullableField(buffer, obs.Endpoint);
+        AppendNullableField(buffer, obs.Protocol);
+        AppendNullableField(buffer, obs.ToolCallId);
+        AppendNullableField(buffer, obs.McpInvocationId);
+        AppendNullableField(buffer, obs.McpMapping);
+        AppendNullableField(buffer, obs.Question);
+        AppendNullableField(buffer, obs.Background);
+        AppendNullableField(buffer, obs.SourceText);
+        AppendNullableField(buffer, obs.CreatedUtc);
     }
 
     private static void AppendPatchFiles(ArrayBufferWriter<byte> buffer, IReadOnlyList<SessionContentPatchFileInput>? files)
@@ -861,6 +978,43 @@ internal sealed partial class SessionContentIncrementalStore
         return Encoding.UTF8.GetString(writerBuffer.WrittenSpan);
     }
 
+    private static void AppendImageInput(ArrayBufferWriter<byte> buffer, SessionContentImageInputFact? img)
+    {
+        AppendField(buffer, img is null ? "0" : "1");
+        if (img is null) return;
+        AppendField(buffer, img.InputId);
+        AppendField(buffer, img.ModelEpoch.ToString(CultureInfo.InvariantCulture));
+        AppendField(buffer, img.MetadataJson);
+        AppendField(buffer, img.Attachments.Count.ToString(CultureInfo.InvariantCulture));
+        foreach (var att in img.Attachments)
+        {
+            AppendField(buffer, att.AttachmentId);
+            AppendField(buffer, att.RelativePath);
+            AppendField(buffer, att.MimeType);
+            AppendField(buffer, att.ByteLength.ToString(CultureInfo.InvariantCulture));
+            AppendField(buffer, att.Sha256);
+        }
+    }
+
+    private static string BuildRunFinishedAuditJson(FinishRunFact f)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("event", "run.finished");
+            writer.WriteString("runId", f.RunId);
+            writer.WriteString("status", f.Status);
+            writer.WriteString("steps", f.Steps.ToString(CultureInfo.InvariantCulture));
+            writer.WriteString("toolExecutions", f.ToolExecutions.ToString(CultureInfo.InvariantCulture));
+            if (f.InputTokens is { } inTok) writer.WriteNumber("inputTokens", inTok);
+            if (f.OutputTokens is { } outTok) writer.WriteNumber("outputTokens", outTok);
+            if (f.BudgetJson is not null) writer.WriteString("budgetJson", f.BudgetJson);
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
     private static string BuildMcpObservationJson(
         SessionContentMcpImageObservationFact obs, string? runId, string? invocationId)
     {
@@ -877,6 +1031,17 @@ internal sealed partial class SessionContentIncrementalStore
             if (obs.InputId is not null) writer.WriteString("inputId", obs.InputId);
             if (obs.AttachmentId is not null) writer.WriteString("attachmentId", obs.AttachmentId);
             if (obs.Sha256 is not null) writer.WriteString("sha256", obs.Sha256);
+            if (obs.Profile is not null) writer.WriteString("profile", obs.Profile);
+            if (obs.Model is not null) writer.WriteString("model", obs.Model);
+            if (obs.Endpoint is not null) writer.WriteString("endpoint", obs.Endpoint);
+            if (obs.Protocol is not null) writer.WriteString("protocol", obs.Protocol);
+            if (obs.ToolCallId is not null) writer.WriteString("toolCallId", obs.ToolCallId);
+            if (obs.McpInvocationId is not null) writer.WriteString("mcpInvocationId", obs.McpInvocationId);
+            if (obs.McpMapping is not null) writer.WriteString("mcpMapping", obs.McpMapping);
+            if (obs.Question is not null) writer.WriteString("question", obs.Question);
+            if (obs.Background is not null) writer.WriteString("background", obs.Background);
+            if (obs.SourceText is not null) writer.WriteString("sourceText", obs.SourceText);
+            if (obs.CreatedUtc is not null) writer.WriteString("createdUtc", obs.CreatedUtc);
             if (obs.Images is { Count: > 0 } images)
             {
                 writer.WriteStartArray("images");

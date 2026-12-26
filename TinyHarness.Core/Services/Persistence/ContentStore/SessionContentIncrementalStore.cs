@@ -679,15 +679,16 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         ref int?                          activeRunUnsettledCount,
         SessionGateCache                  gateCache)
     {
-        var nextEventIndex = 0;
-        var txState        = new InTransactionWriteState();
+        var nextEventIndex         = 0;
+        var nextTimelineEventIndex = 0;
+        var txState                = new InTransactionWriteState();
 
         foreach (var fact in facts)
         {
             switch (fact)
             {
                 case StartTurnWithUserMessageFact f :
-                    ApplyStartTurnWithUserMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, gateCache, txState);
+                    ApplyStartTurnWithUserMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, ref nextTimelineEventIndex, writtenUtcMs, f, ref sessionState, gateCache, txState);
                     if (f.InitialRunId is not null) activeRunUnsettledCount = 0;
                     break;
                 case StartRunFact f :
@@ -695,7 +696,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     activeRunUnsettledCount = 0;
                     break;
                 case DeclareToolCallFact f :
-                    ApplyDeclareToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, txState);
+                    ApplyDeclareToolCall(connection, tx, sessionId, commitPosition, ref nextEventIndex, ref nextTimelineEventIndex, writtenUtcMs, f, ref sessionState, txState);
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount++;
                     break;
                 case PrepareToolCallFact f :
@@ -726,7 +727,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount = Math.Max(0, activeRunUnsettledCount.Value - 1);
                     break;
                 case AppendProtocolMessageFact f :
-                    ApplyAppendProtocolMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, activeRunUnsettledCount, gateCache, txState);
+                    ApplyAppendProtocolMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, ref nextTimelineEventIndex, writtenUtcMs, f, ref sessionState, activeRunUnsettledCount, gateCache, txState);
                     break;
                 case FinishRunFact f :
                     ApplyFinishRun(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, txState);
@@ -744,6 +745,18 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     break;
                 case RecordControlEventFact f :
                     ApplyControlEvent(connection, tx, sessionId, commitPosition, ref nextEventIndex, f);
+                    break;
+                case RecordImageInputFact f :
+                    ApplyRecordImageInput(connection, tx, sessionId, commitPosition, writtenUtcMs, f.ImageInput);
+                    break;
+                case RecordCompactionCheckpointFact f :
+                    ApplyRecordCompactionCheckpoint(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, sessionState, gateCache);
+                    break;
+                case RecordModelRequestFact f :
+                    ApplyRecordModelRequest(connection, tx, sessionId, commitPosition, ref nextEventIndex, f);
+                    break;
+                case RecordAmendmentTimelineEntryFact f :
+                    ApplyRecordAmendmentTimelineEntry(connection, tx, sessionId, commitPosition, ref nextTimelineEventIndex, writtenUtcMs, f);
                     break;
                 default :
                     throw new SessionContentStoreException(

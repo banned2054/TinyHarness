@@ -8,6 +8,7 @@ internal sealed partial class SessionContentIncrementalStore
 {
     private static void ApplyDeclareToolCall(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
+        ref int nextTimelineEventIndex,
         long writtenUtcMs, DeclareToolCallFact f, ref SessionRowState sessionState, InTransactionWriteState txState)
     {
         RequireActiveRunBelongsToTurn(connection, tx, sessionId, f.TurnId, f.RunId, sessionState, txState);
@@ -50,6 +51,9 @@ internal sealed partial class SessionContentIncrementalStore
                             "Declared", "Pending", BuildSimpleJson("callId", f.CallId, "toolName", f.ToolName));
 
         {
+            var tlEvIdx = Math.Max(nextTimelineEventIndex, evIdx);
+            nextTimelineEventIndex = tlEvIdx + 1;
+
             var tlCmd = SessionContentCommandCache.Rent(connection, tx, """
                     INSERT INTO timeline_entry (
                         session_id, display_entry_id, first_commit_position, first_event_index,
@@ -59,7 +63,7 @@ internal sealed partial class SessionContentIncrementalStore
             tlCmd[0] = sessionId;
             tlCmd[1] = f.DisplayEntryId;
             tlCmd[2] = pos;
-            tlCmd[3] = evIdx;
+            tlCmd[3] = tlEvIdx;
             tlCmd[4] = f.TurnId;
             tlCmd[5] = f.RunId;
             tlCmd[6] = f.InvocationId;
@@ -124,7 +128,7 @@ internal sealed partial class SessionContentIncrementalStore
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
-                            "Prepared", "Pending", BuildSimpleJson("capability", f.Capability, "sideEffects", sideEffects ? "true" : "false"));
+                            "Prepared", "Pending", BuildSimpleJson("capability", f.Capability, "sideEffects", sideEffects ? "true" : "false", "summary", f.Summary));
 
         txState.SetToolCall(f.RunId, tc with
         {
