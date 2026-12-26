@@ -24,4 +24,7 @@
     <Compile Include="../TinyHarness.Tests/MockSseServer.cs" Link="TestSupport/MockSseServer.cs" />
     <Compile Include="../TinyHarness.Tests/TestTempDir.cs" Link="TestSupport/TestTempDir.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TinyHarness.Cli\TinyHarness.Cli.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
 </Project>
