@@ -1706,6 +1706,173 @@ internal sealed class SessionHistoryCatalog
         return total;
     }
 
+    /// <summary>
+    ///     <para>
+    ///         异步预计算并缓存单个过程组跨全部可重定位分段的逻辑计数与起止坐标（含工具跨段去重），
+    ///         供 UI 线程零扫描刷新组范围。
+    ///     </para>
+    ///     <para>
+    ///         Asynchronously computes and caches a process group's logical count and bounds across all relocatable
+    ///         segments (with cross-segment tool deduplication) so the UI thread refreshes group range without scanning.
+    ///     </para>
+    /// </summary>
+    internal Task EnsureRunRangeSummaryAsync(string runId, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        return EnsureRunRangeSummariesAsync([runId], cancellationToken);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         批量单次遍历所有相关分段与驻留条目，原子发布不可变摘要快照并保证本批请求的 Run 均驻留于
+    ///         结果快照中；无并发读写普通字典风险，也不会因超过缓存上限而提前淘汰本页摘要。
+    ///     </para>
+    ///     <para>
+    ///         Batch-computes missing run summaries in a single pass across relevant segments and resident entries,
+    ///         publishing an immutable snapshot atomically with all requested runs retained so reads stay race-free
+    ///         and never degrade mid-page above the cache ceiling.
+    ///     </para>
+    /// </summary>
+    internal async Task EnsureRunRangeSummariesAsync(IReadOnlyCollection<string> runIds, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(runIds);
+        if (runIds.Count == 0 || _earlierSegments.Count == 0) return;
+
+        var currentVersion = Volatile.Read(ref _version);
+        var existingSnapshot = Volatile.Read(ref _runSummarySnapshot);
+        var allCached = existingSnapshot is not null && existingSnapshot.Version == currentVersion;
+        if (allCached)
+        {
+            foreach (var runId in runIds)
+                if (!string.IsNullOrEmpty(runId) && !existingSnapshot!.Summaries.ContainsKey(runId))
+                {
+                    allCached = false;
+                    break;
+                }
+
+            if (allCached) return;
+        }
+
+        if (TestSummaryGate is not null) await TestSummaryGate(cancellationToken).ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
+            if (!TryVerifyFileSnapshot()) await RebuildAsync(cancellationToken).ConfigureAwait(false);
+            if (_earlierSegments.Count == 0) return;
+
+            currentVersion   = Volatile.Read(ref _version);
+            existingSnapshot = Volatile.Read(ref _runSummarySnapshot);
+            var baseSummaries = existingSnapshot is not null && existingSnapshot.Version == currentVersion
+                ? existingSnapshot.Summaries
+                : null;
+
+            var missingRuns = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var runId in runIds)
+            {
+                if (string.IsNullOrEmpty(runId)) continue;
+                if (baseSummaries is null || !baseSummaries.ContainsKey(runId))
+                    missingRuns.Add(runId);
+            }
+
+            if (missingRuns.Count == 0) return;
+
+            var accumulators = new Dictionary<string, RunSummaryAccumulator>(missingRuns.Count, StringComparer.Ordinal);
+            foreach (var runId in missingRuns) accumulators[runId] = new RunSummaryAccumulator();
+
+            void Accumulate(SessionCatalogEntry entry)
+            {
+                if (entry.IsProjectedInput || entry.Kind is not (SessionHistoryKind.Process or SessionHistoryKind.Tool))
+                    return;
+                var entryRunId = entry.RunId ?? entry.TurnId;
+                if (!accumulators.TryGetValue(entryRunId, out var acc)) return;
+                if (entry.Kind == SessionHistoryKind.Tool) acc.ToolKeys.Add(entry.ToolKey);
+                else acc.ProcessCount++;
+                var pos = (entry.DisplaySequence, entry.DisplayRecordIndex);
+                acc.RunFirst ??= pos;
+                acc.RunLast = pos;
+            }
+
+            // 单次遍历全部可能包含本批 Run 的分段，避免按 Run 数重复读盘放大。
+            for (var segIdx = 0; segIdx < _earlierSegments.Count; segIdx++)
+            {
+                var segment = _earlierSegments[segIdx];
+                if (segment.SingleGroupRunId is not null && !missingRuns.Contains(segment.SingleGroupRunId))
+                    continue;
+
+                (long Sequence, int RecordIndex)? chunkAnchor = null;
+                while (true)
+                {
+                    var chunk = await LoadSegmentChunkAsync(segIdx, backwards: false, chunkAnchor, cancellationToken)
+                                    .ConfigureAwait(false);
+                    var segEntries = chunk.Entries;
+                    var start = chunkAnchor is { } anchor
+                        ? UpperBound(segEntries, anchor.Sequence, anchor.RecordIndex)
+                        : 0;
+                    for (var i = start; i < segEntries.Count; i++) Accumulate(segEntries[i]);
+                    if (!chunk.HasMoreLater || segEntries.Count == 0) break;
+                    chunkAnchor = (segEntries[^1].DisplaySequence, segEntries[^1].DisplayRecordIndex);
+                }
+            }
+
+            for (var i = 0; i < _entries.Count; i++) Accumulate(_entries[i]);
+
+            // 构建新的不可变快照：优先保留本批全部请求 Run（即使超过 64 个也不淘汰），再尽量保留历史缓存。
+            var retained = new Dictionary<string, RunHistorySummary>(
+                Math.Max(MaxCachedRunSummaries, missingRuns.Count), StringComparer.Ordinal);
+            foreach (var pair in accumulators)
+                retained[pair.Key] = new RunHistorySummary(pair.Value.ProcessCount + pair.Value.ToolKeys.Count,
+                                                           pair.Value.RunFirst, pair.Value.RunLast);
+
+            if (baseSummaries is not null)
+            {
+                foreach (var runId in runIds)
+                {
+                    if (string.IsNullOrEmpty(runId) || retained.ContainsKey(runId)) continue;
+                    if (baseSummaries.TryGetValue(runId, out var currentSummary))
+                        retained[runId] = currentSummary;
+                }
+
+                foreach (var pair in baseSummaries)
+                {
+                    if (retained.Count >= MaxCachedRunSummaries) break;
+                    retained.TryAdd(pair.Key, pair.Value);
+                }
+            }
+
+            Volatile.Write(ref _runSummarySnapshot, new RunRangeSummaryCache(currentVersion, retained));
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private sealed class RunSummaryAccumulator
+    {
+        internal int ProcessCount;
+        internal readonly HashSet<string> ToolKeys = new(StringComparer.Ordinal);
+        internal (long Sequence, int RecordIndex)? RunFirst;
+        internal (long Sequence, int RecordIndex)? RunLast;
+    }
+
+    private sealed record RunRangeSummaryCache(
+        long                                              Version,
+        IReadOnlyDictionary<string, RunHistorySummary>    Summaries);
+
+    internal async Task<RunHistoryRange> DescribeRunRangeAsync(
+        string runId, (long Sequence, int RecordIndex)? first, (long Sequence, int RecordIndex)? last,
+        CancellationToken cancellationToken)
+    {
+        await EnsureRunRangeSummaryAsync(runId, cancellationToken).ConfigureAwait(false);
+        return DescribeRunRange(runId, first, last);
+    }
+
+    private sealed record RunHistorySummary(
+        int                               LogicalCount,
+        (long Sequence, int RecordIndex)? RunFirst,
+        (long Sequence, int RecordIndex)? RunLast);
+
     private async Task<HistoryWindow> ReadWindowCoreAsync(
         HistoryWindowRequest request, Func<SessionCatalogEntry, bool>? predicate, CancellationToken cancellationToken)
     {
