@@ -1,6 +1,6 @@
 # 会话存储重构计划：SQLite 主存储与完整时间线
 
-2026-12-25 · **R0**（[基线](Design/session-storage-baseline.md)）、**R1**（[契约](Design/session-storage-contract.md)）与 **R2-A～R2-C** 已通过独立 Review；**R2-D** 本轮实施与收尾复核通过（仅实施审查），但原冻结 3 项写入门槛未达标、零退避 40 次对照失败保留、性能优化延期（详见 [契约 §9](Design/session-storage-contract.md#r2-d-decisions)）。**R3** 已完成 [R3-A～R3-D 四阶段设计](#r3-plan)（尚未实施，实施前须先显式处理原性能准入问题）；**R3～R6 未启动，未授权生产切换或用户数据迁移**（生产 `schema_version` 仍为 `2`）。阶段编号 R0～R6 与 S1～S5、M1～M6 分开。
+2026-12-26 · **R0**（[基线](Design/session-storage-baseline.md)）、**R1**（[契约](Design/session-storage-contract.md)）与 **R2-A～R2-C** 已通过独立 Review；**R2-D** 本轮实施与收尾复核通过（仅实施审查），但原冻结 3 项写入门槛未达标、零退避 40 次对照失败保留、性能优化延期（详见 [契约 §9](Design/session-storage-contract.md#r2-d-decisions)）。**[R3-A～R3-D](#r3-plan) 已完成隔离实施与验收**。R4～R6 未启动，未授权生产切换或用户数据迁移（生产 `schema_version` 仍为 2）。阶段编号 R0～R6 与 S1～S5、M1～M6 分开。
 
 **目标体验**　打开长会话直接看到最新回复或中断位置。展开一次长任务后，从第一条到最后一条都能连续浏览。滚动、折叠、切换会话只影响当前加载的内容。重开后，模型能从最后一个完整协议边界继续，工具是否可能已经执行过仍有可靠证据。
 
@@ -181,49 +181,45 @@
 - **R0（已完成，通过独立 Review）**：基线事实、59.28 MiB 长 Run 与性能阈值草案见 [R0 事实与基线](Design/session-storage-baseline.md)。
 - **R1（已完成，通过独立 Review）**：身份、顺序与提交幂等、五维工具状态机与事务 A/B、SQLite Schema v3、正文共享与附件、查询游标与 `RowVersion`、版本备份与旧客户端保护、22 种旧记录转换及双后端共用契约测试入口均已冻结，统一归档于 [会话存储统一契约](Design/session-storage-contract.md)。
 - <a id="r2-c-review"></a><a id="r2-d-report"></a>**R2（隔离库验证：R2-A～R2-C 通过独立 Review；R2-D 实施与收尾复核通过，原冻结性能准入未通过、优化延期）**：按 R2-A（Schema v3 升级与正文/附件）、R2-B（增量写入、事务 A/B 与故障注入）、R2-C（共用契约、键集分页 `EXPLAIN` 与双协议对账）、R2-D（跨进程公平门禁、并发/WAL/延迟归因、NativeAOT 离线冒烟与单库/`session-index.db` 决策）在隔离临时库完成闭环，未动生产入口与数据。原冻结写入门槛 3 项仍未达标、零退避 40 次压力对照失败保留，进一步性能优化延期，完整实测与决策统一归档于 [契约 §8](Design/session-storage-contract.md#8-共用契约测试入口与验证边界) 与 [§9](Design/session-storage-contract.md#r2-d-decisions)。
-- **R3（[已完成 R3-A～R3-D 四阶段设计](#r3-plan)，尚未实施）**：Core 完整路径，仅在隔离数据上验收（不是迁移）；实施前须先显式处理 R2-D 原冻结性能准入问题，不擅自放宽门槛或切换生产。
-- **R4～R6（尚未实施）**：保持原有 Desktop 读取与 M5、迁移与运维、综合评审边界。
+- <a id="r3-plan"></a>**R3（R3-A～R3-D 已完成隔离验收，通过独立 Review）**：Core 增量写入、工具事务 A/B 与故障恢复、双协议严格续聊、压缩、图片附件和用量统计已在隔离库贯通。CLI 与 Desktop Runtime 最终相关回归 179/179 通过，双进程测试使用 Debug 探针。CLI 与 IndexProbe 均通过 win-x64 NativeAOT 发布及原生离线冒烟。生产默认仍走 JSONL，R2-D 写入门槛仍未达标。
+- **[R4 Desktop 读取与 M5](#r4-plan)（已规划，未实施）**：先保证长会话完整可读，再优化首屏和滚动。R5 迁移与运维、R6 综合评审尚未启动。
 
-<a id="r3-plan"></a>
-### 8.1 R3 四阶段拆分（R3-A～R3-D，仅设计，尚未实施）
-
-> **前提与安全约束**：本轮仅做设计，不启动实现、不放宽原冻结门槛、不授权生产切换。进入 R3-A 前须先显式裁决 R2-D 原冻结性能准入问题。R3 全程仅在隔离临时业务库与隔离数据上验收，生产默认仍走旧 JSONL；事务 A 与事务 B 在 R3-B 同阶段闭环，严禁出现半套 A/B 可真实派发外部副作用的中间状态。各阶段遵循 [会话存储统一契约](Design/session-storage-contract.md) 并保持 `win-x64` NativeAOT 0 新增警告。
-
-#### R3-A：Core 存储隔离接入、JSONL 兼容、增量写入及消除全量复制
-- **前置**：R2-D 原冻结性能准入已显式裁决并获 R3 启动授权。
-- **关键入口**：`IRunRecorder`（`RunPersistence.cs`）、`SessionLogRunRecorder.cs`、`SessionStoreWriter`（`SessionLogStore.cs`）、`ChatSessionHost.cs`、`SessionRun.cs`、`SessionContentIncrementalStore.cs`。
-- **核心交付**：建立隔离存储运行时接缝（生产默认仍走旧 JSONL）；保持旧 JSONL 读写完全兼容；将全量 `Snapshot()` 与累计数组复制改为不可变增量变更集，确认落盘后再推进内存与 UI 投影，消除单 Run 整组复制与线性查找热点。
-- **验证与退出**：单 Run 增长增量提交载荷与事件线性、零旧前缀重写；未确认或提交失败时不提前推进投影；旧 JSONL 全部既有回归零退化；NativeAOT 0 新增警告；通过独立 Review。
-
-#### R3-B：工具调用完整生命周期、事务 A/B 同阶段闭环、取消/异常恢复、特殊工具与审计
-- **前置**：R3-A 通过独立 Review（A/B 同阶段闭环，禁止半套 A/B 真实派发）。
-- **关键入口**：`AgentLoop.cs`、`AgentLoop.Permissions.cs`、`AgentLoop.McpImages.cs`、`ChatSessionHost.Permissions.cs`、`SessionWorkItemTool.cs`、`InspectMediaTool.cs`、`GrantEventAudit.cs`、`SessionContentToolExecutionDriver.cs`。
-- **核心交付**：普通只读与副作用工具完整五维生命周期（事务 A 原子保存意图和最后完整协议边界（对应 `CompleteContextSnapshot`）→ 提交确认后在事务外进行派发前复核并执行 → 事务 B 可靠结算）；多调用同轮逐个结算与失败停后续；取消三阶段与提交响应丢失保守阻断；检查确认与再阻断；特殊工具（工作项、媒体检查、逐文件补丁）、脱敏授权审计与 MCP 图片预读原子意图/终态（任一必需记录未确认均禁止派发）。
-- **验证与退出**：准备、批准、事务 A 前后、派发前取消、工具返回后、事务 B 提交前后、轮次收尾与进程异常退出全切点故障注入通过，核对模拟外部副作用次数、部分未知补丁保持 `UnknownResult` 与 MCP 预读阻断；NativeAOT 0 新增警告；通过独立 Review。
-
-#### R3-C：协议与严格恢复、压缩、图片附件、用量统计与双协议下一请求验证
-- **前置**：R3-B 通过独立 Review。
-- **关键入口**：`SessionResume.cs`、`ConversationContext.cs`、`AgentLoop.ModelRequests.cs`、`ChatSessionHost.ImageAssistance.cs`、`SessionImageFiles.cs`、`SessionContentAttachmentStore.cs`、`SessionContentQueryStore.cs`。
-- **核心交付**：完整协议边界推进（区分未落盘流式行）；零次/一次/多次压缩检查点（区间不拆开工具配对、防泄露扣留）；图片输入、外部附件与辅助视觉/图片观察恢复；请求明细去重与异常 usage 原始值保留；`SessionResume.Restore` 严格恢复与 Chat Completions / Responses 双协议 × 压缩 4 组合离线下一请求等价。
-- **验证与退出**：损坏检查点、缺失附件、越界边界、篡改 SHA-256 与 `protocol_opaque` 泄露拒绝负测通过；双协议 × 压缩 4 组合本地环回 SSE HTTP 与 canonical 逐字段等价；多次压缩后原始历史仍可达、不持久化整轮请求体；NativeAOT 0 新增警告；通过独立 Review。
-
-#### R3-D：CLI / Desktop 隔离贯通与综合验收
-- **前置**：R3-C 通过独立 Review。
-- **关键入口**：`TinyHarness.Cli`（`Program.cs`、`ChatSessionConsole.cs`、`ChatResumeBinding.cs`、`SessionCommand.cs`、`InspectionPrompt.cs`、`OfflineSmoke.cs`）；`TinyHarness.Desktop.Runtime`（`DesktopSession.cs`、`DesktopSessionFactory.cs`、`DesktopSessionManager.cs`）。
-- **核心交付**：CLI 与 Desktop 运行时在隔离临时业务库贯通完整 Core 路径（多轮工具/审批/取消/图片/压缩→退出重开→严格续聊与检查确认→列表/详情读取）；跨进程 CLI + Desktop 同库隔离共存（同 Session 执行锁互斥 + 跨 Session 并发）；保持生产默认 JSONL 路径零改动。
-- **验证与退出**：CLI 离线交互/恢复冒烟、Desktop Runtime 隔离生命周期与双进程并发/崩溃恢复通过；无整组复制热点、首屏不触发完整协议恢复；旧 JSONL 回归零退化；`win-x64` NativeAOT CLI + IndexProbe 0 警告发布与原生离线 smoke 通过；通过独立 Review（仅限隔离数据，不授权生产切换）。
-
-### 8.2 全阶段总览
+### 8.1 全阶段总览
 
 | 阶段 | 交付物 | 进入下一阶段的依据 |
 | --- | --- | --- |
 | R0 事实与基线（已完成，通过独立 Review） | 盘点写入/展示/续聊/检查/删除入口，建立旧 kind 映射与性能阈值草案（见 [R0 基线](Design/session-storage-baseline.md)） | 对照样本可离线重放并通过独立 Review |
 | R1 契约与状态机（已完成，通过独立 Review） | 冻结身份、五维状态机、事务 A/B、Schema v3、正文/附件、游标、错误分类与双后端契约测试（见 [统一契约](Design/session-storage-contract.md)） | 旧记录规则明确、未知状态不降级并通过独立 Review |
-| R2 SQLite 验证（R2-A～R2-C 通过独立 Review；R2-D 实施与收尾复核通过，原冻结性能准入未通过、优化延期） | 隔离临时业务库完成 Schema v3、增量写入、双后端契约对账、并发/WAL/延迟实测与单库/列表缓存决策（见 [契约 §8/§9](Design/session-storage-contract.md#r2-d-decisions)） | 实施复核与架构决策已落定；原冻结写入准入未达标，须在启动 R3 前显式处理，不擅自放宽阈值或切换生产 |
-| R3 Core 完整路径（已完成 [R3-A～R3-D 设计](#r3-plan)，尚未实施） | 隔离数据上完成增量接入、事务 A/B 与特殊工具/MCP 预读、协议/压缩/附件/用量严格恢复及 CLI/Desktop 贯通 | 四阶段按序通过独立 Review；双协议、全切点故障注入与 NativeAOT 通过，无整组复制热点，旧 JSONL 兼容 |
+| R2 SQLite 验证（R2-A～R2-C 通过独立 Review；R2-D 实施与收尾复核通过，原冻结性能准入未通过、优化延期） | 隔离临时业务库完成 Schema v3、增量写入、双后端契约对账、并发/WAL/延迟实测与单库/列表缓存决策（见 [契约 §8/§9](Design/session-storage-contract.md#r2-d-decisions)） | 实施复核与架构决策已落定；原冻结写入准入未达标，性能优化延期，保留原阈值 |
+| R3 Core 完整路径（[R3-A～R3-D](#r3-plan) 已完成隔离验收） | 隔离数据上完成增量接入、事务 A/B 与特殊工具/MCP 预读、协议/压缩/附件/用量严格恢复及 CLI/Desktop 贯通 | 四阶段按序通过独立 Review；双协议、全切点故障注入与 NativeAOT 通过，无整组复制热点，旧 JSONL 兼容 |
 | R4 Desktop 读取与 M5（尚未实施） | 旧目录先验证组内访问与锚点，再接统一查询契约并对齐实时与冷开 | 首尾和中部均可达，第 9 节样本对账与滚动资源验收通过，落定 M6 去留 |
 | R5 迁移与运维（尚未实施） | 两类旧来源预检、导入、校验、恢复、删除、版本拒绝与断点续作 | R3、R4 通过；隔离副本完整演练迁移与恢复，无双重权威 |
 | R6 综合评审（尚未实施） | 发布模式性能报告、兼容矩阵、操作说明、回退演练与未验边界 | 评审是否启用新格式；代码完成、真实用户迁移与发布分开授权 |
+
+<a id="r4-plan"></a>
+### 8.2 R4 Desktop 读取与 M5（未实施）
+
+沿用 [Desktop 时间线计划](desktop-conversation-rendering-and-paging-plan.md#history-trace)的测量方式和[统一查询契约](Design/session-storage-contract.md)。生产默认仍用 JSONL，SQLite v3 仅在隔离数据上验证。各阶段按序独立复核。R2-D 写入门槛单独保留，读取提速不能抵消写入超标。
+
+#### R4-A 旧目录组内分页与锚点
+
+- 在现有 JSONL 历史窗口复现长 Run 截断，保存优化前的冷开、展开和滚动基线。将组内逻辑范围、已加载范围与可补读缺口分开管理。接近两端时自动补读，淘汰后仍能按稳定行键定位。400 项／4 MiB 仅作驻留预算。
+- **退出条件**：用小预算反复双向淘汰，按显示 ID 正反遍历 874 条持久化记录，无遗漏、重复或乱序，核对全部 46 次编辑／写入。覆盖 399／400／401 条、4 MiB 和 50,000 项目录边界。中段补读保持锚点，局部窗口末端不触发追底。
+
+#### R4-B 双后端查询与实时衔接
+
+- 将 Desktop 的列表、时间线、组内窗口和按需详情接入统一查询契约。v3 列表验证键集分页。首屏只取尾部窗口及必要元数据，严格协议恢复留到续聊。按会话、快照上界和行版本合并历史页与实时结算，未落盘且不可回读的行不得淘汰。
+- **退出条件**：同一组合成数据在 JSONL 与隔离 v3 上逐项对账。实时收尾与重开后的持久化行一致，整轮复制不依赖挂载范围。覆盖补读期间追加、取消、删除及 A → B → A，迟到结果不覆盖新状态。首屏读数证明未加载整组正文或触发完整协议恢复。
+
+#### R4-C M5 长过程组与变高布局
+
+- 在相同样本和窗口条件下对比扁平可见行与分块挂载，按帧耗时、锚点误差和峰值内存选择一种实现。只保留主时间线滚动条，分别统计正文缓存、控件和 Builder 驻留量。
+- **退出条件**：对比 2,000 条集中于单 Run 和分散于 20 个 Run 的样本。反复展开、折叠和往返滚动后，驻留量受窗口预算约束。覆盖图片解码、Markdown 变高、侧栏与 DPI 变化。用户离底后保持阅读位置，原锚点有效且无主动滚动时，布局稳定后相对 Y 偏差 ≤ 1 DIP。仅在用户保持追底意图时跟随新增内容。
+
+#### R4-D 综合验收与 M6 决策
+
+- 按[第 9 节](#acceptance)同机对比 R4-A 基线、优化后的 JSONL 与隔离 v3。分开测量目录构建、查询、解码、布局和实际呈现，报告冷开、热切换、首次展开、反向加载、帧时间与内存。分别记录 Headless、Windows 真机窗口切换与触控板惯性、NativeAOT 离线冒烟结果，未测项单列。
+- **退出条件**：完整性、锚点及资源验收通过，长 Run 首屏与交互改善有实测依据，短会话按既定阈值检查回归。仅当旧格式仍需长期服务且目录构建确为冷开瓶颈时，才建议另行实施 M6 可重建偏移索引。否则记录暂缓依据。v3 复用业务索引，R4 不移除生产列表缓存。
 
 <a id="acceptance"></a>
 ## 9. 可复现验收
@@ -253,5 +249,5 @@
 ### 9.3 评审时必须落定的选择
 
 - **R1（已落定）**：不可派生的展示事实、协议部分与附件归属及旧客户端防误写边界已在 [会话存储统一契约](Design/session-storage-contract.md) 冻结；未确认前不得删除任何旧字段。
-- **R2（已落定决策，性能准入待显式处理）**：单业务库保留暂不拆库、`session-index.db` 过渡期保留并在 R4 切 v3 键集分页后废止（见 [契约 §9.3](Design/session-storage-contract.md#r2-d-decisions)）；进入 R3 实施前须先显式处理 R2-D 原冻结写入准入问题。
+- **R2 / R3（已落定）**：保留单业务库。R3 隔离验收不改变 R2-D 写入准入结论。仅在权威库切换完成且列表已使用 v3 键集分页后废止 `session-index.db`（见 [契约 §9.3](Design/session-storage-contract.md#r2-d-decisions)）。
 - **R4 / R5（尚未实施）**：R4 根据旧格式支持期限和冷开实测决定是否仍做 M6；R5 明确完整备份与可分享导出的差别、外部附件随库恢复的步骤及迁移后旧文件保留策略，真实数据切换必须另有明确授权。

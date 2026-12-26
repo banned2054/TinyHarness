@@ -4,7 +4,7 @@
 
 ## 当前活动计划
 
-- [会话存储重构计划](Docs/session-storage-refactor-plan.md)：**R0**（[基线](Docs/Design/session-storage-baseline.md)）、**R1**（[契约](Docs/Design/session-storage-contract.md)）与 **R2-A～R2-C** 已通过独立 Review；**R2-D** 本轮实施与收尾复核通过（仅实施审查），但原冻结 3 项写入门槛未达标、零退避 40 次对照失败保留、性能优化延期（详见 [R2-D 实测结论与架构决策](Docs/Design/session-storage-contract.md#r2-d-decisions) 与 [R2 状态](Docs/session-storage-refactor-plan.md#r2-d-report)）。**R3** 已完成 [R3-A～R3-D 四阶段设计](Docs/session-storage-refactor-plan.md#r3-plan)（仅设计，实施前须先显式处理原性能准入问题）；**R3～R6 未启动，未授权生产切换或用户数据迁移**（生产 `schema_version` 仍为 2）。
+- [会话存储重构计划](Docs/session-storage-refactor-plan.md)：**R0**（[基线](Docs/Design/session-storage-baseline.md)）、**R1**（[契约](Docs/Design/session-storage-contract.md)）与 **R2-A～R2-C** 已通过独立 Review；**R2-D** 本轮实施与收尾复核通过（仅实施审查），但原冻结 3 项写入门槛未达标、零退避 40 次对照失败保留、性能优化延期（详见 [R2-D 实测结论与架构决策](Docs/Design/session-storage-contract.md#r2-d-decisions) 与 [R2 状态](Docs/session-storage-refactor-plan.md#r2-d-report)）。**[R3-A～R3-D](Docs/session-storage-refactor-plan.md#r3-plan) 已完成隔离实施与验收**。生产默认仍用 JSONL，`schema_version` 仍为 2。R4～R6 未启动，未授权生产切换或用户数据迁移。
 
 - [Desktop 会话时间线](Docs/desktop-conversation-rendering-and-paging-plan.md)已实施至 M4。保留 Core 既有失败和 Desktop 跳过项的验收边界。Windows 真机窗口切换、触控板惯性仍待验证，M5／M6 按 §3.5、§3.6 实测决定。
 
