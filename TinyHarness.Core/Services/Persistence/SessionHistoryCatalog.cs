@@ -549,6 +549,671 @@ internal sealed class SessionHistoryCatalog
     internal async Task<HistoryWindow> ReadWindowAsync(HistoryWindowRequest request, CancellationToken cancellationToken) =>
         await ReadWindowCoreAsync(request, predicate: null, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>
+    ///     <para>
+    ///         支持可重定位分段的有界窗口读取：驻留条目仍受 <see cref="MaxCatalogEntries" /> 约束，但超出驻留上限的
+    ///         较早记录可通过有界分段按需扫描补读，正反遍历均不丢失最早／中间／尾部记录；旧 <see cref="ReadWindowAsync" />
+    ///         与 <see cref="ReadPageAsync" /> 契约保持不变。
+    ///     </para>
+    ///     <para>
+    ///         Reads a bounded window across relocatable segments: resident entries stay capped at
+    ///         <see cref="MaxCatalogEntries" />, yet earlier records beyond the cap reload on demand from bounded
+    ///         segment spans so forward and reverse traversal reach earliest, middle, and tail entries; legacy
+    ///         <see cref="ReadWindowAsync" /> and <see cref="ReadPageAsync" /> contracts remain unchanged.
+    ///     </para>
+    /// </summary>
+    internal async Task<HistoryWindow> ReadSegmentedWindowAsync(
+        HistoryWindowRequest request, CancellationToken cancellationToken) =>
+        await ReadSegmentedWindowCoreAsync(request, predicate: null, runId: null, cancellationToken)
+            .ConfigureAwait(false);
+
+    private async Task<HistoryWindow> ReadSegmentedWindowCoreAsync(
+        HistoryWindowRequest request, Func<SessionCatalogEntry, bool>? predicate, string? runId,
+        CancellationToken cancellationToken)
+    {
+        if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
+            throw new ArgumentOutOfRangeException(nameof(request),
+                                                  $"Window item budget must be between 1 and {SessionHistoryReader.MaxPageItems}.");
+        if (request.MaxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+            throw new ArgumentOutOfRangeException(nameof(request),
+                                                  $"Window byte budget must be between 1 and {SessionHistoryReader.MaxPageBytes}.");
+        if (request.Direction == HistoryWindowDirection.Tail
+                ? request.Anchor is not null
+                : request.Anchor is not { Sequence: >= 1, RecordIndex: >= 0 })
+            throw new ArgumentException("Only earlier/later windows take an anchor, and it must be a valid position.",
+                                        nameof(request));
+        if (_earlierSegments.Count == 0)
+            return await ReadWindowCoreAsync(request, predicate, cancellationToken).ConfigureAwait(false);
+
+        if (TestPageGate is not null) await TestPageGate(cancellationToken).ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var initialBytes = _batchReadBytes;
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
+                    if (!TryVerifyFileSnapshot()) await RebuildAsync(cancellationToken).ConfigureAwait(false);
+                    if (_earlierSegments.Count == 0)
+                    {
+                        var entriesOnly = await ReadFromSourceAsync(_entries, _batches, request, predicate,
+                                                                    cancellationToken)
+                                              .ConfigureAwait(false);
+                        return entriesOnly with { BytesRead = _batchReadBytes - initialBytes };
+                    }
+
+                    // 统一构建逻辑分段序列：0.._earlierSegments.Count-1 为较早分段，末位为驻留 _entries。
+                    var segmentCount     = _earlierSegments.Count + 1;
+                    var residentIdx      = _earlierSegments.Count;
+                    var items            = new List<SessionHistoryItem>(request.MaxItems);
+                    var displayPositions = new List<(long Sequence, int RecordIndex)>(request.MaxItems);
+                    var overflow         = new List<HistoryWindowOverflow>();
+                    var bytes            = 0;
+                    var backwards        = request.Direction != HistoryWindowDirection.Later;
+
+                    var startSegment = ResolveStartSegment(request, residentIdx);
+                    var hasEarlier   = false;
+                    var hasLater     = false;
+
+                    if (backwards)
+                    {
+                        var segIdx = startSegment;
+                        while (segIdx >= 0 && items.Count < request.MaxItems && bytes < request.MaxBytes)
+                        {
+                            var chunkAnchor = segIdx == startSegment ? request.Anchor : null;
+                            while (true)
+                            {
+                                var chunk = await LoadSegmentChunkAsync(segIdx, backwards: true, chunkAnchor,
+                                                                        cancellationToken).ConfigureAwait(false);
+                                var segEntries = chunk.Entries;
+                                var segBatches = chunk.Batches;
+                                var cache = new Dictionary<long, SessionLogRecord[]>();
+                                var start = chunkAnchor is { } anchor
+                                    ? LowerBound(segEntries, anchor.Sequence, anchor.RecordIndex) - 1
+                                    : segEntries.Count - 1;
+                                var index = start;
+                                var stoppedByBudget = false;
+                                for (; index >= 0; index--)
+                                {
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    var entry = segEntries[index];
+                                    if (predicate is not null && !predicate(entry)) continue;
+                                    var item = await ReadEntryOrThrowAsync(entry, cache, segBatches, cancellationToken)
+                                                   .ConfigureAwait(false);
+                                    if (item is null) continue;
+                                    item = item.WithImageInputDisplayId();
+                                    var size = ItemSize(item);
+                                    if (size > request.MaxBytes)
+                                    {
+                                        overflow.Add(new HistoryWindowOverflow(entry.DisplayId, entry.DisplaySequence,
+                                                                               entry.DisplayRecordIndex, size));
+                                        continue;
+                                    }
+
+                                    if (items.Count == request.MaxItems || size > request.MaxBytes - bytes)
+                                    {
+                                        stoppedByBudget = true;
+                                        break;
+                                    }
+
+                                    items.Add(item);
+                                    displayPositions.Add((entry.DisplaySequence, entry.DisplayRecordIndex));
+                                    bytes += size;
+                                }
+
+                                if (stoppedByBudget)
+                                {
+                                    segIdx = -1;
+                                    break;
+                                }
+
+                                if (chunk.HasMoreEarlier && segEntries.Count > 0)
+                                {
+                                    chunkAnchor = (segEntries[0].DisplaySequence, segEntries[0].DisplayRecordIndex);
+                                    continue;
+                                }
+
+                                segIdx--;
+                                break;
+                            }
+                        }
+
+                        items.Reverse();
+                        displayPositions.Reverse();
+                        if (displayPositions.Count > 0)
+                        {
+                            hasEarlier = predicate is null
+                                ? HasAnyEntryBefore(displayPositions[0])
+                                : await HasMatchingOutsideAsync(displayPositions[0], backwards: true, runId,
+                                                                predicate, cancellationToken).ConfigureAwait(false);
+                            hasLater = predicate is null
+                                ? HasAnyEntryAfter(displayPositions[^1])
+                                : await HasMatchingOutsideAsync(displayPositions[^1], backwards: false, runId,
+                                                                predicate, cancellationToken).ConfigureAwait(false);
+                        }
+                        else if (request.Anchor is { } emptyAnchor)
+                        {
+                            hasEarlier = false;
+                            hasLater = predicate is null
+                                ? HasAnyEntryAfter(emptyAnchor)
+                                : await HasMatchingOutsideAsync(emptyAnchor, backwards: false, runId,
+                                                                predicate, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        var segIdx = startSegment;
+                        while (segIdx < segmentCount && items.Count < request.MaxItems && bytes < request.MaxBytes)
+                        {
+                            var chunkAnchor = segIdx == startSegment ? request.Anchor : null;
+                            while (true)
+                            {
+                                var chunk = await LoadSegmentChunkAsync(segIdx, backwards: false, chunkAnchor,
+                                                                        cancellationToken).ConfigureAwait(false);
+                                var segEntries = chunk.Entries;
+                                var segBatches = chunk.Batches;
+                                var cache = new Dictionary<long, SessionLogRecord[]>();
+                                var start = chunkAnchor is { } anchor
+                                    ? UpperBound(segEntries, anchor.Sequence, anchor.RecordIndex)
+                                    : 0;
+                                var index = start;
+                                var stoppedByBudget = false;
+                                for (; index < segEntries.Count; index++)
+                                {
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    var entry = segEntries[index];
+                                    if (predicate is not null && !predicate(entry)) continue;
+                                    var item = await ReadEntryOrThrowAsync(entry, cache, segBatches, cancellationToken)
+                                                   .ConfigureAwait(false);
+                                    if (item is null) continue;
+                                    item = item.WithImageInputDisplayId();
+                                    var size = ItemSize(item);
+                                    if (size > request.MaxBytes)
+                                    {
+                                        overflow.Add(new HistoryWindowOverflow(entry.DisplayId, entry.DisplaySequence,
+                                                                               entry.DisplayRecordIndex, size));
+                                        continue;
+                                    }
+
+                                    if (items.Count == request.MaxItems || size > request.MaxBytes - bytes)
+                                    {
+                                        stoppedByBudget = true;
+                                        break;
+                                    }
+
+                                    items.Add(item);
+                                    displayPositions.Add((entry.DisplaySequence, entry.DisplayRecordIndex));
+                                    bytes += size;
+                                }
+
+                                if (stoppedByBudget)
+                                {
+                                    segIdx = segmentCount;
+                                    break;
+                                }
+
+                                if (chunk.HasMoreLater && segEntries.Count > 0)
+                                {
+                                    chunkAnchor = (segEntries[^1].DisplaySequence, segEntries[^1].DisplayRecordIndex);
+                                    continue;
+                                }
+
+                                segIdx++;
+                                break;
+                            }
+                        }
+
+                        if (displayPositions.Count > 0)
+                        {
+                            hasEarlier = predicate is null
+                                ? HasAnyEntryBefore(displayPositions[0])
+                                : await HasMatchingOutsideAsync(displayPositions[0], backwards: true, runId,
+                                                                predicate, cancellationToken).ConfigureAwait(false);
+                            hasLater = predicate is null
+                                ? HasAnyEntryAfter(displayPositions[^1])
+                                : await HasMatchingOutsideAsync(displayPositions[^1], backwards: false, runId,
+                                                                predicate, cancellationToken).ConfigureAwait(false);
+                        }
+                        else if (request.Anchor is { } emptyAnchor)
+                        {
+                            hasEarlier = predicate is null
+                                ? HasAnyEntryBefore(emptyAnchor)
+                                : await HasMatchingOutsideAsync(emptyAnchor, backwards: true, runId,
+                                                                predicate, cancellationToken).ConfigureAwait(false);
+                            hasLater = false;
+                        }
+                    }
+
+                    await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
+                    if (!TryVerifyFileSnapshot())
+                        throw new CatalogSnapshotInvalidException(
+                            new SessionStoreException("Session log changed during segmented window reading."));
+                    return new HistoryWindow(items, displayPositions, hasEarlier, hasLater, _reliableUpperSequence,
+                                             _batchReadBytes - initialBytes, _warning, overflow);
+                }
+                catch (CatalogSnapshotInvalidException) when (attempt == 0)
+                {
+                    await RebuildAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (CatalogSnapshotInvalidException exception)
+                {
+                    throw exception.StoreException;
+                }
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private int ResolveStartSegment(HistoryWindowRequest request, int residentIndex)
+    {
+        if (request.Direction == HistoryWindowDirection.Tail || request.Anchor is not { } anchor)
+            return residentIndex;
+        if (_entries.Count > 0 &&
+            Compare(anchor.Sequence, anchor.RecordIndex, _entries[0].DisplaySequence, _entries[0].DisplayRecordIndex) > 0)
+            return residentIndex;
+        if (_entries.Count > 0 &&
+            request.Direction == HistoryWindowDirection.Later &&
+            Compare(anchor.Sequence, anchor.RecordIndex, _entries[0].DisplaySequence, _entries[0].DisplayRecordIndex) == 0)
+            return residentIndex;
+
+        for (var i = 0; i < _earlierSegments.Count; i++)
+        {
+            var seg = _earlierSegments[i];
+            if (Compare(anchor.Sequence, anchor.RecordIndex, seg.EndSequence, seg.EndRecordIndex) <= 0)
+                return i;
+        }
+
+        return residentIndex;
+    }
+
+    private bool HasAnyEntryBefore((long Sequence, int RecordIndex) position)
+    {
+        if (_earlierSegments.Count > 0)
+        {
+            var firstSeg = _earlierSegments[0];
+            if (Compare(firstSeg.StartSequence, firstSeg.StartRecordIndex, position.Sequence, position.RecordIndex) < 0)
+                return true;
+        }
+
+        return _entries.Count > 0 &&
+               Compare(_entries[0].DisplaySequence, _entries[0].DisplayRecordIndex, position.Sequence, position.RecordIndex) < 0;
+    }
+
+    private bool HasAnyEntryAfter((long Sequence, int RecordIndex) position)
+    {
+        if (_entries.Count > 0 &&
+            Compare(_entries[^1].DisplaySequence, _entries[^1].DisplayRecordIndex, position.Sequence, position.RecordIndex) > 0)
+            return true;
+
+        if (_earlierSegments.Count > 0)
+        {
+            var lastSeg = _earlierSegments[^1];
+            if (Compare(lastSeg.EndSequence, lastSeg.EndRecordIndex, position.Sequence, position.RecordIndex) > 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    private async Task<SessionHistoryItem?> ReadEntryOrThrowAsync(
+        SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache,
+        IReadOnlyDictionary<long, SessionCatalogBatch>? batchOverride, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ReadEntryCoreAsync(entry, cache, cancellationToken, batchOverride).ConfigureAwait(false);
+        }
+        catch (SessionStoreException exception)
+        {
+            throw new CatalogSnapshotInvalidException(exception);
+        }
+    }
+
+    private async Task<HistoryWindow> ReadFromSourceAsync(
+        IReadOnlyList<SessionCatalogEntry> entries, IReadOnlyDictionary<long, SessionCatalogBatch> batches,
+        HistoryWindowRequest request, Func<SessionCatalogEntry, bool>? predicate, CancellationToken cancellationToken)
+    {
+        var cache            = new Dictionary<long, SessionLogRecord[]>();
+        var backwards        = request.Direction != HistoryWindowDirection.Later;
+        var start            = backwards ? entries.Count - 1 : 0;
+        if (request.Anchor is { } anchor)
+            start = backwards
+                ? LowerBound(entries, anchor.Sequence, anchor.RecordIndex) - 1
+                : UpperBound(entries, anchor.Sequence, anchor.RecordIndex);
+        var items            = new List<SessionHistoryItem>(request.MaxItems);
+        var displayPositions = new List<(long Sequence, int RecordIndex)>(request.MaxItems);
+        var overflow         = new List<HistoryWindowOverflow>();
+        var bytes            = 0;
+        var step             = backwards ? -1 : 1;
+        int index;
+        for (index = start; index >= 0 && index < entries.Count; index += step)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var entry = entries[index];
+            if (predicate is not null && !predicate(entry)) continue;
+            var item = await ReadEntryOrThrowAsync(entry, cache, batches, cancellationToken).ConfigureAwait(false);
+            if (item is null) continue;
+            item = item.WithImageInputDisplayId();
+            var size = ItemSize(item);
+            if (size > request.MaxBytes)
+            {
+                overflow.Add(new HistoryWindowOverflow(entry.DisplayId, entry.DisplaySequence,
+                                                       entry.DisplayRecordIndex, size));
+                continue;
+            }
+
+            if (items.Count == request.MaxItems || size > request.MaxBytes - bytes) break;
+            items.Add(item);
+            displayPositions.Add((entry.DisplaySequence, entry.DisplayRecordIndex));
+            bytes += size;
+        }
+
+        bool hasEarlier;
+        bool hasLater;
+        if (predicate is null)
+        {
+            hasEarlier = backwards ? index >= 0 : start > 0;
+            hasLater   = backwards ? start < entries.Count - 1 : index < entries.Count;
+        }
+        else
+        {
+            hasEarlier = backwards
+                ? HasMatchingInRange(entries, 0, index, predicate)
+                : HasMatchingInRange(entries, 0, start - 1, predicate);
+            hasLater = backwards
+                ? HasMatchingInRange(entries, start + 1, entries.Count - 1, predicate)
+                : HasMatchingInRange(entries, index, entries.Count - 1, predicate);
+        }
+        if (backwards)
+        {
+            items.Reverse();
+            displayPositions.Reverse();
+        }
+
+        return new HistoryWindow(items, displayPositions, hasEarlier, hasLater, _reliableUpperSequence, 0, _warning,
+                                 overflow);
+    }
+
+    private async Task<bool> HasMatchingOutsideAsync(
+        (long Sequence, int RecordIndex) position, bool backwards, string? runId,
+        Func<SessionCatalogEntry, bool> predicate, CancellationToken cancellationToken)
+    {
+        if (runId is not null &&
+            Volatile.Read(ref _runSummarySnapshot) is { } summarySnapshot &&
+            summarySnapshot.Version == Volatile.Read(ref _version) &&
+            summarySnapshot.Summaries.TryGetValue(runId, out var summary))
+        {
+            if (summary.LogicalCount == 0) return false;
+            return backwards
+                ? summary.RunFirst is { } first && Compare(first.Sequence, first.RecordIndex, position.Sequence, position.RecordIndex) < 0
+                : summary.RunLast is { } last && Compare(last.Sequence, last.RecordIndex, position.Sequence, position.RecordIndex) > 0;
+        }
+
+        var segmentCount = _earlierSegments.Count + 1;
+        var residentIdx  = _earlierSegments.Count;
+        var request = new HistoryWindowRequest(
+            backwards ? HistoryWindowDirection.Earlier : HistoryWindowDirection.Later,
+            position, 1, 1);
+        var startSegment = ResolveStartSegment(request, residentIdx);
+        if (backwards)
+        {
+            for (var segIdx = startSegment; segIdx >= 0; segIdx--)
+            {
+                var chunkAnchor = segIdx == startSegment ? position : ((long Sequence, int RecordIndex)?)null;
+                while (true)
+                {
+                    var chunk = await LoadSegmentChunkAsync(segIdx, backwards: true, chunkAnchor, cancellationToken)
+                                    .ConfigureAwait(false);
+                    var segEntries = chunk.Entries;
+                    var end = chunkAnchor is { } anchor
+                        ? LowerBound(segEntries, anchor.Sequence, anchor.RecordIndex) - 1
+                        : segEntries.Count - 1;
+                    if (HasMatchingInRange(segEntries, 0, end, predicate)) return true;
+                    if (!chunk.HasMoreEarlier || segEntries.Count == 0) break;
+                    chunkAnchor = (segEntries[0].DisplaySequence, segEntries[0].DisplayRecordIndex);
+                }
+            }
+
+            return false;
+        }
+
+        for (var segIdx = startSegment; segIdx < segmentCount; segIdx++)
+        {
+            var chunkAnchor = segIdx == startSegment ? position : ((long Sequence, int RecordIndex)?)null;
+            while (true)
+            {
+                var chunk = await LoadSegmentChunkAsync(segIdx, backwards: false, chunkAnchor, cancellationToken)
+                                .ConfigureAwait(false);
+                var segEntries = chunk.Entries;
+                var start = chunkAnchor is { } anchor
+                    ? UpperBound(segEntries, anchor.Sequence, anchor.RecordIndex)
+                    : 0;
+                if (HasMatchingInRange(segEntries, start, segEntries.Count - 1, predicate)) return true;
+                if (!chunk.HasMoreLater || segEntries.Count == 0) break;
+                chunkAnchor = (segEntries[^1].DisplaySequence, segEntries[^1].DisplayRecordIndex);
+            }
+        }
+
+        return false;
+    }
+
+    private sealed record SegmentChunkResult(
+        IReadOnlyList<SessionCatalogEntry>             Entries,
+        IReadOnlyDictionary<long, SessionCatalogBatch> Batches,
+        bool                                           HasMoreEarlier,
+        bool                                           HasMoreLater);
+
+    private async Task<SegmentChunkResult> LoadSegmentChunkAsync(
+        int segmentIndex, bool backwards, (long Sequence, int RecordIndex)? anchor,
+        CancellationToken cancellationToken)
+    {
+        if (segmentIndex >= _earlierSegments.Count)
+            return new SegmentChunkResult(_entries, _batches, HasMoreEarlier: false, HasMoreLater: false);
+
+        var segment  = _earlierSegments[segmentIndex];
+        var chunkCap = SegmentChunkCap;
+        if (_cachedSegment is { } cached && cached.Segment == segment)
+        {
+            if (segment.EntryCount <= chunkCap ||
+                (!cached.HasMoreEarlier && !cached.HasMoreLater))
+                return new SegmentChunkResult(cached.Entries, cached.Batches, cached.HasMoreEarlier,
+                                              cached.HasMoreLater);
+
+            if (cached.Entries.Count > 0)
+            {
+                var subFirst = cached.Entries[0];
+                var subLast  = cached.Entries[^1];
+                if (backwards)
+                {
+                    var canServe = anchor is not { } a
+                        ? !cached.HasMoreLater
+                        : Compare(a.Sequence, a.RecordIndex, subFirst.DisplaySequence, subFirst.DisplayRecordIndex) > 0 &&
+                          (Compare(a.Sequence, a.RecordIndex, subLast.DisplaySequence, subLast.DisplayRecordIndex) <= 0 ||
+                           !cached.HasMoreLater);
+                    if (canServe)
+                        return new SegmentChunkResult(cached.Entries, cached.Batches, cached.HasMoreEarlier,
+                                                      cached.HasMoreLater);
+                }
+                else
+                {
+                    var canServe = anchor is not { } a
+                        ? !cached.HasMoreEarlier
+                        : Compare(a.Sequence, a.RecordIndex, subLast.DisplaySequence, subLast.DisplayRecordIndex) < 0 &&
+                          (Compare(a.Sequence, a.RecordIndex, subFirst.DisplaySequence, subFirst.DisplayRecordIndex) >= 0 ||
+                           !cached.HasMoreEarlier);
+                    if (canServe)
+                        return new SegmentChunkResult(cached.Entries, cached.Batches, cached.HasMoreEarlier,
+                                                      cached.HasMoreLater);
+                }
+            }
+        }
+
+        // 仅按分段字节范围流式读取，并严格限制单块物化条目数不超过 SegmentChunkCap，
+        // 避免超过 MaxRelocatableSegments 合并后的最老段在重定位时无界撑爆内存。
+        var allBatches      = new Dictionary<long, SessionCatalogBatch>();
+        var selected        = new List<SessionCatalogEntry>(Math.Min(chunkCap, Math.Max(1, segment.EntryCount)));
+        var queue           = segment.EntryCount > chunkCap && backwards ? new Queue<SessionCatalogEntry>(chunkCap) : null;
+        var hasMoreEarlier  = false;
+        var hasMoreLater    = false;
+        var stopForward     = false;
+        var forwardCapHit   = false;
+        var lowerSeq        = segment.StartSequence;
+        var lowerIdx        = segment.StartRecordIndex;
+        var upperSeq        = segment.EndSequence;
+        var upperIdx        = segment.EndRecordIndex;
+        var exclusiveLower  = false;
+        var exclusiveUpper  = false;
+        if (segment.EntryCount > chunkCap && anchor is { } bound)
+        {
+            if (backwards && Compare(bound.Sequence, bound.RecordIndex, upperSeq, upperIdx) <= 0)
+            {
+                upperSeq       = bound.Sequence;
+                upperIdx       = bound.RecordIndex;
+                exclusiveUpper = true;
+            }
+            else if (!backwards && Compare(bound.Sequence, bound.RecordIndex, lowerSeq, lowerIdx) >= 0)
+            {
+                lowerSeq       = bound.Sequence;
+                lowerIdx       = bound.RecordIndex;
+                exclusiveLower = true;
+            }
+        }
+
+        void CollectEntry(SessionCatalogEntry entry)
+        {
+            if (stopForward) return;
+            var lowCmp  = Compare(entry.DisplaySequence, entry.DisplayRecordIndex, lowerSeq, lowerIdx);
+            var highCmp = Compare(entry.DisplaySequence, entry.DisplayRecordIndex, upperSeq, upperIdx);
+            if (exclusiveLower ? lowCmp <= 0 : lowCmp < 0)
+            {
+                if (Compare(entry.DisplaySequence, entry.DisplayRecordIndex,
+                            segment.StartSequence, segment.StartRecordIndex) >= 0)
+                    hasMoreEarlier = true;
+                return;
+            }
+
+            if (exclusiveUpper ? highCmp >= 0 : highCmp > 0)
+            {
+                if (Compare(entry.DisplaySequence, entry.DisplayRecordIndex,
+                            segment.EndSequence, segment.EndRecordIndex) <= 0)
+                    hasMoreLater = true;
+                return;
+            }
+
+            if (queue is not null)
+            {
+                if (queue.Count == chunkCap)
+                {
+                    queue.Dequeue();
+                    hasMoreEarlier = true;
+                }
+
+                queue.Enqueue(entry);
+                return;
+            }
+
+            if (segment.EntryCount > chunkCap && selected.Count == chunkCap)
+            {
+                hasMoreLater  = true;
+                forwardCapHit = true;
+                stopForward   = true;
+                return;
+            }
+
+            selected.Add(entry);
+        }
+
+        var collector = new BoundedChunkBuilder(_sessionId, CollectEntry, allBatches);
+        if (_requiresRecovery)
+        {
+            var userHistory = new SessionUserHistoryProjection();
+            var firstScan = await SessionLogScanner.ScanAsync(
+                                _path, _sessionId, segment.EndOffset, null, true,
+                                (batch, token) =>
+                                {
+                                    token.ThrowIfCancellationRequested();
+                                    userHistory.FindImageSources(batch);
+                                    return ValueTask.CompletedTask;
+                                }, cancellationToken).ConfigureAwait(false);
+            _batchReadBytes += firstScan.BytesRead;
+            await SessionLogScanner.ScanAsync(
+                _path, _sessionId, segment.EndOffset, firstScan.LastSequence, false,
+                (batch, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    userHistory.Track(batch);
+                    return ValueTask.CompletedTask;
+                }, cancellationToken).ConfigureAwait(false);
+            using var stopSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            try
+            {
+                await SessionLogScanner.ScanAsync(
+                    _path, _sessionId, segment.EndOffset, firstScan.LastSequence, false,
+                    (batch, token) =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        collector.Apply(batch, userHistory.RequiresRecovery ? userHistory : null);
+                        if (forwardCapHit) stopSource.Cancel();
+                        return ValueTask.CompletedTask;
+                    }, stopSource.Token, collector.OnBatchSpan).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (forwardCapHit && !cancellationToken.IsCancellationRequested)
+            {
+                // 前向块已凑满上限并确认后续仍有记录，提前结束扫描。
+            }
+        }
+        else
+        {
+            var (boundProjectId, assignmentState) = ResolveProjectStateBefore(segment.StartSequence);
+            using var stopSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            try
+            {
+                var scan = await SessionLogScanner.ScanAsync(
+                               _path, _sessionId, segment.EndOffset, null, true,
+                               (batch, token) =>
+                               {
+                                   token.ThrowIfCancellationRequested();
+                                   collector.Apply(batch, userHistory: null);
+                                   if (forwardCapHit) stopSource.Cancel();
+                                   return ValueTask.CompletedTask;
+                               }, stopSource.Token, collector.OnBatchSpan,
+                               segment.StartOffset, segment.StartSequence,
+                               boundProjectId, assignmentState).ConfigureAwait(false);
+                _batchReadBytes += scan.BytesRead;
+            }
+            catch (OperationCanceledException) when (forwardCapHit && !cancellationToken.IsCancellationRequested)
+            {
+                // 前向块已凑满上限并确认后续仍有记录，提前结束扫描。
+            }
+        }
+
+        if (queue is not null)
+            selected.AddRange(queue);
+        var batches = PruneBatches(allBatches, selected);
+        Interlocked.Increment(ref _segmentChunkLoadCount);
+        _cachedSegment = new MaterializedCatalogSegment(segment, selected, batches, hasMoreEarlier, hasMoreLater);
+        return new SegmentChunkResult(selected, batches, hasMoreEarlier, hasMoreLater);
+    }
+
+    private (string? ProjectId, SessionProjectAssignmentState State) ResolveProjectStateBefore(long sequence)
+    {
+        string? projectId = null;
+        var state = SessionProjectAssignmentState.PendingInitialization;
+        foreach (var transition in _projectTransitions)
+        {
+            if (transition.Sequence >= sequence) break;
+            projectId = transition.ProjectId;
+            state     = transition.State;
+        }
+
+        return (projectId, state);
+    }
+
     private async Task<HistoryWindow> ReadWindowCoreAsync(
         HistoryWindowRequest request, Func<SessionCatalogEntry, bool>? predicate, CancellationToken cancellationToken)
     {
