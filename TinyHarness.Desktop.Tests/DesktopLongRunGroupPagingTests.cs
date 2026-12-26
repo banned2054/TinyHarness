@@ -292,6 +292,346 @@ public sealed class DesktopLongRunGroupPagingTests
         }
     }
 
+    /// <summary>
+    ///     <para>覆盖 401 条与 4 MiB + 1 字节边界：驻留不超过上限，较早条目无永久截断且可自动补读全集。</para>
+    ///     <para>Covers the 401-item and 4 MiB + 1 byte boundaries: residency stays within budget and earlier entries reload without permanent truncation.</para>
+    /// </summary>
+    [Test]
+    public async Task Boundaries_401Items_And_4MiBPlus1_ReloadAllEntriesWithinResidencyBudget()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-bounds");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+
+            // 401 条。
+            var session401 = "00000000000000000000000000000401";
+            var expected401 = await SeedSingleRunProcessAsync(storeRoot, session401, 401, bodyLength: 64);
+            await using (var manager = new DesktopSessionManager())
+            {
+                var page = CreatePage(manager, storeRoot, tempRoot, session401);
+                page.IsSelected = true;
+                await page.EnsureHistoryLoadedAsync();
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+                var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+                Assert.That(group.Items, Has.Count.EqualTo(400));
+                Assert.That(group.LogicalItemCount, Is.EqualTo(401));
+                Assert.That(group.HasEarlierItems, Is.True);
+                Assert.That(group.HasLaterItems, Is.False);
+                Assert.That(group.TruncatedItemCount, Is.Zero);
+
+                group.ToggleCommand.Execute(null);
+                var seen = await TraverseBothEndsAsync(page, group, expected401, 400);
+                Assert.That(seen.SetEquals(expected401.Select(e => e.Id)), Is.True);
+            }
+
+            // 4 MiB + 1 字节（128 条）。
+            const long targetBytes = 4L * 1024 * 1024 + 1;
+            var session4M = "00000000000000000000000000400001";
+            var expected4M = await SeedSingleRunExactBytesAsync(storeRoot, session4M, 128, targetBytes);
+            await using (var manager = new DesktopSessionManager())
+            {
+                var page = CreatePage(manager, storeRoot, tempRoot, session4M);
+                page.IsSelected = true;
+                await page.EnsureHistoryLoadedAsync();
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+                var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+                Assert.That(group.ResidentBodyBytes, Is.LessThanOrEqualTo(4L * 1024 * 1024));
+                Assert.That(group.LogicalItemCount, Is.EqualTo(128));
+                Assert.That(group.HasEarlierItems, Is.True);
+                Assert.That(group.TruncatedItemCount, Is.Zero);
+
+                group.ToggleCommand.Execute(null);
+                var seen = new HashSet<string>(CollectAndAssertGroup(group, expected4M, 400), StringComparer.Ordinal);
+                page.UpdateViewport(new TimelineViewport(600, 0, 12_000, null, null));
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.That(group.ResidentBodyBytes, Is.LessThanOrEqualTo(4L * 1024 * 1024));
+                seen.UnionWith(CollectAndAssertGroup(group, expected4M, 400));
+                Assert.That(seen.SetEquals(expected4M.Select(e => e.Id)), Is.True);
+            }
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>尚未写入目录的实时条目在驻留淘汰与反向补读中受保护，不会被丢弃。</para>
+    ///     <para>Live uncommitted items absent from the catalog stay protected during residency eviction and earlier backfill.</para>
+    /// </summary>
+    [Test]
+    public async Task LiveUncommittedItems_AreProtectedFromGroupEviction()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-live-protect");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000d010";
+            await SeedSingleRunProcessAsync(storeRoot, sessionId, 12, bodyLength: 32);
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 5 };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+            Assert.That(group.Items, Has.Count.EqualTo(5));
+
+            // 追加 2 条尚未落盘进 JSONL 的实时过程消息。
+            page.ApplyLiveEvent(new DesktopEvent("history", "run-1", History: new SessionHistoryItem
+            {
+                Id = "live-uncommitted-1", Sequence = 9998, SessionId = sessionId, TurnId = "turn-1", RunId = "run-1",
+                Kind = SessionHistoryKind.Process, Text = "live pending 1"
+            }));
+            page.ApplyLiveEvent(new DesktopEvent("history", "run-1", History: new SessionHistoryItem
+            {
+                Id = "live-uncommitted-2", Sequence = 9999, SessionId = sessionId, TurnId = "turn-1", RunId = "run-1",
+                Kind = SessionHistoryKind.Process, Text = "live pending 2"
+            }));
+
+            // 展开并向更早方向触发组内补读：即使超出 5 项驻留预算，未提交实时项也必须保留。
+            group.ToggleCommand.Execute(null);
+            page.UpdateViewport(new TimelineViewport(600, 0, 12_000, null, null));
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var contents = group.Items.OfType<MessageItemViewModel>().Select(m => m.Content).ToArray();
+            Assert.That(contents, Does.Contain("live pending 1"));
+            Assert.That(contents, Does.Contain("live pending 2"));
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         Headless 实测：展开长过程组时保持单个时间线滚动条；中段补读与远端淘汰后有效锚点相对 Y 偏差 ≤ 1 DIP；
+    ///         局部窗口末端不触发追底，回到真实尾部并由用户滚到底部后恢复追底。
+    ///     </para>
+    ///     <para>
+    ///         Headless check: expanding a long process group keeps a single timeline scrollbar; mid-group backfill and
+    ///         far-end eviction keep valid anchor Y delta ≤ 1 DIP; the local window bottom never follows, and explicit
+    ///         scrolling at the true tail restores following.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Headless_SingleScrollViewer_MidReadingAnchorWithin1Dip_AndLocalBottomDoesNotFollow()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-headless");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000e874";
+            await SeedSingleRunProcessAsync(storeRoot, sessionId, 120, bodyLength: 48);
+
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 40 };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+            Assert.That(group.HasEarlierItems, Is.True);
+            Assert.That(group.HasLaterItems, Is.False);
+
+            await HeadlessSession.Value.Dispatch(() =>
+            {
+                var viewer = new BottomFollowScrollViewer
+                {
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    VerticalScrollBarVisibility   = ScrollBarVisibility.Auto,
+                    DataContext                   = page,
+                    Content                       = new ProcessGroupView { DataContext = group }
+                };
+                viewer.Bind(BottomFollowScrollViewer.HasLaterHistoryProperty, new Binding(nameof(SessionViewModel.HasLaterHistory)));
+                var window = new Window { Width = 800, Height = 400, Content = viewer };
+                window.Show();
+                try
+                {
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    var collapsedExtent = viewer.Extent.Height;
+
+                    // 展开过程组与全部过程段，确认仅有一个时间线滚动条且高度真实增长。
+                    group.ToggleCommand.Execute(null);
+                    foreach (var segment in group.SegmentedItems.OfType<ProcessSegmentItemViewModel>())
+                        if (!segment.IsExpanded) segment.ToggleCommand.Execute(null);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+
+                    Assert.That(window.GetVisualDescendants().OfType<BottomFollowScrollViewer>().Count(), Is.EqualTo(1));
+                    Assert.That(viewer.Extent.Height, Is.GreaterThan(collapsedExtent));
+
+                    // 手动滚动离开底部到真实中段（过程组头已滚出视口上方，且仍远离顶部/底部边界）。
+                    var maxOffset = Math.Max(0, viewer.Extent.Height - viewer.Viewport.Height);
+                    Wheel(window, viewer, 1);
+                    while (viewer.Offset.Y > maxOffset * 0.5 && viewer.Offset.Y > 150)
+                        Wheel(window, viewer, 1);
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    var offsetBefore = viewer.Offset.Y;
+                    Assert.That(offsetBefore, Is.GreaterThan(100), "中段阅读测试应先让组头滚出视口上方。");
+
+                    var keptIds = group.Items.Take(group.Items.Count - 15)
+                                             .OfType<MessageItemViewModel>()
+                                             .Select(m => m.Id)
+                                             .ToHashSet(StringComparer.Ordinal);
+                    var msgViews = viewer.GetVisualDescendants().OfType<MessageView>().ToArray();
+                    var anchor = msgViews.FirstOrDefault(v => v.DataContext is MessageItemViewModel msg &&
+                                                              keptIds.Contains(msg.Id) &&
+                                                              v.TranslatePoint(default, viewer) is { Y: >= 0 } p &&
+                                                              p.Y < viewer.Viewport.Height - 4);
+                    Assert.That(anchor, Is.Not.Null,
+                                $"视口中段应存在可见且不会被淘汰的 MessageView 锚点（msgViews={msgViews.Length}, offset={viewer.Offset.Y:F1}, extent={viewer.Extent.Height:F1}, viewport={viewer.Viewport.Height:F1}, segs={group.SegmentedItems.Count}）。");
+                    var anchorYBefore = anchor!.TranslatePoint(default, viewer)!.Value.Y;
+
+                    // 模拟更早补读：在组头部插入 15 条并从尾部淘汰，核对锚点相对 Y 偏差 ≤ 1 DIP。
+                    group.BeginBatch();
+                    for (var i = 0; i < 15; i++)
+                        group.Items.Insert(0, new MessageItemViewModel(
+                            new ConversationMessage(1 + i, $"prepend-{i}", MessageRole.Assistant, $"Prepend {i}", FixedUtc)));
+                    for (var i = 0; i < 15; i++)
+                        group.Items.RemoveAt(group.Items.Count - 1);
+                    group.CompleteBatch();
+
+                    // 进入局部中段（存在更晚历史）：强制关闭追底。
+                    var groupSet = typeof(ProcessGroupItemViewModel).GetMethod("SetCatalogRange",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    groupSet.Invoke(group, [120, true, true, (1L, 0), (1L, 39)]);
+                    typeof(SessionViewModel).GetMethod("NotifyWindowEnds",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(page, null);
+
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    window.UpdateLayout();
+
+                    var anchorYAfter = anchor!.TranslatePoint(default, viewer)?.Y;
+                    Assert.That(anchorYAfter, Is.Not.Null, "有效锚点控件应保持挂载。");
+                    var delta = Math.Abs(anchorYAfter!.Value - anchorYBefore);
+                    TestContext.Out.WriteLine($"Headless mid-reading anchor delta: {delta:F3} DIP (before={anchorYBefore:F2}, after={anchorYAfter:F2}, offsetBefore={offsetBefore:F1}, offsetAfter={viewer.Offset.Y:F1}, maxOffset={maxOffset:F1})");
+                    Assert.That(delta, Is.LessThanOrEqualTo(1.0), $"有效锚点偏差 {delta:F3} DIP 超过 1 DIP。");
+
+                    // 局部窗口末端向下滚动并追加内容：不得开启追底。
+                    Wheel(window, viewer, -100);
+                    var localBottom = viewer.Offset.Y;
+                    group.Items.Add(new MessageItemViewModel(
+                        new ConversationMessage(200, "tail-growth", MessageRole.Assistant, "Tail growth", FixedUtc)));
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    Assert.That(viewer.Offset.Y, Is.EqualTo(localBottom).Within(1.0), "局部末端不得触发追底。");
+                    return true;
+                }
+                finally
+                {
+                    window.Content = null;
+                    window.Close();
+                    Dispatcher.UIThread.RunJobs();
+                }
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>采集 874 条合成长 Run 的冷开、首次展开与双向滚动指标（5 次重复报中位数与范围）。</para>
+    ///     <para>Measures cold open, first expand, and bidirectional scroll metrics for a synthetic 874-item long run (5 repeats, median and range).</para>
+    /// </summary>
+    [Test]
+    [Explicit("R4-A comparable baseline/after probe: synthetic 874-item cold open, expand, and scroll metrics.")]
+    public async Task Probe_LongRun874_ColdOpenExpandAndScroll_Metrics()
+    {
+        var tempRoot = CreateTempRoot("th-r4a-probe");
+        try
+        {
+            var storeRoot = CreateStoreRoot(tempRoot);
+            var sessionId = "0000000000000000000000000000a874";
+            var expected  = await SeedLongRun874Async(storeRoot, sessionId, extraBodyBytes: 0);
+            var fileBytes = new FileInfo(Path.Combine(storeRoot, sessionId + SessionStoreWriter.LogFileSuffix)).Length;
+
+            const int runs = 5;
+            var coldOpenMs    = new List<double>(runs);
+            var firstExpandMs = new List<double>(runs);
+            var scrollBackMs  = new List<double>(runs);
+            var initialMountedCounts = new List<int>(runs);
+            var reachableCounts = new List<int>(runs);
+            var editWriteReachableCounts = new List<int>(runs);
+            var editWriteIds = expected.Where(e => e.IsEditOrWrite).Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
+            var expectedIds  = expected.Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
+
+            for (var run = 0; run < runs; run++)
+            {
+                await using var manager = new DesktopSessionManager();
+                var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
+
+                var swOpen = Stopwatch.StartNew();
+                page.IsSelected = true;
+                var swMeta = Stopwatch.StartNew();
+                await page.EnsureMetadataLoadedAsync();
+                swMeta.Stop();
+                var swFirst = Stopwatch.StartNew();
+                await page.EnsureHistoryLoadedAsync();
+                swFirst.Stop();
+                var swPump = Stopwatch.StartNew();
+                await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                swPump.Stop();
+                swOpen.Stop();
+                coldOpenMs.Add(swOpen.Elapsed.TotalMilliseconds);
+                if (run == 0)
+                    TestContext.Out.WriteLine($"  run0 breakdown: meta={swMeta.Elapsed.TotalMilliseconds:F2}ms, first={swFirst.Elapsed.TotalMilliseconds:F2}ms, pump={swPump.Elapsed.TotalMilliseconds:F2}ms, fullScans={page.CatalogForTests?.FullScanCount}, batchReads={page.CatalogForTests?.BatchReadCount}");
+
+                var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+                initialMountedCounts.Add(group.Items.Count);
+
+                var swExpand = Stopwatch.StartNew();
+                if (!group.IsExpanded) group.ToggleCommand.Execute(null);
+                swExpand.Stop();
+                firstExpandMs.Add(swExpand.Elapsed.TotalMilliseconds);
+
+                var reachable = new HashSet<string>(CollectGroupIds(group, expected), StringComparer.Ordinal);
+                var swScroll = Stopwatch.StartNew();
+                for (var step = 0; step < 8 && group.HasEarlierItems; step++)
+                {
+                    page.UpdateViewport(new TimelineViewport(600, 0, 12_000, null, null));
+                    await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                    reachable.UnionWith(CollectGroupIds(group, expected));
+                }
+                for (var step = 0; step < 8 && group.HasLaterItems; step++)
+                {
+                    page.UpdateViewport(new TimelineViewport(600, 11_400, 12_000, null, null));
+                    await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+                    reachable.UnionWith(CollectGroupIds(group, expected));
+                }
+                swScroll.Stop();
+                scrollBackMs.Add(swScroll.Elapsed.TotalMilliseconds);
+                reachableCounts.Add(reachable.Count(expectedIds.Contains));
+                editWriteReachableCounts.Add(editWriteIds.Count(reachable.Contains));
+            }
+
+            var layoutMetrics = await MeasureHeadlessExpandAndScrollAsync(storeRoot, tempRoot, sessionId);
+
+            TestContext.Out.WriteLine($"Probe874: fileBytes={fileBytes}, persisted={expected.Count}, repeats={runs}");
+            TestContext.Out.WriteLine($"  coldOpenMs:    median={Median(coldOpenMs):F2} [{coldOpenMs.Min():F2}..{coldOpenMs.Max():F2}]");
+            TestContext.Out.WriteLine($"  firstExpandMs: median={Median(firstExpandMs):F2} [{firstExpandMs.Min():F2}..{firstExpandMs.Max():F2}]");
+            TestContext.Out.WriteLine($"  scrollBiDirMs: median={Median(scrollBackMs):F2} [{scrollBackMs.Min():F2}..{scrollBackMs.Max():F2}]");
+            TestContext.Out.WriteLine($"  initialMounted={initialMountedCounts[^1]}, reachable={reachableCounts[^1]}/{expected.Count}, editWrite={editWriteReachableCounts[^1]}/{editWriteIds.Count}");
+            TestContext.Out.WriteLine($"  headless: scrollViewerCount={layoutMetrics.ScrollViewerCount}, expandLayoutMs={layoutMetrics.ExpandLayoutMs:F2}, extentBefore={layoutMetrics.ExtentBefore:F1}, extentAfter={layoutMetrics.ExtentAfter:F1}, wheelAnchorDelta={layoutMetrics.WheelAnchorDelta:F3}");
+        }
+        finally
+        {
+            TryDelete(tempRoot);
+        }
+    }
+
     private static async Task<(int ScrollViewerCount, double ExpandLayoutMs, double ExtentBefore, double ExtentAfter, double WheelAnchorDelta)>
         MeasureHeadlessExpandAndScrollAsync(string storeRoot, string workspaceRoot, string sessionId)
     {
