@@ -553,6 +553,317 @@ public sealed partial class SessionViewModel
         return new WindowDemand(null, HistoryWindowDirection.Later, pageSize);
     }
 
+    private WindowDemand? TrySelectGroupDemand(TimelineViewport viewport, int pageSize)
+    {
+        if (_groupPageAwaitingViewport) return null;
+        var threshold     = Math.Max(2 * viewport.ViewportHeight, MinimumPrefetchDistance);
+        // 组内单页最多取驻留预算的一半（默认 400/2=200，小预算亦保持滑动重叠），防止整页替换直接淘汰当前阅读锚点。
+        var groupPageSize = Math.Clamp(Math.Min(pageSize, Math.Max(1, _budget.GroupItems / 2)), 1, MaxPageItems);
+
+        if (viewport.VisibleGroups is { } visibleGroups)
+        {
+            if (visibleGroups.Count == 0) return null;
+            WindowDemand? bestDemand   = null;
+            var           bestDistance = double.MaxValue;
+            foreach (var snapshot in visibleGroups)
+            {
+                if (!_processGroups.TryGetValue(snapshot.RunId, out var group) ||
+                    !group.IsExpanded ||
+                    group.RunId == _activeRunId ||
+                    !group.HasUnmountedCatalogItems)
+                    continue;
+
+                var earlier = group.HasEarlierItems &&
+                              !_stalledGroups.Contains((group.RunId, HistoryWindowDirection.Earlier));
+                var later   = group.HasLaterItems &&
+                              !_stalledGroups.Contains((group.RunId, HistoryWindowDirection.Later));
+                if (!earlier && !later) continue;
+
+                var distTop       = snapshot.DistanceToTop;
+                var distBottom    = snapshot.DistanceToBottom;
+                var inEarlierZone = distTop <= threshold;
+                var inLaterZone   = distBottom <= threshold;
+                if (!inEarlierZone && !inLaterZone) continue;
+
+                HistoryWindowDirection chosen;
+                double                 chosenDistance;
+                if (inEarlierZone && inLaterZone)
+                {
+                    // 双端预取区重叠时严格遵守当前方向：该方向到头或停滞后不再反向反弹，避免乒乓淘汰。
+                    if (!_groupPrefetchDirections.TryGetValue(group.RunId, out var preferred))
+                    {
+                        preferred = distTop <= distBottom
+                            ? HistoryWindowDirection.Earlier
+                            : HistoryWindowDirection.Later;
+                        _groupPrefetchDirections[group.RunId] = preferred;
+                    }
+
+                    if (preferred == HistoryWindowDirection.Earlier)
+                    {
+                        if (!earlier) continue;
+                        chosen         = HistoryWindowDirection.Earlier;
+                        chosenDistance = distTop;
+                    }
+                    else
+                    {
+                        if (!later) continue;
+                        chosen         = HistoryWindowDirection.Later;
+                        chosenDistance = distBottom;
+                    }
+                }
+                else if (inEarlierZone)
+                {
+                    if (!earlier) continue;
+                    chosen                                = HistoryWindowDirection.Earlier;
+                    chosenDistance                        = distTop;
+                    _groupPrefetchDirections[group.RunId] = chosen;
+                }
+                else
+                {
+                    if (!later) continue;
+                    chosen                                = HistoryWindowDirection.Later;
+                    chosenDistance                        = distBottom;
+                    _groupPrefetchDirections[group.RunId] = chosen;
+                }
+
+                if (chosenDistance < bestDistance)
+                {
+                    bestDistance = chosenDistance;
+                    bestDemand   = new WindowDemand(group.RunId, chosen, groupPageSize);
+                }
+            }
+
+            return bestDemand;
+        }
+
+        // 无视觉树可见组信息的纯 VM 调用方退回全时间线距离判断。
+        var toTop       = Math.Max(0, viewport.OffsetY);
+        var toBottom    = Math.Max(0, viewport.ExtentHeight - viewport.ViewportHeight - viewport.OffsetY);
+        var uncovered   = viewport.ExtentHeight < viewport.ViewportHeight;
+        var nearTop     = uncovered || toTop <= threshold;
+        var nearBottom  = toBottom <= threshold;
+        if (!nearTop && !nearBottom) return null;
+
+        foreach (var group in Items.OfType<ProcessGroupItemViewModel>())
+        {
+            if (!group.IsExpanded || group.RunId == _activeRunId || !group.HasUnmountedCatalogItems) continue;
+            var earlier = group.HasEarlierItems && !_stalledGroups.Contains((group.RunId, HistoryWindowDirection.Earlier));
+            var later   = group.HasLaterItems   && !_stalledGroups.Contains((group.RunId, HistoryWindowDirection.Later));
+            if (!earlier && !later) continue;
+
+            if (nearTop && nearBottom)
+            {
+                _prefetchDirection ??= earlier && (!later || toTop <= toBottom)
+                    ? HistoryWindowDirection.Earlier
+                    : HistoryWindowDirection.Later;
+                if (_prefetchDirection == HistoryWindowDirection.Earlier)
+                    return earlier ? new WindowDemand(group.RunId, HistoryWindowDirection.Earlier, groupPageSize) : null;
+                return later ? new WindowDemand(group.RunId, HistoryWindowDirection.Later, groupPageSize) : null;
+            }
+
+            if (nearTop && earlier)
+            {
+                _prefetchDirection = HistoryWindowDirection.Earlier;
+                return new WindowDemand(group.RunId, HistoryWindowDirection.Earlier, groupPageSize);
+            }
+
+            if (nearBottom && later)
+            {
+                _prefetchDirection = HistoryWindowDirection.Later;
+                return new WindowDemand(group.RunId, HistoryWindowDirection.Later, groupPageSize);
+            }
+        }
+
+        return null;
+    }
+
+    private bool HasExpandedGroupWithEarlierItems()
+    {
+        if (_viewport is { VisibleGroups: { } visibleGroups })
+            return visibleGroups.Any(snapshot =>
+                _processGroups.TryGetValue(snapshot.RunId, out var group) &&
+                group.IsExpanded && group.HasEarlierItems);
+        return Items.OfType<ProcessGroupItemViewModel>().Any(group => group.IsExpanded && group.HasEarlierItems);
+    }
+
+    private bool HasExpandedGroupWithLaterItems()
+    {
+        if (_viewport is { VisibleGroups: { } visibleGroups })
+            return visibleGroups.Any(snapshot =>
+                _processGroups.TryGetValue(snapshot.RunId, out var group) &&
+                group.IsExpanded && group.HasLaterItems);
+        return Items.OfType<ProcessGroupItemViewModel>().Any(group => group.IsExpanded && group.HasLaterItems);
+    }
+
+    private void OnGroupExpansionChanged(ProcessGroupItemViewModel group)
+    {
+        _groupWindowRevision++;
+        if (_catalog is { } catalog && group.RunId != _activeRunId)
+        {
+            RefreshGroupRange(group);
+            if (catalog.HasRelocatableEarlier &&
+                !catalog.TryGetExactRunRange(group.RunId, group.MountedFirstPosition, group.MountedLastPosition, out _))
+                ScheduleMountedGroupSummaryRefresh(catalog);
+        }
+        if (!group.IsExpanded)
+        {
+            _stalledGroups.Remove((group.RunId, HistoryWindowDirection.Earlier));
+            _stalledGroups.Remove((group.RunId, HistoryWindowDirection.Later));
+            _groupPrefetchDirections.Remove(group.RunId);
+        }
+        NotifyWindowEnds();
+        if (group.IsExpanded && _viewport is not null && group.HasUnmountedCatalogItems)
+        {
+            _groupPageAwaitingViewport = false;
+            _pumpDriver = PumpViewportAsync();
+        }
+    }
+
+    private void ScheduleMountedGroupSummaryRefresh(SessionHistoryCatalog catalog)
+    {
+        if (_applyingMountedGroupSummaries || _mountedGroupSummaryFailed) return;
+        if (_mountedGroupSummaryRefresh is { IsCompleted: false })
+        {
+            if (_mountedGroupSummaryGeneration == _historyGeneration)
+            {
+                // 同代次在途期间有新需求到达：标脏待当前轮次结束后按最新挂载集合再跑一次。
+                _mountedGroupSummaryDirty = true;
+                return;
+            }
+
+            // 切会话返回（A->B->A）后旧代次任务仍在收尾：取消旧请求并保留当前新代次需求。
+            var staleCancellation = _mountedGroupSummaryCancellation;
+            _mountedGroupSummaryCancellation = null;
+            _mountedGroupSummaryRefresh      = null;
+            staleCancellation?.Cancel();
+        }
+
+        var generation   = _historyGeneration;
+        var cancellation = new CancellationTokenSource();
+        _mountedGroupSummaryGeneration   = generation;
+        _mountedGroupSummaryCancellation = cancellation;
+        _mountedGroupSummaryDirty        = false;
+        _mountedGroupSummaryRefresh      = RefreshMountedGroupSummariesCoreAsync(catalog, generation, cancellation);
+    }
+
+    private async Task RefreshMountedGroupSummariesCoreAsync(
+        SessionHistoryCatalog catalog, int generation, CancellationTokenSource cancellation)
+    {
+        var token = cancellation.Token;
+        try
+        {
+            while (generation == _historyGeneration && ReferenceEquals(_catalog, catalog) && !token.IsCancellationRequested)
+            {
+                _mountedGroupSummaryDirty = false;
+                var runIds = CollectMountedGroupRunIds(extraRunId: null);
+                if (runIds is null || runIds.Count == 0) return;
+
+                await catalog.EnsureRunRangeSummariesAsync(runIds, token);
+                if (generation != _historyGeneration || !ReferenceEquals(_catalog, catalog) ||
+                    token.IsCancellationRequested)
+                    return;
+
+                if (_mountedGroupSummaryFailureNotice.Length > 0)
+                {
+                    _mountedGroupSummaryFailureNotice = string.Empty;
+                    RefreshHistoryNotice();
+                }
+
+                _applyingMountedGroupSummaries = true;
+                try
+                {
+                    RefreshAllGroupRanges();
+                    NotifyWindowEnds();
+                }
+                finally
+                {
+                    _applyingMountedGroupSummaries = false;
+                }
+
+                if (!_mountedGroupSummaryDirty) return;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // 切换会话或被新代次取代后的正常取消：不污染新代次，也不写入错误提示。
+        }
+        catch (SessionStoreException) when (generation != _historyGeneration || token.IsCancellationRequested)
+        {
+            // 旧代次迟到失败直接丢弃。
+        }
+        catch (Exception exception)
+        {
+            // 仅在仍属当前代次与同一目录时上报历史读取警告并停下自动重试，保留已确认挂载摘要。
+            if (generation == _historyGeneration && ReferenceEquals(_catalog, catalog) && !token.IsCancellationRequested)
+            {
+                _mountedGroupSummaryFailed        = true;
+                _mountedGroupSummaryFailureNotice = exception.Message;
+                RefreshHistoryNotice();
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_mountedGroupSummaryCancellation, cancellation))
+            {
+                _mountedGroupSummaryCancellation = null;
+                _mountedGroupSummaryRefresh      = null;
+            }
+            cancellation.Dispose();
+        }
+    }
+
+    private async Task TryEnsureRunRangeSummariesAsync(
+        SessionHistoryCatalog catalog, IReadOnlyCollection<string> runIds, int generation, CancellationToken token)
+    {
+        try
+        {
+            await catalog.EnsureRunRangeSummariesAsync(runIds, token);
+            if (generation == _historyGeneration && ReferenceEquals(_catalog, catalog) &&
+                _mountedGroupSummaryFailureNotice.Length > 0)
+            {
+                _mountedGroupSummaryFailureNotice = string.Empty;
+                RefreshHistoryNotice();
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            // 摘要预热失败仅标记摘要通道并保留已确认摘要，不阻断前台页提交或主时间线读取。
+            if (generation == _historyGeneration && ReferenceEquals(_catalog, catalog))
+            {
+                _mountedGroupSummaryFailed        = true;
+                _mountedGroupSummaryFailureNotice = exception.Message;
+                RefreshHistoryNotice();
+            }
+        }
+    }
+
+    private HashSet<string>? CollectMountedGroupRunIds(string? extraRunId,
+                                                       IReadOnlyList<SessionHistoryItem>? windowItems = null)
+    {
+        HashSet<string>? runIds = null;
+        if (!string.IsNullOrEmpty(extraRunId) && extraRunId != _activeRunId)
+            (runIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(extraRunId);
+
+        foreach (var group in Items.OfType<ProcessGroupItemViewModel>())
+            if (group.RunId != _activeRunId)
+                (runIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(group.RunId);
+
+        if (windowItems is not null)
+            foreach (var item in windowItems)
+            {
+                if (item.Kind is not (SessionHistoryKind.Process or SessionHistoryKind.Tool)) continue;
+                var itemRunId = item.RunId ?? item.TurnId;
+                if (string.IsNullOrEmpty(itemRunId) || itemRunId == _activeRunId) continue;
+                (runIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(itemRunId);
+            }
+
+        return runIds;
+    }
+
     /// <summary>
     ///     <para>
     ///         读取并提交一个窗口：首屏之外先核对追加，使淘汰的新内容与实时落盘记录进入目录；提交前核对选择
