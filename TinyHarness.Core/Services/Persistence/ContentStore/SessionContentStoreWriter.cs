@@ -1,15 +1,20 @@
 using Microsoft.Data.Sqlite;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
+using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Models.ProjectInstructions;
 using TinyHarness.Core.Models.Session;
+using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
+using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Core.Services.Persistence.ContentStore;
 
@@ -49,6 +54,8 @@ internal interface IIncrementalSessionStoreWriter : ISessionStoreWriter
     Task<byte[]> ReadImageAsync(UserImageAttachment image, CancellationToken cancellationToken);
 
     Task RollbackNewImagesAsync(IReadOnlyList<Guid> attachmentIds, Exception cause);
+
+    Task CommitVisionModelRequestAsync(VisionModelRequestRecord record, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -81,12 +88,14 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
     private readonly SecretRedactor                       _redactor;
     private readonly SemaphoreSlim                        _gate = new(1, 1);
     private readonly HashSet<string>                      _finishedRunIds = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<Guid, byte[]>   _stagedImages = new();
     private readonly string                               _writerEpoch = Guid.NewGuid().ToString("N")[..12];
 
     private bool    _sessionCreated;
     private long    _lastCommittedPosition;
     private int     _persistedTurnCount;
+    private int     _persistedModelSelectionCount;
+    private int     _persistedInstructionRecordCount;
+    private string? _lastPersistedCompactionKey;
     private int     _persistedProtocolIndex;
     private int     _persistedCompleteProtocolBoundary;
     private int     _persistedLogicalCompleteBoundary;
@@ -94,6 +103,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
     private int     _persistedHiddenProtocolCount;
     private string? _activeRunId;
     private string? _activeTurnId;
+    private string? _pendingRecoveryRunId;
     private long    _nextCommitOrdinal;
     private long    _nextEventOrdinal;
     private string? _lastSubmittedCommitId;
@@ -152,11 +162,12 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
 
     internal int PersistedProtocolIndex => _persistedProtocolIndex;
 
-    public bool    IsHealthy      => !_poisoned && !_incrementalStore.IsWritePoisoned;
-    public string? WriteFailure   => _writeFailure;
-    public string  SnapshotPath   => _incrementalStore.Database.DatabasePath;
-    public string  StoreDirectory => _incrementalStore.Database.StoreDirectory;
-    public long    CommitSequence => _lastCommittedPosition;
+    public bool    IsHealthy                    => !_poisoned && !_incrementalStore.IsWritePoisoned;
+    public string? WriteFailure                 => _writeFailure;
+    public string  SnapshotPath                 => _incrementalStore.Database.DatabasePath;
+    public string  StoreDirectory               => _incrementalStore.Database.StoreDirectory;
+    public long    CommitSequence               => _lastCommittedPosition;
+    public int     PersistedModelSelectionCount => _persistedModelSelectionCount;
 
     /// <summary>
     ///     <para>重开隔离业务库中既有会话并从磁盘 SQLite 续种提交游标与边界，绝不依赖旧内存状态。</para>
@@ -187,6 +198,41 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             writer._persistedTurnCount = Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
         }
 
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT event_kind, COUNT(*)
+                FROM session_control_event
+                WHERE session_id = $sid AND event_kind IN ('model-selection', 'project-instructions')
+                GROUP BY event_kind;
+                """;
+            cmd.Parameters.AddWithValue("$sid", writer.SessionId);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var kind  = reader.GetString(0);
+                var count = reader.GetInt32(1);
+                if (kind == "model-selection") writer._persistedModelSelectionCount = count;
+                else if (kind == "project-instructions") writer._persistedInstructionRecordCount = count;
+            }
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT cp.fold_start_message_index, cp.fold_end_message_index, b.sha256
+                FROM context_checkpoint cp
+                JOIN content_blob b ON b.session_id = cp.session_id AND b.content_id = cp.summary_content_id
+                WHERE cp.session_id = $sid AND cp.status = 'active'
+                ORDER BY cp.checkpoint_ordinal DESC
+                LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$sid", writer.SessionId);
+            using var reader = cmd.ExecuteReader();
+            if (reader.Read())
+                writer._lastPersistedCompactionKey = $"{reader.GetInt32(0)}:{reader.GetInt32(1)}:{reader.GetString(2)}";
+        }
+
         var (nextProtoIdx, hiddenCount, logicalComplete, unrecoveredTail) =
             SessionContentIncrementalStore.ReadProtocolCursorState(conn, writer.SessionId, snapshot.CompleteProtocolBoundary);
         writer._persistedProtocolIndex            = nextProtoIdx;
@@ -201,6 +247,15 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 writer._finishedRunIds.Add(run.RunId);
             if (string.Equals(run.RunId, snapshot.ActiveRunId, StringComparison.Ordinal))
                 writer._activeTurnId = run.TurnId;
+        }
+
+        if (snapshot.ActiveRunId is not null)
+        {
+            writer._pendingRecoveryRunId = snapshot.ActiveRunId;
+        }
+        else if (unrecoveredTail > 0 && snapshot.Runs.Count > 0)
+        {
+            writer._pendingRecoveryRunId = snapshot.Runs[^1].RunId;
         }
 
         return writer;
@@ -243,8 +298,9 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
 
     private void ApplyConfirmedRecoveryLocked(string previousRunId)
     {
-        _activeRunId  = null;
-        _activeTurnId = null;
+        _activeRunId          = null;
+        _activeTurnId         = null;
+        _pendingRecoveryRunId = null;
         _finishedRunIds.Add(previousRunId);
         // 显式恢复将当前未恢复尾部逻辑隐藏，清零未恢复尾部计数并累入已隐藏偏移。
         _persistedHiddenProtocolCount  += _persistedUnrecoveredTailCount;
@@ -273,47 +329,312 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         }
     }
 
-    public Task<IReadOnlyList<Guid>> SaveImagesAsync(
+    /// <summary>
+    ///     <para>将已验证的用户图片原件原子写入外部附件目录；中途失败时自动回滚清理本次新建文件。</para>
+    ///     <para>Atomically persists validated user image originals to the external attachment directory, rolling back newly created files on failure.</para>
+    /// </summary>
+    public async Task<IReadOnlyList<Guid>> SaveImagesAsync(
         PreparedUserImageInput images, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(images);
         cancellationToken.ThrowIfCancellationRequested();
-        EnsureHealthy();
 
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var added = new List<Guid>(images.Input.Attachments.Length);
-        foreach (var attachment in images.Input.Attachments)
+        try
         {
-            if (!images.Originals.TryGetValue(attachment.Id, out var bytes))
-                throw new InvalidDataException($"Missing image bytes for attachment '{attachment.Id}'.");
-            var sha = Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan()));
-            if (!string.Equals(sha, attachment.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"Image SHA-256 mismatch for attachment '{attachment.Id}'.");
-            if (_stagedImages.TryAdd(attachment.Id, bytes.ToArray()))
-                added.Add(attachment.Id);
-        }
+            EnsureHealthy();
+            var storeRoot = _incrementalStore.Database.StoreDirectory;
+            foreach (var attachment in images.Input.Attachments)
+            {
+                if (!images.Originals.TryGetValue(attachment.Id, out var bytes))
+                    throw new InvalidDataException($"Missing image bytes for attachment '{attachment.Id}'.");
 
-        return Task.FromResult<IReadOnlyList<Guid>>(added);
+                var bytesArray = bytes.ToArray();
+                var expectedSha = attachment.Sha256.ToLowerInvariant();
+                SessionContentAttachmentStore.ValidateImageBytes(
+                    attachment.MimeType, bytesArray, attachment.ByteLength, expectedSha);
+
+                var attIdHex   = attachment.Id.ToString("N");
+                var relPath    = SessionContentAttachmentStore.GetCanonicalRelativePath(SessionId, attIdHex);
+                var finalPath  = SessionContentAttachmentStore.ResolveContainedRelativePath(storeRoot, relPath);
+                var sessionDir = Path.GetDirectoryName(finalPath)!;
+                SessionContentAttachmentStore.EnsureHierarchyContainedAndNotReparse(
+                    storeRoot, sessionDir, createMissingDirectories : true);
+
+                if (File.Exists(finalPath))
+                {
+                    SessionContentAttachmentStore.EnsureHierarchyContainedAndNotReparse(
+                        storeRoot, finalPath, createMissingDirectories : false);
+                    await SessionContentAttachmentStore.ReadBoundedVerifiedFileAsync(
+                        finalPath, attachment.MimeType, attachment.ByteLength, expectedSha, cancellationToken)
+                        .ConfigureAwait(false);
+                    continue;
+                }
+
+                string? pendingPath = null;
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    pendingPath = Path.Combine(sessionDir, $"{Guid.NewGuid():N}.pending");
+                    SessionContentAttachmentStore.EnsureHierarchyContainedAndNotReparse(
+                        storeRoot, pendingPath, createMissingDirectories : false);
+
+                    await using (var stream = new FileStream(
+                        pendingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                        64 * 1024, FileOptions.Asynchronous | FileOptions.WriteThrough))
+                    {
+                        await stream.WriteAsync(bytesArray, cancellationToken).ConfigureAwait(false);
+                        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        stream.Flush(flushToDisk : true);
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    SessionContentAttachmentStore.EnsureHierarchyContainedAndNotReparse(
+                        storeRoot, finalPath, createMissingDirectories : false);
+                    File.Move(pendingPath, finalPath, overwrite : false);
+                    pendingPath = null;
+                    added.Add(attachment.Id);
+                }
+                finally
+                {
+                    if (pendingPath is not null && File.Exists(pendingPath))
+                    {
+                        SessionContentAttachmentStore.EnsureHierarchyContainedAndNotReparse(
+                            storeRoot, pendingPath, createMissingDirectories : false);
+                        File.Delete(pendingPath);
+                    }
+                }
+            }
+
+            return added;
+        }
+        catch (Exception ex) when (added.Count > 0)
+        {
+            await RollbackNewImagesAsync(added, ex).ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
-    public Task<byte[]> ReadImageAsync(UserImageAttachment image, CancellationToken cancellationToken)
+    /// <summary>
+    ///     <para>先经只读事务核验会话未墓碑且附件状态为 <c>active</c>，再有界读取并校验外部图片原件。</para>
+    ///     <para>Verifies the session is not tombstoned and the attachment is <c>active</c> in a read-only transaction before bounded verified disk read.</para>
+    /// </summary>
+    public async Task<byte[]> ReadImageAsync(UserImageAttachment image, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(image);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!_stagedImages.TryGetValue(image.Id, out var bytes))
-            throw new FileNotFoundException($"Isolated image attachment '{image.Id}' is not available in this session.");
-        var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        if (!string.Equals(sha, image.Sha256, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException($"Isolated image attachment '{image.Id}' failed SHA-256 verification.");
-        var copy = new byte[bytes.Length];
-        bytes.CopyTo(copy, 0);
-        return Task.FromResult(copy);
+
+        var storeRoot   = _incrementalStore.Database.StoreDirectory;
+        var attIdHex    = image.Id.ToString("N");
+        var expectedSha = image.Sha256.ToLowerInvariant();
+        var relPath     = SessionContentAttachmentStore.GetCanonicalRelativePath(SessionId, attIdHex);
+
+        try
+        {
+            // 读盘前先经单次只读事务核验会话未墓碑且附件状态为 active，防止暴露孤立或已删除原件。
+            await using (var conn = await _incrementalStore.Database.OpenVerifiedV3ConnectionAsync(cancellationToken)
+                                                           .ConfigureAwait(false))
+            {
+                using var readTx = conn.BeginTransaction(deferred : true);
+                using (var sCmd = conn.CreateCommand())
+                {
+                    sCmd.Transaction = readTx;
+                    sCmd.CommandText = "SELECT COUNT(*) FROM session_tombstone WHERE session_id = $sid;";
+                    sCmd.Parameters.AddWithValue("$sid", SessionId);
+                    if (Convert.ToInt64(sCmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0)
+                        throw new SessionContentStoreException(
+                            SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                            $"Session '{SessionId}' is tombstoned; refusing to read image attachment '{image.Id}'.");
+                }
+
+                using (var aCmd = conn.CreateCommand())
+                {
+                    aCmd.Transaction = readTx;
+                    aCmd.CommandText = """
+                        SELECT relative_path, mime_type, byte_length, sha256, state
+                        FROM session_attachment
+                        WHERE session_id = $sid AND attachment_id = $aid;
+                        """;
+                    aCmd.Parameters.AddWithValue("$sid", SessionId);
+                    aCmd.Parameters.AddWithValue("$aid", attIdHex);
+                    using var reader = aCmd.ExecuteReader();
+                    if (!reader.Read())
+                        throw new SessionContentStoreException(
+                            SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                            $"Image attachment '{image.Id}' is not registered in session '{SessionId}'.");
+
+                    var dbRelPath = reader.GetString(0);
+                    var dbMime    = reader.GetString(1);
+                    var dbLength  = reader.GetInt32(2);
+                    var dbSha     = reader.GetString(3);
+                    var dbState   = reader.GetString(4);
+                    if (!string.Equals(dbState, "active", StringComparison.Ordinal))
+                        throw new SessionContentStoreException(
+                            SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                            $"Image attachment '{image.Id}' is in state '{dbState}', expected 'active'.");
+                    if (!string.Equals(dbRelPath, relPath, StringComparison.Ordinal) ||
+                        !string.Equals(dbMime, image.MimeType, StringComparison.Ordinal) ||
+                        dbLength != image.ByteLength ||
+                        !string.Equals(dbSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                        throw new SessionContentStoreException(
+                            SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                            $"Image attachment '{image.Id}' metadata does not match registered row.");
+                }
+            }
+
+            var fullPath = SessionContentAttachmentStore.ResolveContainedRelativePath(storeRoot, relPath);
+            SessionContentAttachmentStore.EnsureHierarchyContainedAndNotReparse(
+                storeRoot, fullPath, createMissingDirectories : false);
+            return await SessionContentAttachmentStore.ReadBoundedVerifiedFileAsync(
+                fullPath, image.MimeType, image.ByteLength, expectedSha, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not SessionContentStoreException)
+        {
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                $"External image attachment '{image.Id}' is missing or damaged: {ex.Message}", ex);
+        }
     }
 
-    public Task RollbackNewImagesAsync(IReadOnlyList<Guid> attachmentIds, Exception cause)
+    /// <summary>
+    ///     <para>在确定未提交失败后删除未被数据库引用的新建外部图片；不确定提交结果时保守保留。</para>
+    ///     <para>Deletes newly staged external images unreferenced by the database after definite failures; retains them conservatively on uncertain outcomes.</para>
+    /// </summary>
+    public async Task RollbackNewImagesAsync(IReadOnlyList<Guid> attachmentIds, Exception cause)
     {
+        if (attachmentIds is not { Count: > 0 }) return;
+
+        // 不确定提交结果时保守保留原件，避免误删可能已落盘事务引用的附件。
+        if (cause is SessionContentStoreException
+            {
+                Category : SessionContentErrorCategory.UncertainCommitOutcome or
+                           SessionContentErrorCategory.CancelledDuringExecution or
+                           SessionContentErrorCategory.CancelledAfterCommit
+            })
+        {
+            return;
+        }
+
+        var storeRoot = _incrementalStore.Database.StoreDirectory;
+        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            await using var conn = await _incrementalStore.Database.OpenVerifiedV3ConnectionAsync(CancellationToken.None)
+                                                          .ConfigureAwait(false);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT attachment_id FROM session_attachment WHERE session_id = $sid;";
+            cmd.Parameters.AddWithValue("$sid", SessionId);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) referenced.Add(reader.GetString(0));
+        }
+        catch
+        {
+            // DB 无法确认无引用时保守保留外部原件，绝不误删已引用文件。
+            return;
+        }
+
+        List<Exception>? cleanupErrors = null;
         foreach (var id in attachmentIds)
-            _stagedImages.TryRemove(id, out _);
-        return Task.CompletedTask;
+        {
+            var attIdHex = id.ToString("N");
+            if (referenced.Contains(attIdHex)) continue;
+            try
+            {
+                var relPath  = SessionContentAttachmentStore.GetCanonicalRelativePath(SessionId, attIdHex);
+                var fullPath = SessionContentAttachmentStore.ResolveContainedRelativePath(storeRoot, relPath);
+                SessionContentAttachmentStore.EnsureHierarchyContainedAndNotReparse(
+                    storeRoot, fullPath, createMissingDirectories : false);
+                if (File.Exists(fullPath)) File.Delete(fullPath);
+            }
+            catch (Exception cleanupEx)
+            {
+                (cleanupErrors ??= []).Add(cleanupEx);
+            }
+        }
+
+        if (cleanupErrors is { Count: > 0 })
+            throw new AggregateException([cause, ..cleanupErrors]);
+    }
+
+    /// <summary>
+    ///     <para>提交单次辅助视觉模型请求的用量与结果审计事实。</para>
+    ///     <para>Commits usage and outcome audit facts for a single auxiliary vision model request.</para>
+    /// </summary>
+    public async Task CommitVisionModelRequestAsync(
+        VisionModelRequestRecord record, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            EnsureHealthy();
+            var trust = SessionContentRunRecorder.ClassifyUsageTrustLevel(
+                record.Outcome, record.InputTokens, record.CachedInputTokens,
+                record.OutputTokens, record.ReasoningTokens);
+            var fact = new RecordModelRequestFact(
+                RequestId : $"{record.RunId}:vision:{record.ObservationId}",
+                RunId : record.RunId,
+                RequestKind : "vision",
+                ModelId : record.ModelId,
+                Protocol : record.ChatApi == ChatApiKind.Responses ? "responses" : "chat-completions",
+                Outcome : record.Outcome,
+                StartedUtcMs : record.StartedUtcMs,
+                EndedUtcMs : Math.Max(record.StartedUtcMs, record.EndedUtcMs),
+                RawInputTokens : record.InputTokens,
+                RawCachedInputTokens : record.CachedInputTokens,
+                RawOutputTokens : record.OutputTokens,
+                RawReasoningTokens : record.ReasoningTokens,
+                UsageTrustLevel : trust,
+                EstimatedBudgetTokens : record.EstimatedBudgetTokens > 0 ? record.EstimatedBudgetTokens : null,
+                AuditEventId : NextEventIdLocked());
+            await CommitFactsLockedAsync([fact], cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     <para>将当前上下文压缩检查点与保留原话片段作为独立批次落盘，并在命中敏感信息时扣留摘要。</para>
+    ///     <para>Persists the current context compaction checkpoint and retained spans in an independent batch, withholding sensitive summaries.</para>
+    /// </summary>
+    internal async Task CommitCompactionCheckpointAsync(
+        ConversationContext context, ContextChange? change, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        if (!context.Position.HasState) return;
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            EnsureHealthy();
+            var fact = await BuildCompactionCheckpointFactLockedAsync(context, change, cancellationToken)
+                           .ConfigureAwait(false);
+            var key = ComputeCompactionKey(context.Position.FoldStartMessageIndex,
+                                           context.Position.FoldEndMessageIndex,
+                                           context.State.Summary);
+            try
+            {
+                await CommitFactsLockedAsync([fact], cancellationToken).ConfigureAwait(false);
+            }
+            catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+            {
+                _lastPersistedCompactionKey = key;
+                throw;
+            }
+
+            _lastPersistedCompactionKey = key;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public IRunRecorder CreateRunRecorder(
@@ -342,6 +663,39 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             EnsureHealthy();
             await EnsureSessionCreatedLockedAsync(session, cancellationToken).ConfigureAwait(false);
 
+            // 若重开时存在悬空 active_run_id，或正在推进新回合/项目指令且存在未配对尾部，
+            // 先以独立前置批次脱离并回退；仅在给当前活动 Run 补写 FinishRunFact 时不误脱离。
+            var advancingToNewTurnOrInstructions =
+                _persistedTurnCount < session.Turns.Count ||
+                _persistedInstructionRecordCount < context.ProjectInstructionRecords.Count;
+            if (_pendingRecoveryRunId is not null || (_persistedUnrecoveredTailCount > 0 && advancingToNewTurnOrInstructions))
+            {
+                var recoveryRunId = _pendingRecoveryRunId ?? _activeRunId ??
+                                    (_persistedTurnCount > 0 && _persistedTurnCount <= session.Turns.Count &&
+                                     session.Turns[_persistedTurnCount - 1].Runs.Count > 0
+                                        ? session.Turns[_persistedTurnCount - 1].Runs[^1].Id
+                                        : null);
+                if (recoveryRunId is not null)
+                {
+                    var recoveryFact = new RecoverSessionFact(
+                        recoveryRunId,
+                        _persistedCompleteProtocolBoundary,
+                        "Detach dangling active run and rewind unpaired protocol tail before continuing.",
+                        NextEventIdLocked());
+                    try
+                    {
+                        await CommitFactsLockedAsync([recoveryFact], cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+                    {
+                        ApplyConfirmedRecoveryLocked(recoveryRunId);
+                        throw;
+                    }
+
+                    ApplyConfirmedRecoveryLocked(recoveryRunId);
+                }
+            }
+
             var facts = new List<SessionContentFact>();
             var nextProtocolIndex            = _persistedProtocolIndex;
             var nextCompleteProtocolBoundary = _persistedCompleteProtocolBoundary;
@@ -349,10 +703,24 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             var nextUnrecoveredTailCount     = _persistedUnrecoveredTailCount;
             var nextHiddenProtocolCount      = _persistedHiddenProtocolCount;
             var nextTurnCount                = _persistedTurnCount;
+            var nextModelSelectionCount      = _persistedModelSelectionCount;
+            var nextInstructionRecordCount   = _persistedInstructionRecordCount;
+            string? nextCompactionKey        = _lastPersistedCompactionKey;
             string? pendingActiveRunId       = _activeRunId;
             string? pendingActiveTurnId      = _activeTurnId;
             string? finishedRunId            = null;
             string? committedUserDisplayId   = null;
+
+            // 0. 当本批将落盘首条上下文或已有协议历史时，同批补齐尚未落盘的模型选择（避免空上下文预提交多出独立批次）。
+            var canFlushModelSelections = nextProtocolIndex > 0 || context.Messages.Count > 0;
+            while (canFlushModelSelections && nextModelSelectionCount < session.ModelSelections.Count)
+            {
+                var sel = session.ModelSelections[nextModelSelectionCount];
+                sel.Validate();
+                var selJson = JsonSerializer.Serialize(sel, SessionLogJsonContext.Default.SessionModelSelection);
+                facts.Add(new RecordControlEventFact("model-selection", selJson, NextEventIdLocked(), sel.Revision));
+                nextModelSelectionCount++;
+            }
 
             // 1. 首次提交系统提示（若尚未落盘且上下文已写入 System 消息）。
             if (nextProtocolIndex == 0 &&
@@ -373,29 +741,55 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 nextUnrecoveredTailCount     = 0;
             }
 
+            // 1.5 补齐尚未落盘的项目指令记录（rules-applied 同步追加规范 User 消息；若所属 Turn 已存在则同批写 timeline_entry）。
+            while (nextInstructionRecordCount < context.ProjectInstructionRecords.Count)
+            {
+                var inst = context.ProjectInstructionRecords[nextInstructionRecordCount];
+                var instJson = JsonSerializer.Serialize(inst, SessionLogJsonContext.Default.ProjectInstructionRecord);
+                facts.Add(new RecordControlEventFact("project-instructions", instJson, NextEventIdLocked()));
+                if (inst.Action == "rules-applied" &&
+                    inst.CanonicalMessageIndex is { } instMsgIdx &&
+                    instMsgIdx == nextLogicalCompleteBoundary &&
+                    instMsgIdx < context.Messages.Count)
+                {
+                    var turnAlreadyPersisted = false;
+                    for (var t = 0; t < nextTurnCount && t < session.Turns.Count; t++)
+                        if (string.Equals(session.Turns[t].Id, inst.TurnId, StringComparison.Ordinal))
+                        {
+                            turnAlreadyPersisted = true;
+                            break;
+                        }
+
+                    facts.Add(new AppendProtocolMessageFact(
+                        RunId : turnAlreadyPersisted && string.Equals(pendingActiveRunId, inst.RunId, StringComparison.Ordinal)
+                            ? inst.RunId
+                            : null,
+                        MessageId : FormatMessageId(nextProtocolIndex),
+                        ProtocolIndex : nextProtocolIndex,
+                        Role : "User",
+                        TextContent : context.Messages[instMsgIdx].Content,
+                        TurnIdForTimeline : turnAlreadyPersisted ? inst.TurnId : null,
+                        DisplayEntryId : turnAlreadyPersisted
+                            ? FormatProjectInstructionsDisplayEntryId(inst.Revision, nextProtocolIndex)
+                            : null,
+                        TimelineEntryKind : turnAlreadyPersisted ? "project-instructions" : null,
+                        AdvanceCompleteBoundary : true,
+                        EventId : NextEventIdLocked()));
+                    nextProtocolIndex++;
+                    nextCompleteProtocolBoundary = nextProtocolIndex;
+                    nextLogicalCompleteBoundary++;
+                    nextUnrecoveredTailCount = 0;
+                }
+
+                nextInstructionRecordCount++;
+            }
+
             // 2. 新回合与首条用户消息：仅按逻辑完整边界检查新 User 是否已真正写入上下文，绝不以末尾角色猜测。
             if (nextTurnCount < session.Turns.Count &&
                 context.Messages.Count > nextLogicalCompleteBoundary &&
                 context.Messages[nextLogicalCompleteBoundary].Role == ChatRole.User)
             {
                 var turn = session.Turns[nextTurnCount];
-
-                // 仅当存在尚未恢复的未配对尾部（nextUnrecoveredTailCount > 0）时才提交 RecoverSessionFact。
-                if (nextUnrecoveredTailCount > 0 && nextTurnCount > 0)
-                {
-                    var prevTurn = session.Turns[nextTurnCount - 1];
-                    var prevRun  = prevTurn.Runs.Count > 0 ? prevTurn.Runs[^1] : null;
-                    if (prevRun is not null)
-                    {
-                        facts.Add(new RecoverSessionFact(
-                            prevRun.Id,
-                            nextCompleteProtocolBoundary,
-                            "Rewind unpaired protocol tail after earlier interrupted run.",
-                            NextEventIdLocked()));
-                        nextHiddenProtocolCount  += nextUnrecoveredTailCount;
-                        nextUnrecoveredTailCount  = 0;
-                    }
-                }
 
                 var initialRun = turn.Runs.Count > 0 ? turn.Runs[0] : null;
                 committedUserDisplayId = FormatUserDisplayEntryId(turn.Id);
@@ -409,7 +803,8 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                     EventId : NextEventIdLocked(),
                     InitialRunId : initialRun?.Id,
                     InitialRunOrder : initialRun is null ? null : 0,
-                    InitialModelSelectionRevision : initialRun?.ModelSelection?.Revision));
+                    InitialModelSelectionRevision : initialRun?.ModelSelection?.Revision,
+                    ImageInput : BuildContentImageInputFact(turn.ImageInput)));
                 nextProtocolIndex++;
                 nextCompleteProtocolBoundary = nextProtocolIndex;
                 nextLogicalCompleteBoundary++;
@@ -419,6 +814,20 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 {
                     pendingActiveRunId  = initialRun.Id;
                     pendingActiveTurnId = turn.Id;
+                }
+            }
+
+            // 2.5 若上下文存在尚未落盘的新压缩检查点（例如直接调用 CommitAsync），同批持久化。
+            if (context.Position.HasState)
+            {
+                var cpKey = ComputeCompactionKey(context.Position.FoldStartMessageIndex,
+                                                 context.Position.FoldEndMessageIndex,
+                                                 context.State.Summary);
+                if (!string.Equals(cpKey, nextCompactionKey, StringComparison.Ordinal))
+                {
+                    facts.Add(await BuildCompactionCheckpointFactLockedAsync(context, change : null, cancellationToken)
+                                  .ConfigureAwait(false));
+                    nextCompactionKey = cpKey;
                 }
             }
 
@@ -438,7 +847,12 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                         FinalMessageId : null,
                         Steps : result.Steps,
                         ToolExecutions : result.ToolExecutions,
-                        CompletionAuditEventId : NextEventIdLocked()));
+                        CompletionAuditEventId : NextEventIdLocked(),
+                        InputTokens : result.InputTokens,
+                        OutputTokens : result.OutputTokens,
+                        BudgetJson : result.Budget is null
+                            ? null
+                            : JsonSerializer.Serialize(result.Budget, SessionLogJsonContext.Default.RunBudgetSnapshot)));
                     finishedRunId       = activeRun.Id;
                     pendingActiveRunId  = null;
                     pendingActiveTurnId = null;
@@ -461,18 +875,20 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             {
                 ApplyConfirmedCommitAsyncState(nextProtocolIndex, nextCompleteProtocolBoundary,
                                                nextLogicalCompleteBoundary, nextUnrecoveredTailCount,
-                                               nextHiddenProtocolCount, nextTurnCount, pendingActiveRunId,
-                                               pendingActiveTurnId, finishedRunId, committedUserDisplayId,
-                                               committedReceipt.CommitPosition);
+                                               nextHiddenProtocolCount, nextTurnCount,
+                                               nextModelSelectionCount, nextInstructionRecordCount, nextCompactionKey,
+                                               pendingActiveRunId, pendingActiveTurnId, finishedRunId,
+                                               committedUserDisplayId, committedReceipt.CommitPosition);
                 throw;
             }
 
             // 仅在 SQLite 确认后推进全部内存游标与已确认投影。
             ApplyConfirmedCommitAsyncState(nextProtocolIndex, nextCompleteProtocolBoundary,
                                            nextLogicalCompleteBoundary, nextUnrecoveredTailCount,
-                                           nextHiddenProtocolCount, nextTurnCount, pendingActiveRunId,
-                                           pendingActiveTurnId, finishedRunId, committedUserDisplayId,
-                                           receipt.CommitPosition);
+                                           nextHiddenProtocolCount, nextTurnCount,
+                                           nextModelSelectionCount, nextInstructionRecordCount, nextCompactionKey,
+                                           pendingActiveRunId, pendingActiveTurnId, finishedRunId,
+                                           committedUserDisplayId, receipt.CommitPosition);
         }
         finally
         {
@@ -487,6 +903,9 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         int     nextUnrecoveredTailCount,
         int     nextHiddenProtocolCount,
         int     nextTurnCount,
+        int     nextModelSelectionCount,
+        int     nextInstructionRecordCount,
+        string? nextCompactionKey,
         string? pendingActiveRunId,
         string? pendingActiveTurnId,
         string? finishedRunId,
@@ -499,6 +918,9 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         _persistedUnrecoveredTailCount     = nextUnrecoveredTailCount;
         _persistedHiddenProtocolCount      = nextHiddenProtocolCount;
         _persistedTurnCount                = nextTurnCount;
+        _persistedModelSelectionCount      = nextModelSelectionCount;
+        _persistedInstructionRecordCount   = nextInstructionRecordCount;
+        _lastPersistedCompactionKey        = nextCompactionKey;
         _activeRunId                       = pendingActiveRunId;
         _activeTurnId                      = pendingActiveTurnId;
         if (finishedRunId is not null) _finishedRunIds.Add(finishedRunId);
@@ -615,8 +1037,121 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             EnsureHealthy();
             await EnsureSessionCreatedLockedAsync(session, cancellationToken).ConfigureAwait(false);
 
-            var facts = BuildControlEventFactsLocked(records);
-            await CommitFactsLockedAsync(facts, cancellationToken).ConfigureAwait(false);
+            if (_pendingRecoveryRunId is not null)
+            {
+                var recoveryRunId = _pendingRecoveryRunId;
+                var recoveryFact  = new RecoverSessionFact(
+                    recoveryRunId,
+                    _persistedCompleteProtocolBoundary,
+                    "Detach dangling active run before committing control records.",
+                    NextEventIdLocked());
+                try
+                {
+                    await CommitFactsLockedAsync([recoveryFact], cancellationToken).ConfigureAwait(false);
+                }
+                catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+                {
+                    ApplyConfirmedRecoveryLocked(recoveryRunId);
+                    throw;
+                }
+
+                ApplyConfirmedRecoveryLocked(recoveryRunId);
+            }
+
+            var facts = new List<SessionContentFact>(records.Count + 2);
+            var nextProtocolIndex            = _persistedProtocolIndex;
+            var nextCompleteProtocolBoundary = _persistedCompleteProtocolBoundary;
+            var nextLogicalCompleteBoundary  = _persistedLogicalCompleteBoundary;
+            var nextModelSelectionCount      = _persistedModelSelectionCount;
+
+            // 若尚未落盘初始种子模型选择，同批补齐模型选择修订链。
+            while (nextModelSelectionCount < session.ModelSelections.Count)
+            {
+                var sel = session.ModelSelections[nextModelSelectionCount];
+                sel.Validate();
+                var selJson = JsonSerializer.Serialize(sel, SessionLogJsonContext.Default.SessionModelSelection);
+                facts.Add(new RecordControlEventFact("model-selection", selJson, NextEventIdLocked(), sel.Revision));
+                nextModelSelectionCount++;
+            }
+
+            // 空会话首次提交控制记录且上下文已有 System 消息时，同批补写 System 协议消息以便重开恢复。
+            if (nextProtocolIndex == 0 &&
+                context.Messages.Count > 0 &&
+                context.Messages[0].Role == ChatRole.System)
+            {
+                facts.Add(new AppendProtocolMessageFact(
+                    RunId : null,
+                    MessageId : FormatMessageId(0),
+                    ProtocolIndex : 0,
+                    Role : "System",
+                    TextContent : context.Messages[0].Content,
+                    AdvanceCompleteBoundary : true,
+                    EventId : NextEventIdLocked()));
+                nextProtocolIndex            = 1;
+                nextCompleteProtocolBoundary = 1;
+                nextLogicalCompleteBoundary  = 1;
+            }
+
+            var addedModelSelections = 0;
+            foreach (var record in records)
+            {
+                if (record is null)
+                    throw new SessionStoreException("The control record batch contains a null record.");
+
+                if (record.Kind == "model-selection") addedModelSelections++;
+
+                var built = BuildControlEventFactsLocked([record]);
+                facts.AddRange(built);
+
+                // run-amendment 生效时（携带 CanonicalMessageIndex），同批追加规范 User 协议消息并推进完整边界。
+                if (record.Kind == "run-amendment")
+                {
+                    var amendment = record.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment)
+                                 ?? throw new SessionStoreException("Missing run-amendment payload.");
+                    if (amendment.CanonicalMessageIndex is { } msgIdx &&
+                        msgIdx == nextLogicalCompleteBoundary &&
+                        msgIdx < context.Messages.Count &&
+                        context.Messages[msgIdx].Role == ChatRole.User)
+                    {
+                        var imgIdHex = amendment.ImageInputId?.ToString("N");
+                        facts.Add(new AppendProtocolMessageFact(
+                            RunId : null,
+                            MessageId : FormatMessageId(nextProtocolIndex),
+                            ProtocolIndex : nextProtocolIndex,
+                            Role : "User",
+                            TextContent : context.Messages[msgIdx].Content,
+                            TurnIdForTimeline : null,
+                            DisplayEntryId : null,
+                            TimelineEntryKind : null,
+                            AdvanceCompleteBoundary : true,
+                            EventId : NextEventIdLocked(),
+                            ImageInputId : imgIdHex));
+                        nextProtocolIndex++;
+                        nextCompleteProtocolBoundary = nextProtocolIndex;
+                        nextLogicalCompleteBoundary++;
+                    }
+                }
+            }
+
+            if (facts.Count == 0) return;
+
+            try
+            {
+                await CommitFactsLockedAsync(facts, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SessionContentStoreException ex) when (ex.Category == SessionContentErrorCategory.CancelledAfterCommit)
+            {
+                _persistedProtocolIndex            = nextProtocolIndex;
+                _persistedCompleteProtocolBoundary = nextCompleteProtocolBoundary;
+                _persistedLogicalCompleteBoundary  = nextLogicalCompleteBoundary;
+                _persistedModelSelectionCount      = nextModelSelectionCount + addedModelSelections;
+                throw;
+            }
+
+            _persistedProtocolIndex            = nextProtocolIndex;
+            _persistedCompleteProtocolBoundary = nextCompleteProtocolBoundary;
+            _persistedLogicalCompleteBoundary  = nextLogicalCompleteBoundary;
+            _persistedModelSelectionCount      = nextModelSelectionCount + addedModelSelections;
         }
         finally
         {
@@ -635,11 +1170,81 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         try
         {
             EnsureHealthy();
-            var facts   = BuildControlEventFactsLocked(records);
-            var receipt = await CommitFactsLockedAsync(facts, cancellationToken).ConfigureAwait(false);
-            var bound   = new SessionLogRecord[records.Count];
+            var facts = BuildControlEventFactsLocked(records);
+            string? acceptedAmendmentDisplayId = null;
             for (var i = 0; i < records.Count; i++)
-                bound[i] = records[i] with { Id = $"{SessionId}:{receipt.CommitPosition:D20}:{i:D4}" };
+            {
+                var record = records[i];
+                if (record.Kind != "run-amendment") continue;
+                var amendment = record.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment);
+                if (amendment is { CanonicalMessageIndex: null })
+                {
+                    var displayId = amendment.ImageInputId is { } imgId
+                        ? $"{SessionId}:image-input:{imgId:N}"
+                        : FormatAmendmentDisplayEntryId(amendment.Id);
+                    acceptedAmendmentDisplayId ??= displayId;
+                    facts.Add(new RecordAmendmentTimelineEntryFact(
+                        amendment.TurnId,
+                        displayId,
+                        amendment.DisplayText ?? amendment.Text,
+                        amendment.ImageInputId?.ToString("N")));
+                }
+            }
+
+            long commitPos;
+            if (facts.Count > 0)
+            {
+                var receipt = await CommitFactsLockedAsync(facts, cancellationToken).ConfigureAwait(false);
+                commitPos = receipt.CommitPosition;
+            }
+            else
+            {
+                commitPos = _lastCommittedPosition;
+            }
+
+            var bound = new SessionLogRecord[records.Count];
+            for (var i = 0; i < records.Count; i++)
+            {
+                var record = records[i];
+                var id     = $"{SessionId}:{commitPos:D20}:{i:D4}";
+                if (record.Kind == "history" && acceptedAmendmentDisplayId is not null &&
+                    record.Payload.ValueKind == JsonValueKind.Object)
+                {
+                    var buffer = new System.Buffers.ArrayBufferWriter<byte>(256);
+                    using (var writer = new Utf8JsonWriter(buffer))
+                    {
+                        writer.WriteStartObject();
+                        var wroteId  = false;
+                        var wroteSeq = false;
+                        foreach (var prop in record.Payload.EnumerateObject())
+                        {
+                            if (string.Equals(prop.Name, "id", StringComparison.OrdinalIgnoreCase))
+                            {
+                                writer.WriteString(prop.Name, acceptedAmendmentDisplayId);
+                                wroteId = true;
+                            }
+                            else if (string.Equals(prop.Name, "sequence", StringComparison.OrdinalIgnoreCase))
+                            {
+                                writer.WriteNumber(prop.Name, commitPos);
+                                wroteSeq = true;
+                            }
+                            else
+                            {
+                                prop.WriteTo(writer);
+                            }
+                        }
+                        if (!wroteId) writer.WriteString("id", acceptedAmendmentDisplayId);
+                        if (!wroteSeq) writer.WriteNumber("sequence", commitPos);
+                        writer.WriteEndObject();
+                    }
+                    using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+                    bound[i] = record with { Id = id, Payload = doc.RootElement.Clone() };
+                    continue;
+                }
+
+                bound[i] = record with { Id = id };
+            }
+
             return bound;
         }
         finally
@@ -800,6 +1405,55 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                     facts.Add(new RecordControlEventFact("permission-grant-event", json, NextEventIdLocked()));
                     break;
                 }
+                case "model-selection" :
+                {
+                    var sel = record.Payload.Deserialize(SessionLogJsonContext.Default.SessionModelSelection)
+                           ?? throw new SessionStoreException("Missing model-selection payload.");
+                    sel.Validate();
+                    facts.Add(new RecordControlEventFact(
+                        "model-selection", record.Payload.GetRawText(), NextEventIdLocked(), sel.Revision));
+                    break;
+                }
+                case "project-instructions" :
+                {
+                    var inst = record.Payload.Deserialize(SessionLogJsonContext.Default.ProjectInstructionRecord)
+                            ?? throw new SessionStoreException("Missing project-instructions payload.");
+                    facts.Add(new RecordControlEventFact(
+                        "project-instructions", record.Payload.GetRawText(), NextEventIdLocked()));
+                    break;
+                }
+                case "run-amendment" :
+                {
+                    var amendment = record.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment)
+                                 ?? throw new SessionStoreException("Missing run-amendment payload.");
+                    amendment.Validate();
+                    facts.Add(new RecordControlEventFact(
+                        "run-amendment", record.Payload.GetRawText(), NextEventIdLocked()));
+                    break;
+                }
+                case "session-title" :
+                {
+                    var title = record.Payload.Deserialize(SessionLogJsonContext.Default.SessionTitle)
+                             ?? throw new SessionStoreException("Missing session-title payload.");
+                    title.Validate();
+                    facts.Add(new RecordControlEventFact(
+                        "session-title", record.Payload.GetRawText(), NextEventIdLocked()));
+                    break;
+                }
+                case "user-input" :
+                {
+                    var imgFact = record.Payload.Deserialize(SessionImageJsonContext.Default.SessionImageInputFact)
+                               ?? throw new SessionStoreException("Missing user-input payload.");
+                    imgFact.ValidateAndGetText();
+                    var contentFact = BuildContentImageInputFact(imgFact);
+                    if (contentFact is not null) facts.Add(new RecordImageInputFact(contentFact));
+                    break;
+                }
+                case "history" :
+                {
+                    // 增量存储的 timeline_entry 由主事实同批维护；补充输入延迟历史占位不重复写入控制表。
+                    break;
+                }
                 default :
                     throw new NotSupportedException(
                         $"Control record kind '{record.Kind}' is not supported on this incremental store writer.");
@@ -808,6 +1462,150 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
 
         return facts;
     }
+
+    internal string FormatAmendmentDisplayEntryId(string amendmentId) =>
+        $"{SessionId}:amend:{amendmentId}";
+
+    internal string FormatProjectInstructionsDisplayEntryId(string revision, int protocolIndex) =>
+        $"{SessionId}:projinst:{revision}:{protocolIndex:D10}";
+
+    private SessionContentImageInputFact? BuildContentImageInputFact(SessionImageInputFact? fact)
+    {
+        if (fact is null) return null;
+        fact.ValidateAndGetText();
+        var inputIdHex  = fact.Input.Id.ToString("N");
+        var metadata    = JsonSerializer.Serialize(fact, SessionImageJsonContext.Default.SessionImageInputFact);
+        var attachments = new SessionContentImageAttachmentInput[fact.Input.Attachments.Length];
+        for (var i = 0; i < fact.Input.Attachments.Length; i++)
+        {
+            var att      = fact.Input.Attachments[i];
+            var attIdHex = att.Id.ToString("N");
+            var relPath  = SessionContentAttachmentStore.GetCanonicalRelativePath(SessionId, attIdHex);
+            attachments[i] = new SessionContentImageAttachmentInput(
+                attIdHex, relPath, att.MimeType, att.ByteLength, att.Sha256.ToLowerInvariant());
+        }
+
+        return new SessionContentImageInputFact(inputIdHex, (int)fact.ModelEpoch, metadata, attachments);
+    }
+
+    private async Task<RecordCompactionCheckpointFact> BuildCompactionCheckpointFactLockedAsync(
+        ConversationContext context, ContextChange? change, CancellationToken cancellationToken)
+    {
+        var position = context.Position;
+        var state    = context.State;
+
+        // 读取磁盘上有效（未回退）协议消息映射：logicalIndex -> (MessageId, PhysicalProtocolIndex)。
+        var activeMsgs = new List<(string MessageId, int PhysicalIndex)>();
+        await using (var conn = await _incrementalStore.Database.OpenVerifiedV3ConnectionAsync(cancellationToken)
+                                                       .ConfigureAwait(false))
+        {
+            using var readTx = conn.BeginTransaction(deferred : true);
+            var windows = new List<(long RecoveryCommitPos, int RewoundBoundary)>();
+            using (var wCmd = conn.CreateCommand())
+            {
+                wCmd.Transaction = readTx;
+                wCmd.CommandText = """
+                    SELECT commit_position, payload_json
+                    FROM session_control_event
+                    WHERE session_id = $sid AND event_kind = 'audit'
+                    ORDER BY commit_position ASC, event_index ASC;
+                    """;
+                wCmd.Parameters.AddWithValue("$sid", SessionId);
+                using var wr = wCmd.ExecuteReader();
+                while (wr.Read())
+                {
+                    var json = wr.GetString(1);
+                    if (!json.Contains("session.recovered", StringComparison.Ordinal)) continue;
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("event", out var ev) && ev.GetString() == "session.recovered" &&
+                        doc.RootElement.TryGetProperty("rewoundBoundary", out var rb) &&
+                        int.TryParse(rb.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var bound))
+                        windows.Add((wr.GetInt64(0), bound));
+                }
+            }
+
+            using var mCmd = conn.CreateCommand();
+            mCmd.Transaction = readTx;
+            mCmd.CommandText = """
+                SELECT message_id, protocol_index, created_commit_pos
+                FROM protocol_message
+                WHERE session_id = $sid
+                ORDER BY protocol_index ASC;
+                """;
+            mCmd.Parameters.AddWithValue("$sid", SessionId);
+            using var mr = mCmd.ExecuteReader();
+            while (mr.Read())
+            {
+                var mid  = mr.GetString(0);
+                var pIdx = mr.GetInt32(1);
+                var cPos = mr.GetInt64(2);
+                var rewound = false;
+                foreach (var (recPos, bound) in windows)
+                    if (recPos > cPos && pIdx >= bound)
+                    {
+                        rewound = true;
+                        break;
+                    }
+                if (!rewound) activeMsgs.Add((mid, pIdx));
+            }
+        }
+
+        var spans = new List<SessionContentRetainedSpanInput>(state.RetainedUserMessages.Count);
+        foreach (var retained in state.RetainedUserMessages)
+        {
+            if (retained.MessageIndex < 0 || retained.MessageIndex >= activeMsgs.Count ||
+                retained.MessageIndex >= context.Messages.Count)
+                throw new InvalidDataException(
+                    $"Retained user message index {retained.MessageIndex} is outside persisted protocol history ({activeMsgs.Count}).");
+
+            var (msgId, physIdx) = activeMsgs[retained.MessageIndex];
+            var sourceText = context.Messages[retained.MessageIndex].Content;
+            int startOffset;
+            if (string.Equals(sourceText, retained.Content, StringComparison.Ordinal))
+            {
+                startOffset = 0;
+            }
+            else if (sourceText.EndsWith(retained.Content, StringComparison.Ordinal))
+            {
+                startOffset = sourceText.Length - retained.Content.Length;
+            }
+            else
+            {
+                throw new InvalidDataException(
+                    $"Retained user message at index {retained.MessageIndex} is neither the full message nor a suffix of the canonical message.");
+            }
+
+            var endOffset = startOffset + retained.Content.Length;
+            var excerptSha = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(retained.Content)));
+            spans.Add(new SessionContentRetainedSpanInput(
+                msgId, physIdx, "utf16_code_unit", startOffset, endOffset, excerptSha));
+        }
+
+        var summaryText = state.Summary;
+        if (context.ContainsDerivedContentCredential(summaryText) || _redactor.ContainsKnownSecret(summaryText))
+        {
+            var withheld = ConversationContext.WithheldCompactionSummary;
+            summaryText = TokenEstimator.EstimateText(withheld) <= TokenEstimator.EstimateText(summaryText)
+                ? withheld
+                : "…";
+        }
+
+        var checkpointId = $"cp-{Guid.NewGuid():N}";
+        return new RecordCompactionCheckpointFact(
+            CheckpointId : checkpointId,
+            FoldStartMessageIndex : position.FoldStartMessageIndex,
+            FoldEndMessageIndex : position.FoldEndMessageIndex,
+            ModelSelectionRevision : context.CheckpointModelSelectionRevision,
+            SummaryText : summaryText,
+            RetainedSpans : spans,
+            EventId : NextEventIdLocked(),
+            AuditEventId : change is null ? null : NextEventIdLocked(),
+            BeforeTokens : change?.BeforeTokens,
+            AfterTokens : change?.AfterTokens);
+    }
+
+    private static string ComputeCompactionKey(int foldStart, int foldEnd, string summary) =>
+        $"{foldStart}:{foldEnd}:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(summary)))}";
 
     private async Task EnsureSessionCreatedLockedAsync(ChatSession session, CancellationToken cancellationToken)
     {
