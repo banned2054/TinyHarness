@@ -276,9 +276,10 @@ public sealed class DesktopHistoryWindowTests
         grouped.TestHistoryBudget = HistoryBudget.Default with { GroupItems = 5 };
         await LoadAsync(grouped);
         var group = grouped.Items.OfType<ProcessGroupItemViewModel>().Single();
-        Assert.That(group.Items.Count, Is.LessThanOrEqualTo(5), "单组挂载不超过组上限。");
-        Assert.That(group.TruncatedItemCount, Is.GreaterThan(0), "超出部分记入截断计数。");
-        Assert.That(group.TruncationNote, Does.Contain("未展示"), "组头明确标注未展示范围。");
+        Assert.That(group.Items.Count, Is.LessThanOrEqualTo(5), "单组挂载不超过驻留预算。");
+        Assert.That(group.LogicalItemCount, Is.EqualTo(30), "组头保留完整逻辑条目数。");
+        Assert.That(group.HasEarlierItems, Is.True, "驻留预算外较早条目保持可自动补读。");
+        Assert.That(group.TruncatedItemCount, Is.Zero, "目录支撑的组不再永久截断。");
     }
 
     /// <summary>

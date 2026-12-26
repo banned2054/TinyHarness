@@ -103,7 +103,10 @@ public sealed class DesktopHistoryBudgetRegressionTests
                 BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(page, null)!;
             await settle;
             Assert.That(group.Items, Has.Count.EqualTo(2));
-            Assert.That(group.TruncatedItemCount, Is.EqualTo(2));
+            Assert.That(group.LogicalItemCount, Is.EqualTo(4));
+            Assert.That(group.HasEarlierItems, Is.True);
+            Assert.That(group.HasLaterItems, Is.False);
+            Assert.That(group.TruncatedItemCount, Is.Zero, "目录支撑的组按驻留预算淘汰，不记为永久截断。");
 
             typeof(SessionViewModel).GetMethod("EvictTopLevel", BindingFlags.Instance | BindingFlags.NonPublic)!
                                     .Invoke(page, [group]);

@@ -120,7 +120,9 @@ public sealed class DesktopLongRunReachabilityBaselineTests
             else
             {
                 Assert.That(group.ResidentBodyBytes, Is.LessThanOrEqualTo(4L * 1024 * 1024));
-                Assert.That(group.TruncatedItemCount, Is.GreaterThan(0));
+                Assert.That(group.LogicalItemCount, Is.EqualTo(totalItems));
+                Assert.That(group.HasEarlierItems, Is.True, "超过 4 MiB 驻留预算的更早条目保持可补读。");
+                Assert.That(group.TruncatedItemCount, Is.Zero, "目录支撑的组不再永久截断。");
             }
         }
         finally
