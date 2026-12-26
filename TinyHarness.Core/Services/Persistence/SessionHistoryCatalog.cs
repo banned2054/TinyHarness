@@ -112,6 +112,17 @@ internal sealed record HistoryWindow(
 }
 
 /// <summary>
+///     <para>单个过程组在目录中的逻辑范围与已挂载区间外的可补读标记。</para>
+///     <para>The logical catalog range of one process group and whether readable entries remain outside its mounted range.</para>
+/// </summary>
+internal sealed record RunHistoryRange(
+    int                               LogicalCount,
+    bool                              HasEarlier,
+    bool                              HasLater,
+    (long Sequence, int RecordIndex)? First,
+    (long Sequence, int RecordIndex)? Last);
+
+/// <summary>
 ///     <para>
 ///         有界会话历史目录：一次可靠前缀扫描建立元数据与目录，后续滚动与整轮复制按批次定位读取，
 ///         截断、替换或不匹配时废弃并按有界扫描重建。
@@ -137,12 +148,20 @@ internal sealed class SessionHistoryCatalog
     /// </summary>
     internal const int MaxCatalogEntries = 50_000;
 
+    private const int MaxRelocatableSegments = 64;
+    private const int MaxCachedRunSummaries  = 64;
+
     private readonly string _directory;
     private readonly string _path;
     private readonly string _sessionId;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IReadOnlyList<SessionCatalogEntry> _entries = [];
     private IReadOnlyDictionary<long, SessionCatalogBatch> _batches = new Dictionary<long, SessionCatalogBatch>();
+    private List<CatalogSegmentDescriptor> _earlierSegments = [];
+    private List<ProjectTransition> _projectTransitions = [];
+    private MaterializedCatalogSegment? _cachedSegment;
+    private RunRangeSummaryCache? _runSummarySnapshot;
+    private int _segmentChunkLoadCount;
     private SessionCatalogMetadata _metadata = new();
     private string? _fileIdentity;
     private long    _capturedLength;
@@ -175,6 +194,38 @@ internal sealed class SessionHistoryCatalog
     ///     <para>The number of entries the catalog currently retains; lets the page decide on a bounded window before the first screen.</para>
     /// </summary>
     internal int EntryCount => _entries.Count;
+
+    /// <summary>
+    ///     <para>目录对应的逻辑总条目数（含可通过有界分段重定位补读的较早条目）。</para>
+    ///     <para>Total logical entry count represented by the catalog, including earlier entries reachable through relocatable segments.</para>
+    /// </summary>
+    internal int TotalLogicalEntryCount => _entries.Count + (int)Math.Min(_truncatedEntries, int.MaxValue);
+
+    /// <summary>
+    ///     <para>是否存在可通过有界分段按需重定位补读的较早记录。</para>
+    ///     <para>Whether earlier records outside the resident entry cap remain readable through relocatable segments.</para>
+    /// </summary>
+    internal bool HasRelocatableEarlier => _earlierSegments.Count > 0;
+
+    /// <summary>
+    ///     <para>当前保留的可重定位较早分段数（有界，最多 <see cref="MaxRelocatableSegments" />）。</para>
+    ///     <para>Number of relocatable earlier segments retained (bounded to <see cref="MaxRelocatableSegments" />).</para>
+    /// </summary>
+    internal int RelocatableSegmentCount => _earlierSegments.Count;
+
+    /// <summary>
+    ///     <para>当前单块物化缓存的条目数（用于验证合并分段后仍严格有界）；未缓存时为 0。</para>
+    ///     <para>Entry count currently held in the single materialized segment cache (verifies merged segments stay bounded); 0 when empty.</para>
+    /// </summary>
+    internal int CachedSegmentEntryCount => _cachedSegment?.Entries.Count ?? 0;
+
+    /// <summary>
+    ///     <para>累计从磁盘流式物化分段子块的次数，供多 Run 批量摘要与读取放大回归核对。</para>
+    ///     <para>Cumulative count of segment chunks materialized from disk, used to verify batch summary scan counts.</para>
+    /// </summary>
+    internal int SegmentChunkLoadCount => Volatile.Read(ref _segmentChunkLoadCount);
+
+    private int SegmentChunkCap => Math.Max(1, Math.Min(TestMaxCatalogEntries ?? MaxCatalogEntries, MaxCatalogEntries));
 
     /// <summary>
     ///     <para>
@@ -495,7 +546,11 @@ internal sealed class SessionHistoryCatalog
     ///     <para>会话已删除、目录快照无效或文件在读取期间被替换时抛出。</para>
     ///     <para>Thrown when the session was deleted, the catalog snapshot is invalid, or the file changed during the read.</para>
     /// </exception>
-    internal async Task<HistoryWindow> ReadWindowAsync(HistoryWindowRequest request, CancellationToken cancellationToken)
+    internal async Task<HistoryWindow> ReadWindowAsync(HistoryWindowRequest request, CancellationToken cancellationToken) =>
+        await ReadWindowCoreAsync(request, predicate: null, cancellationToken).ConfigureAwait(false);
+
+    private async Task<HistoryWindow> ReadWindowCoreAsync(
+        HistoryWindowRequest request, Func<SessionCatalogEntry, bool>? predicate, CancellationToken cancellationToken)
     {
         if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(request),
@@ -542,6 +597,7 @@ internal sealed class SessionHistoryCatalog
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         var entry = entries[index];
+                        if (predicate is not null && !predicate(entry)) continue;
                         SessionHistoryItem? item;
                         try
                         {
@@ -571,8 +627,22 @@ internal sealed class SessionHistoryCatalog
                         bytes += size;
                     }
 
-                    var hasEarlier = backwards ? index >= 0 : start > 0;
-                    var hasLater   = backwards ? start < entries.Count - 1 : index < entries.Count;
+                    bool hasEarlier;
+                    bool hasLater;
+                    if (predicate is null)
+                    {
+                        hasEarlier = backwards ? index >= 0 : start > 0;
+                        hasLater   = backwards ? start < entries.Count - 1 : index < entries.Count;
+                    }
+                    else
+                    {
+                        hasEarlier = backwards
+                            ? HasMatchingInRange(entries, 0, index, predicate)
+                            : HasMatchingInRange(entries, 0, start - 1, predicate);
+                        hasLater = backwards
+                            ? HasMatchingInRange(entries, start + 1, entries.Count - 1, predicate)
+                            : HasMatchingInRange(entries, index, entries.Count - 1, predicate);
+                    }
                     if (backwards)
                     {
                         items.Reverse();
@@ -602,22 +672,191 @@ internal sealed class SessionHistoryCatalog
         }
     }
 
+    internal static bool IsGroupEntryForRun(SessionCatalogEntry entry, string runId) =>
+        !entry.IsProjectedInput &&
+        string.Equals(entry.RunId ?? entry.TurnId, runId, StringComparison.Ordinal) &&
+        entry.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool;
+
+    private static bool HasMatchingInRange(IReadOnlyList<SessionCatalogEntry> entries, int start, int end,
+                                           Func<SessionCatalogEntry, bool> predicate)
+    {
+        if (start < 0) start = 0;
+        if (end >= entries.Count) end = entries.Count - 1;
+        for (var i = start; i <= end; i++)
+            if (predicate(entries[i])) return true;
+        return false;
+    }
+
     /// <summary>
     ///     <para>
-    ///         判断已覆盖的两个展示位置之外是否仍有未覆盖的目录条目；只读当前目录快照，不加门，供页面在
-    ///         淘汰后刷新两端标记。
+    ///         计算指定过程组在当前目录快照中的逻辑范围与已挂载边界外的可补读标记；不加门，供页面在提交与
+    ///         淘汰后刷新组内范围。
     ///     </para>
     ///     <para>
-    ///         Reports whether uncovered catalog entries remain beyond two covered display positions; reads the current
-    ///         snapshot without the gate so the page can refresh both end flags after eviction.
+    ///         Computes the logical range of one process group in the current catalog snapshot and whether readable
+    ///         entries remain outside its mounted bounds; lock-free so the page can refresh group range after commits and
+    ///         eviction.
+    ///     </para>
+    /// </summary>
+    internal bool TryGetExactRunRange(string runId, (long Sequence, int RecordIndex)? first,
+                                      (long Sequence, int RecordIndex)? last, out RunHistoryRange range)
+    {
+        if (_earlierSegments.Count == 0)
+        {
+            range = DescribeRunRange(runId, first, last);
+            return true;
+        }
+
+        if (Volatile.Read(ref _runSummarySnapshot) is { } summarySnapshot &&
+            summarySnapshot.Version == Volatile.Read(ref _version) &&
+            summarySnapshot.Summaries.TryGetValue(runId, out var summary))
+        {
+            range = BuildRangeFromSummary(summary, first, last);
+            return true;
+        }
+
+        range = null!;
+        return false;
+    }
+
+    private static RunHistoryRange BuildRangeFromSummary(
+        RunHistorySummary summary, (long Sequence, int RecordIndex)? first, (long Sequence, int RecordIndex)? last)
+    {
+        if (first is null || last is null)
+            return new RunHistoryRange(summary.LogicalCount, summary.LogicalCount > 0, false,
+                                       summary.RunFirst, summary.RunLast);
+        var cachedHasEarlier = summary.RunFirst is { } rf &&
+                               Compare(rf.Sequence, rf.RecordIndex, first.Value.Sequence, first.Value.RecordIndex) < 0;
+        var cachedHasLater = summary.RunLast is { } rl &&
+                             Compare(rl.Sequence, rl.RecordIndex, last.Value.Sequence, last.Value.RecordIndex) > 0;
+        return new RunHistoryRange(summary.LogicalCount, cachedHasEarlier, cachedHasLater,
+                                   summary.RunFirst, summary.RunLast);
+    }
+
+    internal RunHistoryRange DescribeRunRange(string runId, (long Sequence, int RecordIndex)? first,
+                                              (long Sequence, int RecordIndex)? last)
+    {
+        if (_earlierSegments.Count > 0 &&
+            Volatile.Read(ref _runSummarySnapshot) is { } summarySnapshot &&
+            summarySnapshot.Version == Volatile.Read(ref _version) &&
+            summarySnapshot.Summaries.TryGetValue(runId, out var summary))
+        {
+            return BuildRangeFromSummary(summary, first, last);
+        }
+
+        var entries = _entries;
+        var logicalKeys = new HashSet<string>(StringComparer.Ordinal);
+        (long Sequence, int RecordIndex)? runFirst = null;
+        (long Sequence, int RecordIndex)? runLast  = null;
+        var hasEarlier = false;
+        var hasLater   = false;
+        foreach (var entry in entries)
+        {
+            if (!IsGroupEntryForRun(entry, runId)) continue;
+            var key = entry.Kind == SessionHistoryKind.Tool ? entry.ToolKey : entry.DisplayId;
+            logicalKeys.Add(key);
+            var pos = (entry.DisplaySequence, entry.DisplayRecordIndex);
+            runFirst ??= pos;
+            runLast = pos;
+            if (first is { } f && Compare(pos.DisplaySequence, pos.DisplayRecordIndex, f.Sequence, f.RecordIndex) < 0)
+                hasEarlier = true;
+            if (last is { } l && Compare(pos.DisplaySequence, pos.DisplayRecordIndex, l.Sequence, l.RecordIndex) > 0)
+                hasLater = true;
+        }
+
+        if (_earlierSegments.Count > 0)
+        {
+            // 未缓存异步跨段摘要前，若存在可能属于本组的较早分段且起点早于当前首端，则保守标记仍有更早条目。
+            var earliestBound = first ?? runFirst;
+            foreach (var seg in _earlierSegments)
+            {
+                if (seg.SingleGroupRunId is not null &&
+                    !string.Equals(seg.SingleGroupRunId, runId, StringComparison.Ordinal))
+                    continue;
+                if (earliestBound is null ||
+                    Compare(seg.StartSequence, seg.StartRecordIndex,
+                            earliestBound.Value.Sequence, earliestBound.Value.RecordIndex) < 0)
+                {
+                    hasEarlier = true;
+                    break;
+                }
+            }
+        }
+
+        if (first is null || last is null)
+            return new RunHistoryRange(logicalKeys.Count, hasEarlier || logicalKeys.Count > 0, false, runFirst, runLast);
+        return new RunHistoryRange(logicalKeys.Count, hasEarlier, hasLater, runFirst, runLast);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断已覆盖的两个展示位置之外是否仍有未覆盖的目录条目（含可重定位较早分段）；只读当前目录元数据，
+    ///         不加门、不扫描磁盘，供页面在提交与淘汰后准确刷新两端标记。
+    ///     </para>
+    ///     <para>
+    ///         Reports whether uncovered catalog entries remain beyond two covered display positions across both
+    ///         resident entries and relocatable earlier segments; lock-free metadata check without disk I/O.
     ///     </para>
     /// </summary>
     internal (bool HasEarlier, bool HasLater) DescribeRange(long firstSequence, int firstRecordIndex,
                                                             long lastSequence, int lastRecordIndex)
     {
         var entries = _entries;
-        return (LowerBound(entries, firstSequence, firstRecordIndex) > 0,
-                UpperBound(entries, lastSequence, lastRecordIndex) < entries.Count);
+        var hasEarlier = LowerBound(entries, firstSequence, firstRecordIndex) > 0 ||
+                         (_earlierSegments.Count > 0 &&
+                          Compare(_earlierSegments[0].StartSequence, _earlierSegments[0].StartRecordIndex,
+                                  firstSequence, firstRecordIndex) < 0);
+        var hasLater = UpperBound(entries, lastSequence, lastRecordIndex) < entries.Count ||
+                       (_earlierSegments.Count > 0 &&
+                        Compare(_earlierSegments[^1].EndSequence, _earlierSegments[^1].EndRecordIndex,
+                                lastSequence, lastRecordIndex) > 0);
+        return (hasEarlier, hasLater);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断指定首端坐标之前的全部可重定位分段是否均完全归属于给定已满过程组集合；
+    ///         若分段为空或全部归属于已满组，主时间线即可跳过对该区间的冗余补读。
+    ///     </para>
+    ///     <para>
+    ///         Returns whether every relocatable segment portion before the given start position is entirely owned by
+    ///         the specified capped process groups, letting the main timeline skip redundant reads into them.
+    ///     </para>
+    /// </summary>
+    internal bool AreEarlierSegmentsOwnedBy(long firstSequence, int firstRecordIndex, IReadOnlySet<string> ownedRuns)
+    {
+        if (_earlierSegments.Count == 0) return true;
+        foreach (var seg in _earlierSegments)
+        {
+            if (Compare(seg.StartSequence, seg.StartRecordIndex, firstSequence, firstRecordIndex) >= 0) break;
+            if (seg.SingleGroupRunId is null || !ownedRuns.Contains(seg.SingleGroupRunId)) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断指定尾端坐标之后的全部可重定位分段是否均完全归属于给定已满过程组集合；
+    ///         与 <see cref="AreEarlierSegmentsOwnedBy" /> 对称，防止旧段中途向后仍有主时间线消息时误判到达真实底部。
+    ///     </para>
+    ///     <para>
+    ///         Returns whether every relocatable segment portion after the given end position is entirely owned by
+    ///         the specified capped process groups, symmetrically preventing false bottom detection when non-group
+    ///         entries remain inside earlier segments.
+    ///     </para>
+    /// </summary>
+    internal bool AreLaterSegmentsOwnedBy(long lastSequence, int lastRecordIndex, IReadOnlySet<string> ownedRuns)
+    {
+        if (_earlierSegments.Count == 0) return true;
+        for (var i = _earlierSegments.Count - 1; i >= 0; i--)
+        {
+            var seg = _earlierSegments[i];
+            if (Compare(seg.EndSequence, seg.EndRecordIndex, lastSequence, lastRecordIndex) <= 0) break;
+            if (seg.SingleGroupRunId is null || !ownedRuns.Contains(seg.SingleGroupRunId)) return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -692,12 +931,14 @@ internal sealed class SessionHistoryCatalog
     }
 
     private async Task<SessionHistoryItem?> ReadEntryCoreAsync(
-        SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken)
+        SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken,
+        IReadOnlyDictionary<long, SessionCatalogBatch>? batchOverride = null)
     {
         if (entry.IsProjectedInput)
-            return await ReadProjectedInputAsync(entry, cache, cancellationToken).ConfigureAwait(false);
+            return await ReadProjectedInputAsync(entry, cache, cancellationToken, batchOverride).ConfigureAwait(false);
 
-        var record = await ReadRecordPayloadAsync(entry.SourceSequence, entry.SourceRecordIndex, cache, cancellationToken)
+        var record = await ReadRecordPayloadAsync(entry.SourceSequence, entry.SourceRecordIndex, cache, cancellationToken,
+                                                  batchOverride)
                            .ConfigureAwait(false);
         if (record is null || record.Kind != "history")
             throw new SessionStoreException($"Catalog entry '{entry.Id}' does not match its history record.");
@@ -710,9 +951,11 @@ internal sealed class SessionHistoryCatalog
     ///     <para>Reads one catalog-projected user input from its source: a <c>turn</c> or <c>run-amendment</c> record, preferring the bound history body and restoring the image input when needed.</para>
     /// </summary>
     private async Task<SessionHistoryItem?> ReadProjectedInputAsync(
-        SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken)
+        SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken,
+        IReadOnlyDictionary<long, SessionCatalogBatch>? batchOverride = null)
     {
-        var source = await ReadRecordPayloadAsync(entry.SourceSequence, entry.SourceRecordIndex, cache, cancellationToken)
+        var source = await ReadRecordPayloadAsync(entry.SourceSequence, entry.SourceRecordIndex, cache, cancellationToken,
+                                                  batchOverride)
                            .ConfigureAwait(false);
         if (source is null) return null;
         if (source.Kind is not ("turn" or "run-amendment"))
@@ -721,14 +964,14 @@ internal sealed class SessionHistoryCatalog
         {
             var historyRecord = await ReadRecordPayloadAsync(entry.HistorySequence.Value,
                                                               entry.HistoryRecordIndex!.Value,
-                                                              cache, cancellationToken).ConfigureAwait(false);
+                                                              cache, cancellationToken, batchOverride).ConfigureAwait(false);
             if (historyRecord is null) return null;
             var history = historyRecord.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
                           ?? throw new SessionStoreException("Catalog entry has an empty history payload.");
             if (entry.UseHistoryDirectly && history.ImageInput is not null) return history;
             if (entry.UseHistoryDirectly || (entry.UseHistoryWithImage && history.ImageInput is null))
             {
-                var fact = await ReadFactInputAsync(entry, cache, cancellationToken).ConfigureAwait(false);
+                var fact = await ReadFactInputAsync(entry, cache, cancellationToken, batchOverride).ConfigureAwait(false);
                 return fact is null ? history : history with { ImageInput = fact };
             }
         }
@@ -738,7 +981,7 @@ internal sealed class SessionHistoryCatalog
             ? textValue.GetString()
             : null;
         var sourceImage = entry.FactSequence is not null
-            ? await ReadFactInputAsync(entry, cache, cancellationToken).ConfigureAwait(false)
+            ? await ReadFactInputAsync(entry, cache, cancellationToken, batchOverride).ConfigureAwait(false)
             : null;
         // 只有缺少绑定正式 history、直接从 turn／run-amendment 合成的条目才标记 IsProjectedInput = true；
         // 上方已绑定正式 history 的分支返回真实历史身份，供展示层按稳定 ID 去重。
@@ -756,10 +999,14 @@ internal sealed class SessionHistoryCatalog
         };
     }
 
-    private async Task<UserImageInput?> ReadFactInputAsync(SessionCatalogEntry entry, Dictionary<long, SessionLogRecord[]> cache, CancellationToken token)
+    private async Task<UserImageInput?> ReadFactInputAsync(SessionCatalogEntry entry,
+                                                           Dictionary<long, SessionLogRecord[]> cache,
+                                                           CancellationToken token,
+                                                           IReadOnlyDictionary<long, SessionCatalogBatch>? batchOverride = null)
     {
         if (entry.FactSequence is null || entry.FactRecordIndex is null) return null;
-        var fact = await ReadRecordPayloadAsync(entry.FactSequence.Value, entry.FactRecordIndex.Value, cache, token)
+        var fact = await ReadRecordPayloadAsync(entry.FactSequence.Value, entry.FactRecordIndex.Value, cache, token,
+                                                batchOverride)
                          .ConfigureAwait(false);
         if (fact is null || fact.Kind != "user-input")
             throw new SessionStoreException($"Catalog entry '{entry.Id}' has a missing image input fact.");
@@ -767,7 +1014,8 @@ internal sealed class SessionHistoryCatalog
     }
 
     private async Task<SessionLogRecord?> ReadRecordPayloadAsync(
-        long sequence, int recordIndex, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken)
+        long sequence, int recordIndex, Dictionary<long, SessionLogRecord[]> cache, CancellationToken cancellationToken,
+        IReadOnlyDictionary<long, SessionCatalogBatch>? batchOverride = null)
     {
         if (cache.TryGetValue(sequence, out var cached))
         {
@@ -775,7 +1023,9 @@ internal sealed class SessionHistoryCatalog
                 throw new SessionStoreException($"Catalog record {recordIndex} is outside batch {sequence}.");
             return cached[recordIndex];
         }
-        if (recordIndex < 0 || !_batches.TryGetValue(sequence, out var batch))
+
+        var sourceBatches = batchOverride ?? _batches;
+        if (recordIndex < 0 || !sourceBatches.TryGetValue(sequence, out var batch))
         {
             throw new SessionStoreException($"Catalog batch {sequence} is missing or invalid.");
         }
@@ -807,8 +1057,9 @@ internal sealed class SessionHistoryCatalog
         {
             // 目录建立时只记录区间；首次按需读取计算并缓存摘要，之后每次读取都核对。
             // The catalog records spans only; the first on-demand read computes and caches the digest, and every later read verifies it.
-            _batches = new Dictionary<long, SessionCatalogBatch>(_batches)
-                       { [sequence] = batch with { Digest = digest } };
+            if (batchOverride is null)
+                _batches = new Dictionary<long, SessionCatalogBatch>(_batches)
+                           { [sequence] = batch with { Digest = digest } };
         }
         else if (!string.Equals(digest, batch.Digest, StringComparison.Ordinal))
             throw new SessionStoreException($"Catalog batch {sequence} changed since it was indexed.");
@@ -927,6 +1178,7 @@ internal sealed class SessionHistoryCatalog
         var catalog     = new CatalogBuilder(_sessionId, maxEntries);
         IReadOnlyList<SessionCatalogEntry>? recoveredEntries = null;
         var                               recoveredDropped  = 0;
+        var                               recoveredSegments = new List<CatalogSegmentDescriptor>();
         var identity = FileIdentityOf(_path);
         var lastWrite = new FileInfo(_path).LastWriteTimeUtc.Ticks;
         var version = Interlocked.Increment(ref _version);
@@ -978,6 +1230,7 @@ internal sealed class SessionHistoryCatalog
                 batches           = recovered.Batches;
                 recoveredEntries  = entries;
                 recoveredDropped  = recovered.DroppedEntries;
+                recoveredSegments = recovered.EvictedSegments;
                 Interlocked.Increment(ref _fullScanCount);
             }
         }
@@ -988,10 +1241,20 @@ internal sealed class SessionHistoryCatalog
         var placements = await SessionPlacementOverlay.LoadAsync(_directory, cancellationToken).ConfigureAwait(false);
         metadata = SessionPlacementOverlay.Apply(metadata, placements);
         var dropped = catalog.DroppedEntries;
-        if (ReferenceEquals(entries, recoveredEntries)) dropped = recoveredDropped;
+        var evictedSegments = catalog.EvictedSegments;
+        var transitions     = catalog.ProjectTransitions;
+        if (ReferenceEquals(entries, recoveredEntries))
+        {
+            dropped         = recoveredDropped;
+            evictedSegments = recoveredSegments;
+        }
         _metadata             = metadata;
         _entries              = entries;
         _batches              = dropped > 0 ? PruneBatches(batches, entries) : batches;
+        _earlierSegments      = evictedSegments;
+        _projectTransitions   = transitions;
+        _cachedSegment        = null;
+        Volatile.Write(ref _runSummarySnapshot, null);
         _fileIdentity         = identity;
         _capturedLength       = scan.CapturedLength;
         _lastWriteTicks       = lastWrite;
@@ -1316,7 +1579,16 @@ internal sealed class SessionHistoryCatalog
                                 .ToList();
         var batches = new Dictionary<long, SessionCatalogBatch>(_batches);
         foreach (var batch in appendedBatches) batches[batch.Key] = batch.Value;
-        var dropped = TrimToCap(merged, TestMaxCatalogEntries ?? MaxCatalogEntries);
+        var dropped = TrimToCap(merged, TestMaxCatalogEntries ?? MaxCatalogEntries, batches, _earlierSegments);
+        if (dropped > 0)
+        {
+            _cachedSegment = null;
+            Volatile.Write(ref _runSummarySnapshot, null);
+        }
+        else if (appended.Count > 0)
+        {
+            Volatile.Write(ref _runSummarySnapshot, null);
+        }
         _truncatedEntries += dropped;
         _truncationNotice  = DescribeTruncation(merged.Count, _truncatedEntries);
         _entries = merged;
@@ -1331,20 +1603,173 @@ internal sealed class SessionHistoryCatalog
     }
 
     /// <summary>
-    ///     <para>超过硬上限时一次丢弃最旧四分之一并返回丢弃数，避免每条记录都搬移列表。</para>
-    ///     <para>Drops the oldest quarter at once above the hard cap and returns the count, avoiding a list shift per record.</para>
+    ///     <para>超过硬上限时一次丢弃最旧四分之一并登记可重定位分段描述符，避免永久丢失最早历史或每条搬移列表。</para>
+    ///     <para>Drops the oldest quarter above the resident cap while recording a relocatable segment descriptor so earlier history stays reachable without per-record shifts.</para>
     /// </summary>
-    private static int TrimToCap(List<SessionCatalogEntry> entries, int cap)
+    private static int TrimToCap(List<SessionCatalogEntry> entries, int cap,
+                                 IReadOnlyDictionary<long, SessionCatalogBatch>? batches = null,
+                                 List<CatalogSegmentDescriptor>? segments = null)
     {
         var dropped = 0;
         while (entries.Count > cap)
         {
             var quarter = Math.Max(1, entries.Count / 4);
+            if (batches is not null && segments is not null)
+                RecordEvictedSegment(entries, quarter, batches, segments);
             entries.RemoveRange(0, quarter);
             dropped += quarter;
         }
 
         return dropped;
+    }
+
+    private static void RecordEvictedSegment(List<SessionCatalogEntry> entries, int count,
+                                             IReadOnlyDictionary<long, SessionCatalogBatch> batches,
+                                             List<CatalogSegmentDescriptor> segments)
+    {
+        if (count <= 0) return;
+        var first = entries[0];
+        var last  = entries[count - 1];
+        if (!batches.TryGetValue(first.SourceSequence, out var firstBatch) ||
+            !batches.TryGetValue(last.SourceSequence, out var lastBatch))
+            return;
+
+        string? singleGroupRunId = first.IsProjectedInput || first.Kind is not (SessionHistoryKind.Process or SessionHistoryKind.Tool)
+            ? null
+            : first.RunId ?? first.TurnId;
+        if (singleGroupRunId is not null)
+        {
+            for (var i = 1; i < count; i++)
+            {
+                if (!IsGroupEntryForRun(entries[i], singleGroupRunId))
+                {
+                    singleGroupRunId = null;
+                    break;
+                }
+            }
+        }
+
+        var descriptor = new CatalogSegmentDescriptor(
+            firstBatch.Offset,
+            lastBatch.Offset + lastBatch.Length,
+            first.DisplaySequence,
+            last.DisplaySequence,
+            first.DisplayRecordIndex,
+            last.DisplayRecordIndex,
+            count,
+            singleGroupRunId);
+        segments.Add(descriptor);
+        while (segments.Count > MaxRelocatableSegments)
+        {
+            // 分段描述符有界：超出上限时合并相邻的两个最旧分段；物化读取仍严格受 SegmentChunkCap 分块约束。
+            var left  = segments[0];
+            var right = segments[1];
+            var mergedSingleRun = left.SingleGroupRunId is not null &&
+                                  string.Equals(left.SingleGroupRunId, right.SingleGroupRunId, StringComparison.Ordinal)
+                ? left.SingleGroupRunId
+                : null;
+            segments[0] = new CatalogSegmentDescriptor(
+                left.StartOffset, right.EndOffset,
+                left.StartSequence, right.EndSequence,
+                left.StartRecordIndex, right.EndRecordIndex,
+                left.EntryCount + right.EntryCount,
+                mergedSingleRun);
+            segments.RemoveAt(1);
+        }
+    }
+
+    private sealed record CatalogSegmentDescriptor(
+        long    StartOffset,
+        long    EndOffset,
+        long    StartSequence,
+        long    EndSequence,
+        int     StartRecordIndex,
+        int     EndRecordIndex,
+        int     EntryCount,
+        string? SingleGroupRunId);
+
+    private sealed record ProjectTransition(
+        long                          Sequence,
+        string?                       ProjectId,
+        SessionProjectAssignmentState State);
+
+    private sealed record MaterializedCatalogSegment(
+        CatalogSegmentDescriptor                       Segment,
+        IReadOnlyList<SessionCatalogEntry>             Entries,
+        IReadOnlyDictionary<long, SessionCatalogBatch> Batches,
+        bool                                           HasMoreEarlier,
+        bool                                           HasMoreLater);
+
+    private sealed class BoundedChunkBuilder(
+        string                                 sessionId,
+        Action<SessionCatalogEntry>            onEntry,
+        Dictionary<long, SessionCatalogBatch>  batches)
+    {
+        private long   _pendingOffset;
+        private int    _pendingLength;
+        private string _pendingDigest = string.Empty;
+
+        internal void OnBatchSpan(long offset, int length, string digest)
+        {
+            _pendingOffset = offset;
+            _pendingLength = length;
+            _pendingDigest = digest;
+        }
+
+        internal void Apply(SessionLogBatch batch, SessionUserHistoryProjection? userHistory)
+        {
+            batches[batch.Sequence] = new SessionCatalogBatch(batch.Sequence, _pendingOffset, _pendingLength,
+                                                              _pendingDigest);
+            for (var index = 0; index < batch.Records.Count; index++)
+            {
+                var record = batch.Records[index];
+                if (record.Kind is "project-binding" or "project-assignment" or "project-unassignment")
+                    continue;
+
+                var input = userHistory is not null && userHistory.HasInput(batch.Sequence, index);
+                var history = record.Kind == "history" &&
+                              (userHistory is null || !userHistory.ReplacesHistory(batch.Sequence, index));
+                if (!input && !history) continue;
+
+                if (input)
+                {
+                    var inputProjection = userHistory!.DescribeInput(batch.Sequence, index);
+                    var useHistoryDirectly = inputProjection.BoundHistoryId is not null &&
+                                             (inputProjection.ImageId is null ||
+                                              inputProjection.BoundHistoryImageId is not null);
+                    var useHistoryWithImage = inputProjection.BoundHistoryId is not null &&
+                                              inputProjection.ImageId is not null &&
+                                              inputProjection.BoundHistoryImageId is null;
+                    var factSequence = inputProjection.NeedsImageFact ? (long?)batch.Sequence : null;
+                    var factIndex = inputProjection.NeedsImageFact ? index - 1 : (int?)null;
+                    var historySeq = inputProjection.BoundHistoryPosition?.Sequence;
+                    var historyIdx = inputProjection.BoundHistoryPosition?.Index;
+                    var id = useHistoryDirectly || useHistoryWithImage
+                        ? inputProjection.BoundHistoryId!
+                        : inputProjection.SourceRecordId;
+                    var effectiveImageId = inputProjection.ImageId ?? inputProjection.BoundHistoryImageId;
+                    var displayId = effectiveImageId is { } imageId
+                        ? SessionHistoryItem.ImageInputDisplayId(sessionId, imageId)
+                        : id;
+                    onEntry(new SessionCatalogEntry(
+                                id, displayId, SessionHistoryKind.User, batch.Sequence, index, batch.Sequence,
+                                index, inputProjection.TurnId, inputProjection.RunId, null, null, null, true,
+                                batch.Sequence, index, historySeq, historyIdx, factSequence, factIndex,
+                                useHistoryDirectly, useHistoryWithImage, effectiveImageId));
+                    continue;
+                }
+
+                var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                           ?? throw new SessionStoreException($"Session '{sessionId}' has an empty history item.");
+                var itemDisplayId = item.ImageInput is { } imageInput
+                    ? SessionHistoryItem.ImageInputDisplayId(sessionId, imageInput.Id)
+                    : item.Id;
+                onEntry(new SessionCatalogEntry(item.Id, itemDisplayId, item.Kind, batch.Sequence, index,
+                                                batch.Sequence, index, item.TurnId, item.RunId, item.InvocationId,
+                                                item.CallId, item.ToolName, false, batch.Sequence, index, null,
+                                                null, null, null, false, false, item.ImageInput?.Id));
+            }
+        }
     }
 
     private void ValidateCursor(SessionHistoryCursor cursor)
@@ -1408,6 +1833,12 @@ internal sealed class SessionHistoryCatalog
     ///     </para>
     /// </summary>
     internal Func<CancellationToken, Task>? TestPageGate { get; set; }
+
+    /// <summary>
+    ///     <para>测试注入点：在批量组摘要读取前等待或注入取消/失败，用于确定性验证后台刷新生命周期；生产不设置。</para>
+    ///     <para>Test seam awaited before batch run-summary reads to test cancellation, re-entry, and failure deterministically; production leaves it unset.</para>
+    /// </summary>
+    internal Func<CancellationToken, Task>? TestSummaryGate { get; set; }
     internal Func<CancellationToken, Task>? TestAfterPageItem { get; set; }
     internal int? TestPageByteLimit { get; set; }
 
@@ -1459,13 +1890,20 @@ internal sealed class SessionHistoryCatalog
     {
         private readonly List<SessionCatalogEntry> _entries = [];
         private readonly Dictionary<long, SessionCatalogBatch> _batches = [];
+        private readonly List<CatalogSegmentDescriptor> _evictedSegments = [];
+        private readonly List<ProjectTransition> _projectTransitions = [];
         private long _pendingOffset;
         private int  _pendingLength;
         private string _pendingDigest = string.Empty;
         private int  _dropped;
+        private string? _lastProjectId;
+        private SessionProjectAssignmentState _lastAssignmentState =
+            SessionProjectAssignmentState.PendingInitialization;
 
         internal IReadOnlyList<SessionCatalogEntry> Entries => _entries;
         internal IReadOnlyDictionary<long, SessionCatalogBatch> Batches => _batches;
+        internal List<CatalogSegmentDescriptor> EvictedSegments => _evictedSegments;
+        internal List<ProjectTransition> ProjectTransitions => _projectTransitions;
 
         /// <summary>
         ///     <para>建目录期间因硬上限丢弃的条目数。</para>
@@ -1486,6 +1924,29 @@ internal sealed class SessionHistoryCatalog
             for (var index = 0; index < batch.Records.Count; index++)
             {
                 var record = batch.Records[index];
+                if (record.Kind is "project-binding" or "project-assignment" or "project-unassignment")
+                {
+                    if (record.Kind == "project-binding" &&
+                        record.Payload.TryGetProperty("projectId", out var pid))
+                    {
+                        _lastProjectId       = pid.GetString();
+                        _lastAssignmentState = SessionProjectAssignmentState.Project;
+                    }
+                    else if (record.Kind == "project-assignment")
+                    {
+                        _lastProjectId       = null;
+                        _lastAssignmentState = SessionProjectAssignmentState.NoProject;
+                    }
+                    else if (record.Kind == "project-unassignment")
+                    {
+                        _lastProjectId       = null;
+                        _lastAssignmentState = SessionProjectAssignmentState.NoProject;
+                    }
+
+                    _projectTransitions.Add(new ProjectTransition(batch.Sequence, _lastProjectId, _lastAssignmentState));
+                    continue;
+                }
+
                 var input = userHistory is not null && userHistory.HasInput(batch.Sequence, index);
                 var history = record.Kind == "history" &&
                               (userHistory is null || !userHistory.ReplacesHistory(batch.Sequence, index));
@@ -1530,9 +1991,9 @@ internal sealed class SessionHistoryCatalog
                                                      null, null, null, false, false, item.ImageInput?.Id));
             }
 
-            // 每个批次结束后检查一次上限：单批条目有限，不需要逐条搬移。
-            // The cap is checked once per batch: one batch holds a bounded number of entries, so no per-record shift is needed.
-            _dropped += TrimToCap(_entries, maxEntries);
+            // 每个批次结束后检查一次上限：单批条目有限，不需要逐条搬移；被淘汰部分登记为可重定位分段。
+            // The cap is checked once per batch: one batch holds a bounded number of entries; evicted ranges stay relocatable.
+            _dropped += TrimToCap(_entries, maxEntries, _batches, _evictedSegments);
         }
     }
 }
