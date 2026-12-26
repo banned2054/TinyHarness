@@ -1938,6 +1938,280 @@ public sealed partial class SessionViewModel
     private void ConstrainCompletedGroups(IEnumerable<ProcessGroupItemViewModel> groups) =>
         TrimCompletedGroupsToBudget(groups, evictLaterFirst: false);
 
+    private void TrimCompletedGroupsToBudget(IEnumerable<ProcessGroupItemViewModel> groups, bool evictLaterFirst)
+    {
+        foreach (var group in groups)
+            TrimGroupToBudget(group, evictLaterFirst, protectedKey: null);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         将已结束过程组收敛至驻留预算（默认 400 项／4 MiB）：目录支撑的组按读取方向淘汰远端，
+    ///         释放已淘汰项的去重与工具索引使其可按需重读；未落盘、流式或受保护项不会被淘汰。
+    ///     </para>
+    ///     <para>
+    ///         Trims a completed process group back within residency budgets (400 items / 4 MiB by default): for a
+    ///         catalog-backed group, evicts the far end relative to the read direction and forgets evicted ids so they
+    ///         reload on demand; unpersisted, streaming, and protected items are never evicted.
+    ///     </para>
+    /// </summary>
+    private void TrimGroupToBudget(ProcessGroupItemViewModel group, bool evictLaterFirst, string? protectedKey)
+    {
+        if (group.RunId == _activeRunId) return;
+        var hasCatalog = _catalog is not null;
+        if (!hasCatalog)
+        {
+            if (!_groupHistoryIds.TryGetValue(group, out var unbackedIds) || !FactsAreCataloged(unbackedIds)) return;
+        }
+        else
+        {
+            // 确保目录事实集合已更新到最新快照，避免误淘汰尚未落盘的实时条目。
+            EnsureCatalogFactIds();
+        }
+
+        if (group.Items.Count <= _budget.GroupItems && group.ResidentBodyBytes <= _budget.GroupBodyBytes)
+        {
+            if (hasCatalog)
+            {
+                group.ClearTruncatedItems();
+                if (group.Items.Count < _budget.GroupItems && group.ResidentBodyBytes < _budget.GroupBodyBytes &&
+                    !_budgetCappedGroups.Contains(group.RunId))
+                    _budgetCappedGroups.Remove(group.RunId);
+            }
+            return;
+        }
+
+        var batched = false;
+        try
+        {
+            // 淘汰任一端前必须先恢复日志顺序，防止刚前插但暂居末尾的条目被误当成更晚远端淘汰。
+            if (group.Items.Count > 1 && group.NeedsLogOrderSort)
+            {
+                if (!batched)
+                {
+                    group.BeginBatch();
+                    batched = true;
+                }
+                group.SortItemsInLogOrder();
+            }
+
+            while (group.Items.Count > 0 &&
+                   (group.Items.Count > _budget.GroupItems || group.ResidentBodyBytes > _budget.GroupBodyBytes))
+            {
+                var candidateIndex = evictLaterFirst ? group.Items.Count - 1 : 0;
+                var child          = group.Items[candidateIndex];
+                if (hasCatalog && IsGroupChildProtected(child, protectedKey)) break;
+
+                if (!batched)
+                {
+                    group.BeginBatch();
+                    batched = true;
+                }
+
+                EvictGroupChildAt(group, candidateIndex, markUnbackedTruncated: !hasCatalog);
+            }
+        }
+        finally
+        {
+            if (batched)
+            {
+                group.CompleteBatch();
+                if (hasCatalog) _budgetCappedGroups.Add(group.RunId);
+            }
+        }
+
+        if (hasCatalog)
+        {
+            group.ClearTruncatedItems();
+            PruneKnownCatalogFactIds();
+            RefreshGroupRange(group);
+        }
+    }
+
+    private void EvictGroupChildAt(ProcessGroupItemViewModel group, int index, bool markUnbackedTruncated)
+    {
+        var child = group.Items[index];
+        var childIds = new List<string>(2);
+        if (child is MessageItemViewModel message)
+        {
+            childIds.Add(message.Id);
+        }
+        else if (child is ToolActivityItemViewModel tool && _toolHistoryIds.TryGetValue(tool, out var toolIds))
+        {
+            childIds.AddRange(toolIds);
+        }
+
+        if (markUnbackedTruncated)
+            foreach (var id in childIds) group.NoteTruncatedItem(id);
+
+        var bytes = _residentItemBytes.GetValueOrDefault(child);
+        group.Items.RemoveAt(index);
+        ForgetMountedItem(child);
+        group.NoteMountedBody(-bytes);
+
+        if (_groupHistoryIds.TryGetValue(group, out var groupIds))
+        {
+            foreach (var id in childIds) groupIds.Remove(id);
+            if (groupIds.Count == 0) _groupHistoryIds.Remove(group);
+        }
+
+        // 无目录支撑时保留旧语义（阻止重读）；目录支撑时必须移除去重身份（含工具全部历史 ID）以便双向补读与重定位。
+        foreach (var id in childIds)
+        {
+            if (markUnbackedTruncated) _historyIds.Add(id);
+            else _historyIds.Remove(id);
+        }
+    }
+
+    private bool IsGroupAtResidencyBudget(ProcessGroupItemViewModel group) =>
+        group.Items.Count >= _budget.GroupItems ||
+        group.ResidentBodyBytes >= _budget.GroupBodyBytes ||
+        _budgetCappedGroups.Contains(group.RunId);
+
+    private bool IsGroupChildProtected(ConversationItemViewModel child, string? protectedKey)
+    {
+        if (ReferenceEquals(child, _stream)) return true;
+        if (child is ToolActivityItemViewModel { IsRunning: true }) return true;
+        if (protectedKey is not null)
+        {
+            if (child is MessageItemViewModel pm && string.Equals(pm.Id, protectedKey, StringComparison.Ordinal))
+                return true;
+            if (child is ToolActivityItemViewModel pt &&
+                (string.Equals(pt.CallId, protectedKey, StringComparison.Ordinal) ||
+                 (_toolHistoryIds.TryGetValue(pt, out var ptIds) && ptIds.Contains(protectedKey))))
+                return true;
+        }
+
+        // 实时未提交内容保护：任何尚未出现在当前目录快照且从未从磁盘目录读回的条目都不得被淘汰。
+        if (child is MessageItemViewModel message)
+            return !IsKnownCatalogFact(message.Id);
+        if (child is ToolActivityItemViewModel tool)
+            return !_toolHistoryIds.TryGetValue(tool, out var toolIds) || toolIds.Count == 0 ||
+                   !toolIds.All(IsKnownCatalogFact);
+        return true;
+    }
+
+    private bool IsKnownCatalogFact(string id) =>
+        _catalogFactIds.Contains(id) || _knownCatalogFactIds.Contains(id);
+
+    private void EnsureCatalogFactIds()
+    {
+        if (_catalog is not { } catalog) return;
+        RefreshCatalogFactIdsSnapshot(catalog);
+    }
+
+    private void RefreshAllGroupRanges()
+    {
+        if (_catalog is null) return;
+        foreach (var group in Items.OfType<ProcessGroupItemViewModel>())
+            if (group.RunId != _activeRunId) RefreshGroupRange(group);
+    }
+
+    private void RefreshGroupRange(ProcessGroupItemViewModel group)
+    {
+        if (_catalog is not { } catalog) return;
+        (long Sequence, int RecordIndex)? first = null;
+        (long Sequence, int RecordIndex)? last  = null;
+        var firstKey = long.MaxValue;
+        var lastKey  = long.MinValue;
+        foreach (var child in group.Items)
+        {
+            if (child.Seq < 0) continue;
+            var lowKey = ConversationItemViewModel.LogOrderKey(child.Seq, child.RecordIndex);
+            if (lowKey < firstKey)
+            {
+                firstKey = lowKey;
+                first    = (child.Seq, child.RecordIndex);
+            }
+
+            var highSeq = child.Seq;
+            var highIdx = child.RecordIndex;
+            if (child is ToolActivityItemViewModel tool &&
+                ConversationItemViewModel.CompareLogPosition(tool.SettledSequence, tool.SettledRecordIndex,
+                                                             highSeq, highIdx) > 0)
+            {
+                highSeq = tool.SettledSequence;
+                highIdx = tool.SettledRecordIndex;
+            }
+
+            var highKey = ConversationItemViewModel.LogOrderKey(highSeq, highIdx);
+            if (highKey > lastKey)
+            {
+                lastKey = highKey;
+                last    = (highSeq, highIdx);
+            }
+        }
+
+        if (catalog.TryGetExactRunRange(group.RunId, first, last, out var exactRange))
+        {
+            _mountedGroupSummaries[group.RunId] = (catalog.CatalogVersion, exactRange.LogicalCount,
+                                                   exactRange.First, exactRange.Last);
+            group.SetCatalogRange(exactRange.LogicalCount, exactRange.HasEarlier, exactRange.HasLater, first, last);
+            return;
+        }
+
+        // 未命中当前版本不可变摘要快照时保留已确认挂载摘要，避免同步回退 _entries 覆写旧段组计数与 HasLater。
+        if (_mountedGroupSummaries.TryGetValue(group.RunId, out var retained))
+        {
+            bool hasEarlier;
+            bool hasLater;
+            if (first is null || last is null)
+            {
+                hasEarlier = retained.LogicalCount > 0;
+                hasLater   = false;
+            }
+            else
+            {
+                hasEarlier = retained.First is { } rf && IsEarlier(rf, first.Value);
+                hasLater   = retained.Last is { } rl && IsEarlier(last.Value, rl);
+            }
+
+            group.SetCatalogRange(retained.LogicalCount, hasEarlier, hasLater, first, last);
+            if (retained.CatalogVersion != catalog.CatalogVersion)
+                ScheduleMountedGroupSummaryRefresh(catalog);
+            return;
+        }
+
+        var fallback = catalog.DescribeRunRange(group.RunId, first, last);
+        group.SetCatalogRange(fallback.LogicalCount, fallback.HasEarlier, fallback.HasLater, first, last);
+        if (catalog.HasRelocatableEarlier)
+            ScheduleMountedGroupSummaryRefresh(catalog);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         判断过程组是否还能挂载一条历史记录：活动 Run 组与组内分页批次直接放行（由批末按驻留预算淘汰远端）；
+    ///         目录支撑的主时间线前插批次在组已满时跳过并释放去重身份，保持可按需补读；无目录支撑时沿用截断计数。
+    ///     </para>
+    ///     <para>
+    ///         Decides whether a process group can mount one history record: active runs and in-group paging batches
+    ///         always accept (evicting the far end at batch end within residency budgets); catalog-backed main-timeline
+    ///         prepends skip once full while forgetting the dedup id so entries stay reloadable; unbacked groups keep
+    ///         the legacy truncation count.
+    ///     </para>
+    /// </summary>
+    private bool GroupAcceptsHistoryItem(ProcessGroupItemViewModel group, SessionHistoryItem history,
+                                         bool isPrepend = false)
+    {
+        if (group.RunId == _activeRunId) return true;
+        if (_catalog is not null)
+        {
+            if (_mountingGroupWindow || !isPrepend) return true;
+            // 仅跳过批开始前已满的组；未满组接收整批后再在批末按远端裁剪，避免正向遍历制造组内缺口。
+            if (!_fullGroupsAtBatchStart.Contains(group.RunId)) return true;
+            _historyIds.Remove(history.Id);
+            _knownCatalogFactIds.Remove(history.Id);
+            if (_groupHistoryIds.TryGetValue(group, out var groupIds)) groupIds.Remove(history.Id);
+            return false;
+        }
+
+        var unbackedBytes = ResidentBytes(history);
+        if (group.Items.Count < _budget.GroupItems && group.ResidentBodyBytes + unbackedBytes <= _budget.GroupBodyBytes)
+            return true;
+        group.NoteTruncatedItem(history.Id);
+        return false;
+    }
+
     /// <summary>
     ///     <para>估算一条历史记录在视图模型中保留的展示字符串 UTF-8 字节数。</para>
     ///     <para>Estimates the UTF-8 bytes of the display strings one history record keeps in view models.</para>

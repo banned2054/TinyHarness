@@ -7,6 +7,7 @@ using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using System.Windows.Input;
+using TinyHarness.Desktop.Presentation.Views.Tooling;
 using TinyHarness.Desktop.ViewModels;
 
 namespace TinyHarness.Desktop.Presentation.Views.Conversation;
@@ -32,8 +33,10 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private       double               _gestureStartY;
     private       ScrollGestureEventArgs? _currentGesture;
     private       DispatcherOperation? _pendingFollow;
+    private       DispatcherOperation? _pendingViewportReport;
     private       ScrollBar?           _verticalScrollBar;
     private       Control?             _readingAnchor;
+    private       string?              _readingAnchorKey;
     private       double               _anchorContentY;
     private       bool                 _adjustingAnchor;
     private       DispatcherTimer?     _traceQuietTimer;
@@ -42,6 +45,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private       double               _reportedViewportHeight = double.NaN;
     private       double               _reportedOffsetY        = double.NaN;
     private       double               _reportedExtentHeight   = double.NaN;
+    private       int                  _reportedGroupRevision  = -1;
 
     /// <summary>
     ///     <para>
@@ -107,8 +111,17 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         if (HistoryTrace.Enabled && change.Property == OffsetProperty) TraceViewport(0, 0);
         if (change.Property == HasLaterHistoryProperty && HasLaterHistory)
         {
-            SetFollowing(false);
-            CaptureAnchor();
+            // 仅在从追底切换为暂停时重采锚点；用户已在手动阅读时保留现有锚点基准，
+            // 避免刚提交前插但尚未布局时被覆写导致无法补偿偏移。
+            if (_isFollowing)
+            {
+                SetFollowing(false);
+                CaptureAnchor();
+            }
+            else
+            {
+                CancelPendingFollow();
+            }
         }
         // 只有内容或视口尺寸变化才驱动追底；偏移本身不携带来源，不能用来推断用户意图。
         if (change.Property == ExtentProperty || change.Property == ViewportProperty)
@@ -166,10 +179,12 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         base.OnDataContextChanged(e);
         // 切换会话沿用独立初始化：中止旧会话排队的追底，回到默认跟随状态。
         CancelPendingFollow();
+        CancelPendingViewportReport();
         _traceQuietTimer?.Stop();
         _traceLayoutSession = null;
         _isFollowing = true;
         _readingAnchor = null;
+        _readingAnchorKey = null;
         _wheelStartY = Offset.Y;
         ResetReportedViewport();
         QueueFollow();
@@ -185,15 +200,18 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         }
         _wheelStartY = Offset.Y;
         _readingAnchor = null;
+        _readingAnchorKey = null;
         QueueFollow();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         CancelPendingFollow();
+        CancelPendingViewportReport();
         _traceQuietTimer?.Stop();
         _traceLayoutSession = null;
         _readingAnchor = null;
+        _readingAnchorKey = null;
         ResetReportedViewport();
         if (_verticalScrollBar is not null) _verticalScrollBar.Scroll -= OnVerticalScrollBarScroll;
         base.OnDetachedFromVisualTree(e);
@@ -213,6 +231,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         _reportedViewportHeight = double.NaN;
         _reportedOffsetY        = double.NaN;
         _reportedExtentHeight   = double.NaN;
+        _reportedGroupRevision  = -1;
     }
 
     private void OnPointerWheelStarting(object? sender, PointerWheelEventArgs e) => _wheelStartY = Offset.Y;
@@ -280,7 +299,11 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         following &= !HasLaterHistory;
         if (_isFollowing == following) return;
         _isFollowing = following;
-        if (following) _readingAnchor = null;
+        if (following)
+        {
+            _readingAnchor = null;
+            _readingAnchorKey = null;
+        }
         // 用户离开底部后，已排队的追底不得再覆盖用户操作。
         else CancelPendingFollow();
     }
@@ -289,6 +312,12 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     {
         _pendingFollow?.Abort();
         _pendingFollow = null;
+    }
+
+    private void CancelPendingViewportReport()
+    {
+        _pendingViewportReport?.Abort();
+        _pendingViewportReport = null;
     }
 
     /// <summary>
@@ -334,13 +363,51 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private void CaptureAnchor()
     {
         _readingAnchor = null;
+        _readingAnchorKey = null;
         _anchorContentY = double.NaN;
         if (_isFollowing || Content is not Visual root) return;
 
         var anchor = FindAnchor(root);
-        if (anchor is null || anchor.TranslatePoint(default, root) is not { } position) return;
-        _readingAnchor = anchor;
-        _anchorContentY = position.Y;
+        if (anchor is null) return;
+        // 锚定到拥有稳定数据键的外层条目视图，保证 Reset 重建容器后坐标基准一致。
+        var owner = FindStableAnchorOwner(anchor);
+        var target = owner ?? anchor;
+        if (target.TranslatePoint(default, root) is not { } position) return;
+        _readingAnchor    = target;
+        _readingAnchorKey = StableAnchorKey(target.DataContext);
+        _anchorContentY   = position.Y;
+    }
+
+    private static Control? FindStableAnchorOwner(Control control)
+    {
+        for (Visual? current = control; current is not null; current = current.GetVisualParent())
+        {
+            if (current is MessageView or ToolActivityView or ProcessGroupView or ProcessSegmentView)
+                return (Control)current;
+        }
+
+        return null;
+    }
+
+    private static string? StableAnchorKey(object? dataContext) => dataContext switch
+    {
+        MessageItemViewModel message    => $"m:{message.Id}",
+        ToolActivityItemViewModel tool  => $"t:{tool.CallId}",
+        ProcessGroupItemViewModel group => $"g:{group.RunId}",
+        _                               => null
+    };
+
+    private static Control? FindAnchorByKey(Visual root, string key)
+    {
+        foreach (var descendant in root.GetVisualDescendants())
+        {
+            if (descendant is not Control { IsEffectivelyVisible: true } control) continue;
+            if (!string.Equals(StableAnchorKey(control.DataContext), key, StringComparison.Ordinal)) continue;
+            if (control is MessageView or ToolActivityView or ProcessGroupView or ProcessSegmentView)
+                return control;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -384,13 +451,43 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private void OnLayoutUpdated(object? sender, EventArgs e)
     {
         var traceStart = HistoryTrace.Start();
-        if (!_isFollowing && !_adjustingAnchor) CompensateAnchor();
-        ReportViewport();
+        if (!_isFollowing && !_adjustingAnchor && CompensateAnchor())
+        {
+            // 锚点补偿刚改写 Offset，本轮 TranslatePoint 仍是旧坐标；等待下一轮布局完成后再上报视口。
+            if (HistoryTrace.Enabled)
+            {
+                TraceViewport(7, HistoryTrace.Elapsed(traceStart));
+                TraceLayoutState();
+            }
+            return;
+        }
+        var groupRevision = DataContext is SessionViewModel session ? session.GroupWindowRevision : 0;
+        if (groupRevision != _reportedGroupRevision && _reportedGroupRevision >= 0)
+        {
+            // 组内翻页或展开切换后，子项模板/MarkdownRenderer 可能需额外布局轮次才测量完成；
+            // 延迟至 Background 优先级再上报，避免用尚未撑开的中间高度误触发连续翻页。
+            QueueViewportReport();
+        }
+        else
+        {
+            ReportViewport();
+        }
         if (HistoryTrace.Enabled)
         {
             TraceViewport(7, HistoryTrace.Elapsed(traceStart));
             TraceLayoutState();
         }
+    }
+
+    private void QueueViewportReport()
+    {
+        if (_pendingViewportReport is not null) return;
+        _pendingViewportReport = Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            _pendingViewportReport = null;
+            if (!this.IsAttachedToVisualTree()) return;
+            ReportViewport();
+        }, DispatcherPriority.Background);
     }
 
     /// <summary>
@@ -403,35 +500,52 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     ///         stays stable while reading manually; defers to framework anchoring to avoid compensating twice.
     ///     </para>
     /// </summary>
-    private void CompensateAnchor()
+    /// <returns>
+    ///     <para>是否实际改写了滚动偏移。</para>
+    ///     <para>Whether the scroll offset was adjusted.</para>
+    /// </returns>
+    private bool CompensateAnchor()
     {
-        if (Content is not Visual root) return;
+        if (Content is not Visual root) return false;
         // 框架自身锚定（如 VirtualizingPanel）时由框架负责，仅刷新基准避免之后使用过期坐标。
         if (CurrentAnchor is not null)
         {
             CaptureAnchor();
-            return;
+            return false;
         }
 
         if (_readingAnchor is not { } anchor || !anchor.IsAttachedToVisualTree() || !anchor.IsEffectivelyVisible ||
             anchor.TranslatePoint(default, root) is not { } position)
         {
-            CaptureAnchor();
-            return;
+            // 容器因 Reset 重建时按稳定逻辑键重新定位同一条目并继续补偿，避免阅读位置跳动。
+            if (_readingAnchorKey is { } key &&
+                FindAnchorByKey(root, key) is { } rebound &&
+                rebound.TranslatePoint(default, root) is { } reboundPosition)
+            {
+                _readingAnchor = rebound;
+                anchor         = rebound;
+                position       = reboundPosition;
+            }
+            else
+            {
+                CaptureAnchor();
+                return false;
+            }
         }
         var delta = position.Y - _anchorContentY;
         _anchorContentY = position.Y;
-        if (double.IsNaN(delta) || Math.Abs(delta) <= AnchorEpsilon) return;
+        if (double.IsNaN(delta) || Math.Abs(delta) <= AnchorEpsilon) return false;
 
         var maximum = Math.Max(0, Extent.Height - Viewport.Height);
         var target  = Math.Clamp(Offset.Y + delta, 0, maximum);
-        if (Math.Abs(target - Offset.Y) <= OffsetEpsilon) return;
+        if (Math.Abs(target - Offset.Y) <= OffsetEpsilon) return false;
 
         _adjustingAnchor = true;
         try
         {
             SetCurrentValue(OffsetProperty, new Vector(Offset.X, target));
             if (HistoryTrace.Enabled) TraceViewport(6, 0);
+            return true;
         }
         finally
         {
@@ -500,16 +614,21 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         var viewportHeight = Viewport.Height;
         var offsetY        = Offset.Y;
         var extentHeight   = Extent.Height;
+        var groupRevision  = DataContext is SessionViewModel session ? session.GroupWindowRevision : 0;
+        // 翻页替换后若几何尺寸完全相同，仍须依赖 GroupWindowRevision 重新上报视口，防止组内补读停滞。
         if (Math.Abs(viewportHeight - _reportedViewportHeight) <= 0.5 &&
             Math.Abs(offsetY - _reportedOffsetY) <= 0.5 &&
-            Math.Abs(extentHeight - _reportedExtentHeight) <= 0.5)
+            Math.Abs(extentHeight - _reportedExtentHeight) <= 0.5 &&
+            groupRevision == _reportedGroupRevision)
             return;
         if (ViewportChangedCommand is null) return;
 
         _reportedViewportHeight = viewportHeight;
         _reportedOffsetY        = offsetY;
         _reportedExtentHeight   = extentHeight;
+        _reportedGroupRevision  = groupRevision;
         long? firstKey = null, lastKey = null;
+        List<GroupViewportSnapshot>? visibleGroups = null;
         if (Content is Visual root)
             foreach (var descendant in root.GetVisualDescendants())
             {
@@ -522,8 +641,14 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
                 var key = SessionViewModel.TimelineKey(item);
                 if (firstKey is null || key < firstKey) firstKey = key;
                 if (lastKey is null || key > lastKey) lastKey = key;
+                if (control is ProcessGroupView && item is ProcessGroupItemViewModel group)
+                    (visibleGroups ??= []).Add(new GroupViewportSnapshot(group.RunId, top, bottom, viewportHeight));
             }
 
-        if (ViewportChangedCommand.CanExecute(null)) ViewportChangedCommand.Execute(new TimelineViewport(viewportHeight, offsetY, extentHeight, firstKey, lastKey));
+        if (ViewportChangedCommand.CanExecute(null))
+            // 视图层始终传入非 null 列表（无可见组时为空列表），避免 VM 误退回无视图时的全时间线兜底分支。
+            ViewportChangedCommand.Execute(new TimelineViewport(viewportHeight, offsetY, extentHeight,
+                                                                firstKey, lastKey,
+                                                                visibleGroups ?? (IReadOnlyList<GroupViewportSnapshot>)Array.Empty<GroupViewportSnapshot>()));
     }
 }
