@@ -70,12 +70,86 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     public ObservableCollection<ConversationItemViewModel> SegmentedItems { get; } = new ConversationCollection();
 
     public RelayCommand ToggleCommand { get; }
-    public bool         HasItems      => Items.Count > 0;
+    public bool         HasItems      => Items.Count > 0 || _logicalItemCount > 0;
     public bool         IsRunning     => _isRunning;
-    public string       Summary       => IsRunning ? "执行过程 · 运行中" : $"执行过程 · {Items.Count} 项";
+    public string       Summary       => IsRunning ? "执行过程 · 运行中" : $"执行过程 · {LogicalItemCount} 项";
 
     private readonly HashSet<string> _truncatedIds = new(StringComparer.Ordinal);
     private long                     _residentBodyBytes;
+    private int                      _logicalItemCount;
+    private bool                     _hasEarlierItems;
+    private bool                     _hasLaterItems;
+    private (long Sequence, int RecordIndex)? _mountedFirst;
+    private (long Sequence, int RecordIndex)? _mountedLast;
+
+    /// <summary>
+    ///     <para>组内已知逻辑条目总数（由目录范围与当前已挂载条目共同决定，驻留淘汰不减少该计数）。</para>
+    ///     <para>Total known logical items in this group (from catalog range and mounted items; residency eviction never lowers it).</para>
+    /// </summary>
+    public int LogicalItemCount => Math.Max(_logicalItemCount, Items.Count);
+
+    /// <summary>
+    ///     <para>当前已挂载窗口之前是否仍有可从目录自动补读的组内条目。</para>
+    ///     <para>Whether readable group entries remain in the catalog before the currently mounted window.</para>
+    /// </summary>
+    public bool HasEarlierItems => _hasEarlierItems;
+
+    /// <summary>
+    ///     <para>当前已挂载窗口之后是否仍有可从目录自动补读的组内条目。</para>
+    ///     <para>Whether readable group entries remain in the catalog after the currently mounted window.</para>
+    /// </summary>
+    public bool HasLaterItems => _hasLaterItems;
+
+    /// <summary>
+    ///     <para>组内是否存在可从目录按需补读的未挂载条目。</para>
+    ///     <para>Whether this group has unmounted catalog entries readable on demand.</para>
+    /// </summary>
+    public bool HasUnmountedCatalogItems => _hasEarlierItems || _hasLaterItems;
+
+    /// <summary>
+    ///     <para>组内当前已挂载目录范围的首端坐标。</para>
+    ///     <para>The leading display coordinate of the currently mounted catalog range inside this group.</para>
+    /// </summary>
+    internal (long Sequence, int RecordIndex)? MountedFirstPosition => _mountedFirst;
+
+    /// <summary>
+    ///     <para>组内当前已挂载目录范围的尾端坐标。</para>
+    ///     <para>The trailing display coordinate of the currently mounted catalog range inside this group.</para>
+    /// </summary>
+    internal (long Sequence, int RecordIndex)? MountedLastPosition => _mountedLast;
+
+    /// <summary>
+    ///     <para>更新过程组的逻辑范围、已挂载边界与两端可补读标记；未改变时不发出冗余通知。</para>
+    ///     <para>Updates the group's logical range, mounted bounds, and bidirectional backfill flags; notifies only on change.</para>
+    /// </summary>
+    internal void SetCatalogRange(int logicalCount, bool hasEarlier, bool hasLater,
+                                  (long Sequence, int RecordIndex)? mountedFirst,
+                                  (long Sequence, int RecordIndex)? mountedLast)
+    {
+        var previousLogical = LogicalItemCount;
+        var previousHasItems = HasItems;
+        var rangeChanged = _hasEarlierItems != hasEarlier || _hasLaterItems != hasLater;
+        _logicalItemCount = logicalCount;
+        _hasEarlierItems  = hasEarlier;
+        _hasLaterItems    = hasLater;
+        _mountedFirst     = mountedFirst;
+        _mountedLast      = mountedLast;
+
+        if (rangeChanged)
+        {
+            OnPropertyChanged(nameof(HasEarlierItems));
+            OnPropertyChanged(nameof(HasLaterItems));
+            OnPropertyChanged(nameof(HasUnmountedCatalogItems));
+        }
+
+        if (LogicalItemCount != previousLogical)
+        {
+            OnPropertyChanged(nameof(LogicalItemCount));
+            OnPropertyChanged(nameof(Summary));
+        }
+
+        if (HasItems != previousHasItems) OnPropertyChanged(nameof(HasItems));
+    }
 
     /// <summary>
     ///     <para>
@@ -124,6 +198,19 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     internal void NoteTruncatedItem(string id)
     {
         if (!_truncatedIds.Add(id)) return;
+        OnPropertyChanged(nameof(TruncatedItemCount));
+        OnPropertyChanged(nameof(TruncationNote));
+        OnPropertyChanged(nameof(HasTruncatedItems));
+    }
+
+    /// <summary>
+    ///     <para>清除无法回读的截断计数（例如组已绑定目录并转为按需双向补读后）。</para>
+    ///     <para>Clears the unrecoverable truncation count (for example once the group is catalog-backed and pageable on demand).</para>
+    /// </summary>
+    internal void ClearTruncatedItems()
+    {
+        if (_truncatedIds.Count == 0) return;
+        _truncatedIds.Clear();
         OnPropertyChanged(nameof(TruncatedItemCount));
         OnPropertyChanged(nameof(TruncationNote));
         OnPropertyChanged(nameof(HasTruncatedItems));
@@ -244,6 +331,8 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
     /// </summary>
     public ProcessGroupItemViewModel? ExpandedContent => IsExpanded ? this : null;
 
+    internal Action<ProcessGroupItemViewModel>? ExpansionChanged { get; set; }
+
     public bool IsExpanded
     {
         get => _isExpanded;
@@ -256,6 +345,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
             if (value && _segmentsStale) RefreshSegments();
             OnPropertyChanged(nameof(IsExpanded));
             OnPropertyChanged(nameof(ExpandedContent));
+            ExpansionChanged?.Invoke(this);
         }
     }
 
@@ -378,6 +468,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         foreach (var segment in _batchedSegments) segment.CompleteSummaryBatch();
         _batchedSegments.Clear();
         OnPropertyChanged(nameof(HasItems));
+        OnPropertyChanged(nameof(LogicalItemCount));
         OnPropertyChanged(nameof(Summary));
     }
 
@@ -395,6 +486,7 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
         if (_batchDepth == 0)
         {
             OnPropertyChanged(nameof(HasItems));
+            OnPropertyChanged(nameof(LogicalItemCount));
             OnPropertyChanged(nameof(Summary));
         }
 

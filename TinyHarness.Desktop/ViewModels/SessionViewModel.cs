@@ -1926,9 +1926,9 @@ public sealed partial class SessionViewModel : ObservableObject
                 message.MarkInProcessGroup();
                 var group = EnsureProcessGroup(item.RunId ?? item.TurnId, displaySequence, recordIndex);
                 RememberGroupFact(group, item.Id);
-                // 单组上限只约束挂载：组起点已按本条对齐，未挂载的说明由组头标注。
-                // The per-group cap only bounds mounting: the group start is already aligned to this record and the header labels what stayed out.
-                if (!GroupAcceptsHistoryItem(group, item)) return;
+                // 单组上限只约束挂载：组起点已按本条对齐，未挂载的说明由组内范围追踪并可按需补读。
+                // The per-group cap only bounds residency: the group start is already aligned to this record and unmounted entries stay reloadable via the group range.
+                if (!GroupAcceptsHistoryItem(group, item, isPrepend)) return;
                 MountGroupItem(group, message, item);
                 ReplaceStream(group, message, stream);
                 return;
@@ -1985,7 +1985,7 @@ public sealed partial class SessionViewModel : ObservableObject
         // second tool row; history replay (live == false) must not consume live temporary state.
         if (live && BindRunningTool(item, key, recordIndex, processGroup)) return;
         RememberGroupFact(processGroup, item.Id);
-        if (!GroupAcceptsHistoryItem(processGroup, item)) return;
+        if (!GroupAcceptsHistoryItem(processGroup, item, isPrepend)) return;
         var activity = NewToolActivity(item, key);
         var tool     = new ToolActivityItemViewModel(activity);
         RememberToolFact(tool, item.Id);
@@ -2583,7 +2583,10 @@ public sealed partial class SessionViewModel : ObservableObject
         }
 
         var group = new ProcessGroupItemViewModel(sequence, runId, _runLabels.GetValueOrDefault(runId),
-                                                  IsRunning && runId == _activeRunId);
+                                                  IsRunning && runId == _activeRunId)
+        {
+            ExpansionChanged = OnGroupExpansionChanged
+        };
         if (sequence >= 0)
         {
             group.AlignStart(sequence, recordIndex);

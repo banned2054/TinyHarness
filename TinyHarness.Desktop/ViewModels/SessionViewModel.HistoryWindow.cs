@@ -6,18 +6,33 @@ using TinyHarness.Core.Services.Persistence;
 namespace TinyHarness.Desktop.ViewModels;
 
 /// <summary>
-///     <para>视图上报的时间线视口快照：视口高度、偏移、内容总高，以及可见顶层项的排序键区间。</para>
+///     <para>视图上报的单个可见过程组的视口相对边界与到自身两端的距离。</para>
+///     <para>Per-group viewport-relative bounds and distances to the group's own ends reported by the view.</para>
+/// </summary>
+public sealed record GroupViewportSnapshot(
+    string RunId,
+    double TopY,
+    double BottomY,
+    double ViewportHeight)
+{
+    public double DistanceToTop    => Math.Max(0, -TopY);
+    public double DistanceToBottom => Math.Max(0, BottomY - ViewportHeight);
+}
+
+/// <summary>
+///     <para>视图上报的时间线视口快照：视口高度、偏移、内容总高、可见顶层项的排序键区间，以及可见过程组自身边界。</para>
 ///     <para>
-///         The timeline viewport snapshot reported by the view: viewport height, offset, extent, and the sort-key range
-///         of the visible top-level items.
+///         The timeline viewport snapshot reported by the view: viewport height, offset, extent, the sort-key range
+///         of the visible top-level items, and the bounds of visible process groups.
 ///     </para>
 /// </summary>
 public sealed record TimelineViewport(
-    double ViewportHeight,
-    double OffsetY,
-    double ExtentHeight,
-    long?  FirstVisibleKey,
-    long?  LastVisibleKey);
+    double                                ViewportHeight,
+    double                                OffsetY,
+    double                                ExtentHeight,
+    long?                                 FirstVisibleKey,
+    long?                                 LastVisibleKey,
+    IReadOnlyList<GroupViewportSnapshot>? VisibleGroups = null);
 
 /// <summary>
 ///     <para>历史展示各层预算：完整时间线阈值、窗口记录与顶层项上限、常驻正文、单组条目与正文上限。</para>
@@ -83,6 +98,8 @@ public sealed partial class SessionViewModel
     private (long Sequence, int RecordIndex)?          _windowLast;
     private bool                                       _hasEarlierHistory;
     private bool                                       _hasLaterHistory;
+    private bool                                       _publishedHasEarlier;
+    private bool                                       _publishedHasLater;
     private bool                                       _windowed;
     private bool                                       _earlierStalled;
     private bool                                       _laterStalled;
@@ -92,40 +109,75 @@ public sealed partial class SessionViewModel
     private string                                     _historyNotice        = string.Empty;
     private string                                     _historyLimitNotice   = string.Empty;
     private string                                     _historyFailureNotice = string.Empty;
+    private string                                     _mountedGroupSummaryFailureNotice = string.Empty;
     private Task?                                      _viewportPump;
     private Task?                                      _pumpDriver;
     private TimelineViewport?                          _viewport;
     private HistoryWindowDirection?                    _prefetchDirection;
     private readonly HashSet<(long Sequence, int Index)>         _overflowPositions   = [];
+    private readonly HashSet<(string RunId, HistoryWindowDirection Direction)> _stalledGroups = [];
+    private readonly Dictionary<string, HistoryWindowDirection> _groupPrefetchDirections = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _fullGroupsAtBatchStart = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _budgetCappedGroups = new(StringComparer.Ordinal);
+    private          int             _groupWindowRevision;
+
+    /// <summary>
+    ///     <para>组内分页或展开状态变更计数：翻页后几何完全相同时视图仍据此重新上报视口。</para>
+    ///     <para>Revision counter for group-window commits and expansion changes so views re-report even when geometry is unchanged.</para>
+    /// </summary>
+    internal int GroupWindowRevision => _groupWindowRevision;
     private readonly Dictionary<ConversationItemViewModel, long> _residentItemBytes   = [];
     private readonly Dictionary<ProcessGroupItemViewModel, HashSet<string>> _groupHistoryIds = [];
     private readonly Dictionary<ToolActivityItemViewModel, HashSet<string>> _toolHistoryIds = [];
     private SessionHistoryCatalog? _factCatalog;
     private long _factCatalogVersion = -1;
     private HashSet<string> _catalogFactIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _knownCatalogFactIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (int CatalogVersion, int LogicalCount, (long Sequence, int RecordIndex)? First, (long Sequence, int RecordIndex)? Last)>
+        _mountedGroupSummaries = new(StringComparer.Ordinal);
+    private Task? _mountedGroupSummaryRefresh;
+    private CancellationTokenSource? _mountedGroupSummaryCancellation;
+    private int  _mountedGroupSummaryGeneration;
+    private bool _mountedGroupSummaryDirty;
+    private bool _mountedGroupSummaryFailed;
+    private bool _applyingMountedGroupSummaries;
+
+    /// <summary>
+    ///     <para>最近一次后台挂载组摘要刷新任务；测试用于确定性等待刷新完成或取消收尾。</para>
+    ///     <para>Most recent background mounted-group summary refresh task; tests await it deterministically.</para>
+    /// </summary>
+    internal Task MountedGroupSummaryCompletion => _mountedGroupSummaryRefresh ?? Task.CompletedTask;
+
+    /// <summary>
+    ///     <para>当前按挂载生命周期保留的已确认组摘要数量（严格受限于仍挂载的组）。</para>
+    ///     <para>Count of confirmed group summaries retained strictly for currently mounted groups.</para>
+    /// </summary>
+    internal int MountedGroupSummaryCount => _mountedGroupSummaries.Count;
+
+    /// <summary>
+    ///     <para>当前保留的跨段已落盘事实 ID 集合大小（仅限于仍挂载且不在最新驻留目录快照中的条目）。</para>
+    ///     <para>Count of retained persisted fact ids from earlier segments (bounded to still-mounted entries outside the current resident snapshot).</para>
+    /// </summary>
+    internal int KnownCatalogFactCount => _knownCatalogFactIds.Count;
     private readonly HashSet<ConversationItemViewModel>          _windowMountedItems  = [];
     private readonly Dictionary<string, bool>                    _expandedRuns        = new(StringComparer.Ordinal);
     private bool                                                 _mountingWindow;
+    private bool                                                 _mountingGroupWindow;
+    private bool                                                 _groupPageAwaitingViewport;
+
+    private readonly record struct WindowDemand(string? RunId, HistoryWindowDirection Direction, int MaxItems);
 
     /// <summary>
-    ///     <para>目录起点之前是否仍有未挂载的历史；由窗口提交与淘汰后刷新。</para>
-    ///     <para>Whether unmounted history remains before the window start; refreshed after window commits and eviction.</para>
+    ///     <para>目录起点之前是否仍有未挂载的历史（含已展开过程组内可补读的更早条目）；由窗口提交与淘汰后刷新。</para>
+    ///     <para>Whether unmounted history remains before the window start (including earlier entries inside expanded groups); refreshed after window commits and eviction.</para>
     /// </summary>
-    public bool HasEarlierHistory
-    {
-        get => _hasEarlierHistory;
-        private set => SetProperty(ref _hasEarlierHistory, value);
-    }
+    public bool HasEarlierHistory => _hasEarlierHistory || HasExpandedGroupWithEarlierItems();
 
     /// <summary>
-    ///     <para>窗口终点之后是否仍有未挂载的历史（被淘汰的新内容或尚未读取的追加）。</para>
-    ///     <para>Whether unmounted history remains after the window end (evicted newer content or unread appends).</para>
+    ///     <para>窗口终点之后是否仍有未挂载的历史（被淘汰的新内容、尚未读取的追加或已展开过程组内未挂载的较新条目）。</para>
+    ///     <para>Whether unmounted history remains after the window end (evicted newer content, unread appends, or unmounted newer entries inside expanded groups).</para>
     /// </summary>
-    public bool HasLaterHistory
-    {
-        get => _hasLaterHistory;
-        private set => SetProperty(ref _hasLaterHistory, value);
-    }
+    public bool HasLaterHistory => _hasLaterHistory || HasExpandedGroupWithLaterItems();
 
     /// <summary>
     ///     <para>
@@ -163,6 +215,7 @@ public sealed partial class SessionViewModel
         set
         {
             _budget = value ?? HistoryBudget.Default;
+            _budgetCappedGroups.Clear();
             if (_catalog is not null) _windowed = _catalog.EntryCount > _budget.FullTimelineRecords;
         }
     }
@@ -247,7 +300,7 @@ public sealed partial class SessionViewModel
     /// </param>
     internal void UpdateViewport(TimelineViewport viewport)
     {
-        if (_viewport != viewport)
+        if (!ViewportEquals(_viewport, viewport))
         {
             if (_viewport is { } previous)
             {
@@ -258,17 +311,56 @@ public sealed partial class SessionViewModel
                     previous.ViewportHeight == viewport.ViewportHeight)
                     movement = viewport.OffsetY.CompareTo(previous.OffsetY);
                 if (movement != 0)
-                    _prefetchDirection = movement < 0 ? HistoryWindowDirection.Earlier : HistoryWindowDirection.Later;
+                {
+                    var direction = movement < 0 ? HistoryWindowDirection.Earlier : HistoryWindowDirection.Later;
+                    _prefetchDirection = direction;
+                    if (viewport.VisibleGroups is { } visible)
+                        foreach (var group in visible)
+                            _groupPrefetchDirections[group.RunId] = direction;
+                }
             }
             _viewport = viewport;
             // 视口变化是新信息：之前判为无进展或失败的方向重新允许自动请求。
             // A viewport change is new information: directions previously stalled or failed may be requested again.
             _earlierStalled = false;
             _laterStalled   = false;
+            _stalledGroups.Clear();
             _historyReadFailed = false;
+            _mountedGroupSummaryFailed = false;
+            // 可见组集合变化可能改变公共 HasEarlierHistory/HasLaterHistory（避免视口外组劫持追底）。
+            NotifyWindowEnds();
         }
 
+        // 新视口上报解除上一页组内分页的等待门禁，允许视图完成锚点补偿后再按需预取下一页。
+        _groupPageAwaitingViewport = false;
         _pumpDriver = PumpViewportAsync();
+    }
+
+    private static bool ViewportEquals(TimelineViewport? left, TimelineViewport right)
+    {
+        if (left is null) return false;
+        if (left.ViewportHeight != right.ViewportHeight ||
+            left.OffsetY != right.OffsetY ||
+            left.ExtentHeight != right.ExtentHeight ||
+            left.FirstVisibleKey != right.FirstVisibleKey ||
+            left.LastVisibleKey != right.LastVisibleKey)
+            return false;
+        var leftGroups  = left.VisibleGroups;
+        var rightGroups = right.VisibleGroups;
+        if (ReferenceEquals(leftGroups, rightGroups)) return true;
+        if (leftGroups is null || rightGroups is null || leftGroups.Count != rightGroups.Count) return false;
+        for (var i = 0; i < leftGroups.Count; i++)
+        {
+            var a = leftGroups[i];
+            var b = rightGroups[i];
+            if (!string.Equals(a.RunId, b.RunId, StringComparison.Ordinal) ||
+                Math.Abs(a.TopY - b.TopY) > 0.5 ||
+                Math.Abs(a.BottomY - b.BottomY) > 0.5 ||
+                Math.Abs(a.ViewportHeight - b.ViewportHeight) > 0.5)
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -357,7 +449,17 @@ public sealed partial class SessionViewModel
         try
         {
             while (generation == _historyGeneration && CurrentDemand() is { } demand)
+            {
+                if (demand.RunId is { } runId)
+                {
+                    if (!await ReadAndCommitGroupWindowAsync(runId, demand.Direction, demand.MaxItems, token)) return;
+                    // 组内分页每次仅提交一页，避免一次泵循环连续跨过并淘汰中间页；待视口上报后再续读。
+                    _groupPageAwaitingViewport = true;
+                    return;
+                }
+
                 if (!await ReadAndCommitWindowAsync(demand.Direction, demand.MaxItems, token)) return;
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -399,30 +501,35 @@ public sealed partial class SessionViewModel
     ///         prefetch regions. A stalled or failed direction is never requested automatically again.
     ///     </para>
     /// </summary>
-    private (HistoryWindowDirection Direction, int MaxItems)? CurrentDemand()
+    private WindowDemand? CurrentDemand()
     {
         if (_catalog is null || !_historyLoaded || _historyReadFailed) return null;
         var pageSize = _residentBodyBytes > _budget.WindowBodyBytes * PrefetchShrinkRatio
             ? ShrunkPrefetchPageItems
             : MaxPageItems;
         pageSize = Math.Min(pageSize, Math.Clamp(_budget.WindowRecords, 1, MaxPageItems));
+
+        // 视口已上报时优先服务已展开过程组在两端的可补读缺口，保持单滚动条与阅读锚点一致。
+        if (_viewport is { } viewport && TrySelectGroupDemand(viewport, pageSize) is { } groupDemand)
+            return groupDemand;
+
         var earlier = _hasEarlierHistory && !_earlierStalled;
         var later   = _hasLaterHistory && !_laterStalled;
         if (!_windowed)
         {
             // 完整时间线：预算内补齐到起点，不依赖视口。
             // Full timeline: fill to the start within budget without relying on the viewport.
-            if (earlier) return (HistoryWindowDirection.Earlier, pageSize);
-            return later ? (HistoryWindowDirection.Later, pageSize) : null;
+            if (earlier) return new WindowDemand(null, HistoryWindowDirection.Earlier, pageSize);
+            return later ? new WindowDemand(null, HistoryWindowDirection.Later, pageSize) : null;
         }
 
         // 窗口模式等待视图上报视口后再决定方向与距离。
         // Window mode waits for the view's viewport report before deciding direction and distance.
-        if (_viewport is not { } viewport) return null;
-        var threshold = Math.Max(2 * viewport.ViewportHeight, MinimumPrefetchDistance);
-        var toTop     = Math.Max(0, viewport.OffsetY);
-        var toBottom  = Math.Max(0, viewport.ExtentHeight - viewport.ViewportHeight - viewport.OffsetY);
-        var uncovered = viewport.ExtentHeight < viewport.ViewportHeight;
+        if (_viewport is not { } windowViewport) return null;
+        var threshold   = Math.Max(2 * windowViewport.ViewportHeight, MinimumPrefetchDistance);
+        var toTop       = Math.Max(0, windowViewport.OffsetY);
+        var toBottom    = Math.Max(0, windowViewport.ExtentHeight - windowViewport.ViewportHeight - windowViewport.OffsetY);
+        var uncovered   = windowViewport.ExtentHeight < windowViewport.ViewportHeight;
         var nearEarlier = uncovered || toTop <= threshold;
         var nearLater   = toBottom <= threshold;
         if (nearEarlier && nearLater)
@@ -432,18 +539,18 @@ public sealed partial class SessionViewModel
                 ? HistoryWindowDirection.Earlier
                 : HistoryWindowDirection.Later;
             if (_prefetchDirection == HistoryWindowDirection.Earlier)
-                return earlier ? (HistoryWindowDirection.Earlier, pageSize) : null;
-            return later ? (HistoryWindowDirection.Later, pageSize) : null;
+                return earlier ? new WindowDemand(null, HistoryWindowDirection.Earlier, pageSize) : null;
+            return later ? new WindowDemand(null, HistoryWindowDirection.Later, pageSize) : null;
         }
 
         if (nearEarlier && earlier)
         {
             _prefetchDirection = HistoryWindowDirection.Earlier;
-            return (HistoryWindowDirection.Earlier, pageSize);
+            return new WindowDemand(null, HistoryWindowDirection.Earlier, pageSize);
         }
         if (!nearLater || !later) return null;
         _prefetchDirection = HistoryWindowDirection.Later;
-        return (HistoryWindowDirection.Later, pageSize);
+        return new WindowDemand(null, HistoryWindowDirection.Later, pageSize);
     }
 
     /// <summary>
@@ -490,7 +597,7 @@ public sealed partial class SessionViewModel
             _                              => null
         };
         var traceStart = HistoryTrace.Start();
-        var window = await catalog.ReadWindowAsync(
+        var window = await catalog.ReadSegmentedWindowAsync(
                                                        new HistoryWindowRequest(direction, anchor, maxItems,
                                                                                 TestWindowPageBytes ?? MaxPageBytes),
                                                        token);
@@ -511,6 +618,14 @@ public sealed partial class SessionViewModel
         {
             Stall(direction);
             return false;
+        }
+
+        if (catalog.HasRelocatableEarlier)
+        {
+            var groupRuns = CollectMountedGroupRunIds(extraRunId: null, window.Items);
+            if (groupRuns is not null)
+                await TryEnsureRunRangeSummariesAsync(catalog, groupRuns, generation, token);
+            if (requireSelected && generation != _historyGeneration) return false;
         }
 
         var projectionStart = HistoryTrace.Start();
@@ -618,11 +733,15 @@ public sealed partial class SessionViewModel
                 break;
         }
 
+        EnsureCatalogFactIds();
         ApplyHistoryWindow(window.Items, window.DisplayPositions, window.UpperSequence,
                            direction == HistoryWindowDirection.Earlier);
-        ConstrainCompletedGroups(Items.OfType<ProcessGroupItemViewModel>());
+        TrimCompletedGroupsToBudget(Items.OfType<ProcessGroupItemViewModel>(), evictLaterFirst: false);
         foreach (var overflow in window.Overflow) _overflowPositions.Add((overflow.Sequence, overflow.RecordIndex));
+        RefreshAllGroupRanges();
         TrimWindowToBudget(direction);
+        PruneKnownCatalogFactIds();
+        RefreshEndFlags();
         PublishHistoryNotices();
         var warning = _catalog?.Warning ?? window.Warning;
         if (!string.IsNullOrEmpty(_runError) || !string.IsNullOrEmpty(warning))
@@ -671,17 +790,29 @@ public sealed partial class SessionViewModel
         if (items.Count == 0) return;
         _historyBatchOpen = true;
         _mountingWindow   = true;
-        if (isPrepend) _timelineNeedsSort = true;
+        if (isPrepend)
+        {
+            _timelineNeedsSort = true;
+            _fullGroupsAtBatchStart.Clear();
+            foreach (var group in Items.OfType<ProcessGroupItemViewModel>())
+            {
+                if (group.RunId != _activeRunId && IsGroupAtResidencyBudget(group))
+                    _fullGroupsAtBatchStart.Add(group.RunId);
+            }
+        }
         try
         {
             for (var index = 0; index < items.Count; index++)
             {
+                var item     = items[index];
                 var position = displayPositions[index];
-                ApplyHistory(items[index], isPrepend, position.RecordIndex, position.Sequence, catalogUpperSequence);
+                RememberKnownCatalogFact(item);
+                ApplyHistory(item, isPrepend, position.RecordIndex, position.Sequence, catalogUpperSequence);
             }
         }
         finally
         {
+            _fullGroupsAtBatchStart.Clear();
             _mountingWindow   = false;
             _historyBatchOpen = false;
             CompleteHistoryBatch();
@@ -690,8 +821,19 @@ public sealed partial class SessionViewModel
 
     private void NotifyWindowEnds()
     {
-        OnPropertyChanged(nameof(HasEarlierHistory));
-        OnPropertyChanged(nameof(HasLaterHistory));
+        var earlier = HasEarlierHistory;
+        var later   = HasLaterHistory;
+        if (earlier != _publishedHasEarlier)
+        {
+            _publishedHasEarlier = earlier;
+            OnPropertyChanged(nameof(HasEarlierHistory));
+        }
+
+        if (later != _publishedHasLater)
+        {
+            _publishedHasLater = later;
+            OnPropertyChanged(nameof(HasLaterHistory));
+        }
     }
 
     /// <summary>
@@ -719,7 +861,9 @@ public sealed partial class SessionViewModel
     /// </summary>
     private void RefreshHistoryNotice()
     {
-        var notice = string.Join('\n', new[] { _historyLimitNotice, _historyFailureNotice }.Where(line => line.Length > 0));
+        var notice = string.Join('\n',
+                                   new[] { _historyLimitNotice, _historyFailureNotice, _mountedGroupSummaryFailureNotice }
+                                       .Where(line => line.Length > 0));
         HistoryNotice = notice.Length == 0 ? string.Empty : _factory.Redact(notice);
     }
 
@@ -964,6 +1108,7 @@ public sealed partial class SessionViewModel
                     foreach (var id in ids) _historyIds.Remove(id);
                 if (_processGroups.TryGetValue(group.RunId, out var mapped) && ReferenceEquals(mapped, group))
                     _processGroups.Remove(group.RunId);
+                _mountedGroupSummaries.Remove(group.RunId);
                 if (group.RunId != _activeRunId) ClearRunAnchorIfMatches(group.RunId);
                 break;
             case MessageItemViewModel message:
@@ -974,6 +1119,7 @@ public sealed partial class SessionViewModel
         }
 
         Items.Remove(item);
+        PruneKnownCatalogFactIds();
     }
 
     private void ForgetMountedItem(ConversationItemViewModel item)
@@ -1010,20 +1156,83 @@ public sealed partial class SessionViewModel
         _catalogVersion = catalog.CatalogVersion;
         _earlierStalled = false;
         _laterStalled   = false;
+        _stalledGroups.Clear();
         ReconcileCatalogCoverage(preferEarlier);
+        RefreshAllGroupRanges();
         RefreshEndFlags();
         return true;
     }
 
     /// <summary>
-    ///     <para>按当前目录快照重算两端标记：目录追加或重建后，窗口之外可能已有可读取的记录。</para>
-    ///     <para>Recomputes both end flags from the current catalog snapshot: after an append or rebuild, readable records may exist beyond the window.</para>
+    ///     <para>
+    ///         按当前目录快照重算主时间线两端标记：排除已挂载过程组自身拥有的组内未挂载记录，
+    ///         避免把组内缺口误报为主时间线缺口；组内缺口在组展开时并入公共两端属性。
+    ///     </para>
+    ///     <para>
+    ///         Recomputes main-timeline end flags from the current catalog snapshot, excluding unmounted entries owned
+    ///         by an already-mounted process group so in-group gaps are not misreported as main-timeline gaps; expanded
+    ///         groups contribute their flags to the public end properties.
+    ///     </para>
     /// </summary>
     private void RefreshEndFlags()
     {
         if (_catalog is not { } catalog || _windowFirst is not { } first || _windowLast is not { } last) return;
-        (_hasEarlierHistory, _hasLaterHistory) =
+        var (hasEarlier, hasLater) =
             catalog.DescribeRange(first.Sequence, first.RecordIndex, last.Sequence, last.RecordIndex);
+        if (hasEarlier || hasLater)
+        {
+            // 仅当已挂载的过程组达到驻留上限（或刚因预算裁剪）时，才把该组的未挂载条目视为组内缺口，
+            // 避免未满组（如 200/400）提前停止主时间线补齐。
+            var ownedRuns = _processGroups.Values
+                                          .Where(group => group.HasUnmountedCatalogItems && IsGroupAtResidencyBudget(group))
+                                          .Select(group => group.RunId)
+                                          .ToHashSet(StringComparer.Ordinal);
+            if (ownedRuns.Count > 0)
+            {
+                var entries = catalog.SnapshotEntries().Entries;
+                if (hasEarlier)
+                {
+                    hasEarlier = !catalog.AreEarlierSegmentsOwnedBy(first.Sequence, first.RecordIndex, ownedRuns);
+                    if (!hasEarlier)
+                        foreach (var entry in entries)
+                        {
+                            if (ConversationItemViewModel.CompareLogPosition(
+                                    entry.DisplaySequence, entry.DisplayRecordIndex, first.Sequence, first.RecordIndex) >= 0)
+                                break;
+                            if (ownedRuns.Contains(entry.RunId ?? entry.TurnId) &&
+                                !entry.IsProjectedInput &&
+                                entry.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool)
+                                continue;
+                            hasEarlier = true;
+                            break;
+                        }
+                }
+
+                if (hasLater)
+                {
+                    hasLater = !catalog.AreLaterSegmentsOwnedBy(last.Sequence, last.RecordIndex, ownedRuns);
+                    if (!hasLater)
+                        for (var i = entries.Count - 1; i >= 0; i--)
+                        {
+                            var entry = entries[i];
+                            if (ConversationItemViewModel.CompareLogPosition(
+                                    entry.DisplaySequence, entry.DisplayRecordIndex, last.Sequence, last.RecordIndex) <= 0)
+                                break;
+                            if (ownedRuns.Contains(entry.RunId ?? entry.TurnId) &&
+                                !entry.IsProjectedInput &&
+                                entry.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool)
+                                continue;
+                            hasLater = true;
+                            break;
+                        }
+                }
+            }
+        }
+
+        // DescribeRange 已基于完整逻辑范围（含可重定位较早分段）计算两端标记，
+        // 当覆盖起点到达真实最早记录时不再被 HasRelocatableEarlier 误覆写为 true。
+        _hasEarlierHistory = hasEarlier;
+        _hasLaterHistory   = hasLater;
         NotifyWindowEnds();
     }
 
@@ -1085,17 +1294,58 @@ public sealed partial class SessionViewModel
         group.NoteMountedBody(current - previous);
     }
 
+    private void RememberKnownCatalogFact(SessionHistoryItem item)
+    {
+        if (_catalog is null) return;
+        if (!ReferenceEquals(_factCatalog, _catalog))
+        {
+            _knownCatalogFactIds.Clear();
+            _catalogFactIds = new HashSet<string>(StringComparer.Ordinal);
+            _factCatalog    = _catalog;
+            _factCatalogVersion = -1;
+        }
+
+        // 仅记录不在当前驻留目录快照中的已落盘 ID，避免与 _catalogFactIds 重复占用。
+        if (!string.IsNullOrEmpty(item.Id) && !_catalogFactIds.Contains(item.Id))
+            _knownCatalogFactIds.Add(item.Id);
+    }
+
+    private void PruneKnownCatalogFactIds()
+    {
+        if (_knownCatalogFactIds.Count == 0) return;
+        // 只保留仍处于挂载去重集合中且不在当前驻留快照里的 ID，确保跳过、合并与淘汰后集合严格有界。
+        _knownCatalogFactIds.RemoveWhere(id => _catalogFactIds.Contains(id) || !_historyIds.Contains(id));
+    }
+
+    private void RefreshCatalogFactIdsSnapshot(SessionHistoryCatalog catalog)
+    {
+        var snapshot = catalog.SnapshotEntries();
+        if (ReferenceEquals(_factCatalog, catalog) && _factCatalogVersion == snapshot.Version) return;
+        var nextIds = snapshot.Entries.Select(entry => entry.DisplayId).ToHashSet(StringComparer.Ordinal);
+        if (!ReferenceEquals(_factCatalog, catalog))
+        {
+            _knownCatalogFactIds.Clear();
+            _mountedGroupSummaries.Clear();
+        }
+        else if (_catalogFactIds.Count > 0)
+        {
+            // 若旧快照中的已落盘条目因目录滚动淘汰而滑入更早分段但仍挂载在屏，迁移至 _knownCatalogFactIds 以保持可淘汰性。
+            foreach (var oldId in _catalogFactIds)
+                if (!nextIds.Contains(oldId) && _historyIds.Contains(oldId))
+                    _knownCatalogFactIds.Add(oldId);
+        }
+
+        _catalogFactIds     = nextIds;
+        _factCatalog        = catalog;
+        _factCatalogVersion = snapshot.Version;
+        PruneKnownCatalogFactIds();
+    }
+
     private bool FactsAreCataloged(IEnumerable<string> ids)
     {
         if (_catalog is not { } catalog) return false;
-        var snapshot = catalog.SnapshotEntries();
-        if (!ReferenceEquals(_factCatalog, catalog) || _factCatalogVersion != snapshot.Version)
-        {
-            _catalogFactIds = snapshot.Entries.Select(entry => entry.DisplayId).ToHashSet(StringComparer.Ordinal);
-            _factCatalog = catalog;
-            _factCatalogVersion = snapshot.Version;
-        }
-        return ids.All(_catalogFactIds.Contains);
+        RefreshCatalogFactIdsSnapshot(catalog);
+        return ids.All(id => _catalogFactIds.Contains(id) || _knownCatalogFactIds.Contains(id));
     }
 
     // 只把相邻且仍有归属的目录事实算作覆盖，实时尾部与正在阅读的旧窗口之间可能存在空洞。
@@ -1173,6 +1423,14 @@ public sealed partial class SessionViewModel
             if (ReconcileCatalogCoverage(preferEarlier: false) && _historyLoad is null)
                 _historyLoaded = true;
             ConstrainCompletedGroups(Items.OfType<ProcessGroupItemViewModel>());
+            if (catalog.HasRelocatableEarlier)
+            {
+                var mountedRuns = CollectMountedGroupRunIds(extraRunId: null);
+                if (mountedRuns is not null)
+                    await catalog.EnsureRunRangeSummariesAsync(mountedRuns, CancellationToken.None);
+                if (!ReferenceEquals(_catalog, catalog)) return;
+            }
+            RefreshAllGroupRanges();
             TrimWindowToBudget(HistoryWindowDirection.Tail);
             RefreshEndFlags();
         }
@@ -1184,48 +1442,8 @@ public sealed partial class SessionViewModel
         }
     }
 
-    private void ConstrainCompletedGroups(IEnumerable<ProcessGroupItemViewModel> groups)
-    {
-        foreach (var group in groups)
-        {
-            if (group.RunId == _activeRunId) continue;
-            if (!_groupHistoryIds.TryGetValue(group, out var ids) || !FactsAreCataloged(ids)) continue;
-            while (group.Items.Count > 0 &&
-                   (group.Items.Count > _budget.GroupItems || group.ResidentBodyBytes > _budget.GroupBodyBytes))
-            {
-                var child = group.Items[^1];
-                if (child is MessageItemViewModel message) group.NoteTruncatedItem(message.Id);
-                else if (child is ToolActivityItemViewModel tool && _toolHistoryIds.TryGetValue(tool, out var toolIds))
-                    foreach (var id in toolIds) group.NoteTruncatedItem(id);
-                var bytes = _residentItemBytes.GetValueOrDefault(child);
-                group.Items.RemoveAt(group.Items.Count - 1);
-                ForgetMountedItem(child);
-                group.NoteMountedBody(-bytes);
-            }
-            foreach (var id in ids) _historyIds.Add(id);
-        }
-    }
-
-    /// <summary>
-    ///     <para>
-    ///         判断过程组是否还能挂载一条历史记录：活动 Run 组豁免，其余组受条目数与正文字节上限约束，超出部分
-    ///         计数并由组头标注，不伪装完整结果。
-    ///     </para>
-    ///     <para>
-    ///         Decides whether a process group can still mount one history record: the active run's group is exempt, other
-    ///         groups are bound by the item and body caps, and the excess is counted and labeled in the header instead of
-    ///         pretending completeness.
-    ///     </para>
-    /// </summary>
-    private bool GroupAcceptsHistoryItem(ProcessGroupItemViewModel group, SessionHistoryItem history)
-    {
-        if (group.RunId == _activeRunId) return true;
-        var bytes = ResidentBytes(history);
-        if (group.Items.Count < _budget.GroupItems && group.ResidentBodyBytes + bytes <= _budget.GroupBodyBytes)
-            return true;
-        group.NoteTruncatedItem(history.Id);
-        return false;
-    }
+    private void ConstrainCompletedGroups(IEnumerable<ProcessGroupItemViewModel> groups) =>
+        TrimCompletedGroupsToBudget(groups, evictLaterFirst: false);
 
     /// <summary>
     ///     <para>估算一条历史记录在视图模型中保留的展示字符串 UTF-8 字节数。</para>
@@ -1253,17 +1471,26 @@ public sealed partial class SessionViewModel
     {
         _historyGeneration++;
         var cancellation = _viewportCancellation;
-        _viewportCancellation = null;
+        var summaryCancellation = _mountedGroupSummaryCancellation;
+        _viewportCancellation            = null;
+        _mountedGroupSummaryCancellation = null;
+        _mountedGroupSummaryRefresh      = null;
+        _mountedGroupSummaryDirty        = false;
+        _mountedGroupSummaryFailed       = false;
         _viewportPump         = null;
         _pumpDriver           = null;
         _viewport             = null;
         _prefetchDirection    = null;
         _earlierStalled       = false;
         _laterStalled         = false;
+        _stalledGroups.Clear();
+        _groupPrefetchDirections.Clear();
+        _groupPageAwaitingViewport = false;
         _historyReadFailed    = false;
         // 在途读取持有同一实例并自行释放；此处只触发取消，不释放以避免与读取竞争。
         // The in-flight read owns the same instance and disposes it; only trigger cancellation here to avoid racing it.
         cancellation?.Cancel();
+        summaryCancellation?.Cancel();
     }
 
     /// <summary>
@@ -1329,6 +1556,10 @@ public sealed partial class SessionViewModel
         _hasEarlierHistory = false;
         _hasLaterHistory   = false;
         _overflowPositions.Clear();
+        _stalledGroups.Clear();
+        _groupPrefetchDirections.Clear();
+        _budgetCappedGroups.Clear();
+        _groupPageAwaitingViewport = false;
         _expandedRuns.Clear();
         // 仅在活动运行仍进行时保留其用户消息锚点，使后台运行中发生跨会话缓存回收后，
         // 新创建的未落盘过程组仍能稳定落位；空闲时立即释放。
@@ -1341,8 +1572,9 @@ public sealed partial class SessionViewModel
                  _activeRunAnchor is { } anchor &&
                  !string.Equals(anchor.RunId, activeRunId, StringComparison.Ordinal))
             _activeRunAnchor = null;
-        _historyLimitNotice   = string.Empty;
-        _historyFailureNotice = string.Empty;
+        _historyLimitNotice               = string.Empty;
+        _historyFailureNotice             = string.Empty;
+        _mountedGroupSummaryFailureNotice = string.Empty;
         // 清空共享加载任务：再次选中时按首屏路径重新建立元数据与目录。
         // Clears the shared load tasks: the next selection rebuilds metadata and the catalog through the first-screen path.
         _historyLoad  = null;
