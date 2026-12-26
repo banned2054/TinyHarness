@@ -1060,6 +1060,188 @@ public sealed partial class SessionViewModel
         NotifyWindowEnds();
     }
 
+    /// <summary>
+    ///     <para>
+    ///         读取并提交单个过程组（Run）的相邻窗口：推进组内已挂载范围、按驻留预算淘汰远离本次读取的一端，
+    ///         并同步组内逻辑范围与主时间线两端标记。
+    ///     </para>
+    ///     <para>
+    ///         Reads and commits an adjacent window for one process group (run): advances its mounted bounds, evicts the
+    ///         end away from this read back within residency budgets, and refreshes both the group range and timeline end flags.
+    ///     </para>
+    /// </summary>
+    private async Task<bool> ReadAndCommitGroupWindowAsync(string runId, HistoryWindowDirection direction,
+                                                           int maxItems, CancellationToken token)
+    {
+        if (_catalog is not { } catalog || !_processGroups.TryGetValue(runId, out var group) || !group.IsExpanded)
+            return false;
+        var generation = _historyGeneration;
+        await catalog.EnsureFreshAsync(token);
+        if (IsGroupReadStale(generation, catalog, runId, group)) return false;
+        if (SyncCatalogVersion(catalog, preferEarlier: direction == HistoryWindowDirection.Earlier))
+            RefreshGroupRange(group);
+
+        var anchor = direction == HistoryWindowDirection.Earlier
+            ? group.MountedFirstPosition
+            : group.MountedLastPosition;
+        if (anchor is null)
+        {
+            _stalledGroups.Add((runId, direction));
+            return false;
+        }
+
+        var window = await catalog.ReadRunWindowAsync(
+                         runId,
+                         new HistoryWindowRequest(direction, anchor, maxItems, TestWindowPageBytes ?? MaxPageBytes),
+                         token);
+        if (IsGroupReadStale(generation, catalog, runId, group)) return false;
+        if (_historyFailureNotice.Length > 0)
+        {
+            _historyFailureNotice = string.Empty;
+            RefreshHistoryNotice();
+        }
+
+        if (!WouldAdvanceGroup(group, window, direction))
+        {
+            _stalledGroups.Add((runId, direction));
+            return false;
+        }
+
+        if (catalog.HasRelocatableEarlier)
+        {
+            var groupRuns = CollectMountedGroupRunIds(extraRunId: runId);
+            if (groupRuns is not null)
+                await TryEnsureRunRangeSummariesAsync(catalog, groupRuns, generation, token);
+            if (IsGroupReadStale(generation, catalog, runId, group)) return false;
+        }
+
+        CommitGroupWindow(group, window, direction);
+        SyncCatalogVersion(catalog, preferEarlier: direction == HistoryWindowDirection.Earlier);
+        if (UncoveredViewport())
+        {
+            if (direction == HistoryWindowDirection.Earlier) _stalledGroups.Add((runId, HistoryWindowDirection.Later));
+            else _stalledGroups.Add((runId, HistoryWindowDirection.Earlier));
+        }
+
+        return true;
+    }
+
+    private bool IsGroupReadStale(int generation, SessionHistoryCatalog catalog, string runId,
+                                  ProcessGroupItemViewModel expectedGroup) =>
+        generation != _historyGeneration ||
+        !ReferenceEquals(_catalog, catalog) ||
+        !_processGroups.TryGetValue(runId, out var current) ||
+        !ReferenceEquals(current, expectedGroup) ||
+        !expectedGroup.IsExpanded;
+
+    private static bool WouldAdvanceGroup(ProcessGroupItemViewModel group, HistoryWindow window,
+                                          HistoryWindowDirection direction) =>
+        direction switch
+        {
+            HistoryWindowDirection.Tail => true,
+            HistoryWindowDirection.Earlier => EarliestPosition(window) is { } earliest &&
+                                              (group.MountedFirstPosition is not { } first || IsEarlier(earliest, first)),
+            _ => LatestPosition(window) is { } latest &&
+                 (group.MountedLastPosition is not { } last || IsEarlier(last, latest))
+        };
+
+    private void CommitGroupWindow(ProcessGroupItemViewModel group, HistoryWindow window,
+                                   HistoryWindowDirection direction, string? protectedKey = null)
+    {
+        var isPrepend = direction == HistoryWindowDirection.Earlier;
+        _historyBatchOpen    = true;
+        _mountingWindow      = true;
+        _mountingGroupWindow = true;
+        EnsureCatalogFactIds();
+        if (isPrepend) _timelineNeedsSort = true;
+        try
+        {
+            BeginGroupBatch(group);
+            for (var index = 0; index < window.Items.Count; index++)
+            {
+                var item     = window.Items[index];
+                var position = window.DisplayPositions[index];
+                RememberKnownCatalogFact(item);
+                ApplyHistory(item, isPrepend, position.RecordIndex, position.Sequence,
+                             window.UpperSequence);
+            }
+
+            foreach (var overflow in window.Overflow)
+                _overflowPositions.Add((overflow.Sequence, overflow.RecordIndex));
+
+            var evictLaterFirst = direction == HistoryWindowDirection.Earlier;
+            TrimGroupToBudget(group, evictLaterFirst, protectedKey);
+        }
+        finally
+        {
+            _mountingGroupWindow = false;
+            _mountingWindow      = false;
+            _historyBatchOpen    = false;
+            CompleteHistoryBatch();
+            PruneKnownCatalogFactIds();
+        }
+
+        RefreshGroupRange(group);
+        _groupWindowRevision++;
+        PublishHistoryNotices();
+        NotifyWindowEnds();
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在组内驻留被淘汰后，按稳定展示键（消息 ID 或工具键）重新定位并围绕该键加载连续窗口；目标键
+    ///         受保护不被本轮预算淘汰。
+    ///     </para>
+    ///     <para>
+    ///         After residency eviction inside a group, relocates by stable display key (message id or tool key) and
+    ///         loads a contiguous window centered on it; the target key is protected from eviction during the commit.
+    ///     </para>
+    /// </summary>
+    internal async Task<bool> ReloadGroupAroundKeyAsync(string runId, string stableKey,
+                                                        CancellationToken cancellationToken = default)
+    {
+        if (_catalog is not { } catalog) return false;
+        await catalog.EnsureFreshAsync(cancellationToken);
+        var maxItems = Math.Clamp(_budget.GroupItems, 1, MaxPageItems);
+        var window = await catalog.ReadRunWindowAroundAsync(runId, stableKey, maxItems,
+                                                            TestWindowPageBytes ?? MaxPageBytes, cancellationToken);
+        if (window is null) return false;
+        if (catalog.HasRelocatableEarlier)
+        {
+            var groupRuns = CollectMountedGroupRunIds(extraRunId: runId);
+            if (groupRuns is not null)
+                await catalog.EnsureRunRangeSummariesAsync(groupRuns, cancellationToken);
+        }
+
+        var group = _processGroups.TryGetValue(runId, out var existing)
+            ? existing
+            : EnsureProcessGroup(runId, window.DisplayPositions.Count > 0 ? window.DisplayPositions[0].Sequence : 0,
+                                 window.DisplayPositions.Count > 0 ? window.DisplayPositions[0].RecordIndex : 0);
+
+        // 先释放既有可淘汰目录子项，确保围绕目标键加载的窗口保持连续且不混入旧区间残片。
+        if (group.RunId != _activeRunId && group.Items.Count > 0)
+        {
+            BeginGroupBatch(group);
+            group.BeginBatch();
+            try
+            {
+                for (var i = group.Items.Count - 1; i >= 0; i--)
+                {
+                    var child = group.Items[i];
+                    if (IsGroupChildProtected(child, protectedKey: null)) continue;
+                    EvictGroupChildAt(group, i, markUnbackedTruncated: false);
+                }
+            }
+            finally
+            {
+                group.CompleteBatch();
+            }
+        }
+
+        CommitGroupWindow(group, window, HistoryWindowDirection.Tail, protectedKey: stableKey);
+        return true;
+    }
+
     private static (long Sequence, int RecordIndex)? EarliestPosition(HistoryWindow window)
     {
         if (window.Items.Count > 0) return window.DisplayPositions[0];
