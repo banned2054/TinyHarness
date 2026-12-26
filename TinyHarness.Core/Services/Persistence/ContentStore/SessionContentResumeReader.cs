@@ -842,5 +842,971 @@ internal static class SessionContentResumeReader
         };
     }
 
-}
+    private static (CompactionState State, bool HasState, int FoldStart, int FoldEnd, long? ModelSelectionRevision)
+        LoadAndVerifyCompactionCheckpoints(
+            SqliteConnection                                                                 connection,
+            SqliteTransaction                                                                tx,
+            string                                                                           sessionId,
+            List<PersistedMessage>                                                           effectiveMessages,
+            HashSet<int>                                                                     completeBoundaries,
+            Dictionary<string, (int LogicalIndex, int PhysicalIndex, string Role, string Content)> effectiveByMessageId,
+            List<SessionModelSelection>                                                      modelSelections)
+    {
+        var checkpoints = new List<(string Id, int Ordinal, int FoldStart, int FoldEnd, long? ModelRev, string SummaryCid, string Status)>();
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                SELECT checkpoint_id, checkpoint_ordinal, fold_start_message_index, fold_end_message_index,
+                       model_selection_revision, summary_content_id, status
+                FROM context_checkpoint
+                WHERE session_id = $sid
+                ORDER BY checkpoint_ordinal ASC;
+                """;
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var ord = r.GetInt32(1);
+                if (ord != checkpoints.Count + 1)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Non-contiguous checkpoint_ordinal: expected {checkpoints.Count + 1}, got {ord}.");
 
+                checkpoints.Add((
+                    r.GetString(0),
+                    ord,
+                    r.GetInt32(2),
+                    r.GetInt32(3),
+                    r.IsDBNull(4) ? null : r.GetInt64(4),
+                    r.GetString(5),
+                    r.GetString(6)));
+            }
+        }
+
+        if (checkpoints.Count == 0)
+            return (CompactionState.Empty, false, -1, 0, null);
+
+        // 校验检查点状态序列：非末尾行只能是 superseded 或 invalidated（禁止旧 active）；
+        // 末尾行只能是 active 或 invalidated（禁止仅有 superseded 且无后继）。
+        for (var i = 0; i < checkpoints.Count; i++)
+        {
+            var cp     = checkpoints[i];
+            var isLast = i == checkpoints.Count - 1;
+            if (cp.Status is not ("active" or "superseded" or "invalidated"))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Compaction checkpoint '{cp.Id}' (ordinal {cp.Ordinal}) has unknown status '{cp.Status}'.");
+
+            if (!isLast && cp.Status == "active")
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Compaction checkpoint '{cp.Id}' (ordinal {cp.Ordinal}) is 'active' before later checkpoint ordinal {checkpoints[^1].Ordinal}.");
+
+            if (isLast && cp.Status == "superseded")
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Latest compaction checkpoint '{cp.Id}' (ordinal {cp.Ordinal}) has status 'superseded' with no successor.");
+        }
+
+        var latest = checkpoints[^1];
+        if (latest.Status == "invalidated")
+            return (CompactionState.Empty, false, -1, 0, null);
+
+        var active = latest;
+        if (active.FoldStart < 1 || active.FoldEnd <= active.FoldStart || active.FoldEnd > effectiveMessages.Count)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Active compaction checkpoint '{active.Id}' fold range [{active.FoldStart}, {active.FoldEnd}) is out of bounds for {effectiveMessages.Count} effective messages.");
+
+        // 校验折叠区间不拆分工具调用组。
+        if (!completeBoundaries.Contains(active.FoldStart) || !completeBoundaries.Contains(active.FoldEnd))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Active compaction checkpoint '{active.Id}' fold range [{active.FoldStart}, {active.FoldEnd}) splits a tool call group.");
+
+        if (active.ModelRev is { } rev && !modelSelections.Any(s => s.Revision == rev))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Active compaction checkpoint '{active.Id}' references unknown model_selection_revision {rev}.");
+
+        // 校验摘要正文 blob、归属与确定性身份。
+        string summaryText;
+        using (var bCmd = connection.CreateCommand())
+        {
+            bCmd.Transaction = tx;
+            bCmd.CommandText = """
+                SELECT body_text, byte_length, sha256, source_scope, source_owner_id
+                FROM content_blob
+                WHERE session_id = $sid AND content_id = $cid;
+                """;
+            bCmd.Parameters.AddWithValue("$sid", sessionId);
+            bCmd.Parameters.AddWithValue("$cid", active.SummaryCid);
+            using var r = bCmd.ExecuteReader();
+            if (!r.Read())
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Missing compaction summary blob '{active.SummaryCid}'.");
+            summaryText = r.GetString(0);
+            var summaryScope = r.GetString(3);
+            var summaryOwner = r.GetString(4);
+            if (!string.Equals(summaryScope, "compaction_summary", StringComparison.Ordinal))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Compaction summary blob '{active.SummaryCid}' has invalid source_scope '{summaryScope}'.");
+            var expectedSummaryOwner = $"cp:{active.Id}";
+            if (!string.Equals(summaryOwner, expectedSummaryOwner, StringComparison.Ordinal))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Compaction summary blob '{active.SummaryCid}' has invalid source_owner_id '{summaryOwner}'; expected '{expectedSummaryOwner}'.");
+            VerifyBlobIntegrity(sessionId, summaryScope, summaryOwner, summaryText, r.GetInt64(1), r.GetString(2), active.SummaryCid);
+        }
+
+        if (string.IsNullOrWhiteSpace(summaryText))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Active compaction checkpoint '{active.Id}' has an empty summary.");
+
+        // 校验全部 retained_span（连续 span_index、User 角色、区间内、偏移与截取子串 SHA-256）。
+        var retainedMessages = new List<RetainedUserMessage>();
+        using (var spCmd = connection.CreateCommand())
+        {
+            spCmd.Transaction = tx;
+            spCmd.CommandText = """
+                SELECT span_index, message_id, protocol_index, offset_unit, start_offset, end_offset, excerpt_sha256
+                FROM context_checkpoint_retained_span
+                WHERE session_id = $sid AND checkpoint_id = $cpid
+                ORDER BY span_index ASC;
+                """;
+            spCmd.Parameters.AddWithValue("$sid", sessionId);
+            spCmd.Parameters.AddWithValue("$cpid", active.Id);
+            using var r = spCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var spanIdx    = r.GetInt32(0);
+                var msgId      = r.GetString(1);
+                var physIdx    = r.GetInt32(2);
+                var offsetUnit = r.GetString(3);
+                var startOff   = r.GetInt32(4);
+                var endOff     = r.GetInt32(5);
+                var expectedSha = r.GetString(6);
+
+                if (spanIdx != retainedMessages.Count)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Non-contiguous retained_span index {spanIdx} on checkpoint '{active.Id}'.");
+
+                if (!effectiveByMessageId.TryGetValue(msgId, out var msgInfo))
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Retained span references unknown or rewound message '{msgId}'.");
+
+                if (msgInfo.PhysicalIndex != physIdx)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Retained span protocol_index {physIdx} mismatches message '{msgId}' ({msgInfo.PhysicalIndex}).");
+
+                if (!string.Equals(msgInfo.Role, nameof(ChatRole.User), StringComparison.Ordinal))
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Retained span message '{msgId}' has role '{msgInfo.Role}', expected 'User'.");
+
+                if (msgInfo.LogicalIndex < active.FoldStart || msgInfo.LogicalIndex >= active.FoldEnd)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Retained span message '{msgId}' logical index {msgInfo.LogicalIndex} lies outside [{active.FoldStart}, {active.FoldEnd}).");
+
+                var excerpt = SessionContentIncrementalStore.ExtractRetainedExcerpt(
+                    msgInfo.Content, offsetUnit, startOff, endOff);
+                var actualSha = Convert.ToHexStringLower(SHA256.HashData(StrictUtf8.GetBytes(excerpt)));
+                if (!string.Equals(actualSha, expectedSha, StringComparison.Ordinal))
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Retained span excerpt SHA-256 mismatch for message '{msgId}'.");
+
+                retainedMessages.Add(new RetainedUserMessage(msgInfo.LogicalIndex, excerpt));
+            }
+        }
+
+        var state = new CompactionState
+        {
+            Summary              = summaryText,
+            RetainedUserMessages = retainedMessages
+        };
+        return (state, true, active.FoldStart, active.FoldEnd, active.ModelRev);
+    }
+
+    private static HashSet<int> VerifyEffectiveProtocolCompleteness(List<PersistedMessage> messages, int completeBoundary)
+    {
+        var boundaries = new HashSet<int> { 0 };
+        var openCalls  = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var m = messages[i];
+            if (m.Role == nameof(ChatRole.Assistant) && m.ToolCalls is { Count: > 0 } calls)
+            {
+                if (openCalls.Count > 0)
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                           "Unpaired tool call group found inside effective protocol history.");
+                foreach (var c in calls)
+                {
+                    if (string.IsNullOrWhiteSpace(c.Id) || !openCalls.Add(c.Id))
+                        throw new SessionContentStoreException(
+                            SessionContentErrorCategory.DataCorruption,
+                            $"Invalid or duplicate tool call id '{c.Id}' in effective protocol history.");
+                }
+            }
+            else if (m.Role == nameof(ChatRole.Tool))
+            {
+                if (string.IsNullOrWhiteSpace(m.ToolCallId) || !openCalls.Remove(m.ToolCallId))
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Unmatched or duplicate Tool protocol message for call_id '{m.ToolCallId ?? "(null)"}' within complete_protocol_boundary ({completeBoundary}).");
+            }
+            else if (openCalls.Count > 0)
+            {
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       "Non-tool message found inside an open tool call group.");
+            }
+
+            if (openCalls.Count == 0) boundaries.Add(i + 1);
+        }
+
+        if (openCalls.Count > 0)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Effective protocol prefix within complete_protocol_boundary ({completeBoundary}) ends with unpaired tool call(s): {string.Join(", ", openCalls)}.");
+
+        return boundaries;
+    }
+
+    private static (Dictionary<string, List<PersistedToolCallRecord>> ToolsByRun, List<string> UnackedUnknownDescriptions)
+        LoadAndVerifyToolCalls(SqliteConnection connection, SqliteTransaction tx, string sessionId, long authAckPos)
+    {
+        // 读取不可变权威 tool_call_event 轨迹用于反洗白核验与 Summary 提取。
+        var authEvents = new Dictionary<(string RunId, string InvId), (string LatestOutcome, bool SawIntent, bool SawPrepared, bool PreparedSe, long LatestPos, string Summary)>();
+        using (var eCmd = connection.CreateCommand())
+        {
+            eCmd.Transaction = tx;
+            eCmd.CommandText = """
+                SELECT run_id, invocation_id, event_kind, outcome_after, commit_position, payload_json
+                FROM tool_call_event
+                WHERE session_id = $sid
+                ORDER BY commit_position ASC, event_index ASC;
+                """;
+            eCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = eCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var key  = (r.GetString(0), r.GetString(1));
+                var kind = r.GetString(2);
+                var outc = r.GetString(3);
+                var cPos = r.GetInt64(4);
+                var hasPrev = authEvents.TryGetValue(key, out var prev);
+                var sawIntent   = (hasPrev && prev.SawIntent) || kind == "IntentCommitted";
+                var sawPrepared = hasPrev && prev.SawPrepared;
+                var preparedSe  = hasPrev && prev.PreparedSe;
+                var summary     = hasPrev ? prev.Summary : string.Empty;
+                if (kind == "Prepared")
+                {
+                    sawPrepared = true;
+                    using var doc = JsonDocument.Parse(r.GetString(5));
+                    if (doc.RootElement.TryGetProperty("sideEffects", out var seEl))
+                        preparedSe = string.Equals(seEl.GetString(), "true", StringComparison.Ordinal);
+                    if (doc.RootElement.TryGetProperty("summary", out var sumEl) && sumEl.ValueKind == JsonValueKind.String)
+                        summary = sumEl.GetString() ?? string.Empty;
+                }
+
+                authEvents[key] = (outc, sawIntent, sawPrepared, preparedSe, cPos, summary);
+            }
+        }
+
+        var toolsByRun = new Dictionary<string, List<PersistedToolCallRecord>>(StringComparer.Ordinal);
+        var unackedUnknown = new List<string>();
+        using (var tcCmd = connection.CreateCommand())
+        {
+            tcCmd.Transaction = tx;
+            tcCmd.CommandText = """
+                SELECT run_id, invocation_id, invocation_id_is_synthetic, call_id, tool_name, capability,
+                       side_effects, outcome, preparation_error, not_started_reason, approval_outcome,
+                       last_outcome_commit_position
+                FROM tool_call
+                WHERE session_id = $sid
+                ORDER BY run_id ASC, declaration_ordinal ASC;
+                """;
+            tcCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = tcCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var runId     = r.GetString(0);
+                var invId     = r.GetString(1);
+                var synthetic = r.GetInt32(2) == 1;
+                var callId    = r.GetString(3);
+                var toolName  = r.GetString(4);
+                var cap       = r.IsDBNull(5) ? null : r.GetString(5);
+                var se        = r.GetInt32(6) == 1;
+                var outcome   = r.GetString(7);
+                var prepErr   = r.IsDBNull(8) ? null : r.GetString(8);
+                var notStart  = r.IsDBNull(9) ? null : r.GetString(9);
+                var approval  = r.IsDBNull(10) ? null : r.GetString(10);
+                var lastPos   = r.GetInt64(11);
+
+                if (outcome == "Corrupted")
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Session '{sessionId}' contains Corrupted tool call '{invId}' in run '{runId}'.");
+
+                if (!authEvents.TryGetValue((runId, invId), out var auth) ||
+                    !string.Equals(auth.LatestOutcome, outcome, StringComparison.Ordinal) ||
+                    lastPos != auth.LatestPos ||
+                    (auth.SawPrepared && se != auth.PreparedSe) ||
+                    (!auth.SawPrepared && se) ||
+                    (se && outcome == "ConfirmedResult" && !auth.SawIntent))
+                {
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Tool call projection ({runId}, {invId}) diverged from authoritative tool_call_event history.");
+                }
+
+                var summary = string.IsNullOrEmpty(auth.Summary) ? $"{toolName}()" : auth.Summary;
+                if (se && outcome == "UnknownResult" && lastPos > authAckPos)
+                    unackedUnknown.Add($"{toolName} ({summary})");
+
+                // 映射到生产 ToolCallExecutionState 枚举名（Pending 映射为 KnownNotStarted 仅用于未启动展示，但 UnknownResult 严格保留）。
+                var persistedState = outcome == "Pending"
+                    ? nameof(ToolCallExecutionState.KnownNotStarted)
+                    : outcome;
+
+                if (!toolsByRun.TryGetValue(runId, out var list)) toolsByRun[runId] = list = [];
+                list.Add(new PersistedToolCallRecord
+                {
+                    CallId           = callId,
+                    InvocationId     = synthetic ? null : invId,
+                    ToolName         = toolName,
+                    Capability       = cap,
+                    SideEffects      = se,
+                    Summary          = summary,
+                    PreparationError = prepErr,
+                    NotStartedReason = notStart,
+                    Approval         = approval,
+                    State            = persistedState
+                });
+            }
+        }
+
+        return (toolsByRun, unackedUnknown);
+    }
+
+    private static (SessionImageInputFact Fact, List<(string AttachmentId, string RelativePath, string MimeType, int ByteLength, string Sha256)> Attachments)
+        LoadVerifiedImageInput(SqliteConnection connection, SqliteTransaction tx, string sessionId, string inputIdHex)
+    {
+        long dbModelEpoch;
+        using (var iCmd = connection.CreateCommand())
+        {
+            iCmd.Transaction = tx;
+            iCmd.CommandText = "SELECT model_epoch FROM session_image_input WHERE session_id = $sid AND input_id = $iid;";
+            iCmd.Parameters.AddWithValue("$sid", sessionId);
+            iCmd.Parameters.AddWithValue("$iid", inputIdHex);
+            using var r = iCmd.ExecuteReader();
+            if (!r.Read())
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Referenced session_image_input '{inputIdHex}' does not exist in session '{sessionId}'.");
+            dbModelEpoch = r.GetInt64(0);
+        }
+
+        string metaJson;
+        using (var bCmd = connection.CreateCommand())
+        {
+            bCmd.Transaction = tx;
+            bCmd.CommandText = """
+                SELECT body_text, byte_length, sha256, content_id
+                FROM content_blob
+                WHERE session_id = $sid AND source_scope = 'user_input' AND source_owner_id = $owner
+                LIMIT 1;
+                """;
+            var expectedMetaOwner = $"imgmeta:{inputIdHex}";
+            bCmd.Parameters.AddWithValue("$sid", sessionId);
+            bCmd.Parameters.AddWithValue("$owner", expectedMetaOwner);
+            using var r = bCmd.ExecuteReader();
+            if (!r.Read())
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Missing metadata blob for session_image_input '{inputIdHex}'.");
+            metaJson = r.GetString(0);
+            VerifyBlobIntegrity(sessionId, "user_input", expectedMetaOwner, metaJson, r.GetInt64(1), r.GetString(2), r.GetString(3));
+        }
+
+        var fact = JsonSerializer.Deserialize(metaJson, SessionImageJsonContext.Default.SessionImageInputFact)
+                ?? throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                          $"Invalid metadata JSON for image input '{inputIdHex}'.");
+        try
+        {
+            fact.ValidateAndGetText();
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption, ex.Message, ex);
+        }
+
+        if (!string.Equals(fact.Input.Id.ToString("N"), inputIdHex, StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Image input metadata Input.Id '{fact.Input.Id:N}' diverges from session_image_input row '{inputIdHex}'.");
+
+        if (fact.ModelEpoch != dbModelEpoch)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Image input '{inputIdHex}' metadata ModelEpoch ({fact.ModelEpoch}) diverges from session_image_input row ({dbModelEpoch}).");
+
+        var dbAtts = new Dictionary<string, (string RelativePath, string MimeType, int ByteLength, string Sha256, string State)>(StringComparer.Ordinal);
+        using (var aCmd = connection.CreateCommand())
+        {
+            aCmd.Transaction = tx;
+            aCmd.CommandText = """
+                SELECT attachment_id, relative_path, mime_type, byte_length, sha256, state
+                FROM session_attachment
+                WHERE session_id = $sid AND input_id = $iid;
+                """;
+            aCmd.Parameters.AddWithValue("$sid", sessionId);
+            aCmd.Parameters.AddWithValue("$iid", inputIdHex);
+            using var r = aCmd.ExecuteReader();
+            while (r.Read())
+                dbAtts[r.GetString(0)] = (r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetString(5));
+        }
+
+        var matched = new List<(string, string, string, int, string)>(fact.Input.Attachments.Length);
+        foreach (var att in fact.Input.Attachments)
+        {
+            var attHex = att.Id.ToString("N");
+            if (!dbAtts.TryGetValue(attHex, out var row))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                    $"Missing session_attachment row for '{attHex}' of image input '{inputIdHex}'.");
+            if (row.State != "active")
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                    $"Attachment '{attHex}' is in state '{row.State}', expected 'active'.");
+            if (!string.Equals(row.MimeType, att.MimeType, StringComparison.Ordinal) ||
+                row.ByteLength != att.ByteLength ||
+                !string.Equals(row.Sha256, att.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                    $"Attachment '{attHex}' DB metadata diverges from image input fact.");
+
+            matched.Add((attHex, row.RelativePath, row.MimeType, row.ByteLength, row.Sha256));
+        }
+
+        if (dbAtts.Count != matched.Count)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"session_attachment row count ({dbAtts.Count}) diverges from image input '{inputIdHex}' metadata ({matched.Count}).");
+
+        return (fact, matched);
+    }
+
+    private static List<PersistedTurn> LoadTurnsAndRuns(
+        SqliteConnection                                                                    connection,
+        SqliteTransaction                                                                   tx,
+        string                                                                              sessionId,
+        List<VerifiedTurnRow>                                                               verifiedTurns,
+        Dictionary<string, List<PersistedToolCallRecord>>                                   toolsByRun,
+        Dictionary<string, (long? InputTokens, long? OutputTokens, RunBudgetSnapshot? Budget)> runFinishedMeta,
+        Dictionary<string, string>                                                          textByMessageId)
+    {
+        var runsByTurn = new Dictionary<string, List<PersistedRun>>(StringComparer.Ordinal);
+        using (var rCmd = connection.CreateCommand())
+        {
+            rCmd.Transaction = tx;
+            rCmd.CommandText = """
+                SELECT turn_id, run_id, model_selection_revision, status, error_redacted, final_message_id,
+                       steps, tool_executions, started_utc, finished_utc
+                FROM session_run
+                WHERE session_id = $sid
+                ORDER BY turn_id ASC, run_order ASC;
+                """;
+            rCmd.Parameters.AddWithValue("$sid", sessionId);
+            using var r = rCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var turnId   = r.GetString(0);
+                var runId    = r.GetString(1);
+                var finalMid = r.IsDBNull(5) ? null : r.GetString(5);
+                var finalMsg = finalMid is not null && textByMessageId.TryGetValue(finalMid, out var ft) ? ft : null;
+                var hasMeta  = runFinishedMeta.TryGetValue(runId, out var meta);
+                var runTools = toolsByRun.TryGetValue(runId, out var tc) ? tc : null;
+
+                if (!runsByTurn.TryGetValue(turnId, out var list)) runsByTurn[turnId] = list = [];
+                list.Add(new PersistedRun
+                {
+                    Id                     = runId,
+                    ModelSelectionRevision = r.IsDBNull(2) ? null : r.GetInt64(2),
+                    Status                 = r.IsDBNull(3) ? null : r.GetString(3),
+                    Error                  = r.IsDBNull(4) ? null : r.GetString(4),
+                    FinalMessage           = finalMsg,
+                    Steps                  = r.GetInt32(6),
+                    ToolExecutions         = r.GetInt32(7),
+                    StartedUtc             = DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(8)),
+                    FinishedUtc            = r.IsDBNull(9) ? null : DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(9)),
+                    InputTokens            = hasMeta ? meta.InputTokens : null,
+                    OutputTokens           = hasMeta ? meta.OutputTokens : null,
+                    Budget                 = hasMeta ? meta.Budget : null,
+                    ToolCalls              = runTools
+                });
+            }
+        }
+
+        var turns = new List<PersistedTurn>(verifiedTurns.Count);
+        foreach (var t in verifiedTurns)
+        {
+            turns.Add(new PersistedTurn
+            {
+                Id         = t.TurnId,
+                UserInput  = t.UserInput,
+                ImageInput = t.ImageInput,
+                CreatedUtc = t.CreatedUtc,
+                Runs       = runsByTurn.TryGetValue(t.TurnId, out var runs) ? runs : []
+            });
+        }
+
+        return turns;
+    }
+
+    private static (string ObsId, SessionImageObservation Obs, string? InvocationId)
+        ParseImageObservationControlPayload(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       "Image observation payload must be a JSON object.");
+
+            var obsIdRaw = TryGetString(root, "observationId");
+            if (string.IsNullOrWhiteSpace(obsIdRaw) ||
+                !(Guid.TryParseExact(obsIdRaw, "N", out var obsGuid) || Guid.TryParse(obsIdRaw, out obsGuid)) ||
+                obsGuid == Guid.Empty)
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Invalid or empty image observationId '{obsIdRaw ?? "(null)"}'.");
+            var obsIdHex = obsGuid.ToString("N");
+
+            var key      = TryGetString(root, "key") ?? string.Empty;
+            var stateStr = TryGetString(root, "state");
+            if (string.IsNullOrWhiteSpace(stateStr) ||
+                char.IsDigit(stateStr[0]) ||
+                stateStr[0] == '-' ||
+                !Enum.TryParse<ImageObservationStatus>(stateStr, ignoreCase : false, out var status) ||
+                !Enum.IsDefined(status))
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                       $"Unknown image observation status '{stateStr ?? "(null)"}'.");
+
+            var runId      = TryGetString(root, "runId") ?? string.Empty;
+            var invId      = TryGetString(root, "invocationId");
+            var toolCallId = TryGetString(root, "toolCallId");
+            var profile    = TryGetString(root, "profile") ?? string.Empty;
+            var model      = TryGetString(root, "model") ?? string.Empty;
+            var endpoint   = TryGetString(root, "endpoint") ?? string.Empty;
+            var protocol   = TryGetString(root, "protocol") ?? string.Empty;
+            var output     = TryGetString(root, "outputText") ?? string.Empty;
+            var question   = TryGetString(root, "question") ?? string.Empty;
+            var background = TryGetString(root, "background");
+            var sourceText = TryGetString(root, "sourceText") ?? string.Empty;
+            var mcpInvId   = TryGetString(root, "mcpInvocationId") ?? invId;
+            var mcpMapping = TryGetString(root, "mcpMapping");
+
+            var topIn  = TryGetString(root, "inputId");
+            var topAtt = TryGetString(root, "attachmentId");
+            var topSha = TryGetString(root, "sha256");
+
+            var refs = new List<ImageObservationReference>();
+            if (root.TryGetProperty("images", out var imgsEl))
+            {
+                if (imgsEl.ValueKind != JsonValueKind.Array)
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                           $"Image observation '{obsIdHex}' has non-array 'images' property.");
+
+                foreach (var img in imgsEl.EnumerateArray())
+                {
+                    if (img.ValueKind != JsonValueKind.Object)
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                               $"Image observation '{obsIdHex}' contains a non-object image reference.");
+                    var inStr  = TryGetString(img, "inputId");
+                    var attStr = TryGetString(img, "attachmentId");
+                    var sha    = TryGetString(img, "sha256");
+                    if (string.IsNullOrWhiteSpace(inStr) ||
+                        string.IsNullOrWhiteSpace(attStr) ||
+                        string.IsNullOrWhiteSpace(sha) ||
+                        !img.TryGetProperty("number", out var numEl) ||
+                        !numEl.TryGetInt32(out var num))
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                               $"Image observation '{obsIdHex}' contains an incomplete image reference.");
+
+                    refs.Add(new ImageObservationReference(Guid.Parse(inStr), Guid.Parse(attStr), num, sha));
+                }
+
+                if (refs.Count > 0)
+                {
+                    var first = refs[0];
+                    if ((topIn is not null && !string.Equals(topIn, first.InputId.ToString("N"), StringComparison.OrdinalIgnoreCase) &&
+                         (!Guid.TryParse(topIn, out var parsedTopIn) || parsedTopIn != first.InputId)) ||
+                        (topAtt is not null && !string.Equals(topAtt, first.ImageId.ToString("N"), StringComparison.OrdinalIgnoreCase) &&
+                         (!Guid.TryParse(topAtt, out var parsedTopAtt) || parsedTopAtt != first.ImageId)) ||
+                        (topSha is not null && !string.Equals(topSha, first.Sha256, StringComparison.Ordinal)))
+                        throw new SessionContentStoreException(
+                            SessionContentErrorCategory.DataCorruption,
+                            $"Image observation '{obsIdHex}' top-level image fields contradict images[0].");
+                }
+            }
+            else if (topIn is not null && topAtt is not null && topSha is not null)
+            {
+                refs.Add(new ImageObservationReference(Guid.Parse(topIn), Guid.Parse(topAtt), 1, topSha));
+            }
+
+            var obs = new SessionImageObservation(
+                SessionImageObservation.SchemaName, obsGuid, runId, toolCallId, key,
+                profile, model, endpoint, protocol, refs.ToArray(),
+                question, background, sourceText, status, output)
+            {
+                McpInvocationId = mcpInvId,
+                McpMapping      = mcpMapping
+            };
+            ValidateImageObservation(obs);
+            return (obsIdHex, obs, invId);
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Malformed image observation payload: {ex.Message}", ex);
+        }
+    }
+
+    private static void ValidateImageObservation(SessionImageObservation observation)
+    {
+        if (observation.Schema != SessionImageObservation.SchemaName ||
+            observation.Id == Guid.Empty ||
+            string.IsNullOrWhiteSpace(observation.RunId) ||
+            observation.ToolCallId is { Length: 0 or > SessionImageObservation.MaxToolCallIdLength } ||
+            !IsLowerHexDigest(observation.Key) ||
+            string.IsNullOrWhiteSpace(observation.Profile) ||
+            string.IsNullOrWhiteSpace(observation.Model) ||
+            !ValidObservationTarget(observation) ||
+            observation.Images is not { Length: >= 1 and <= 8 } ||
+            observation.Images.Any(image => image is null ||
+                                            image.InputId == Guid.Empty || image.ImageId == Guid.Empty ||
+                                            image.Number <= 0 || !IsLowerHexDigest(image.Sha256)) ||
+            observation.Images.Select(image => (image.InputId, image.ImageId)).Distinct().Count() != observation.Images.Length ||
+            observation.Question is not { Length: <= ImageObservationSelection.MaxQuestion } ||
+            observation.Background is { Length: > ImageObservationSelection.MaxBackground } ||
+            observation.SourceText is not { Length: <= ImageObservationSelection.MaxSourceText } ||
+            !Enum.IsDefined(observation.Status) ||
+            (observation.Status == ImageObservationStatus.Unread
+                ? observation.Question.Length != 0 || observation.ToolCallId is not null
+                : string.IsNullOrWhiteSpace(observation.Question)) ||
+            observation.Output is not { Length: > 0 and <= SessionImageObservation.MaxOutput })
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Invalid image observation '{observation.Id:N}'.");
+
+        static bool ValidObservationTarget(SessionImageObservation value) =>
+            value.Protocol == "mcp"
+                ? value.McpMapping is "image-v1" or "images-v1" &&
+                  (value.Endpoint == string.Empty && value.Status is ImageObservationStatus.Unread or ImageObservationStatus.NotDispatched ||
+                   Uri.TryCreate(value.Endpoint, UriKind.Absolute, out var destination) &&
+                   destination.Scheme is "http" or "https" or "stdio" &&
+                   string.IsNullOrEmpty(destination.UserInfo + destination.Query + destination.Fragment))
+                : value.McpMapping is null && value.McpInvocationId is null &&
+                  value.Protocol is "chat-completions" or "responses" &&
+                  Uri.TryCreate(value.Endpoint, UriKind.Absolute, out var endpoint) &&
+                  endpoint.Scheme is "http" or "https";
+
+        static bool IsLowerHexDigest(string? hash) => hash is { Length: 64 } && hash.All(char.IsAsciiHexDigitLower);
+    }
+
+    private static void ApplyImageObservationEvent(
+        Dictionary<string, (SessionImageObservation Obs, long CommitPos, string? InvocationId)> observationsById,
+        List<string>                                                                             observationOrder,
+        string                                                                                   obsId,
+        SessionImageObservation                                                                  obs,
+        long                                                                                     commitPos,
+        string?                                                                                  invocationId)
+    {
+        if (!observationsById.TryGetValue(obsId, out var prev))
+        {
+            observationOrder.Add(obsId);
+            observationsById[obsId] = (obs, commitPos, invocationId);
+            return;
+        }
+
+        // 契约 §1.2 与写入端单向状态机：仅允许 Unread -> 非 Unread，或 Unknown -> 终态；终态不可覆盖，不可变身份与图片集合禁止变更。
+        var prevStatus = prev.Obs.Status;
+        var validTransition = prevStatus switch
+        {
+            ImageObservationStatus.Unread  => obs.Status != ImageObservationStatus.Unread,
+            ImageObservationStatus.Unknown => obs.Status is not (ImageObservationStatus.Unknown or ImageObservationStatus.Unread),
+            _                              => false
+        };
+        if (!validTransition)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Image observation '{obsId}' has illegal state transition '{prevStatus}' -> '{obs.Status}'.");
+
+        if (!string.Equals(prev.Obs.Key, obs.Key, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.RunId, obs.RunId, StringComparison.Ordinal) ||
+            !string.Equals(prev.InvocationId, invocationId, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.ToolCallId, obs.ToolCallId, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.McpInvocationId, obs.McpInvocationId, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.McpMapping, obs.McpMapping, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.Profile, obs.Profile, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.Model, obs.Model, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.Endpoint, obs.Endpoint, StringComparison.Ordinal) ||
+            !string.Equals(prev.Obs.Protocol, obs.Protocol, StringComparison.Ordinal) ||
+            !ImageReferencesEqual(prev.Obs.Images, obs.Images))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Image observation '{obsId}' changed immutable identity or image references across state transitions.");
+
+        observationsById[obsId] = (obs, commitPos, invocationId);
+    }
+
+    private static bool ImageReferencesEqual(ImageObservationReference[] a, ImageObservationReference[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (var i = 0; i < a.Length; i++)
+        {
+            if (a[i].InputId != b[i].InputId ||
+                a[i].ImageId != b[i].ImageId ||
+                a[i].Number != b[i].Number ||
+                !string.Equals(a[i].Sha256, b[i].Sha256, StringComparison.Ordinal))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static void VerifyImageObservationsAgainstSession(
+        Dictionary<string, (SessionImageObservation Obs, long CommitPos, string? InvocationId)> observationsById,
+        List<string>                                                                             observationOrder,
+        List<PersistedTurn>                                                                      turns,
+        Dictionary<Guid, SessionImageInputFact>                                                  canonicalImageInputs)
+    {
+        if (observationOrder.Count == 0) return;
+
+        var knownRunIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var turn in turns)
+            foreach (var run in turn.Runs)
+                knownRunIds.Add(run.Id);
+
+        foreach (var obsId in observationOrder)
+        {
+            var obs = observationsById[obsId].Obs;
+            if (!knownRunIds.Contains(obs.RunId))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Image observation '{obsId}' references unknown run '{obs.RunId}'.");
+
+            foreach (var image in obs.Images)
+            {
+                if (!canonicalImageInputs.TryGetValue(image.InputId, out var inputFact))
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Image observation '{obsId}' references non-canonical or unknown image input '{image.InputId:N}'.");
+
+                var matchesAttachment = inputFact.Input.Attachments.Any(att =>
+                    att.Id == image.ImageId &&
+                    att.Number == image.Number &&
+                    string.Equals(att.Sha256, image.Sha256, StringComparison.Ordinal));
+                if (!matchesAttachment)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Image observation '{obsId}' image reference ({image.InputId:N}/{image.ImageId:N} #{image.Number}) does not match canonical image input metadata.");
+            }
+        }
+    }
+
+    private static void ParseAuditControlPayload(
+        string                                                                              json,
+        long                                                                                commitPos,
+        List<(long RecoveryCommitPos, int RewoundBoundary)>                                 recoveryWindows,
+        Dictionary<string, (long? InputTokens, long? OutputTokens, RunBudgetSnapshot? Budget)> runFinishedMeta)
+    {
+        if (!json.Contains("session.recovered", StringComparison.Ordinal) &&
+            !json.Contains("run.finished", StringComparison.Ordinal))
+            return;
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        var ev = TryGetString(root, "event");
+        if (ev == "session.recovered" &&
+            TryGetString(root, "rewoundBoundary") is { } rb &&
+            int.TryParse(rb, NumberStyles.Integer, CultureInfo.InvariantCulture, out var bound))
+        {
+            recoveryWindows.Add((commitPos, bound));
+        }
+        else if (ev == "run.finished" && TryGetString(root, "runId") is { } runId)
+        {
+            long? inTok  = root.TryGetProperty("inputTokens", out var iEl) && iEl.TryGetInt64(out var iv) ? iv : null;
+            long? outTok = root.TryGetProperty("outputTokens", out var oEl) && oEl.TryGetInt64(out var ov) ? ov : null;
+            RunBudgetSnapshot? budget = null;
+            if (TryGetString(root, "budgetJson") is { } bJson)
+                budget = JsonSerializer.Deserialize(bJson, SessionLogJsonContext.Default.RunBudgetSnapshot);
+            runFinishedMeta[runId] = (inTok, outTok, budget);
+        }
+    }
+
+    private static bool IsRewoundByRecovery(
+        long createdCommitPos, int protocolIndex, List<(long RecoveryCommitPos, int RewoundBoundary)> windows)
+    {
+        foreach (var (recPos, bound) in windows)
+            if (recPos > createdCommitPos && protocolIndex >= bound)
+                return true;
+        return false;
+    }
+
+    private static void VerifyPartScope(string role, string partKind, string? sourceScope, string messageId)
+    {
+        var expectedScope = (role, partKind) switch
+        {
+            ("System", "text")                     => "project_instructions",
+            ("User", "text")                       => "user_input",
+            ("Assistant", "text")                  => "assistant_text",
+            ("Assistant", "assistant_text_item")   => "assistant_text",
+            ("Assistant", "reasoning")             => "assistant_reasoning",
+            ("Assistant", "opaque_reasoning")      => "protocol_opaque",
+            ("Assistant", "tool_call_declaration") => "tool_arguments",
+            ("Tool", "text")                       => "tool_protocol_result",
+            ("Tool", "tool_result")                => "tool_protocol_result",
+            _ => throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Protocol part '{messageId}' ({partKind}) is incompatible with message role '{role}'.")
+        };
+
+        if (!string.Equals(sourceScope, expectedScope, StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Protocol part '{messageId}' ({role}/{partKind}) has forbidden source_scope '{sourceScope ?? "(null)"}'; expected '{expectedScope}'.");
+    }
+
+    private static void VerifyPartOwner(
+        (string Role, string? RunId, long CreatedCommitPos)                    msgMeta,
+        string                                                                 messageId,
+        int                                                                    partIndex,
+        string                                                                 partKind,
+        string?                                                                partRunId,
+        string?                                                                partInvocationId,
+        string?                                                                phase,
+        string                                                                 contentId,
+        string                                                                 sourceOwnerId,
+        Dictionary<string, (string UserInputContentId, long CreatedCommitPos)> turnInputBindings)
+    {
+        var role          = msgMeta.Role;
+        var expectedMsgPart = $"msg:{messageId}:part:{partIndex}";
+
+        switch (role, partKind)
+        {
+            case ("System", "text") :
+            case ("Assistant", "text") :
+            case ("Assistant", "assistant_text_item") :
+                if (!string.Equals(sourceOwnerId, expectedMsgPart, StringComparison.Ordinal))
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.DataCorruption,
+                        $"Protocol part '{messageId}' ({role}/{partKind}) has invalid source_owner_id '{sourceOwnerId}'; expected '{expectedMsgPart}'.");
+                return;
+
+            case ("User", "text") :
+                if (string.Equals(sourceOwnerId, expectedMsgPart, StringComparison.Ordinal))
+                    return;
+                if (sourceOwnerId.StartsWith("turn:", StringComparison.Ordinal) &&
+                    turnInputBindings.TryGetValue(sourceOwnerId[5..], out var turnBinding) &&
+                    turnBinding.CreatedCommitPos == msgMeta.CreatedCommitPos &&
+                    string.Equals(turnBinding.UserInputContentId, contentId, StringComparison.Ordinal))
+                    return;
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Protocol part '{messageId}' (User/text) has invalid source_owner_id '{sourceOwnerId}'; expected '{expectedMsgPart}' or same-batch turn owner.");
+
+            case ("Assistant", "reasoning") :
+                if (phase is not null &&
+                    phase.StartsWith("r:", StringComparison.Ordinal) &&
+                    phase.Length > 2 &&
+                    string.Equals(sourceOwnerId, $"msg:{messageId}:{phase}", StringComparison.Ordinal))
+                    return;
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Protocol part '{messageId}' (Assistant/reasoning) has invalid source_owner_id '{sourceOwnerId}' for phase '{phase ?? "(null)"}'.");
+
+            case ("Assistant", "opaque_reasoning") :
+                if (phase is not null)
+                {
+                    var groupTag = phase.EndsWith(":null", StringComparison.Ordinal) ? phase[..^5] : phase;
+                    if (groupTag.StartsWith("r:", StringComparison.Ordinal) &&
+                        groupTag.Length > 2 &&
+                        string.Equals(sourceOwnerId, $"msg:{messageId}:o:{groupTag[2..]}", StringComparison.Ordinal))
+                        return;
+                }
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Protocol part '{messageId}' (Assistant/opaque_reasoning) has invalid source_owner_id '{sourceOwnerId}' for phase '{phase ?? "(null)"}'.");
+
+            case ("Tool", "text") :
+            case ("Tool", "tool_result") :
+                if (string.Equals(sourceOwnerId, expectedMsgPart, StringComparison.Ordinal))
+                    return;
+                if (partRunId is not null &&
+                    partInvocationId is not null &&
+                    string.Equals(partRunId, msgMeta.RunId, StringComparison.Ordinal) &&
+                    string.Equals(sourceOwnerId, SessionContentBlobStore.FormatToolInvocationOwner(partRunId, partInvocationId), StringComparison.Ordinal))
+                    return;
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Protocol part '{messageId}' (Tool/{partKind}) has invalid source_owner_id '{sourceOwnerId}'.");
+
+            default :
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.DataCorruption,
+                    $"Protocol part '{messageId}' ({partKind}) is incompatible with message role '{role}'.");
+        }
+    }
+
+    private static void VerifyBlobIntegrity(
+        string sessionId,
+        string sourceScope,
+        string sourceOwnerId,
+        string bodyText,
+        long   byteLength,
+        string sha256,
+        string contentId)
+    {
+        var bytes     = StrictUtf8.GetBytes(bodyText);
+        var actualSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        if (bytes.Length != byteLength || !string.Equals(actualSha, sha256, StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Content blob '{contentId}' failed byte_length or SHA-256 verification.");
+
+        string expectedContentId;
+        try
+        {
+            var scopeEnum = SessionContentBlobStore.ParseScopeName(sourceScope);
+            expectedContentId = SessionContentBlobStore.ComputeDeterministicContentId(
+                sessionId, scopeEnum, sourceOwnerId, actualSha);
+        }
+        catch (SessionStoreDatabaseException ex)
+        {
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Content blob '{contentId}' has invalid scope or owner identity: {ex.Message}", ex);
+        }
+
+        if (!string.Equals(expectedContentId, contentId, StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Content blob '{contentId}' failed deterministic identity verification (scope or owner mismatch).");
+    }
+
+    private static string? TryGetString(JsonElement root, string propertyName) =>
+        root.TryGetProperty(propertyName, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+}
