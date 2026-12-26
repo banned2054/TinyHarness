@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using NUnit.Framework;
 using TinyHarness.Core.Exceptions;
+using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Persistence;
@@ -917,6 +918,381 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(merged.Items.Select(item => item.Text),
                     Is.EqualTo(Enumerable.Range(44 - catalog.EntryCount, catalog.EntryCount).Select(index => $"note {index}")),
                     "合并后仍保留最新记录。");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         真实合成 JSONL 50,001 条：目录驻留仍受 50,000 上限约束（37,501），逻辑总计数为 50,001；
+    ///         通过可重定位分段读取从尾部反遍历到第 1 条再正遍历回第 50,001 条，跨 12,500／12,501 边界无遗漏、无重复、严格有序。
+    ///     </para>
+    ///     <para>
+    ///         On a real synthetic 50,001-entry JSONL log, residency stays capped below 50,000 (37,501) while total
+    ///         logical count is 50,001; relocatable segmented reads traverse tail-to-head and back head-to-tail across
+    ///         the 12,500/12,501 seam with zero gaps, duplicates, or reordering.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_Segmented50001_ReachesEarliestMiddleAndTailForwardAndReverse()
+    {
+        const int totalEntries = 50_001;
+        using var dir       = new TestTempDir();
+        var       sessionId = Guid.NewGuid().ToString("N");
+        var       expectedIds = new List<string>(totalEntries);
+        using (var writer = await CreateWriterAsync(dir.Root, sessionId))
+        {
+            const int batchSize = 500;
+            for (var start = 1; start <= totalEntries; start += batchSize)
+            {
+                var count = Math.Min(batchSize, totalEntries - start + 1);
+                var items = new SessionHistoryItem[count];
+                for (var i = 0; i < count; i++)
+                    items[i] = HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, $"seg-{start + i}");
+                var records = items.Select(item => new SessionLogRecord(
+                    string.Empty, "history",
+                    JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem))).ToArray();
+                var appended = await writer.AppendRecordsAsync(records, TestContext.CurrentContext.CancellationToken);
+                foreach (var rec in appended) expectedIds.Add(rec.Id);
+            }
+        }
+
+        var token   = TestContext.CurrentContext.CancellationToken;
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        Assert.That(catalog!.EntryCount, Is.EqualTo(37_501), "驻留条目数保持 <= 50,000 上限。");
+        Assert.That(catalog.TotalLogicalEntryCount, Is.EqualTo(totalEntries), "逻辑总计数必须为 50,001。");
+        Assert.That(catalog.HasRelocatableEarlier, Is.True);
+        Assert.That(catalog.RelocatableSegmentCount, Is.EqualTo(1));
+
+        // 反向遍历（尾部 -> 12,501/12,500 分段缝 -> 第 1 条）。
+        var reverseSeen = new HashSet<string>(StringComparer.Ordinal);
+        var window = await catalog.ReadSegmentedWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(window.HasLater, Is.False);
+        Assert.That(window.HasEarlier, Is.True);
+        Assert.That(window.Items[^1].Id, Is.EqualTo(expectedIds[^1]));
+        foreach (var item in window.Items) Assert.That(reverseSeen.Add(item.Id), Is.True);
+
+        var prevFirst = window.DisplayPositions[0];
+        var steps = 0;
+        while (window.HasEarlier && steps++ < 400)
+        {
+            window = await catalog.ReadSegmentedWindowAsync(
+                new HistoryWindowRequest(HistoryWindowDirection.Earlier, prevFirst, 200, SessionHistoryReader.MaxPageBytes),
+                token);
+            Assert.That(window.Items, Is.Not.Empty);
+            for (var i = 1; i < window.DisplayPositions.Count; i++)
+                Assert.That(ComparePos(window.DisplayPositions[i - 1], window.DisplayPositions[i]), Is.LessThan(0));
+            Assert.That(ComparePos(window.DisplayPositions[^1], prevFirst), Is.LessThan(0));
+            foreach (var item in window.Items) Assert.That(reverseSeen.Add(item.Id), Is.True);
+            prevFirst = window.DisplayPositions[0];
+        }
+
+        Assert.That(window.HasEarlier, Is.False);
+        Assert.That(window.HasLater, Is.True);
+        Assert.That(window.Items[0].Id, Is.EqualTo(expectedIds[0]), "反向遍历必须抵达第 1 条。");
+        Assert.That(reverseSeen.Count, Is.EqualTo(totalEntries), "反向遍历必须覆盖全部 50,001 条。");
+        Assert.That(reverseSeen.Contains(expectedIds[12_499]), Is.True, "分段缝前第 12,500 条可达。");
+        Assert.That(reverseSeen.Contains(expectedIds[12_500]), Is.True, "分段缝后第 12,501 条可达。");
+        Assert.That(catalog.EntryCount, Is.EqualTo(37_501), "分段读取不得突破驻留上限。");
+
+        // 正向遍历（从第 1 条 -> 12,500/12,501 分段缝 -> 第 50,001 条）。
+        var forwardSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in window.Items) Assert.That(forwardSeen.Add(item.Id), Is.True);
+        var prevLast = window.DisplayPositions[^1];
+        steps = 0;
+        while (window.HasLater && steps++ < 400)
+        {
+            window = await catalog.ReadSegmentedWindowAsync(
+                new HistoryWindowRequest(HistoryWindowDirection.Later, prevLast, 200, SessionHistoryReader.MaxPageBytes),
+                token);
+            Assert.That(window.Items, Is.Not.Empty);
+            for (var i = 1; i < window.DisplayPositions.Count; i++)
+                Assert.That(ComparePos(window.DisplayPositions[i - 1], window.DisplayPositions[i]), Is.LessThan(0));
+            Assert.That(ComparePos(prevLast, window.DisplayPositions[0]), Is.LessThan(0));
+            foreach (var item in window.Items) Assert.That(forwardSeen.Add(item.Id), Is.True);
+            prevLast = window.DisplayPositions[^1];
+        }
+
+        Assert.That(window.HasLater, Is.False);
+        Assert.That(window.HasEarlier, Is.True);
+        Assert.That(window.Items[^1].Id, Is.EqualTo(expectedIds[^1]), "正向遍历必须回到第 50,001 条。");
+        Assert.That(forwardSeen.Count, Is.EqualTo(totalEntries), "正向遍历必须覆盖全部 50,001 条。");
+        Assert.That(catalog.EntryCount, Is.EqualTo(37_501), "正向分段读取不得突破驻留上限。");
+
+        // 核对单 Run 跨 12,500/12,501 分段的组内接口：计数、DescribeRange、FindRunEntryPositionAsync、ReadRunWindowAroundAsync、ReadRunWindowAsync。
+        var runSummary = await catalog.DescribeRunRangeAsync("r-1", null, null, token);
+        Assert.That(runSummary.LogicalCount, Is.EqualTo(totalEntries), "单 Run 跨段逻辑计数必须为 50,001。");
+        Assert.That(catalog.DescribeRange(runSummary.First!.Value.Sequence, runSummary.First.Value.RecordIndex,
+                                          runSummary.Last!.Value.Sequence, runSummary.Last.Value.RecordIndex),
+                    Is.EqualTo((false, false)), "完整逻辑起止应精确报出无更早、无更晚。");
+
+        var earliestPos = await catalog.FindRunEntryPositionAsync("r-1", expectedIds[0], token);
+        Assert.That(earliestPos, Is.Not.Null, "必须能跨分段异步定位第 1 条。");
+        Assert.That(catalog.DescribeRange(earliestPos!.Value.Sequence, earliestPos.Value.RecordIndex,
+                                          earliestPos.Value.Sequence, earliestPos.Value.RecordIndex),
+                    Is.EqualTo((false, true)), "第 1 条位置不得误报仍有更早记录。");
+
+        var aroundEarliest = await catalog.ReadRunWindowAroundAsync("r-1", expectedIds[0], 10,
+                                                                    SessionHistoryReader.MaxPageBytes, token);
+        Assert.That(aroundEarliest, Is.Not.Null);
+        Assert.That(aroundEarliest!.Items.Any(i => i.Id == expectedIds[0]), Is.True);
+        Assert.That(aroundEarliest.HasEarlier, Is.False);
+        Assert.That(aroundEarliest.HasLater, Is.True);
+
+        var aroundSeam = await catalog.ReadRunWindowAroundAsync("r-1", expectedIds[12_499], 10,
+                                                                SessionHistoryReader.MaxPageBytes, token);
+        Assert.That(aroundSeam, Is.Not.Null);
+        Assert.That(aroundSeam!.Items.Any(i => i.Id == expectedIds[12_499]), Is.True);
+        Assert.That(aroundSeam.Items.Any(i => i.Id == expectedIds[12_500]), Is.True, "跨分段缝按键定位应同时包含 12,500 与 12,501。");
+        Assert.That(aroundSeam.HasEarlier, Is.True);
+        Assert.That(aroundSeam.HasLater, Is.True);
+
+        var runTail = await catalog.ReadRunWindowAsync(
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(runTail.Items[^1].Id, Is.EqualTo(expectedIds[^1]));
+        Assert.That(runTail.HasLater, Is.False);
+        Assert.That(runTail.HasEarlier, Is.True);
+        var runEarlier = await catalog.ReadRunWindowAsync(
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Earlier, earliestPos, 10, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(runEarlier.Items, Is.Empty, "最早行之前不应再读出更早记录。");
+        Assert.That(runEarlier.HasEarlier, Is.False);
+
+        static int ComparePos((long Sequence, int RecordIndex) left, (long Sequence, int RecordIndex) right)
+        {
+            var seq = left.Sequence.CompareTo(right.Sequence);
+            return seq != 0 ? seq : left.RecordIndex.CompareTo(right.RecordIndex);
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         缩小目录驻留上限使分段数超过 64 并触发最老段合并后，物化缓存仍严格不超过单块上限，
+    ///         且单 Run 的计数、定位、环绕读取与正反遍历保持完整可达并精确识别首尾边界。
+    ///     </para>
+    ///     <para>
+    ///         Under a shrunk catalog cap that forces more than 64 segments to merge into the oldest slot, segment
+    ///         materialization stays strictly bounded to the cap while single-run counts, lookup, around-key reads, and
+    ///         bidirectional traversal remain complete and exact at both ends.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_ShrunkCap_MergedSegmentsStayBounded_AndSingleRunStaysExact()
+    {
+        const int cap = 40;
+        const int totalEntries = 900;
+        using var dir = new TestTempDir();
+        var sessionId = Guid.NewGuid().ToString("N");
+        var expectedIds = new List<string>(totalEntries);
+        var expectedLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
+        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        {
+            var session = new ChatSession(sessionId, dir.Root,
+                                          new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                                   ChatApiKind.ChatCompletions));
+            var turn = new SessionTurn("t-1", "Shrunk cap run", DateTimeOffset.UtcNow);
+            var run  = new SessionRun("r-1", sessionId, turn.Id, DateTimeOffset.UtcNow);
+            session.AddTurn(turn);
+            turn.AddRun(run);
+            var intentRecords = new List<ToolCallRecord>();
+            for (var toolNum = 1; toolNum <= totalEntries / 20; toolNum++)
+            {
+                intentRecords.Add(new ToolCallRecord
+                {
+                    CallId       = $"call-{toolNum}",
+                    InvocationId = $"inv-{toolNum}",
+                    ToolName     = "read_file",
+                    Capability   = "fs.read",
+                    SideEffects  = true,
+                    Summary      = $"tool {toolNum}",
+                    State        = ToolCallExecutionState.UnknownResult
+                });
+            }
+            run.RecordExecutionIntent(intentRecords.ToArray());
+            await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
+
+            // 每批 10 条（小于 cap/4=10 附近的合并粒度）以产生远超 64 次的淘汰与合并。
+            for (var start = 1; start <= totalEntries; start += 10)
+            {
+                var records = new SessionLogRecord[10];
+                for (var i = 0; i < 10; i++)
+                {
+                    var idx = start + i;
+                    SessionHistoryItem item;
+                    if (idx % 20 == 0)
+                    {
+                        var toolNum = idx / 20;
+                        var callId  = $"call-{toolNum}";
+                        var invId   = $"inv-{toolNum}";
+                        item = new SessionHistoryItem
+                        {
+                            Id = string.Empty, SessionId = sessionId, TurnId = "t-1", RunId = "r-1",
+                            Kind = SessionHistoryKind.Tool, CallId = callId, InvocationId = invId,
+                            ToolName = "read_file", Capability = "fs.read", Summary = $"tool {toolNum}",
+                            State = "ConfirmedResult", Succeeded = true
+                        };
+                        expectedLogicalKeys.Add($"r-1:{invId}");
+                    }
+                    else
+                    {
+                        item = HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, $"proc-{idx}");
+                    }
+
+                    records[i] = new SessionLogRecord(
+                        string.Empty, "history",
+                        JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+                }
+
+                var appended = await writer.AppendRecordsAsync(records, TestContext.CurrentContext.CancellationToken);
+                for (var i = 0; i < appended.Count; i++)
+                {
+                    expectedIds.Add(appended[i].Id);
+                    var idx = start + i;
+                    if (idx % 20 != 0) expectedLogicalKeys.Add(appended[i].Id);
+                }
+            }
+        }
+
+        var token = TestContext.CurrentContext.CancellationToken;
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        await catalog!.TestRebuildWithEntryCapAsync(cap, token);
+
+        Assert.That(catalog.EntryCount, Is.LessThanOrEqualTo(cap));
+        Assert.That(catalog.RelocatableSegmentCount, Is.LessThanOrEqualTo(64));
+        Assert.That(catalog.TotalLogicalEntryCount, Is.EqualTo(totalEntries));
+
+        var summary = await catalog.DescribeRunRangeAsync("r-1", null, null, token);
+        Assert.That(summary.LogicalCount, Is.EqualTo(expectedLogicalKeys.Count), "跨合并段工具去重后的逻辑计数必须精确。");
+        Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap), "合并最老段后物化缓存不得突破 cap。");
+
+        // 从尾部反遍历到最早，再正遍历回尾部。
+        var reverseIds = new HashSet<string>(StringComparer.Ordinal);
+        var window = await catalog.ReadRunWindowAsync(
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 25, SessionHistoryReader.MaxPageBytes), token);
+        Assert.That(window.HasLater, Is.False);
+        foreach (var item in window.Items) reverseIds.Add(item.Id);
+        Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap));
+
+        var steps = 0;
+        while (window.HasEarlier && steps++ < 100)
+        {
+            window = await catalog.ReadRunWindowAsync(
+                "r-1",
+                new HistoryWindowRequest(HistoryWindowDirection.Earlier, window.DisplayPositions[0], 25,
+                                         SessionHistoryReader.MaxPageBytes),
+                token);
+            Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap), "反向穿过合并段时单块缓存不得突破 cap。");
+            foreach (var item in window.Items) Assert.That(reverseIds.Add(item.Id), Is.True);
+        }
+
+        Assert.That(window.HasEarlier, Is.False, "抵达第 1 条后必须精确停止。");
+        Assert.That(window.HasLater, Is.True);
+        Assert.That(window.Items[0].Id, Is.EqualTo(expectedIds[0]));
+        Assert.That(reverseIds.Count, Is.EqualTo(totalEntries));
+
+        var forwardIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in window.Items) forwardIds.Add(item.Id);
+        steps = 0;
+        while (window.HasLater && steps++ < 100)
+        {
+            window = await catalog.ReadRunWindowAsync(
+                "r-1",
+                new HistoryWindowRequest(HistoryWindowDirection.Later, window.DisplayPositions[^1], 25,
+                                         SessionHistoryReader.MaxPageBytes),
+                token);
+            Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap), "正向穿过合并段时单块缓存不得突破 cap。");
+            foreach (var item in window.Items) Assert.That(forwardIds.Add(item.Id), Is.True);
+        }
+
+        Assert.That(window.HasLater, Is.False);
+        Assert.That(window.HasEarlier, Is.True);
+        Assert.That(window.Items[^1].Id, Is.EqualTo(expectedIds[^1]));
+        Assert.That(forwardIds.Count, Is.EqualTo(totalEntries));
+
+        // 验证合并最老段内最早条目与跨段工具键可精确重定位。
+        var earliestTool = await catalog.ReadRunWindowAroundAsync("r-1", "r-1:inv-1", 10,
+                                                                  SessionHistoryReader.MaxPageBytes, token);
+        Assert.That(earliestTool, Is.Not.Null);
+        Assert.That(earliestTool!.Items.Any(i => i.InvocationId == "inv-1"), Is.True);
+        Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap));
+        Assert.That(await catalog.FindRunEntryPositionAsync("r-1", expectedIds[0], token), Is.Not.Null);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         混合多段且单页包含超过 64 个 Run 时，批量摘要接口单次遍历所有相关分段即可完成全部 Run 计算，
+    ///         不按 Run 数放大读盘，且本批全部 70 个 Run 均保留于不可变快照中不退化。
+    ///     </para>
+    ///     <para>
+    ///         With multiple mixed segments and more than 64 distinct runs on one page, batch summary loading scans
+    ///         each relevant segment in a single pass without per-run amplification and retains all 70 runs in the
+    ///         immutable snapshot without eviction degradation.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_BatchRunSummaries_SinglePassAcrossMixedSegments_AndRetainsAllAbove64Runs()
+    {
+        const int cap = 40;
+        const int runCount = 70;
+        const int itemsPerRun = 4; // 70 * 4 = 280 条，缩 cap=40 后产生多个混合段。
+        using var dir = new TestTempDir();
+        var sessionId = Guid.NewGuid().ToString("N");
+        var allRunIds = Enumerable.Range(1, runCount).Select(i => $"run-{i:D2}").ToArray();
+        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        {
+            var session = new ChatSession(sessionId, dir.Root,
+                                          new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                                   ChatApiKind.ChatCompletions));
+            for (var r = 1; r <= runCount; r++)
+            {
+                var turn = new SessionTurn($"turn-{r:D2}", $"Turn {r}", DateTimeOffset.UtcNow);
+                var run  = new SessionRun($"run-{r:D2}", sessionId, turn.Id, DateTimeOffset.UtcNow);
+                session.AddTurn(turn);
+                turn.AddRun(run);
+            }
+            await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
+
+            // 交错写入，确保每个分段都是混合多个 Run 的分段。
+            for (var round = 1; round <= itemsPerRun; round++)
+            {
+                var records = new SessionLogRecord[runCount];
+                for (var r = 1; r <= runCount; r++)
+                {
+                    var item = HistoryItem(sessionId, $"turn-{r:D2}", $"run-{r:D2}",
+                                           SessionHistoryKind.Process, $"r{r:D2}-step{round}");
+                    records[r - 1] = new SessionLogRecord(
+                        string.Empty, "history",
+                        JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
+                }
+
+                await writer.AppendRecordsAsync(records, TestContext.CurrentContext.CancellationToken);
+            }
+        }
+
+        var token = TestContext.CurrentContext.CancellationToken;
+        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        TestAssert.NotNull(catalog);
+        await catalog!.TestRebuildWithEntryCapAsync(cap, token);
+        Assert.That(catalog.RelocatableSegmentCount, Is.GreaterThanOrEqualTo(2), "必须产生至少两个混合分段。");
+
+        var expectedLoads = catalog.RelocatableSegmentCount;
+        var beforeLoads   = catalog.SegmentChunkLoadCount;
+        await catalog.EnsureRunRangeSummariesAsync(allRunIds, token);
+        var loadsAfterFirst = catalog.SegmentChunkLoadCount - beforeLoads;
+        Assert.That(loadsAfterFirst, Is.LessThanOrEqualTo(expectedLoads * 2),
+                    "批量摘要必须单次遍历混合分段，不得按 70 个 Run 重复读盘放大。");
+
+        // 再次请求全部 70 个 Run：本批 70 个均已保留于不可变快照，不得发生淘汰退化或再次读盘。
+        var beforeSecond = catalog.SegmentChunkLoadCount;
+        await catalog.EnsureRunRangeSummariesAsync(allRunIds, token);
+        Assert.That(catalog.SegmentChunkLoadCount - beforeSecond, Is.EqualTo(0),
+                    "全部 70 个 Run 摘要必须留在不可变快照中，二次请求不得再次读盘。");
+
+        foreach (var runId in allRunIds)
+        {
+            var range = catalog.DescribeRunRange(runId, null, null);
+            Assert.That(range.LogicalCount, Is.EqualTo(itemsPerRun), $"Run {runId} 的跨段逻辑计数必须精确为 {itemsPerRun}。");
+        }
     }
 
     /// <summary>
