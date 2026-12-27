@@ -50,6 +50,28 @@ public sealed class DesktopBottomFollowTests
     }
 
     [Test]
+    public void WheelUpWithoutMovementKeepsShortTimelineFollowing()
+    {
+        Run(window =>
+        {
+            var t = BuildTimeline(window, headerHeight: 0, tailHeight: 0);
+            var panel = (StackPanel)t.Viewer.Content!;
+            Assert.That(panel.Children.Sum(child => child.Bounds.Height), Is.LessThan(t.Viewer.Viewport.Height));
+            Assert.That(Bottom(t.Viewer), Is.Zero);
+            Wheel(window, t.Viewer, 1);
+            Assert.That(t.Viewer.Offset.Y, Is.Zero);
+            AppendBottom(window, t, 500);
+            Assert.That(Bottom(t.Viewer), Is.Positive);
+            Assert.That(t.Viewer.Offset.Y, Is.EqualTo(Bottom(t.Viewer)).Within(1));
+            Wheel(window, t.Viewer, 1);
+            var reading = t.Viewer.Offset.Y;
+            Assert.That(reading, Is.LessThan(Bottom(t.Viewer) - 1));
+            AppendBottom(window, t, 500);
+            Assert.That(t.Viewer.Offset.Y, Is.EqualTo(reading).Within(1));
+        });
+    }
+
+    [Test]
     public void WheelUpPausesFollowingAndWheelDownRestoresIt()
     {
         Run(window =>

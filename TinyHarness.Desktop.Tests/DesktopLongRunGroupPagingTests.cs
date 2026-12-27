@@ -105,9 +105,7 @@ public sealed class DesktopLongRunGroupPagingTests
     private static readonly SessionModelIdentity Model =
         new("offline", "https://offline.invalid/v1", ChatApiKind.ChatCompletions);
 
-    private static readonly Lazy<HeadlessUnitTestSession> HeadlessSession = new(
-        () => HeadlessUnitTestSession.StartNew(typeof(DesktopBottomFollowTests.HeadlessApp)),
-        LazyThreadSafetyMode.ExecutionAndPublication);
+    private static Lazy<HeadlessUnitTestSession> HeadlessSession => DesktopCollapsedVisualTreeTests.SharedSession;
 
     /// <summary>
     ///     <para>
@@ -850,6 +848,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     var groupABeforeFirst = groupA.MountedFirstPosition;
                     // 滚动进入 Group A 顶部附近（Group B 仍在下方视口外）。
                     viewer.Offset = new Vector(0, Math.Max(0, groupATopFromContent + 400));
+                    Wheel(window, viewer, 1);
                     window.UpdateLayout();
                     Dispatcher.UIThread.RunJobs();
 
@@ -921,12 +920,15 @@ public sealed class DesktopLongRunGroupPagingTests
                     Assert.That(groupAEnd, Is.Not.Null);
                     var groupAEndPoint   = groupAEnd!.TranslatePoint(default, viewer);
                     Assert.That(groupAEndPoint, Is.Not.Null);
-                    var measuredHeight = groupAEnd!.Bounds.Height;
+                    var rows = groupAEnd!.GetVisualDescendants().OfType<ProcessRowsPresenter>().Single();
+                    // 扣除未实现行首次测量产生的估高修正，单独校验正文占位守恒。
+                    var measuredHeight = groupAEnd!.Bounds.Height - rows.MeasurementDelta;
                     Assert.That(groupAEnd.GetVisualDescendants().OfType<Border>()
                                          .Any(b => Math.Abs(b.Bounds.Height - reservedTail) <= 1), Is.True);
                     var localBottomTarget = Math.Max(0, viewer.Offset.Y + groupAEndPoint!.Value.Y +
                                                         groupAEnd!.Bounds.Height - viewer.Viewport.Height + 10);
                     viewer.Offset = new Vector(0, localBottomTarget);
+                    Wheel(window, viewer, -1);
                     window.UpdateLayout();
                     Dispatcher.UIThread.RunJobs();
                     PumpUntil(window, () => page.HistoryPumpCompletion.IsCompleted, TimeSpan.FromSeconds(10), layoutEachTick: false);
@@ -945,7 +947,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     Assert.That(resets, Is.Zero, "双向滑动窗口不能重置整组展示集合。");
                     Assert.That(groupA.EarlierSpacerHeight, Is.GreaterThan(0));
                     Assert.That(groupA.LaterSpacerHeight, Is.LessThan(reservedTail));
-                    Assert.That(groupAEnd.Bounds.Height, Is.EqualTo(measuredHeight).Within(1),
+                    Assert.That(groupAEnd.Bounds.Height - rows.MeasurementDelta, Is.EqualTo(measuredHeight).Within(1),
                                 "已测量的同一段内容往返翻页后应保持滚动空间。");
                     Assert.That(groupB.MountedFirstPosition, Is.EqualTo(groupBInitialFirst),
                                 "双向补读 Group A 期间，视口外的 Group B 仍保持不动。");
@@ -2064,6 +2066,116 @@ public sealed class DesktopLongRunGroupPagingTests
         }
     }
 
+    [TestCase(1)]
+    [TestCase(20)]
+    public async Task RealWindowRoundTrips(int runs)
+    {
+        var root = CreateTempRoot("th-m5-window");
+        try
+        {
+            var store = CreateStoreRoot(root);
+            var id = Guid.NewGuid().ToString("N");
+            var records = await SeedSingleRunProcessAsync(store, id, 2000, 12, runs);
+            var expected = records.Select(entry => entry.Id).ToArray();
+            var positions = records.ToDictionary(entry => entry.Id, entry => entry.DisplayPos - 1);
+            await using var manager = new DesktopSessionManager();
+            var page = CreatePage(manager, store, root, id);
+            var limit = runs == 1 ? 200 : 60;
+            page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = limit };
+            page.IsSelected = true;
+            await page.EnsureHistoryLoadedAsync();
+            await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+            await HeadlessSession.Value.Dispatch(() =>
+            {
+                var viewer = CreateRealTimelineViewer(page);
+                var window = new Window { Width = 800, Height = 480, Content = viewer };
+                window.Show();
+                try
+                {
+                    var groups = page.Items.OfType<ProcessGroupItemViewModel>().ToArray();
+                    Assert.That(groups.Length, Is.EqualTo(runs));
+                    void Settle()
+                    {
+                        window.UpdateLayout();
+                        Dispatcher.UIThread.RunJobs();
+                        PumpUntil(window, () => page.HistoryPumpCompletion.IsCompleted, TimeSpan.FromSeconds(10));
+                        Assert.That(page.HistoryPumpCompletion.IsCompletedSuccessfully, Is.True);
+                        window.UpdateLayout();
+                        Dispatcher.UIThread.RunJobs();
+                    }
+
+                    for (var cycle = 0; cycle < 10; cycle++)
+                    {
+                        foreach (var group in groups) group.ToggleCommand.Execute(null);
+                        Settle();
+                        Assert.That(viewer.GetVisualDescendants().OfType<ProcessRowsPresenter>().Count(), Is.EqualTo(runs));
+                        if (cycle == 9) break;
+                        foreach (var group in groups) group.ToggleCommand.Execute(null);
+                        Settle();
+                        Assert.That(viewer.GetVisualDescendants().OfType<ProcessRowsPresenter>(), Is.Empty);
+                    }
+
+                    for (var i = 0; i < 10; i++)
+                    {
+                        viewer.Offset = new Vector(0, viewer.Extent.Height);
+                        Wheel(window, viewer, -1);
+                        Settle();
+                        if (!groups[^1].HasLaterItems && viewer.Offset.Y >= viewer.Extent.Height - viewer.Viewport.Height - 1) break;
+                    }
+                    for (var leg = 0; leg < 6; leg++)
+                    {
+                        var reverse = leg % 2 == 0;
+                        var revision = -1;
+                        var ordered = new List<string>();
+                        for (var step = 0; step < 340 && ordered.Count < expected.Length; step++)
+                        {
+                            var rows = viewer.GetVisualDescendants().OfType<MessageView>()
+                                .Select(view => ((MessageItemViewModel)view.DataContext!).Id).ToArray();
+                            Assert.That(rows.Length, Is.InRange(1, 99));
+                            Assert.That(groups.Sum(g => g.Items.OfType<MessageItemViewModel>().Count(m => m.HasMarkdownBuilder)),
+                                        Is.LessThanOrEqualTo(rows.Length));
+                            if (revision != page.GroupWindowRevision)
+                            {
+                                revision = page.GroupWindowRevision;
+                                foreach (var group in groups)
+                                {
+                                    var resident = group.Items.Cast<MessageItemViewModel>().Select(m => m.Id).ToArray();
+                                    Assert.That(resident.Length, Is.InRange(1, limit));
+                                    Assert.That(resident, Is.EqualTo(expected.AsSpan(positions[resident[0]], resident.Length).ToArray()));
+                                }
+                            }
+                            // 预实现范围会重叠。每个快照先独立检查严格顺序，再拼接尚未经过的连续部分。
+                            for (var i = 1; i < rows.Length; i++)
+                                Assert.That(positions[rows[i]], Is.GreaterThan(positions[rows[i - 1]]));
+                            if (reverse) Array.Reverse(rows);
+                            for (var i = 0; i < rows.Length; i++)
+                            {
+                                var index = positions[rows[i]];
+                                var next = reverse ? expected.Length - ordered.Count - 1 : ordered.Count;
+                                if (reverse ? index > next : index < next) continue;
+                                if (index != next) break;
+                                ordered.Add(rows[i]);
+                            }
+                            Assert.That(groups.Max(g => g.Items.Count), Is.LessThanOrEqualTo(limit));
+                            if (ordered.Count == expected.Length) break;
+                            var presenter = viewer.GetVisualDescendants().OfType<ScrollContentPresenter>().First();
+                            var pointer = new Avalonia.Input.Pointer(Avalonia.Input.Pointer.GetNextFreeId(), PointerType.Mouse, true);
+                            presenter.RaiseEvent(new PointerWheelEventArgs(presenter, pointer, window, default, 0, default,
+                                KeyModifiers.None, new Vector(0, reverse ? 9 : -9)));
+                            Settle();
+                        }
+                        Assert.That(ordered.Count, Is.EqualTo(2000), $"leg={leg}, offset={viewer.Offset.Y}, extent={viewer.Extent.Height}");
+                        if (reverse) ordered.Reverse();
+                        Assert.That(ordered, Is.EqualTo(expected));
+                    }
+                    return true;
+                }
+                finally { window.Close(); }
+            }, CancellationToken.None);
+        }
+        finally { TryDelete(root); }
+    }
+
     private static BottomFollowScrollViewer CreateRealTimelineViewer(SessionViewModel page)
     {
         var itemsControl = new ItemsControl
@@ -2275,7 +2387,7 @@ public sealed class DesktopLongRunGroupPagingTests
         };
 
     private static async Task<List<ExpectedEntry>> SeedSingleRunProcessAsync(
-        string storeRoot, string sessionId, int totalItems, int bodyLength)
+        string storeRoot, string sessionId, int totalItems, int bodyLength, int runs = 1)
     {
         var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
         var context = new ConversationContext();
@@ -2284,6 +2396,8 @@ public sealed class DesktopLongRunGroupPagingTests
         var run  = new SessionRun("run-1", sessionId, turn.Id, FixedUtc);
         session.AddTurn(turn);
         turn.AddRun(run);
+        for (var i = 2; i <= runs; i++)
+            turn.AddRun(new SessionRun($"run-{i}", sessionId, turn.Id, FixedUtc));
 
         var pad = new string('a', bodyLength);
         using var writer = new SessionStoreWriter(storeRoot, sessionId);
@@ -2294,17 +2408,22 @@ public sealed class DesktopLongRunGroupPagingTests
         {
             var item = new SessionHistoryItem
             {
-                Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
+                Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = $"run-{1 + (i - 1) * runs / totalItems}",
                 Kind = SessionHistoryKind.Process, Text = $"Step {i}: {pad}"
             };
             batch.Add(new SessionLogRecord(string.Empty, "history",
                 JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem)));
         }
 
-        var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
-        return appended
-            .Select((rec, idx) => new ExpectedEntry(idx + 1, rec.Id, SessionHistoryKind.Process, run.Id, null, null, null, false))
-            .ToList();
+        var expected = new List<ExpectedEntry>();
+        foreach (var chunk in batch.Chunk(totalItems / runs))
+        {
+            var appended = await writer.AppendRecordsAsync(chunk, CancellationToken.None);
+            foreach (var rec in appended)
+                expected.Add(new ExpectedEntry(expected.Count + 1, rec.Id, SessionHistoryKind.Process,
+                    $"run-{1 + expected.Count * runs / totalItems}", null, null, null, false));
+        }
+        return expected;
     }
 
     private static async Task<List<ExpectedEntry>> SeedSingleRunExactBytesAsync(

@@ -25,8 +25,39 @@ namespace TinyHarness.Desktop.Tests;
 [NonParallelizable]
 public sealed class DesktopCollapsedVisualTreeTests
 {
-    private static readonly Lazy<HeadlessUnitTestSession> SharedSession = new(
+    internal static readonly Lazy<HeadlessUnitTestSession> SharedSession = new(
         () => HeadlessUnitTestSession.StartNew(typeof(HeadlessApp)), LazyThreadSafetyMode.ExecutionAndPublication);
+
+    [Test]
+    public Task LastRendererReleasesBuilderAndReattachmentReplaysExactText() => Run(window =>
+    {
+        var message = MessageItemViewModel.CreateStreaming();
+        var panel = new StackPanel();
+        window.Content = panel;
+        var first = new MessageView { DataContext = message };
+        var second = new MessageView { DataContext = message };
+        panel.Children.Add(first);
+        panel.Children.Add(second);
+        Layout(window);
+        message.AppendText("first");
+        Layout(window);
+        var old = Descendants<LiveMarkdown.Avalonia.MarkdownRenderer>(window).First();
+        Assert.That(old.MarkdownBuilder!.ToString(), Is.EqualTo("first"));
+        panel.Children.Remove(first);
+        Layout(window);
+        Assert.That(old.MarkdownBuilder, Is.Null);
+        Assert.That(message.HasMarkdownBuilder, Is.True);
+        panel.Children.Clear();
+        Layout(window);
+        Assert.That(message.HasMarkdownBuilder, Is.False);
+        message.AppendText("-unmounted");
+        Assert.That(message.HasMarkdownBuilder, Is.False);
+        panel.Children.Add(first);
+        Layout(window);
+        message.AppendText("-again");
+        var renderer = Descendants<LiveMarkdown.Avalonia.MarkdownRenderer>(window).Single();
+        Assert.That(renderer.MarkdownBuilder!.ToString(), Is.EqualTo("first-unmounted-again"));
+    });
 
     [Test]
     public Task CollapsedProcessGroupInstantiatesNoSegmentOrRendererAndReleasesOnCollapse() =>
@@ -817,13 +848,19 @@ public sealed class DesktopCollapsedVisualTreeTests
         public Control? Build(object? param) => new ProcessSegmentView();
     }
 
-    private static Task Run(Action<Window> body) => SharedSession.Value.Dispatch(() =>
+    internal static Task Run(Action<Window> body) => RunAsync(window =>
+    {
+        body(window);
+        return Task.CompletedTask;
+    });
+
+    internal static Task RunAsync(Func<Window, Task> body) => SharedSession.Value.Dispatch(async () =>
     {
         var window = new Window { Width = 640, Height = 480 };
         window.Show();
         try
         {
-            body(window);
+            await body(window);
             return true;
         }
         finally

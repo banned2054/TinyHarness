@@ -38,6 +38,23 @@ public sealed class DesktopHistoryTraceTests
     }
 
     [Test]
+    public void VisualWindowContainsOnlyNumericResidency()
+    {
+        Assert.That(HistoryTrace.Enabled, Is.False);
+        using var temp = new TestTempDir();
+        using (var trace = HistoryTrace.Open(temp.Root)!)
+            trace.Enqueue(new TraceEvent(TraceKind.VisualWindow, Count: 400, Mounted: 17, Headers: 1,
+                                         Renderers: 5, Builders: 4, Created: 40, Removed: 23));
+        using var entry = JsonDocument.Parse(File.ReadLines(Directory.GetFiles(temp.Root).Single()).First());
+        var root = entry.RootElement;
+        Assert.That(root.GetProperty("mounted").GetInt32(), Is.EqualTo(17));
+        Assert.That(root.GetProperty("builders").GetInt32(), Is.EqualTo(4));
+        Assert.That(root.GetProperty("renderers").GetInt32(), Is.EqualTo(5));
+        Assert.That(root.GetProperty("headers").GetInt32(), Is.EqualTo(1));
+        Assert.That(root.GetProperty("blocks").GetInt32(), Is.Zero);
+    }
+
+    [Test]
     public void IoFailureDoesNotEscapeShutdown()
     {
         var trace = new HistoryTrace(new FailingStream());
@@ -109,6 +126,9 @@ public sealed class DesktopHistoryTraceTests
         try
         {
             var events = entries.Select(d => d.RootElement).ToArray();
+            Assert.That(events[^1].GetProperty("count").GetInt32(), Is.Zero);
+            Assert.That(events[^1].GetProperty("event").GetString(), Is.EqualTo("Summary"));
+            Assert.That(events.All(e => e.TryGetProperty("anchor_error", out _)), Is.True);
             foreach (var kind in new[] { "Selection", "Catalog", "Page", "Projection", "FirstPage", "Fresh", "FirstLayout", "StableLayout", "Scroll" })
                 Assert.That(events.Any(e => e.GetProperty("event").GetString() == kind), Is.True, kind);
             Assert.That(events.Where(e => e.GetProperty("event").GetString() is "Page" or "Catalog")
