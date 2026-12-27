@@ -133,7 +133,7 @@ internal sealed record RunHistoryRange(
 ///         it and rebuilds with bounded scans.
 ///     </para>
 /// </summary>
-internal sealed class SessionHistoryCatalog
+internal sealed partial class SessionHistoryCatalog
 {
     /// <summary>
     ///     <para>
@@ -205,7 +205,7 @@ internal sealed class SessionHistoryCatalog
     ///     <para>是否存在可通过有界分段按需重定位补读的较早记录。</para>
     ///     <para>Whether earlier records outside the resident entry cap remain readable through relocatable segments.</para>
     /// </summary>
-    internal bool HasRelocatableEarlier => _earlierSegments.Count > 0;
+    internal bool HasRelocatableEarlier => _earlierSegments.Count > 0 || _partialContent;
 
     /// <summary>
     ///     <para>当前保留的可重定位较早分段数（有界，最多 <see cref="MaxRelocatableSegments" />）。</para>
@@ -314,6 +314,11 @@ internal sealed class SessionHistoryCatalog
     /// </summary>
     internal async Task EnsureFreshAsync(CancellationToken cancellationToken)
     {
+        if (_contentDatabase is not null)
+        {
+            await RefreshContentAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -547,7 +552,9 @@ internal sealed class SessionHistoryCatalog
     ///     <para>Thrown when the session was deleted, the catalog snapshot is invalid, or the file changed during the read.</para>
     /// </exception>
     internal async Task<HistoryWindow> ReadWindowAsync(HistoryWindowRequest request, CancellationToken cancellationToken) =>
-        await ReadWindowCoreAsync(request, predicate: null, cancellationToken).ConfigureAwait(false);
+        _contentDatabase is null
+            ? await ReadWindowCoreAsync(request, predicate: null, cancellationToken).ConfigureAwait(false)
+            : await ReadContentWindowAsync(request, null, null, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     ///     <para>
@@ -571,6 +578,8 @@ internal sealed class SessionHistoryCatalog
         HistoryWindowRequest request, Func<SessionCatalogEntry, bool>? predicate, string? runId,
         CancellationToken cancellationToken)
     {
+        if (_contentDatabase is not null)
+            return await ReadContentWindowAsync(request, runId, null, cancellationToken).ConfigureAwait(false);
         if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(request),
                                                   $"Window item budget must be between 1 and {SessionHistoryReader.MaxPageItems}.");
@@ -1338,6 +1347,9 @@ internal sealed class SessionHistoryCatalog
     internal async Task<HistoryWindow?> ReadRunWindowAroundAsync(
         string runId, string stableKey, int maxItems, int maxBytes, CancellationToken cancellationToken)
     {
+        if (_contentDatabase is not null)
+            return await ReadContentWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, maxItems, maxBytes),
+                                                runId, stableKey, cancellationToken).ConfigureAwait(false);
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
         ArgumentException.ThrowIfNullOrWhiteSpace(stableKey);
         if (maxItems is < 1 or > SessionHistoryReader.MaxPageItems)
@@ -1736,6 +1748,11 @@ internal sealed class SessionHistoryCatalog
     internal async Task EnsureRunRangeSummariesAsync(IReadOnlyCollection<string> runIds, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(runIds);
+        if (_contentDatabase is not null)
+        {
+            await EnsureContentRunRangesAsync(runIds, cancellationToken).ConfigureAwait(false);
+            return;
+        }
         if (runIds.Count == 0 || _earlierSegments.Count == 0) return;
 
         var currentVersion = Volatile.Read(ref _version);
@@ -2025,6 +2042,16 @@ internal sealed class SessionHistoryCatalog
     internal bool TryGetExactRunRange(string runId, (long Sequence, int RecordIndex)? first,
                                       (long Sequence, int RecordIndex)? last, out RunHistoryRange range)
     {
+        if (_contentDatabase is not null && _partialContent)
+        {
+            if (_contentRanges.TryGetValue(runId, out var contentRange))
+            {
+                range = BuildRangeFromSummary(contentRange, first, last);
+                return true;
+            }
+            range = null!;
+            return false;
+        }
         if (_earlierSegments.Count == 0)
         {
             range = DescribeRunRange(runId, first, last);
@@ -2060,6 +2087,8 @@ internal sealed class SessionHistoryCatalog
     internal RunHistoryRange DescribeRunRange(string runId, (long Sequence, int RecordIndex)? first,
                                               (long Sequence, int RecordIndex)? last)
     {
+        if (_contentRanges.TryGetValue(runId, out var contentRange))
+            return BuildRangeFromSummary(contentRange, first, last);
         if (_earlierSegments.Count > 0 &&
             Volatile.Read(ref _runSummarySnapshot) is { } summarySnapshot &&
             summarySnapshot.Version == Volatile.Read(ref _version) &&
@@ -2126,7 +2155,8 @@ internal sealed class SessionHistoryCatalog
                                                             long lastSequence, int lastRecordIndex)
     {
         var entries = _entries;
-        var hasEarlier = LowerBound(entries, firstSequence, firstRecordIndex) > 0 ||
+        var hasEarlier = (_contentFirst is { } head && head.CompareTo((firstSequence, firstRecordIndex)) < 0) ||
+                         LowerBound(entries, firstSequence, firstRecordIndex) > 0 ||
                          (_earlierSegments.Count > 0 &&
                           Compare(_earlierSegments[0].StartSequence, _earlierSegments[0].StartRecordIndex,
                                   firstSequence, firstRecordIndex) < 0);
@@ -2149,6 +2179,7 @@ internal sealed class SessionHistoryCatalog
     /// </summary>
     internal bool AreEarlierSegmentsOwnedBy(long firstSequence, int firstRecordIndex, IReadOnlySet<string> ownedRuns)
     {
+        if (_partialContent) return false;
         if (_earlierSegments.Count == 0) return true;
         foreach (var seg in _earlierSegments)
         {
