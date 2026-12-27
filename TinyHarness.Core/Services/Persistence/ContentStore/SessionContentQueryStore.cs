@@ -411,6 +411,7 @@ internal static class SessionContentQueryStore
         ValidateScope(scope);
         using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
         var readTx = tx ?? ownedTx;
+        storeEpoch = SessionContentStoreEpoch.Read(connection, readTx, storeEpoch);
         EnsureSessionReadable(connection, readTx, sessionId);
         if (selectionGeneration != activeSelectionGeneration)
             throw new SessionContentStoreException(SessionContentErrorCategory.StaleOrInvalidCursor,
@@ -445,6 +446,7 @@ internal static class SessionContentQueryStore
         ValidateBudgetArgs(maxItems, maxBodyBytes);
         using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
         var readTx = tx ?? ownedTx;
+        storeEpoch = SessionContentStoreEpoch.Read(connection, readTx, storeEpoch);
         var storeIdentity = ValidateCursor(connection, readTx, cursor, activeSelectionGeneration, storeEpoch,
                                            requireStrictRowVersion);
 
@@ -489,6 +491,7 @@ internal static class SessionContentQueryStore
         ValidateBudgetArgs(maxItems, maxBodyBytes);
         using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
         var readTx = tx ?? ownedTx;
+        storeEpoch = SessionContentStoreEpoch.Read(connection, readTx, storeEpoch);
         var storeIdentity = ValidateCursor(connection, readTx, cursor, activeSelectionGeneration, storeEpoch,
                                            requireStrictRowVersion);
 
@@ -539,6 +542,7 @@ internal static class SessionContentQueryStore
         ValidateScope(scope);
         using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
         var readTx = tx ?? ownedTx;
+        storeEpoch = SessionContentStoreEpoch.Read(connection, readTx, storeEpoch);
         EnsureSessionReadable(connection, readTx, sessionId);
         if (selectionGeneration != activeSelectionGeneration)
             throw new SessionContentStoreException(SessionContentErrorCategory.StaleOrInvalidCursor,
@@ -781,6 +785,7 @@ internal static class SessionContentQueryStore
             throw new ArgumentOutOfRangeException(nameof(startCommitPosition), "Start position key must be non-negative.");
         using var ownedTx = tx is null ? connection.BeginTransaction(deferred: true) : null;
         var readTx = tx ?? ownedTx;
+        storeEpoch = SessionContentStoreEpoch.Read(connection, readTx, storeEpoch);
         EnsureSessionReadable(connection, readTx, sessionId);
 
         var storeIdentity = ReadStoreIdentity(connection, readTx);
