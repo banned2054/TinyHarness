@@ -18,6 +18,13 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 /// </summary>
 internal static class SessionContentQueryStore
 {
+    internal static readonly AsyncLocal<Action<int>?> BodyMaterialized = new();
+
+    private static string? ObserveBody(string? body)
+    {
+        if (body is not null) BodyMaterialized.Value?.Invoke(Encoding.UTF8.GetByteCount(body));
+        return body;
+    }
     internal const int MaxTurnCopyBytes = 8 * 1024 * 1024;
     internal const int BodySliceChunkBytes = 65_536;
 
@@ -203,12 +210,23 @@ internal static class SessionContentQueryStore
 
     private static string TimelineWindowSelectFrom(bool includeBodyText)
     {
-        var bodyExpr = includeBodyText ? "b.body_text" : "NULL";
+        var toolHasNoResult = "t.entry_kind = 'tool' AND tc.outcome IN ('Pending','KnownNotStarted')";
+        var bodyExpr = includeBodyText ? $"CASE WHEN {toolHasNoResult} THEN NULL ELSE b.body_text END" : "NULL";
+        var lengthExpr = $"CASE WHEN {toolHasNoResult} THEN NULL ELSE b.byte_length END";
         return $"""
             SELECT t.display_entry_id, t.first_commit_position, t.first_event_index,
                    t.last_settled_commit_position, t.row_version, t.turn_id, t.run_id,
-                   t.invocation_id, t.entry_kind, t.summary_text, {bodyExpr}, b.byte_length,
-                   tc.outcome, CASE WHEN t.reasoning_content_id IS NULL THEN 0 ELSE 1 END, b.source_scope
+                   t.invocation_id, t.entry_kind, t.summary_text, {bodyExpr}, {lengthExpr},
+                   tc.outcome, CASE WHEN t.reasoning_content_id IS NULL THEN 0 ELSE 1 END, b.source_scope,
+                   tc.business_succeeded, tc.call_id, tc.tool_name, tc.capability,
+                   tc.authorization_status, tc.approval_outcome, tc.not_started_reason, tc.preparation_error,
+                   CASE WHEN tc.arguments_content_id IS NULL THEN 0 ELSE 1 END,
+                   CASE WHEN tc.capability = 'mcp.call' THEN (
+                       SELECT json_extract(e.payload_json, '$.summary') FROM tool_call_event e
+                       WHERE e.session_id=t.session_id AND e.commit_position BETWEEN t.first_commit_position AND t.last_settled_commit_position
+                             AND e.run_id=t.run_id AND e.invocation_id=t.invocation_id AND e.event_kind='Prepared'
+                       LIMIT 1
+                   ) ELSE NULL END, CASE WHEN t.entry_kind='user' THEN t.image_input_id END
             FROM timeline_entry t
             LEFT JOIN content_blob b ON b.session_id = t.session_id AND b.content_id = t.primary_content_id
             LEFT JOIN tool_call tc ON tc.session_id = t.session_id AND tc.run_id = t.run_id AND tc.invocation_id = t.invocation_id
@@ -223,6 +241,7 @@ internal static class SessionContentQueryStore
         sb.Append("WHERE t.session_id = $sid AND t.first_commit_position <= $upper");
         if (scope.IsRunInternal)
             sb.Append(" AND t.run_id = $rid");
+        if (scope.ProcessGroupOnly) sb.Append(" AND t.entry_kind IN ('process','tool')");
         AppendWindowOrderAndLimit(sb, descending);
         return sb.ToString();
     }
@@ -237,6 +256,7 @@ internal static class SessionContentQueryStore
         sb.Append(" AND t.first_commit_position <= $upper AND t.first_event_index ").Append(cmpEventOp).Append(" $bidx");
         if (scope.IsRunInternal)
             sb.Append(" AND t.run_id = $rid");
+        if (scope.ProcessGroupOnly) sb.Append(" AND t.entry_kind IN ('process','tool')");
         AppendWindowOrderAndLimit(sb, descending);
         return sb.ToString();
     }
@@ -247,9 +267,13 @@ internal static class SessionContentQueryStore
         ValidateCmpOp(cmpCommitOp);
         var sb = new StringBuilder(TimelineWindowSelectFrom(includeBodyText));
         sb.AppendLine();
-        sb.Append("WHERE t.session_id = $sid AND t.first_commit_position <= $upper AND t.first_commit_position ").Append(cmpCommitOp).Append(" $bpos");
+        // 向前翻页只给索引一个上界，避免每页从快照尾部重新扫描到锚点。
+        sb.Append("WHERE t.session_id = $sid AND t.first_commit_position <= ");
+        if (cmpCommitOp == "<") sb.Append("min($upper, $bpos - 1)");
+        else sb.Append("$upper AND t.first_commit_position ").Append(cmpCommitOp).Append(" $bpos");
         if (scope.IsRunInternal)
             sb.Append(" AND t.run_id = $rid");
+        if (scope.ProcessGroupOnly) sb.Append(" AND t.entry_kind IN ('process','tool')");
         AppendWindowOrderAndLimit(sb, descending);
         return sb.ToString();
     }
@@ -395,13 +419,13 @@ internal static class SessionContentQueryStore
         var storeIdentity = ReadStoreIdentity(connection, readTx);
         var upper         = ReadLastCommitPosition(connection, readTx, sessionId);
 
-        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes);
+        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes, scope, sessionId);
         using (var cmd = CreateBaseWindowCommand(connection, readTx, BuildTimelineWindowSql(scope, descending: true, includeBodyText: true),
                                                  sessionId, upper, scope, maxItems + 1L))
             acc.Consume(cmd);
         var (selected, oversized, hasMore) = acc.Finish(sqlOrderDescending: true);
         return BuildResult(storeIdentity, sessionId, selected, hasMore, hasLater: false,
-                           scope, upper, selectionGeneration, storeEpoch, oversized);
+                           acc.CursorScope, upper, selectionGeneration, storeEpoch, oversized);
     }
 
     /// <summary>
@@ -424,7 +448,7 @@ internal static class SessionContentQueryStore
         var storeIdentity = ValidateCursor(connection, readTx, cursor, activeSelectionGeneration, storeEpoch,
                                            requireStrictRowVersion);
 
-        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes);
+        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes, cursor.Scope, cursor.SessionId);
         using (var eqCmd = CreateBaseWindowCommand(connection, readTx,
                                                    BuildTimelineEqualKeyWindowSql(cursor.Scope, "<", true, true),
                                                    cursor.SessionId, cursor.SnapshotUpperCommitPosition, cursor.Scope, maxItems + 1L))
@@ -444,7 +468,7 @@ internal static class SessionContentQueryStore
         }
         var (selected, oversized, hasMore) = acc.Finish(sqlOrderDescending: true);
         return BuildResult(storeIdentity, cursor.SessionId, selected, hasMore, hasLater: true,
-                           cursor.Scope, cursor.SnapshotUpperCommitPosition,
+                           acc.CursorScope, cursor.SnapshotUpperCommitPosition,
                            cursor.SelectionGeneration, storeEpoch, oversized);
     }
 
@@ -468,7 +492,7 @@ internal static class SessionContentQueryStore
         var storeIdentity = ValidateCursor(connection, readTx, cursor, activeSelectionGeneration, storeEpoch,
                                            requireStrictRowVersion);
 
-        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes);
+        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes, cursor.Scope, cursor.SessionId);
         using (var eqCmd = CreateBaseWindowCommand(connection, readTx,
                                                    BuildTimelineEqualKeyWindowSql(cursor.Scope, ">", false, true),
                                                    cursor.SessionId, cursor.SnapshotUpperCommitPosition, cursor.Scope, maxItems + 1L))
@@ -488,7 +512,7 @@ internal static class SessionContentQueryStore
         }
         var (selected, oversized, hasMore) = acc.Finish(sqlOrderDescending: false);
         return BuildResult(storeIdentity, cursor.SessionId, selected, hasEarlier: true, hasMore,
-                           cursor.Scope, cursor.SnapshotUpperCommitPosition,
+                           acc.CursorScope, cursor.SnapshotUpperCommitPosition,
                            cursor.SelectionGeneration, storeEpoch, oversized);
     }
 
@@ -527,6 +551,7 @@ internal static class SessionContentQueryStore
             throw new SessionContentStoreException(SessionContentErrorCategory.StaleOrInvalidCursor,
                                                    $"SnapshotUpperCommitPosition {upper} is outside current upper {currentUpper}.");
 
+        scope = scope.Images is null ? scope with { Images = new ImageLocations(sessionId) } : scope;
         SessionContentTimelineEntry target;
         long? targetByteLength;
         using (var tCmd = connection.CreateCommand())
@@ -539,7 +564,7 @@ internal static class SessionContentQueryStore
             if (!tr.Read())
                 throw new SessionContentStoreException(SessionContentErrorCategory.StaleOrInvalidCursor,
                                                        $"Target DisplayEntryId '{displayEntryId}' not found.");
-            targetByteLength = tr.IsDBNull(11) ? null : tr.GetInt64(11);
+            targetByteLength = scope.Images!.WindowBytes(tCmd, tr, scope.ImageReadCancellation);
             var tFirstPos = new SessionContentTimelinePosition(tr.GetInt64(1), tr.GetInt32(2));
             var tRunId = tr.IsDBNull(6) ? null : tr.GetString(6);
             if (tFirstPos.CommitPosition > upper)
@@ -551,7 +576,7 @@ internal static class SessionContentQueryStore
 
             EnsureDisplayBodyScopeOrThrow(tr.IsDBNull(14) ? null : tr.GetString(14), displayEntryId);
             var tOmitted = targetByteLength is { } tb && tb > maxBodyBytes;
-            target = CreateWindowEntry(tr, tOmitted || tr.IsDBNull(10) ? null : tr.GetString(10), tOmitted);
+            target = CreateWindowEntry(tr, tOmitted || tr.IsDBNull(10) ? null : ObserveBody(tr.GetString(10)), tOmitted);
         }
 
         // 邻接候选先只取元数据与 byte_length（SQL 投影为 NULL 正文），按统一总预算算术选出连续范围后再单批回填正文。
@@ -652,7 +677,7 @@ internal static class SessionContentQueryStore
 
         FillSelectedBodiesInBatches(connection, readTx, sessionId, selected, target.DisplayEntryId, maxBodyBytes);
         return BuildResult(storeIdentity, sessionId, selected, hasEarlier, hasLater,
-                           scope, upper, selectionGeneration, storeEpoch, allOversized);
+                           scope.Images!.ForCursor(scope), upper, selectionGeneration, storeEpoch, allOversized);
     }
 
     /// <summary>
@@ -766,7 +791,7 @@ internal static class SessionContentQueryStore
                                                    $"SnapshotUpperCommitPosition {upper} is outside current upper {currentUpper}.");
 
         var scope = SessionContentWindowScope.ForRun(runId);
-        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes);
+        var acc = new WindowBudgetAccumulator(maxItems, maxBodyBytes, scope, sessionId);
         using (var eqCmd = connection.CreateCommand())
         {
             eqCmd.Transaction = readTx;
@@ -802,7 +827,7 @@ internal static class SessionContentQueryStore
 
         var (selected, oversized, hasMore) = acc.Finish(sqlOrderDescending: false);
         return BuildResult(storeIdentity, sessionId, selected, hasEarlier, hasMore,
-                           scope, upper, selectionGeneration, storeEpoch, oversized);
+                           acc.CursorScope, upper, selectionGeneration, storeEpoch, oversized);
     }
 
     /// <summary>
@@ -900,7 +925,7 @@ internal static class SessionContentQueryStore
                 continue;
             }
 
-            var body = reader.IsDBNull(2) ? null : reader.GetString(2);
+            var body = reader.IsDBNull(2) ? null : ObserveBody(reader.GetString(2));
             if (body is not null)
             {
                 var actualSha = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(body)));
@@ -1477,8 +1502,72 @@ internal static class SessionContentQueryStore
         return lines;
     }
 
-    private sealed class WindowBudgetAccumulator(int maxItems, int maxBodyBytes)
+    /// <summary>
+    ///     <para>同一会话快照内按需定位图片，只保留主键、长度和附件数量。</para>
+    ///     <para>Locates images lazily within one session snapshot, retaining only keys, lengths and attachment counts.</para>
+    /// </summary>
+    internal sealed class ImageLocations(string sessionId)
     {
+        private Dictionary<string, (string ContentId, long Bytes, int AttachmentCount)>? _locations;
+
+        internal (string ContentId, long Bytes, int AttachmentCount) Get(string inputId) =>
+            _locations is not null && _locations.TryGetValue(inputId, out var location)
+                ? location
+                : throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                    $"Missing image metadata for '{inputId}'.");
+
+        internal SessionContentWindowScope ForCursor(SessionContentWindowScope scope) =>
+            scope with { Images = _locations is null ? null : this, ImageReadCancellation = default };
+
+        internal long? WindowBytes(SqliteCommand command, SqliteDataReader reader, CancellationToken token)
+        {
+            long? body = reader.IsDBNull(11) ? null : reader.GetInt64(11);
+            if (reader.IsDBNull(25)) return body;
+            EnsureLoaded(command.Connection!, command.Transaction, token);
+            return (body ?? 0) + Get(reader.GetString(25)).Bytes;
+        }
+
+        internal void EnsureLoaded(SqliteConnection connection, SqliteTransaction? tx, CancellationToken token)
+        {
+            if (_locations is not null) return;
+            var locations = new Dictionary<string, (string ContentId, long Bytes, int AttachmentCount)>(StringComparer.Ordinal);
+            using var command = connection.CreateCommand();
+            command.Transaction = tx;
+            command.CommandText = """
+                SELECT substr(source_owner_id,9), content_id, byte_length FROM content_blob
+                WHERE session_id=$sid AND source_scope='user_input' AND source_owner_id GLOB 'imgmeta:*'
+                """;
+            command.Parameters.AddWithValue("$sid", sessionId);
+            using (var reader = command.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    token.ThrowIfCancellationRequested();
+                    var id = reader.GetString(0);
+                    if (!locations.TryAdd(id, (reader.GetString(1), reader.GetInt64(2), 0)))
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                            $"Duplicate image metadata for '{id}'.");
+                }
+            }
+            command.CommandText = "SELECT input_id FROM session_attachment WHERE session_id=$sid";
+            using (var reader = command.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    token.ThrowIfCancellationRequested();
+                    var id = reader.GetString(0);
+                    if (locations.TryGetValue(id, out var item))
+                        locations[id] = (item.ContentId, item.Bytes, item.AttachmentCount + 1);
+                }
+            }
+            _locations = locations;
+        }
+    }
+
+    private sealed class WindowBudgetAccumulator(int maxItems, int maxBodyBytes, SessionContentWindowScope scope, string sessionId)
+    {
+        private readonly ImageLocations _images = scope.Images ?? new ImageLocations(sessionId);
+        internal SessionContentWindowScope CursorScope => _images.ForCursor(scope);
         public List<SessionContentTimelineEntry> Selected { get; } = new(Math.Min(maxItems, 64));
         public List<SessionContentOversizedBodyItem> Oversized { get; } = [];
         public long UsedBytes { get; private set; }
@@ -1504,7 +1593,7 @@ internal static class SessionContentQueryStore
                 }
 
                 EnsureDisplayBodyScopeOrThrow(reader.IsDBNull(14) ? null : reader.GetString(14), reader.GetString(0));
-                long? byteLength = reader.IsDBNull(11) ? null : reader.GetInt64(11);
+                var byteLength = _images.WindowBytes(cmd, reader, scope.ImageReadCancellation);
                 if (byteLength is { } len && len > maxBodyBytes)
                 {
                     var omittedEntry = CreateWindowEntry(reader, null, omitted: true);
@@ -1520,7 +1609,7 @@ internal static class SessionContentQueryStore
                     return;
                 }
 
-                var body = reader.IsDBNull(10) ? null : reader.GetString(10);
+                var body = reader.IsDBNull(10) ? null : ObserveBody(reader.GetString(10));
                 UsedBytes += itemBytes;
                 Selected.Add(CreateWindowEntry(reader, body, omitted: false));
             }
@@ -1566,7 +1655,7 @@ internal static class SessionContentQueryStore
         {
             eqCmd.Parameters.AddWithValue("$bpos", anchorPos.CommitPosition);
             eqCmd.Parameters.AddWithValue("$bidx", anchorPos.EventIndex);
-            AppendMetadataRows(eqCmd, maxBodyBytes, list);
+            AppendMetadataRows(eqCmd, maxBodyBytes, list, scope);
         }
         if (list.Count < wanted)
         {
@@ -1574,19 +1663,19 @@ internal static class SessionContentQueryStore
                                                          BuildTimelineCrossCommitWindowSql(scope, cmp, isEarlier, includeBodyText: false),
                                                          sessionId, upperCommitPos, scope, wanted - list.Count);
             crossCmd.Parameters.AddWithValue("$bpos", anchorPos.CommitPosition);
-            AppendMetadataRows(crossCmd, maxBodyBytes, list);
+            AppendMetadataRows(crossCmd, maxBodyBytes, list, scope);
         }
         return list;
     }
 
     private static void AppendMetadataRows(
-        SqliteCommand cmd, int maxBodyBytes, List<(SessionContentTimelineEntry, long?)> list)
+        SqliteCommand cmd, int maxBodyBytes, List<(SessionContentTimelineEntry, long?)> list, SessionContentWindowScope scope)
     {
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
             EnsureDisplayBodyScopeOrThrow(reader.IsDBNull(14) ? null : reader.GetString(14), reader.GetString(0));
-            long? byteLength = reader.IsDBNull(11) ? null : reader.GetInt64(11);
+            var byteLength = scope.Images!.WindowBytes(cmd, reader, scope.ImageReadCancellation);
             var omitted = byteLength is { } len && len > maxBodyBytes;
             list.Add((CreateWindowEntry(reader, null, omitted), byteLength));
         }
@@ -1620,7 +1709,18 @@ internal static class SessionContentQueryStore
             reader.IsDBNull(12) ? SessionContentToolOutcome.Pending : Enum.Parse<SessionContentToolOutcome>(reader.GetString(12)),
             omitted)
         {
-            HasReasoning = reader.GetInt32(13) == 1
+            HasReasoning = reader.GetInt32(13) == 1,
+            BusinessSucceeded = reader.IsDBNull(15) ? null : reader.GetBoolean(15),
+            CallId = reader.IsDBNull(16) ? null : reader.GetString(16),
+            ToolName = reader.IsDBNull(17) ? null : reader.GetString(17),
+            Capability = reader.IsDBNull(18) ? null : reader.GetString(18),
+            Approval = reader.IsDBNull(19) ? null : reader.GetString(19) == "ExplicitlyDenied"
+                ? "Denied" : reader.IsDBNull(20) ? null : reader.GetString(20),
+            NotStartedReason = reader.IsDBNull(21) ? null : reader.GetString(21),
+            PreparationError = reader.IsDBNull(22) ? null : reader.GetString(22),
+            HasArguments = reader.GetInt32(23) == 1,
+            ImageInputId = reader.IsDBNull(25) ? null : reader.GetString(25),
+            PreparationSummary = reader.IsDBNull(24) ? null : reader.GetString(24)
         };
 
     private static void FillSelectedBodiesInBatches(
@@ -1629,7 +1729,9 @@ internal static class SessionContentQueryStore
     {
         var ids = new List<string>();
         foreach (var entry in selected)
-            if (!entry.IsBodyOmittedDueToBudget && !string.Equals(entry.DisplayEntryId, excludeAlreadyLoadedId, StringComparison.Ordinal))
+            if (!entry.IsBodyOmittedDueToBudget &&
+                !(entry.Kind == "tool" && entry.ToolOutcome is (SessionContentToolOutcome.Pending or SessionContentToolOutcome.KnownNotStarted)) &&
+                !string.Equals(entry.DisplayEntryId, excludeAlreadyLoadedId, StringComparison.Ordinal))
                 ids.Add(entry.DisplayEntryId);
         if (ids.Count == 0) return;
 
@@ -1680,7 +1782,7 @@ internal static class SessionContentQueryStore
         }
     }
 
-    private static string ReadStoreIdentity(SqliteConnection connection, SqliteTransaction? tx)
+    internal static string ReadStoreIdentity(SqliteConnection connection, SqliteTransaction? tx)
     {
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1692,7 +1794,7 @@ internal static class SessionContentQueryStore
         return s;
     }
 
-    private static long ReadLastCommitPosition(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
+    internal static long ReadLastCommitPosition(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
     {
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1705,7 +1807,7 @@ internal static class SessionContentQueryStore
         return Convert.ToInt64(val, CultureInfo.InvariantCulture);
     }
 
-    private static void EnsureSessionReadable(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
+    internal static void EnsureSessionReadable(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
     {
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;

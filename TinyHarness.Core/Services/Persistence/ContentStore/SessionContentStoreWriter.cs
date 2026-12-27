@@ -165,6 +165,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
     public bool    IsHealthy                    => !_poisoned && !_incrementalStore.IsWritePoisoned;
     public string? WriteFailure                 => _writeFailure;
     public string  SnapshotPath                 => _incrementalStore.Database.DatabasePath;
+    internal SessionContentDatabase Database     => _incrementalStore.Database;
     public string  StoreDirectory               => _incrementalStore.Database.StoreDirectory;
     public long    CommitSequence               => _lastCommittedPosition;
     public int     PersistedModelSelectionCount => _persistedModelSelectionCount;

@@ -33,6 +33,9 @@ internal readonly record struct SessionContentTimelinePosition(long CommitPositi
 internal sealed record SessionContentWindowScope(bool IsRunInternal, string? RunId = null)
 {
     public static readonly SessionContentWindowScope Main = new(false, null);
+    internal bool ProcessGroupOnly { get; init; }
+    internal SessionContentQueryStore.ImageLocations? Images { get; init; }
+    internal CancellationToken ImageReadCancellation { get; init; }
 
     public static SessionContentWindowScope ForRun(string runId) => new(true, runId);
 }
@@ -71,11 +74,21 @@ internal sealed record SessionContentTimelineEntry(
     SessionContentToolOutcome      ToolOutcome              = SessionContentToolOutcome.Pending,
     bool                           IsBodyOmittedDueToBudget = false)
 {
+    internal string? ImageInputId { get; init; }
     /// <summary>
     ///     <para>是否存在独立可见推理正文（来自 reasoning_content_id 元数据；窗口不物化正文时区分“无推理”与“未加载”）。</para>
     ///     <para>Whether visible reasoning body exists (metadata from reasoning_content_id); distinguishes absent from not-yet-loaded when windows omit bodies.</para>
     /// </summary>
     public bool HasReasoning { get; init; }
+    internal bool? BusinessSucceeded { get; init; }
+    internal string? CallId { get; init; }
+    internal string? ToolName { get; init; }
+    internal string? Capability { get; init; }
+    internal string? Approval { get; init; }
+    internal string? NotStartedReason { get; init; }
+    internal string? PreparationError { get; init; }
+    internal bool HasArguments { get; init; }
+    internal string? PreparationSummary { get; init; }
 }
 
 /// <summary>

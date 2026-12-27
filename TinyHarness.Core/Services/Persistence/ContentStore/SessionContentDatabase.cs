@@ -53,6 +53,9 @@ internal sealed record SessionContentDatabaseAvailability(
 /// </summary>
 internal sealed class SessionContentDatabase
 {
+    private int _strictResumeReadCount;
+    internal int StrictResumeReadCount => Volatile.Read(ref _strictResumeReadCount);
+    internal void CountStrictResumeRead() => Interlocked.Increment(ref _strictResumeReadCount);
     internal const int ExpectedBusyTimeoutMs = 5000;
     internal const int ExpectedProviderTimeoutSeconds = 5;
 

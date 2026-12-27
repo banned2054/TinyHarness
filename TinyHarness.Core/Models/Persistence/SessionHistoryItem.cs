@@ -11,6 +11,9 @@ namespace TinyHarness.Core.Models.Persistence;
 /// </summary>
 public sealed record SessionHistoryItem
 {
+    [JsonIgnore]
+    internal Services.Persistence.ContentStore.SessionContentTimelineEntry? ContentRow { get; init; }
+
     public required string  Id        { get; init; }
     public          long    Sequence  { get; init; }
     public required string  SessionId { get; init; }
@@ -21,6 +24,8 @@ public sealed record SessionHistoryItem
 
     [JsonIgnore]
     internal UserImageInput? ImageInput { get; init; }
+
+    internal long ImageMetadataBytes { get; init; }
 
     /// <summary>
     ///     <para>

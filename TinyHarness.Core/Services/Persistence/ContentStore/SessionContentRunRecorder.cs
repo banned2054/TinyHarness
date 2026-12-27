@@ -911,6 +911,46 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         if (_historyItemCommitted is null) return;
         try
         {
+            if (item.Kind == SessionHistoryKind.Tool)
+            {
+                await using var connection = await _writer.Database.OpenVerifiedV3ConnectionAsync(cancellationToken)
+                                                          .ConfigureAwait(false);
+                using var tx = connection.BeginTransaction(deferred: true);
+                SessionContentQueryStore.EnsureSessionReadable(connection, tx, SessionId);
+                using var command = connection.CreateCommand();
+                command.Transaction = tx;
+                command.CommandText = """
+                    SELECT t.first_commit_position, t.first_event_index, t.last_settled_commit_position,
+                           t.row_version, t.summary_text, c.outcome, c.business_succeeded,
+                           CASE WHEN c.outcome IN ('Pending','KnownNotStarted') THEN NULL
+                                WHEN b.byte_length <= 65536 THEN b.body_text ELSE NULL END,
+                           CASE WHEN c.outcome IN ('Pending','KnownNotStarted') THEN NULL ELSE b.byte_length END
+                    FROM timeline_entry t JOIN tool_call c ON c.session_id=t.session_id AND c.run_id=t.run_id
+                         AND c.invocation_id=t.invocation_id
+                    LEFT JOIN content_blob b ON b.session_id=t.session_id AND b.content_id=t.primary_content_id
+                    WHERE t.session_id=$sid AND t.display_entry_id=$id AND t.turn_id=$turn
+                          AND t.run_id=$run AND t.invocation_id=$inv
+                    """;
+                command.Parameters.AddWithValue("$sid", SessionId);
+                command.Parameters.AddWithValue("$id", item.Id);
+                command.Parameters.AddWithValue("$turn", TurnId);
+                command.Parameters.AddWithValue("$run", RunId);
+                command.Parameters.AddWithValue("$inv", item.InvocationId!);
+                using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    throw new InvalidOperationException("Committed tool display entry was not found.");
+                var row = new SessionContentTimelineEntry(item.Id, new(reader.GetInt64(0), reader.GetInt32(1)),
+                    reader.GetInt64(2), reader.GetInt64(3), TurnId, RunId, item.InvocationId, item.Kind,
+                    reader.IsDBNull(4) ? string.Empty : reader.GetString(4), reader.IsDBNull(7) ? null : reader.GetString(7),
+                    ToolOutcome: Enum.Parse<SessionContentToolOutcome>(reader.GetString(5)),
+                    IsBodyOmittedDueToBudget: !reader.IsDBNull(8) && reader.GetInt64(8) > 65536)
+                {
+                    BusinessSucceeded = reader.IsDBNull(6) ? null : reader.GetBoolean(6),
+                    CallId = item.CallId,
+                    ToolName = item.ToolName
+                };
+                item = item with { ContentRow = row };
+            }
             await _historyItemCommitted(item, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)

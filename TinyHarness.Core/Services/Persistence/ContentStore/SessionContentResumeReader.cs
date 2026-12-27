@@ -46,6 +46,7 @@ internal static class SessionContentResumeReader
         CancellationToken      cancellationToken       = default,
         bool                   verifyAttachmentsOnDisk = true)
     {
+        database.CountStrictResumeRead();
         ArgumentNullException.ThrowIfNull(database);
         SessionContentBatchCommitter.ValidateSessionId(sessionId);
 
@@ -1197,8 +1198,9 @@ internal static class SessionContentResumeReader
         return (toolsByRun, unackedUnknown);
     }
 
-    private static (SessionImageInputFact Fact, List<(string AttachmentId, string RelativePath, string MimeType, int ByteLength, string Sha256)> Attachments)
-        LoadVerifiedImageInput(SqliteConnection connection, SqliteTransaction tx, string sessionId, string inputIdHex)
+    internal static (SessionImageInputFact Fact, List<(string AttachmentId, string RelativePath, string MimeType, int ByteLength, string Sha256)> Attachments)
+        LoadVerifiedImageInput(SqliteConnection connection, SqliteTransaction tx, string sessionId, string inputIdHex,
+                               (string ContentId, long Bytes, int AttachmentCount)? location = null)
     {
         long dbModelEpoch;
         using (var iCmd = connection.CreateCommand())
@@ -1223,8 +1225,13 @@ internal static class SessionContentResumeReader
                 SELECT body_text, byte_length, sha256, content_id
                 FROM content_blob
                 WHERE session_id = $sid AND source_scope = 'user_input' AND source_owner_id = $owner
-                LIMIT 1;
                 """;
+            if (location is { } blob)
+            {
+                bCmd.CommandText += " AND content_id=$cid AND byte_length=$bytes";
+                bCmd.Parameters.AddWithValue("$cid", blob.ContentId);
+                bCmd.Parameters.AddWithValue("$bytes", blob.Bytes);
+            }
             var expectedMetaOwner = $"imgmeta:{inputIdHex}";
             bCmd.Parameters.AddWithValue("$sid", sessionId);
             bCmd.Parameters.AddWithValue("$owner", expectedMetaOwner);
@@ -1266,8 +1273,22 @@ internal static class SessionContentResumeReader
             aCmd.CommandText = """
                 SELECT attachment_id, relative_path, mime_type, byte_length, sha256, state
                 FROM session_attachment
-                WHERE session_id = $sid AND input_id = $iid;
+                WHERE session_id = $sid AND input_id = $iid
                 """;
+            if (location is { } indexed)
+            {
+                if (indexed.AttachmentCount != fact.Input.Attachments.Length)
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                        $"Attachment count diverges from image input '{inputIdHex}'.");
+                var names = new List<string>();
+                foreach (var image in fact.Input.Attachments)
+                {
+                    var name = $"$attachment{names.Count}";
+                    names.Add(name);
+                    aCmd.Parameters.AddWithValue(name, image.Id.ToString("N"));
+                }
+                aCmd.CommandText += $" AND attachment_id IN ({string.Join(",", names)})";
+            }
             aCmd.Parameters.AddWithValue("$sid", sessionId);
             aCmd.Parameters.AddWithValue("$iid", inputIdHex);
             using var r = aCmd.ExecuteReader();
@@ -1303,6 +1324,173 @@ internal static class SessionContentResumeReader
                 $"session_attachment row count ({dbAtts.Count}) diverges from image input '{inputIdHex}' metadata ({matched.Count}).");
 
         return (fact, matched);
+    }
+
+    /// <summary>
+    ///     <para>只读取观察引用校验所需的图片输入身份和附件字段，不将用户原文返回到托管对象。</para>
+    ///     <para>Reads only image-input identity and attachment fields needed to validate observation references, without returning user text to managed objects.</para>
+    /// </summary>
+    internal static (string TurnId, string? AmendmentId, List<UserImageAttachment> Attachments, long LogicalUtf8Bytes)
+        ReadImageInputReferenceMetadata(SqliteConnection connection, SqliteTransaction tx, string sessionId,
+                                        string inputIdHex, string blobId, CancellationToken token)
+    {
+        long dbModelEpoch;
+        string schema;
+        string turnId;
+        string? amendmentId;
+        long modelEpoch;
+        string metadataInputId;
+        long logicalUtf8Bytes;
+        using (var command = connection.CreateCommand())
+        {
+            command.Transaction = tx;
+            command.CommandText = """
+                SELECT i.model_epoch, b.source_scope, b.source_owner_id, b.byte_length, b.sha256, b.content_id,
+                       length(CAST(b.body_text AS BLOB)),
+                       json_type(b.body_text, '$'), json_type(b.body_text, '$.schema'), json_extract(b.body_text, '$.schema'),
+                       json_type(b.body_text, '$.turnId'), json_extract(b.body_text, '$.turnId'),
+                       json_type(b.body_text, '$.amendmentId'), json_extract(b.body_text, '$.amendmentId'),
+                       json_type(b.body_text, '$.modelEpoch'), json_extract(b.body_text, '$.modelEpoch'),
+                       json_type(b.body_text, '$.input'), json_type(b.body_text, '$.input.id'), json_extract(b.body_text, '$.input.id'),
+                       json_type(b.body_text, '$.input.attachments')
+                FROM session_image_input i
+                JOIN content_blob b ON b.session_id=i.session_id
+                    AND b.source_scope='user_input' AND b.source_owner_id='imgmeta:' || i.input_id
+                WHERE i.session_id=$sid AND i.input_id=$iid AND b.content_id=$blob
+                """;
+            command.Parameters.AddWithValue("$blob", blobId);
+            command.Parameters.AddWithValue("$sid", sessionId);
+            command.Parameters.AddWithValue("$iid", inputIdHex);
+            using var reader = command.ExecuteReader();
+            if (!reader.Read())
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                    $"Missing canonical image input metadata for '{inputIdHex}' in session '{sessionId}'.");
+
+            dbModelEpoch = reader.GetInt64(0);
+            var sha256 = reader.GetString(4);
+            var contentId = reader.GetString(5);
+            var expectedContentId = SessionContentBlobStore.ComputeDeterministicContentId(
+                sessionId, SessionContentSourceScope.UserInput, $"imgmeta:{inputIdHex}", sha256);
+            if (reader.GetString(1) != "user_input" || reader.GetString(2) != $"imgmeta:{inputIdHex}" ||
+                reader.GetInt64(3) != reader.GetInt64(6) || sha256.Length != 64 ||
+                sha256.Any(character => !char.IsAsciiHexDigitLower(character)) ||
+                !string.Equals(expectedContentId, contentId, StringComparison.Ordinal))
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                    $"Image input metadata blob identity is invalid for '{inputIdHex}'.");
+
+            if (reader.IsDBNull(7) || reader.IsDBNull(8) || reader.IsDBNull(10) ||
+                reader.IsDBNull(14) || reader.IsDBNull(16) || reader.IsDBNull(17) || reader.IsDBNull(19) ||
+                reader.GetString(7) != "object" || reader.GetString(8) != "text" ||
+                reader.GetString(10) != "text" || reader.GetString(14) != "integer" ||
+                reader.GetString(16) != "object" || reader.GetString(17) != "text" ||
+                reader.GetString(19) != "array")
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                    $"Image input metadata has an invalid identity shape for '{inputIdHex}'.");
+
+            schema = reader.GetString(9);
+            turnId = reader.GetString(11);
+            modelEpoch = reader.GetInt64(15);
+            metadataInputId = reader.GetString(18);
+            if (string.IsNullOrWhiteSpace(turnId))
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                    $"Image input metadata has an invalid turn identity for '{inputIdHex}'.");
+
+            var amendmentType = reader.IsDBNull(12) ? null : reader.GetString(12);
+            amendmentId = amendmentType == "text" ? reader.GetString(13) : null;
+            if (amendmentType is not (null or "null" or "text") ||
+                amendmentType == "text" && string.IsNullOrWhiteSpace(amendmentId) ||
+                schema != SessionImageInputFact.SchemaName || modelEpoch < 0 || modelEpoch != dbModelEpoch ||
+                !Guid.TryParse(metadataInputId, out var parsedInputId) ||
+                !string.Equals(parsedInputId.ToString("N"), inputIdHex, StringComparison.Ordinal))
+                throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                    $"Image input identity or model epoch diverges from session_image_input row '{inputIdHex}'.");
+
+            logicalUtf8Bytes = Encoding.UTF8.GetByteCount(schema) + Encoding.UTF8.GetByteCount(turnId) +
+                               (amendmentId is null ? 0 : Encoding.UTF8.GetByteCount(amendmentId)) +
+                               Utf8Number(modelEpoch) + Encoding.UTF8.GetByteCount(metadataInputId);
+        }
+
+        var attachments = new List<UserImageAttachment>();
+        using (var command = connection.CreateCommand())
+        {
+            command.Transaction = tx;
+            command.CommandText = """
+                SELECT json_type(attachment.value, '$.id'), json_extract(attachment.value, '$.id'),
+                       json_type(attachment.value, '$.number'), json_extract(attachment.value, '$.number'),
+                       json_type(attachment.value, '$.mimeType'), json_extract(attachment.value, '$.mimeType'),
+                       json_type(attachment.value, '$.byteLength'), json_extract(attachment.value, '$.byteLength'),
+                       json_type(attachment.value, '$.sha256'), json_extract(attachment.value, '$.sha256'),
+                       json_type(attachment.value, '$.width'), json_extract(attachment.value, '$.width'),
+                       json_type(attachment.value, '$.height'), json_extract(attachment.value, '$.height')
+                FROM content_blob b, json_each(b.body_text, '$.input.attachments') attachment
+                WHERE b.session_id=$sid AND b.content_id=$blob AND b.source_scope='user_input' AND b.source_owner_id=$owner
+                ORDER BY CAST(attachment.key AS INTEGER)
+                """;
+            command.Parameters.AddWithValue("$blob", blobId);
+            command.Parameters.AddWithValue("$sid", sessionId);
+            command.Parameters.AddWithValue("$owner", $"imgmeta:{inputIdHex}");
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                token.ThrowIfCancellationRequested();
+                if (!TryReadString(reader, 0, 1, out var idText) || !Guid.TryParse(idText, out var id) ||
+                    !TryReadInt(reader, 2, 3, out var number) ||
+                    !TryReadString(reader, 4, 5, out var mimeType) ||
+                    !TryReadInt(reader, 6, 7, out var byteLength) ||
+                    !TryReadString(reader, 8, 9, out var attachmentSha) ||
+                    !TryReadInt(reader, 10, 11, out var width) || !TryReadInt(reader, 12, 13, out var height))
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                        $"Image input attachment metadata is invalid for '{inputIdHex}'.");
+
+                attachments.Add(new UserImageAttachment(id, number, mimeType, byteLength, attachmentSha, width, height));
+                logicalUtf8Bytes += Encoding.UTF8.GetByteCount(idText) + Utf8Number(number) +
+                                    Encoding.UTF8.GetByteCount(mimeType) + Utf8Number(byteLength) +
+                                    Encoding.UTF8.GetByteCount(attachmentSha) + Utf8Number(width) + Utf8Number(height);
+                if (attachments.Count > UserImageInput.MaxAttachments)
+                    throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                        $"Image input '{inputIdHex}' has too many attachments.");
+            }
+        }
+
+        var inputId = Guid.ParseExact(inputIdHex, "N");
+        var input = new UserImageInput(inputId,
+            System.Collections.Immutable.ImmutableArray.CreateRange(attachments.Select(item => UserInputPart.FromImage(item.Id))),
+            System.Collections.Immutable.ImmutableArray.CreateRange(attachments));
+        try
+        {
+            input.ValidateAndGetText();
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                $"Image input attachment identity is invalid for '{inputIdHex}': {ex.Message}", ex);
+        }
+
+
+
+        return (turnId, amendmentId, attachments, logicalUtf8Bytes);
+
+        static bool TryReadString(SqliteDataReader reader, int typeOrdinal, int valueOrdinal, out string value)
+        {
+            value = string.Empty;
+            if (reader.IsDBNull(typeOrdinal) || reader.GetString(typeOrdinal) != "text" || reader.IsDBNull(valueOrdinal))
+                return false;
+            value = reader.GetString(valueOrdinal);
+            return true;
+        }
+
+        static bool TryReadInt(SqliteDataReader reader, int typeOrdinal, int valueOrdinal, out int value)
+        {
+            value = 0;
+            if (reader.IsDBNull(typeOrdinal) || reader.GetString(typeOrdinal) != "integer" || reader.IsDBNull(valueOrdinal))
+                return false;
+            var raw = reader.GetInt64(valueOrdinal);
+            if (raw is < int.MinValue or > int.MaxValue) return false;
+            value = (int)raw;
+            return true;
+        }
+
+        static int Utf8Number(long value) => Encoding.UTF8.GetByteCount(value.ToString(CultureInfo.InvariantCulture));
     }
 
     private static List<PersistedTurn> LoadTurnsAndRuns(
@@ -1372,7 +1560,7 @@ internal static class SessionContentResumeReader
         return turns;
     }
 
-    private static (string ObsId, SessionImageObservation Obs, string? InvocationId)
+    internal static (string ObsId, SessionImageObservation Obs, string? InvocationId)
         ParseImageObservationControlPayload(string json)
     {
         try
@@ -1524,7 +1712,7 @@ internal static class SessionContentResumeReader
         static bool IsLowerHexDigest(string? hash) => hash is { Length: 64 } && hash.All(char.IsAsciiHexDigitLower);
     }
 
-    private static void ApplyImageObservationEvent(
+    internal static void ApplyImageObservationEvent(
         Dictionary<string, (SessionImageObservation Obs, long CommitPos, string? InvocationId)> observationsById,
         List<string>                                                                             observationOrder,
         string                                                                                   obsId,
