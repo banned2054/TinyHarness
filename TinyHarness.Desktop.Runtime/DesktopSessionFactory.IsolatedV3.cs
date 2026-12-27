@@ -38,7 +38,8 @@ public sealed partial class DesktopSessionFactory
         IReadOnlyDictionary<string, string>? knownSecrets = null,
         PermissionEngine?              permissions       = null,
         Func<DesktopApproval?, ValueTask>? onApprovalChanged = null,
-        CancellationToken              cancellationToken = default)
+        CancellationToken              cancellationToken = default,
+        Func<DesktopEvent, ValueTask>?  onEvent           = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
@@ -49,12 +50,14 @@ public sealed partial class DesktopSessionFactory
         ArgumentException.ThrowIfNullOrWhiteSpace(systemPrompt);
 
         var approvals = new DesktopApprovalProvider(onApprovalChanged, text => text);
+        var sink = onEvent is null ? null : new DesktopEventSink(onEvent, knownSecrets ?? new Dictionary<string, string>(), true);
         if (sessionId is null)
         {
             var host = new ChatSessionHost(
                 workspaceRoot, model, agentOptions, modelClient, tools, systemPrompt,
                 permissions          : permissions,
                 approver             : approvals,
+                events               : sink,
                 sessionWriterFactory : sid => SessionContentIsolatedRuntime.CreateLockedWriter(store, sid, knownSecrets));
             try
             {
@@ -89,6 +92,7 @@ public sealed partial class DesktopSessionFactory
                 restored.Session, restored.Context, agentOptions, modelClient, tools, systemPrompt,
                 permissions     : permissions,
                 approver        : approvals,
+                events          : sink,
                 sessionWriter   : lockedWriter,
                 needsInspection : restored.NeedsInspection);
             return new DesktopSession(resumedHost, approvals);

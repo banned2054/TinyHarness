@@ -598,6 +598,9 @@ public sealed partial class SessionViewModel
 
     private async Task OpenRuntimeAsync(bool reselect)
     {
+        if (IsolatedDatabase is not null && IsolatedRuntimeFactory is null)
+            throw new InvalidOperationException("隔离会话缺少对应的运行时工厂，无法续聊。");
+
         var request = new DesktopSessionRequest(WorkspaceRoot, PermissionMode, Id, SelectedModel?.ProfileName,
                                                 SelectedModel?.ModelId, true, _effort,
                                                 SelectedModel is not null, reselect)
@@ -606,8 +609,10 @@ public sealed partial class SessionViewModel
             ProjectAssignmentState = ProjectAssignmentState
         };
         _runtime = await _manager.OpenAsync(Id,
-                                            token => _factory.OpenAsync(request, OnEventAsync, OnApprovalAsync,
-                                                                        ComposerImageCodec.CanPreviewAsync, token),
+                                            token => IsolatedRuntimeFactory is { } isolated
+                                                ? isolated(OnEventAsync, OnApprovalAsync, token)
+                                                : _factory.OpenAsync(request, OnEventAsync, OnApprovalAsync,
+                                                                     ComposerImageCodec.CanPreviewAsync, token),
                                             _openingCancellation?.Token ?? CancellationToken.None);
         Id                     = _runtime.Id;
         if (_runtime.Host.Session.Title.Name is { } name) Title = name;

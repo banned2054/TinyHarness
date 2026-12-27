@@ -11,6 +11,11 @@ namespace TinyHarness.Desktop.ViewModels;
 /// </summary>
 public sealed class ToolActivityItemViewModel : ConversationItemViewModel
 {
+    internal TinyHarness.Core.Services.Persistence.ContentStore.SessionContentTimelineEntry? ContentRow { get; set; }
+    private Func<Task<string?>>? _loadArguments;
+    private bool _loadingArguments;
+    private bool _retryArguments;
+
     /// <summary>结果文本的截断上限；完整文本不再重复保存，避免长会话双份大字符串。</summary>
     private const int ResultPreviewLimit = 2000;
 
@@ -202,6 +207,7 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
     public string ArgumentsPreview => Truncate(ArgumentsText);
 
     public bool HasDetails =>
+        _loadArguments is not null ||
         !string.IsNullOrWhiteSpace(ArgumentsText) ||
         !string.IsNullOrWhiteSpace(ResultText)    ||
         HasError;
@@ -212,6 +218,7 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
         set
         {
             if (!SetProperty(ref _isExpanded, value)) return;
+            if (value && _loadArguments is not null) _ = LoadArgumentsAsync();
             HistoryTrace.Item(TraceKind.Tool, this, value);
             OnPropertyChanged(nameof(ExpandedContent));
         }
@@ -227,6 +234,55 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
     public ToolActivityItemViewModel? ExpandedContent => IsExpanded ? this : null;
 
     public RelayCommand ToggleDetailsCommand { get; }
+
+    internal void DeferArguments(Func<Task<string?>> load)
+    {
+        _loadArguments = load;
+        OnPropertyChanged(nameof(HasDetails));
+    }
+
+    internal Action<string>? ArgumentsLoaded { get; set; }
+    internal Func<bool>? ArgumentsLoadCurrent { get; set; }
+
+    private async Task LoadArgumentsAsync()
+    {
+        var load = _loadArguments;
+        if (load is null) return;
+        if (_loadingArguments)
+        {
+            _retryArguments = true;
+            return;
+        }
+        _loadingArguments = true;
+        try
+        {
+            var arguments = await load();
+            if (arguments is null || !ReferenceEquals(_loadArguments, load) ||
+                ArgumentsLoadCurrent is not null && !ArgumentsLoadCurrent())
+                return;
+            _loadArguments = null;
+            if (string.IsNullOrEmpty(ArgumentsText))
+            {
+                ArgumentsText = arguments;
+                ArgumentsLoaded?.Invoke(arguments);
+            }
+            OnPropertyChanged(nameof(ArgumentsText));
+            OnPropertyChanged(nameof(ArgumentsPreview));
+            OnPropertyChanged(nameof(SummaryText));
+            OnPropertyChanged(nameof(HasDetails));
+        }
+        finally
+        {
+            _loadingArguments = false;
+            if (_retryArguments)
+            {
+                _retryArguments = false;
+                if (IsExpanded && _loadArguments is not null) _ = LoadArgumentsAsync();
+            }
+        }
+    }
+
+    internal void RetryArguments() { if (IsExpanded && _loadArguments is not null) _ = LoadArgumentsAsync(); }
 
     /// <summary>折叠行图标描边部件（对齐官方 VARIANT_ICONS，未知工具回退四角星）。</summary>
     public StreamGeometry IconStroke => ToolCallText.GetIconStroke(Name);
@@ -325,6 +381,7 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
 
         if (!string.IsNullOrWhiteSpace(settled.ArgumentsJson))
         {
+            _loadArguments = null;
             ArgumentsText = settled.ArgumentsJson;
             OnPropertyChanged(nameof(ArgumentsText));
             OnPropertyChanged(nameof(SummaryText));

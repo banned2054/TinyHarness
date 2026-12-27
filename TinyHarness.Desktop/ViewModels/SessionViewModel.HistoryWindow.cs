@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Text;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Persistence;
@@ -132,6 +133,19 @@ public sealed partial class SessionViewModel
     /// </summary>
     internal int GroupWindowRevision => _groupWindowRevision;
     private readonly Dictionary<ConversationItemViewModel, long> _residentItemBytes   = [];
+    private sealed class MountedDetailResidency(int version, bool projected, PropertyChangedEventHandler handler)
+    {
+        internal int Version { get; } = version;
+        internal bool Projected { get; } = projected;
+        internal PropertyChangedEventHandler Handler { get; } = handler;
+        internal WeakReference<ProcessGroupItemViewModel>? Group { get; set; }
+        internal WeakReference<ProcessGroupItemViewModel>? SuppressedByGroup { get; set; }
+        internal long DetailBytes { get; set; }
+        internal bool SuppressedForGroupBudget { get; set; }
+    }
+
+    private readonly Dictionary<ConversationItemViewModel, MountedDetailResidency> _detailResidency = [];
+    private int _nextMountedDetailVersion;
     private readonly Dictionary<ProcessGroupItemViewModel, HashSet<string>> _groupHistoryIds = [];
     private readonly Dictionary<ToolActivityItemViewModel, HashSet<string>> _toolHistoryIds = [];
     private SessionHistoryCatalog? _factCatalog;
@@ -222,7 +236,7 @@ public sealed partial class SessionViewModel
         {
             _budget = value ?? HistoryBudget.Default;
             _budgetCappedGroups.Clear();
-            if (_catalog is not null) _windowed = _catalog.EntryCount > _budget.FullTimelineRecords;
+            if (_catalog is not null) _windowed = IsolatedDatabase is not null || _catalog.EntryCount > _budget.FullTimelineRecords;
         }
     }
 
@@ -244,6 +258,12 @@ public sealed partial class SessionViewModel
     internal int ResidentRecordCount => MountedRecordCount();
 
     internal long ResidentBodyBytes => _residentBodyBytes;
+
+    internal void EvictTopLevelForTests(ConversationItemViewModel item) => EvictTopLevel(item);
+
+    internal bool HasToolResidencyForTests(ToolActivityItemViewModel tool) =>
+        _tools.ContainsValue(tool) || _runningTools.ContainsValue(tool) || _toolHistoryIds.ContainsKey(tool) ||
+        _detailResidency.ContainsKey(tool) || _residentItemBytes.ContainsKey(tool) || _windowMountedItems.Contains(tool);
 
     /// <summary>
     ///     <para>当前窗口是否处于有界模式。</para>
@@ -400,12 +420,13 @@ public sealed partial class SessionViewModel
         // 目录条目数决定首屏策略：预算内一次补齐完整时间线，超预算只呈现尾部并启用双向窗口。
         // The catalog entry count decides the first-screen strategy: within budget the complete timeline is filled at
         // once; above budget only the tail is shown and the bidirectional window is enabled.
-        _windowed = catalog.EntryCount > _budget.FullTimelineRecords;
+        _windowed = IsolatedDatabase is not null || catalog.EntryCount > _budget.FullTimelineRecords;
         _catalogVersion = catalog.CatalogVersion;
         // 窗口模式首屏只读取窗口预算内的尾部条目，避免先超量加载再整体淘汰。
         // In windowed mode the first screen reads only a tail within the window budget, avoiding an oversized load
         // followed by wholesale eviction.
         var firstItems = _windowed ? Math.Clamp(_budget.WindowRecords, 1, MaxPageItems) : MaxPageItems;
+        if (IsolatedDatabase is not null) firstItems = Math.Min(firstItems, 50);
         await ReadAndCommitWindowAsync(HistoryWindowDirection.Tail, firstItems, CancellationToken.None,
                                        requireSelected: false);
         _historyLoaded = true;
@@ -976,7 +997,13 @@ public sealed partial class SessionViewModel
 
         var projectionStart = HistoryTrace.Start();
         var allocated = HistoryTrace.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
+        if (catalog.IsContentCatalog) ApplyCatalogRunLabels(catalog.Metadata);
         CommitWindow(window, direction);
+        ReattachDetachedProjectedDetails();
+        TrimCompletedGroupsToBudget(Items.OfType<ProcessGroupItemViewModel>(), evictLaterFirst: direction == HistoryWindowDirection.Earlier);
+        TrimWindowToBudget(direction);
+        PruneKnownCatalogFactIds();
+        RefreshEndFlags();
         // ReadWindowAsync 内部若因文件变化触发了目录重建，提交后立即同步目录版本与连续覆盖范围，
         // 避免滞后到下一次请求才感知尾部实时覆盖或真实缺口。
         SyncCatalogVersion(catalog, preferEarlier : direction == HistoryWindowDirection.Earlier);
@@ -1174,6 +1201,7 @@ public sealed partial class SessionViewModel
                 return false;
             _committedGroupDirections[runId] = direction;
         }
+        if (catalog.IsContentCatalog) ApplyCatalogRunLabels(catalog.Metadata);
         CommitGroupWindow(group, window, direction);
         TraceGroup(TraceKind.GroupCommit, group.Items.Count);
         SyncCatalogVersion(catalog, preferEarlier: direction == HistoryWindowDirection.Earlier);
@@ -1185,6 +1213,20 @@ public sealed partial class SessionViewModel
 
         return true;
     }
+
+    internal Task<bool> ReadGroupWindowForTestsAsync(string runId, HistoryWindowDirection direction, int count,
+                                                     CancellationToken token = default) =>
+        ReadAndCommitGroupWindowAsync(runId, direction, count, token);
+
+    internal Task<bool> ReadTailWindowForTestsAsync(int count, CancellationToken token = default) =>
+        ReadAndCommitWindowAsync(HistoryWindowDirection.Tail, count, token, requireSelected: false);
+
+    /// <summary>
+    ///     <para>测试入口：立即按当前过程组预算淘汰条目，用于核对投影详情的组内记账。</para>
+    ///     <para>Test entry that immediately enforces the current group budget to verify projected-detail accounting.</para>
+    /// </summary>
+    internal void EnforceGroupBudgetForTests(ProcessGroupItemViewModel group) =>
+        TrimGroupToBudget(group, evictLaterFirst: false, protectedKey: null);
 
     private int GroupReadLimit(ProcessGroupItemViewModel group, TimelineViewport viewport,
                                HistoryWindowDirection direction, int requested)
@@ -1243,6 +1285,7 @@ public sealed partial class SessionViewModel
             foreach (var overflow in window.Overflow)
                 _overflowPositions.Add((overflow.Sequence, overflow.RecordIndex));
 
+            AttachProjectedDetails(group);
             var evictLaterFirst = direction == HistoryWindowDirection.Earlier;
             TrimGroupToBudget(group, evictLaterFirst, protectedKey);
         }
@@ -1287,6 +1330,7 @@ public sealed partial class SessionViewModel
                 await catalog.EnsureRunRangeSummariesAsync(groupRuns, cancellationToken);
         }
 
+        if (catalog.IsContentCatalog) ApplyCatalogRunLabels(catalog.Metadata);
         var group = _processGroups.TryGetValue(runId, out var existing)
             ? existing
             : EnsureProcessGroup(runId, window.DisplayPositions.Count > 0 ? window.DisplayPositions[0].Sequence : 0,
@@ -1670,7 +1714,10 @@ public sealed partial class SessionViewModel
         {
             case ProcessGroupItemViewModel group:
                 _expandedRuns[group.RunId] = group.IsExpanded;
+                ReleaseProjectedDetails(group, suppressForGroupBudget: false);
                 foreach (var child in group.Items) ForgetMountedItem(child);
+                group.NoteMountedBody(-group.ResidentBodyBytes);
+                group.Items.Clear();
                 if (_groupHistoryIds.Remove(group, out var ids))
                     foreach (var id in ids) _historyIds.Remove(id);
                 if (_processGroups.TryGetValue(group.RunId, out var mapped) && ReferenceEquals(mapped, group))
@@ -1693,9 +1740,24 @@ public sealed partial class SessionViewModel
     private void ForgetMountedItem(ConversationItemViewModel item)
     {
         if (_residentItemBytes.Remove(item, out var bytes)) _residentBodyBytes -= bytes;
+        if (_detailResidency.Remove(item, out var detail))
+        {
+            item.PropertyChanged -= detail.Handler;
+            if (detail.Projected && detail.Group?.TryGetTarget(out var owner) == true && Items.Contains(owner))
+            {
+                owner.NoteMountedBody(-detail.DetailBytes);
+                if (item is MessageItemViewModel message)
+                {
+                    if (message.ProcessReasoningProjection is { } projection) owner.Items.Remove(projection);
+                    message.DetachProcessReasoningProjection();
+                }
+            }
+        }
         _windowMountedItems.Remove(item);
         switch (item)
         {
+            case MessageItemViewModel { IsProcessReasoningProjection: true }:
+                break;
             case MessageItemViewModel message:
                 _historyIds.Remove(message.Id);
                 break;
@@ -1817,16 +1879,129 @@ public sealed partial class SessionViewModel
     ///     <para>登记一条刚挂载的历史条目的常驻正文与去重身份。</para>
     ///     <para>Registers a freshly mounted history item's resident body and identity.</para>
     /// </summary>
-    private long RegisterMountedItem(ConversationItemViewModel item, SessionHistoryItem history)
+    private long RegisterMountedItem(ConversationItemViewModel item, SessionHistoryItem history,
+                                     ProcessGroupItemViewModel? group = null, bool projected = false)
     {
         var bytes = ResidentBytes(history);
         _residentItemBytes[item] = bytes;
         _residentBodyBytes += bytes;
+        var version = ++_nextMountedDetailVersion;
+        PropertyChangedEventHandler handler = (_, args) =>
+        {
+            var text = item switch
+            {
+                MessageItemViewModel when args.PropertyName == nameof(MessageItemViewModel.Reasoning) =>
+                    ((MessageItemViewModel)item).Reasoning,
+                ToolActivityItemViewModel when args.PropertyName == nameof(ToolActivityItemViewModel.ArgumentsText) =>
+                    ((ToolActivityItemViewModel)item).ArgumentsText,
+                _ => null
+            };
+            if (text is not null) UpdateMountedDetail(item, version, text);
+        };
+        var residency = new MountedDetailResidency(version, projected, handler);
+        if (group is not null) residency.Group = new WeakReference<ProcessGroupItemViewModel>(group);
+        _detailResidency[item] = residency;
+        item.PropertyChanged += handler;
+        if (item is MessageItemViewModel message)
+        {
+            message.ReasoningLoadCurrent = () => IsMountedDetailCurrent(item, version);
+            message.ReasoningLoaded = text => UpdateMountedDetail(item, version, text);
+        }
+        if (item is ToolActivityItemViewModel tool)
+        {
+            tool.ArgumentsLoadCurrent = () => IsMountedDetailCurrent(item, version);
+            tool.ArgumentsLoaded = text => UpdateMountedDetail(item, version, text);
+        }
         // 只有窗口读取挂载的条目参与覆盖边界计算；实时路径挂载的条目位置可能在读取范围之外。
         // Only items mounted by window reads take part in covered-bound computation; live-mounted items may sit
         // outside the read range.
         if (_mountingWindow) _windowMountedItems.Add(item);
         return bytes;
+    }
+
+    private bool IsMountedDetailCurrent(ConversationItemViewModel item, int version) =>
+        _detailResidency.TryGetValue(item, out var residency) && residency.Version == version &&
+        _residentItemBytes.ContainsKey(item);
+
+    private void UpdateMountedDetail(ConversationItemViewModel item, int version, string text)
+    {
+        if (!IsMountedDetailCurrent(item, version) || !_detailResidency.TryGetValue(item, out var residency) ||
+            !_residentItemBytes.TryGetValue(item, out var currentBytes))
+            return;
+
+        var nextDetailBytes = Bytes(text);
+        var delta = nextDetailBytes - residency.DetailBytes;
+        if (delta == 0) return;
+        residency.DetailBytes = nextDetailBytes;
+        _residentItemBytes[item] = currentBytes + delta;
+        _residentBodyBytes += delta;
+        if (residency.Group?.TryGetTarget(out var owner) == true && Items.Contains(owner))
+        {
+            owner.NoteMountedBody(delta);
+            TrimGroupToBudget(owner, evictLaterFirst: false, protectedKey: null);
+        }
+        TrimWindowToBudget(HistoryWindowDirection.Tail);
+    }
+
+    private void ReleaseProjectedDetails(ProcessGroupItemViewModel group, bool suppressForGroupBudget)
+    {
+        foreach (var (item, residency) in _detailResidency)
+        {
+            if (!residency.Projected || residency.Group?.TryGetTarget(out var owner) != true || !ReferenceEquals(owner, group))
+                continue;
+            group.NoteMountedBody(-residency.DetailBytes);
+            residency.Group = null;
+            residency.SuppressedForGroupBudget = suppressForGroupBudget;
+            residency.SuppressedByGroup = null;
+            if (item is MessageItemViewModel message) message.DetachProcessReasoningProjection();
+        }
+    }
+
+    private void AttachProjectedDetails(ProcessGroupItemViewModel group)
+    {
+        foreach (var (item, residency) in _detailResidency.ToArray())
+        {
+            if (!residency.Projected || item is not MessageItemViewModel message || message.RunId != group.RunId ||
+                !Items.Contains(group))
+                continue;
+
+            if (residency.SuppressedForGroupBudget)
+            {
+                if (residency.SuppressedByGroup?.TryGetTarget(out var suppressedGroup) == true &&
+                    ReferenceEquals(suppressedGroup, group))
+                    continue;
+
+                residency.SuppressedForGroupBudget = false;
+                residency.SuppressedByGroup = null;
+            }
+
+            if (residency.Group?.TryGetTarget(out var current) == true && ReferenceEquals(current, group)) continue;
+            if (residency.Group?.TryGetTarget(out current) == true && Items.Contains(current))
+                current.NoteMountedBody(-residency.DetailBytes);
+            residency.Group = new WeakReference<ProcessGroupItemViewModel>(group);
+            var projection = message.GetProcessReasoningProjection();
+            if (projection is null) continue;
+            if (!group.Items.Contains(projection))
+            {
+                group.Items.Add(projection);
+                BeginGroupBatch(group);
+                group.MarkItemsOutOfOrder();
+            }
+            group.NoteMountedBody(residency.DetailBytes);
+        }
+    }
+
+    private void ReattachDetachedProjectedDetails()
+    {
+        foreach (var (item, residency) in _detailResidency.ToArray())
+        {
+            if (!residency.Projected || residency.Group is not null ||
+                item is not MessageItemViewModel message || message.RunId is not { } runId || !Items.Contains(message))
+                continue;
+
+            var group = EnsureProcessGroup(runId, message.Seq, message.RecordIndex);
+            AttachProjectedDetails(group);
+        }
     }
 
     /// <summary>
@@ -1837,8 +2012,7 @@ public sealed partial class SessionViewModel
                                 SessionHistoryItem history)
     {
         group.ReleaseRow(item);
-        group.RestoreExpansion(item);
-        group.NoteMountedBody(RegisterMountedItem(item, history));
+        group.NoteMountedBody(RegisterMountedItem(item, history, group));
     }
 
     private void RememberGroupFact(ProcessGroupItemViewModel group, string id)
@@ -1983,7 +2157,7 @@ public sealed partial class SessionViewModel
             if (catalog is null && Id is { } sessionId && StoreDirectory is { } directory)
             {
                 var generation = _historyGeneration;
-                var loaded = await SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None);
+                var loaded = await OpenCatalogAsync(directory, sessionId);
                 if (generation != _historyGeneration) return;
                 catalog = _catalog ?? loaded;
                 _catalog = catalog;
@@ -1991,6 +2165,16 @@ public sealed partial class SessionViewModel
             if (catalog is null) return;
             await catalog.EnsureFreshAsync(CancellationToken.None);
             if (!ReferenceEquals(_catalog, catalog)) return;
+            if (catalog.IsContentCatalog)
+            {
+                var generation = _historyGeneration;
+                var ids = _historyIds.ToArray();
+                var committed = await catalog.FindCommittedContentIdsAsync(ids, CancellationToken.None);
+                if (generation != _historyGeneration || !ReferenceEquals(_catalog, catalog)) return;
+                EnsureCatalogFactIds();
+                foreach (var id in committed)
+                    if (_historyIds.Contains(id) && !_catalogFactIds.Contains(id)) _knownCatalogFactIds.Add(id);
+            }
             _catalogVersion = catalog.CatalogVersion;
             if (ReconcileCatalogCoverage(preferEarlier: false) && _historyLoad is null)
                 _historyLoaded = true;
@@ -2112,11 +2296,26 @@ public sealed partial class SessionViewModel
         }
     }
 
-    private void EvictGroupChildAt(ProcessGroupItemViewModel group, int index, bool markUnbackedTruncated)
+    internal void EvictGroupChildAt(ProcessGroupItemViewModel group, int index, bool markUnbackedTruncated)
     {
         var child = group.Items[index];
         group.RememberExpansion(child);
         HistoryTrace.Item(TraceKind.Evict, child, owner: group);
+        if (child is MessageItemViewModel { IsProcessReasoningProjection: true } projection)
+        {
+            if (projection.ReasoningSource is { } source && _detailResidency.TryGetValue(source, out var detail) &&
+                detail.Group?.TryGetTarget(out var owner) == true && ReferenceEquals(owner, group))
+            {
+                group.NoteMountedBody(-detail.DetailBytes);
+                detail.Group = null;
+                detail.SuppressedForGroupBudget = true;
+                detail.SuppressedByGroup = new WeakReference<ProcessGroupItemViewModel>(group);
+                source.DetachProcessReasoningProjection();
+            }
+            group.Items.RemoveAt(index);
+            return;
+        }
+
         var childIds = new List<string>(2);
         if (child is MessageItemViewModel message)
         {
@@ -2212,7 +2411,7 @@ public sealed partial class SessionViewModel
 
             var highSeq = child.Seq;
             var highIdx = child.RecordIndex;
-            if (child is ToolActivityItemViewModel tool &&
+            if (!catalog.IsContentCatalog && child is ToolActivityItemViewModel tool &&
                 ConversationItemViewModel.CompareLogPosition(tool.SettledSequence, tool.SettledRecordIndex,
                                                              highSeq, highIdx) > 0)
             {
@@ -2305,7 +2504,7 @@ public sealed partial class SessionViewModel
     private static long ResidentBytes(SessionHistoryItem item) =>
         Bytes(item.Text) + Bytes(item.Reasoning) + Bytes(item.ArgumentsJson) + Bytes(item.Summary) +
         Bytes(item.Stdout) + Bytes(item.Stderr) + Bytes(item.PreparationError) + Bytes(item.NotStartedReason) +
-        Bytes(item.State) + Bytes(item.OutputWarning);
+        Bytes(item.State) + Bytes(item.OutputWarning) + item.ImageMetadataBytes;
 
     private static long Bytes(string? text) => text is null ? 0 : Encoding.UTF8.GetByteCount(text);
 

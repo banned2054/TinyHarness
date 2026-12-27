@@ -4,14 +4,18 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
+using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Models;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.Services;
@@ -1394,8 +1398,101 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     ///         thread and only the result application returns to the caller's context.
     ///     </para>
     /// </remarks>
+    internal SessionContentDatabase? IsolatedDatabase { get; init; }
+    internal Func<string, Func<DesktopEvent, ValueTask>, Func<DesktopApproval?, ValueTask>, CancellationToken, Task<DesktopSession>>?
+        IsolatedRuntimeFactory { get; init; }
+
+    /// <summary>
+    ///     <para>在同一只读快照中以键集分页构建侧栏摘要。</para>
+    ///     <para>Builds sidebar summaries with keyset pages in a single read snapshot.</para>
+    /// </summary>
+    internal static Task<IReadOnlyList<SessionListScanEntry>> ReadContentRowsAsync(
+        SessionContentDatabase database, int pageSize, CancellationToken token, Action<string?>? previewRead = null) =>
+        Task.Run<IReadOnlyList<SessionListScanEntry>>(async () =>
+        {
+            await using var connection = await database.OpenVerifiedV3ConnectionAsync(token);
+            using var tx = connection.BeginTransaction(deferred: true);
+            var rows = new List<SessionListScanEntry>();
+            SessionContentSessionListCursor? cursor = null;
+            do
+            {
+                token.ThrowIfCancellationRequested();
+                var page = SessionContentQueryStore.ListSessions(connection, tx, pageSize, cursor);
+                foreach (var item in page.Items)
+                {
+                    using var details = connection.CreateCommand();
+                    details.Transaction = tx;
+                    details.CommandText = """
+                        SELECT p.session_id, p.project_id,
+                               (SELECT COUNT(*) FROM session_turn t WHERE t.session_id=s.session_id AND t.created_commit_pos <= $upper),
+                               CASE WHEN $needsPreview THEN (SELECT substr(b.body_text, 1, $limit) FROM session_turn t JOIN content_blob b
+                                ON b.session_id=t.session_id AND b.content_id=t.user_input_content_id
+                                WHERE t.session_id=s.session_id AND t.created_commit_pos <= $upper ORDER BY t.turn_order LIMIT 1) END,
+                               (SELECT payload_json FROM session_control_event e WHERE e.session_id=s.session_id
+                                AND e.commit_position <= $upper AND e.event_kind='permission-selection'
+                                ORDER BY e.commit_position DESC, e.event_index DESC LIMIT 1)
+                        FROM session s LEFT JOIN session_placement p ON p.session_id=s.session_id WHERE s.session_id=$sid
+                        """;
+                    details.Parameters.AddWithValue("$sid", item.SessionId);
+                    details.Parameters.AddWithValue("$upper", item.LastCommitPosition);
+                    details.Parameters.AddWithValue("$needsPreview", item.Title is null);
+                    details.Parameters.AddWithValue("$limit", SessionTitlePreview.MaxCharacters);
+                    using var detail = details.ExecuteReader();
+                    if (!detail.Read()) throw new InvalidDataException("Session summary metadata is missing.");
+                    var projectId = detail.IsDBNull(1) ? null : detail.GetString(1);
+                    var assignment = detail.IsDBNull(0) ? SessionProjectAssignmentState.PendingInitialization :
+                                     projectId is null ? SessionProjectAssignmentState.NoProject : SessionProjectAssignmentState.Project;
+                    var prefix = detail.IsDBNull(3) ? null : detail.GetString(3);
+                    previewRead?.Invoke(prefix);
+                    var preview = prefix is null ? string.Empty : SessionTitlePreview.FirstLine(prefix);
+                    var title = item.Title ?? (preview.Length == 0 ? item.SessionId[..8] : preview);
+                    string? permission = null;
+                    if (!detail.IsDBNull(4))
+                    {
+                        var json = detail.GetString(4);
+                        using var document = JsonDocument.Parse(json);
+                        if (SessionStoreWriter.ReadSchemaName(document.RootElement) == SessionPermissionSelectionV2.CurrentSchema)
+                        {
+                            var selection = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.SessionPermissionSelectionV2)
+                                            ?? throw new InvalidDataException("Null permission selection.");
+                            selection.Validate();
+                            permission = selection.ApprovalMode.ToString();
+                        }
+                        else
+                        {
+                            var selection = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.LegacyPermissionSelection)
+                                            ?? throw new InvalidDataException("Null permission selection.");
+                            selection.Validate();
+                            permission = selection.Mode;
+                        }
+                    }
+                    var summary = new SessionSummary
+                    {
+                        Id = item.SessionId, WorkspaceRoot = item.WorkspaceRoot, Title = title,
+                        ProjectId = projectId, ProjectAssignmentState = assignment,
+                        TurnCount = detail.GetInt32(2), PermissionModeName = permission,
+                        CreatedUtc = DateTimeOffset.FromUnixTimeMilliseconds(item.CreatedUtc),
+                        UpdatedUtc = DateTimeOffset.FromUnixTimeMilliseconds(item.UpdatedUtc),
+                        LastActivityUtc = DateTimeOffset.FromUnixTimeMilliseconds(item.LastActivityUtc),
+                        CommitSequence = item.LastCommitPosition
+                    };
+                    rows.Add(new SessionListScanEntry(summary.Id, summary, null));
+                }
+                cursor = page.NextCursor;
+            } while (cursor is not null);
+            return rows;
+        }, token);
+
     private async Task LoadSessionRowsAsync(string store)
     {
+        if (IsolatedDatabase is { } database)
+        {
+            if (!ProjectRoots.AreEqual(store, database.StoreDirectory))
+                throw new InvalidOperationException("隔离库与列表目录不匹配。");
+            var rows = await ReadContentRowsAsync(database, 100, _lifetime.Token);
+            if (!_closing) await ApplySessionSummariesAsync(store, rows);
+            return;
+        }
         var projection = ProjectionFor(store);
         var (entries, degradedReason) = await Task.Run(() => LoadSessionEntriesAsync(projection), _lifetime.Token)
                                                   .ConfigureAwait(true);
@@ -1509,6 +1606,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                                        summary.Title, _dispatch, summary.ProjectId, summary.LastActivityUtc,
                                        summary.ProjectAssignmentState)
         {
+            IsolatedDatabase    = IsolatedDatabase,
+            IsolatedRuntimeFactory = IsolatedRuntimeFactory is { } factory
+                ? (events, approvals, token) => factory(summary.Id, events, approvals, token)
+                : null,
             ModelOptions        = Models,
             ModelPickerStyle    = CurrentModelPickerStyle,
             ManageModelsCommand = OpenSettingsCommand,

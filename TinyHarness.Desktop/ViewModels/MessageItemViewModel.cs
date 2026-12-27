@@ -51,8 +51,10 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
 
     private ObservableStringBuilder? _markdownBuilder;
     private MessageItemViewModel?   _processReasoningProjection;
+    private WeakReference<MessageItemViewModel>? _reasoningSource;
     private string?                 _reasoning;
     private StringBuilder?          _reasoningBuffer;
+    private bool                    _reasoningLoaded;
 
     public MessageItemViewModel(ConversationMessage message) : base(message.Seq)
     {
@@ -60,6 +62,7 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         Role       = message.Role;
         _content   = message.Content;
         _reasoning = message.Reasoning;
+        _reasoningLoaded = message.Reasoning is not null;
         _reasoningSummary.Append(message.Reasoning ?? string.Empty);
         HasReasoning           = !string.IsNullOrWhiteSpace(message.Reasoning);
         HasProcessBody         = !string.IsNullOrWhiteSpace(message.Content);
@@ -88,12 +91,23 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         _content               = string.Empty;
         _reasoning             = source._reasoning;
         _reasoningBuffer       = source._reasoningBuffer;
+        _reasoningLoaded       = source._reasoningLoaded;
+        _reasoningSource       = new WeakReference<MessageItemViewModel>(source);
         HasReasoning           = source.HasReasoning;
+        ReasoningLoaded = text =>
+        {
+            if (source.IsCurrentReasoningProjection(this) &&
+                (source.ReasoningLoadCurrent?.Invoke() ?? true))
+                source.ReasoningLoaded?.Invoke(text);
+        };
+        ReasoningLoadCurrent = () => source.IsCurrentReasoningProjection(this) &&
+                                     (source.ReasoningLoadCurrent?.Invoke() ?? true);
         _reasoningSummary      = source._reasoningSummary;
         _isReasoningExpanded   = source.IsReasoningExpanded;
         CreatedAtText          = source.CreatedAtText;
         ToggleReasoningCommand = new RelayCommand(() => IsReasoningExpanded = !IsReasoningExpanded);
         IsInProcessGroup       = true;
+        IsProcessReasoningProjection = true;
     }
 
     internal bool ProcessReasoningExpanded => (_processReasoningProjection ?? this).IsReasoningExpanded;
@@ -115,6 +129,111 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     public string? Reasoning => _reasoning ??= _reasoningBuffer?.ToString();
 
     public bool HasReasoning { get; private set; }
+    private Func<Task<string?>>? _loadReasoning;
+    private bool _reasoningLoadInFlight;
+    private bool _retryReasoningLoad;
+    private int _reasoningRequestVersion;
+    internal Action<string>? ReasoningLoaded { get; set; }
+    internal Func<bool>? ReasoningLoadCurrent { get; set; }
+    internal bool IsProcessReasoningProjection { get; }
+    internal MessageItemViewModel? ProcessReasoningProjection => _processReasoningProjection;
+    private bool IsCurrentReasoningProjection(MessageItemViewModel projection) =>
+        ReferenceEquals(_processReasoningProjection, projection);
+    internal MessageItemViewModel? ReasoningSource =>
+        _reasoningSource?.TryGetTarget(out var source) == true ? source : null;
+
+    internal void DeferReasoning(Func<Task<string?>> load)
+    {
+        _reasoningRequestVersion++;
+        _reasoningLoadInFlight = false;
+        _retryReasoningLoad = false;
+        HasReasoning = true;
+        _loadReasoning = load;
+        _reasoningLoaded = false;
+    }
+
+    /// <summary>
+    ///     <para>由源消息统一发起思考读取；投影重建期间复用同一个在途请求。</para>
+    ///     <para>Starts reasoning reads through the source message so recreated projections reuse the same in-flight request.</para>
+    /// </summary>
+    private void RequestReasoningLoad()
+    {
+        if (_reasoningSource?.TryGetTarget(out var source) == true)
+        {
+            source.RequestReasoningLoad();
+            return;
+        }
+
+        if (_loadReasoning is not { } load || _reasoningLoaded || !IsReasoningLoadRequested ||
+            ReasoningLoadCurrent is not null && !ReasoningLoadCurrent())
+            return;
+
+        if (_reasoningLoadInFlight)
+        {
+            _retryReasoningLoad = true;
+            return;
+        }
+
+        var requestVersion = ++_reasoningRequestVersion;
+        _reasoningLoadInFlight = true;
+        _ = CompleteReasoningLoadAsync(load, requestVersion);
+    }
+
+    private bool IsReasoningLoadRequested => _processReasoningProjection?.IsReasoningExpanded ?? _isReasoningExpanded;
+
+    /// <summary>
+    ///     <para>按请求版本接收一次延迟思考结果，并在结束时处理合并后的重试请求。</para>
+    ///     <para>Consumes one delayed reasoning result by request version, then handles any coalesced retry.</para>
+    /// </summary>
+    private async Task CompleteReasoningLoadAsync(Func<Task<string?>> load, int requestVersion)
+    {
+        try
+        {
+            if (await load() is { } text)
+                AcceptLoadedReasoning(text, requestVersion);
+        }
+        finally
+        {
+            if (requestVersion == _reasoningRequestVersion)
+            {
+                _reasoningLoadInFlight = false;
+                var retry = _retryReasoningLoad;
+                _retryReasoningLoad = false;
+                if (retry && !_reasoningLoaded && _loadReasoning is not null && IsReasoningLoadRequested)
+                    RequestReasoningLoad();
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <para>重新检查当前展开的思考读取；源消息与投影共用请求状态。</para>
+    ///     <para>Retries the current expanded reasoning read through shared source-owned request state.</para>
+    /// </summary>
+    internal void RetryReasoning()
+    {
+        if (_reasoningSource?.TryGetTarget(out var source) == true)
+            source.RequestReasoningLoad();
+        else
+            RequestReasoningLoad();
+    }
+
+    /// <summary>
+    ///     <para>仅消费当前请求尚未接收的完整思考正文。</para>
+    ///     <para>Consumes the full reasoning text only when the request is current and not already accepted.</para>
+    /// </summary>
+    private void AcceptLoadedReasoning(string text, int requestVersion)
+    {
+        if (requestVersion != _reasoningRequestVersion || _reasoningLoaded ||
+            ReasoningLoadCurrent is not null && !ReasoningLoadCurrent())
+            return;
+
+        _loadReasoning = null;
+        _reasoningLoaded = true;
+        _retryReasoningLoad = false;
+        ReasoningLoaded?.Invoke(text);
+        AppendReasoning(text);
+        OnPropertyChanged(nameof(ReasoningDisplayText));
+    }
 
     /// <summary>
     ///     <para>思考行展开时提供正文快照；折叠行不因流式增量反复生成完整字符串。</para>
@@ -153,6 +272,7 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         private set
         {
             if (!SetProperty(ref _isReasoningExpanded, value)) return;
+            if (value) RequestReasoningLoad();
             HistoryTrace.Item(TraceKind.Reasoning, this, value);
 
             OnPropertyChanged(nameof(ReasoningDisplayText));
@@ -399,7 +519,23 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         if (!HasReasoning) return null;
 
         IsReasoningProjected = true;
-        return _processReasoningProjection ??= new MessageItemViewModel(this);
+        var projection = _processReasoningProjection ??= new MessageItemViewModel(this);
+        if (projection.IsReasoningExpanded) RequestReasoningLoad();
+        return projection;
+    }
+
+    internal void DetachProcessReasoningProjection()
+    {
+        if (_processReasoningProjection is not { } projection) return;
+        if (_isReasoningExpanded != projection.IsReasoningExpanded)
+        {
+            _isReasoningExpanded = projection.IsReasoningExpanded;
+            OnPropertyChanged(nameof(IsReasoningExpanded));
+            OnPropertyChanged(nameof(ReasoningDisplayText));
+            OnPropertyChanged(nameof(ReasoningBodyContent));
+        }
+        IsReasoningProjected = false;
+        _processReasoningProjection = null;
     }
 
     /// <summary>

@@ -10,6 +10,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Models;
@@ -145,6 +146,7 @@ public sealed partial class SessionViewModel : ObservableObject
     // 运行中占位按 Run 与模型 CallId 登记；正式历史到达后迁移到 _tools 的正式键。
     // Running placeholders are keyed by run and model call id; they migrate to the formal _tools key once history arrives.
     private readonly Dictionary<string, ToolActivityItemViewModel> _runningTools = new(StringComparer.Ordinal);
+    internal int RunningToolCountForTests => _runningTools.Count;
     // 待确认的用户消息占位按发送顺序排列；各自被对应的实时用户历史原地替换，失败或运行结束时移除。
     // Unconfirmed user placeholders in send order; each is replaced in place by its live user history and removed on failure or run end.
     private readonly List<MessageItemViewModel>                   _pendingUserMessages = [];
@@ -326,6 +328,23 @@ public sealed partial class SessionViewModel : ObservableObject
                 }
                 HasUnreadCompletion = false;
                 LeaveResidentHistory();
+                // 详情同步完成可能淘汰同组条目或整个过程组。
+                var snapshot = Items.ToArray();
+                foreach (var message in snapshot.OfType<MessageItemViewModel>())
+                    if (message.ProcessReasoningExpanded && Items.Contains(message)) message.RetryReasoning();
+                foreach (var group in snapshot.OfType<ProcessGroupItemViewModel>())
+                {
+                    if (!Items.Contains(group)) continue;
+                    foreach (var item in group.Items.ToArray())
+                    {
+                        if (item is not (ToolActivityItemViewModel { IsExpanded: true } or
+                                         MessageItemViewModel { ProcessReasoningExpanded: true })) continue;
+                        if (!Items.Contains(group)) break;
+                        if (!group.Items.Contains(item)) continue;
+                        if (item is ToolActivityItemViewModel tool) tool.RetryArguments();
+                        if (item is MessageItemViewModel message) message.RetryReasoning();
+                    }
+                }
                 OnModelRequestSelectionChanged(true);
                 UpdateWorkItemAnimations();
             }
@@ -1007,6 +1026,7 @@ public sealed partial class SessionViewModel : ObservableObject
 
     internal async Task EnsureMetadataLoadedAsync()
     {
+        if (Id is null || StoreDirectory is null) return;
         var task = _metadataLoad ??= LoadMetadataAsync();
         try { await task; }
         catch
@@ -1016,12 +1036,24 @@ public sealed partial class SessionViewModel : ObservableObject
         }
     }
 
+    internal SessionContentDatabase? IsolatedDatabase { get; init; }
+    internal Func<Func<DesktopEvent, ValueTask>, Func<DesktopApproval?, ValueTask>, CancellationToken, Task<DesktopSession>>?
+        IsolatedRuntimeFactory { get; init; }
+
+    private Task<SessionHistoryCatalog?> OpenCatalogAsync(string directory, string sessionId) =>
+        IsolatedDatabase is null
+            ? SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None)
+            : OpenContentCatalogAsync(sessionId);
+
+    private async Task<SessionHistoryCatalog?> OpenContentCatalogAsync(string sessionId) =>
+        await SessionHistoryCatalog.OpenContentAsync(IsolatedDatabase!, sessionId, CancellationToken.None);
+
     private async Task LoadMetadataAsync()
     {
         if (Id is null || StoreDirectory is null) return;
         var traceStart = HistoryTrace.Start();
         var traceSelection = TraceSelection;
-        var catalog = await SessionHistoryCatalog.LoadAsync(StoreDirectory, Id, CancellationToken.None);
+        var catalog = await OpenCatalogAsync(StoreDirectory, Id);
         if (HistoryTrace.Enabled)
             HistoryTrace.Record(new TraceEvent(TraceKind.Catalog, Session: TraceSession, Selection: traceSelection,
                                                DurationMs: HistoryTrace.Elapsed(traceStart), Count: catalog?.EntryCount ?? 0));
@@ -1033,12 +1065,12 @@ public sealed partial class SessionViewModel : ObservableObject
     /// <summary>
     ///     <para>
     ///         把轻量元数据投影到页面状态：标题沿用缓存回退规则，模型选择、权限判定、Run 标签、图片观察与
-    ///         末次运行错误均来自一次有界扫描。
+    ///         末次运行错误来自目录快照。控制元数据随记录数量增长。
     ///     </para>
     ///     <para>
     ///         Projects lightweight metadata onto page state: the title keeps its cached-fallback rule, while model
     ///         selections, the permission verdict, run labels, image observations, and the last run error all come
-    ///         from one bounded scan.
+    ///         from the catalog snapshot. Control metadata grows with the number of records.
     ///     </para>
     /// </summary>
     private void ApplyCatalogMetadata(SessionCatalogMetadata metadata)
@@ -1072,6 +1104,14 @@ public sealed partial class SessionViewModel : ObservableObject
         foreach (var group in observation.Images.GroupBy(image => image.InputId))
             ApplyImageObservation(new ImageObservationUpdate(group.Key, observation.Status, string.Empty,
                                                              group.Select(image => image.ImageId).ToArray()));
+        ApplyCatalogRunLabels(metadata);
+
+        SyncWorkItems(metadata.WorkItems);
+        NotifyModelSelection();
+    }
+
+    private void ApplyCatalogRunLabels(SessionCatalogMetadata metadata)
+    {
         foreach (var run in metadata.RunRevisions)
         {
             var selection =
@@ -1079,9 +1119,6 @@ public sealed partial class SessionViewModel : ObservableObject
             _runLabels[run.RunId] =
                 selection is null ? $"{metadata.Model?.ModelId} · 强度未记录" : SelectionLabel(selection);
         }
-
-        SyncWorkItems(metadata.WorkItems);
-        NotifyModelSelection();
     }
 
     /// <summary>
@@ -1604,6 +1641,13 @@ public sealed partial class SessionViewModel : ObservableObject
         var ownerRunId = runId ?? _activeRunId ?? "unidentified-run";
         var key        = $"{ownerRunId}:{start.CallId}";
         if (_runningTools.ContainsKey(key)) return;
+        var existing = _tools.Values.FirstOrDefault(tool => tool.ContentRow is { } row &&
+            row.RunId == ownerRunId && row.CallId == start.CallId);
+        if (existing is not null)
+        {
+            if (existing.ContentRow!.ToolOutcome == SessionContentToolOutcome.Pending) _runningTools[key] = existing;
+            return;
+        }
         var group = EnsureProcessGroup(ownerRunId, -1, 0);
         group.MarkRunning();
         var activity = new ToolActivity(-1, key, start.ToolName, start.ArgumentsJson, ToolActivityStatus.Running, null,
@@ -1651,8 +1695,11 @@ public sealed partial class SessionViewModel : ObservableObject
         RememberToolFact(running, item.Id);
         RememberGroupFact(group, item.Id);
         BeginGroupBatch(group);
-        running.SetLogPosition(item.Sequence, recordIndex);
+        running.ContentRow = item.ContentRow;
+        running.SetLogPosition(item.ContentRow?.FirstPosition.CommitPosition ?? item.Sequence, recordIndex);
         running.Settle(NewToolActivity(item, key), recordIndex);
+        if (item.ContentRow?.ToolOutcome == SessionContentToolOutcome.Pending)
+            _runningTools[$"{group.RunId}:{item.CallId}"] = running;
         UpdateToolBytes(group, running, item);
         return true;
     }
@@ -1671,8 +1718,8 @@ public sealed partial class SessionViewModel : ObservableObject
         InterruptReceivingTools();
         if (_runningTools.Count == 0) return;
         foreach (var tool in _runningTools.Values)
-            tool.Settle(new ToolActivity(-1, tool.CallId, tool.Name, tool.ArgumentsText, ToolActivityStatus.Unknown, null,
-                                         "运行已结束，未收到此调用的结果记录。", DateTimeOffset.Now));
+            tool.SettleCore(new ToolActivity(-1, tool.CallId, tool.Name, tool.ArgumentsText, ToolActivityStatus.Unknown, null,
+                                             "运行已结束，未收到此调用的结果记录。", DateTimeOffset.Now));
         _runningTools.Clear();
     }
 
@@ -1793,7 +1840,46 @@ public sealed partial class SessionViewModel : ObservableObject
         if (live && isFormalUser)
             RememberReconciledActiveRunUserHistory(item.RunId ?? item.TurnId, item.Id);
 
-        var effectiveSequence = displaySequence ?? item.Sequence;
+        var effectiveSequence = displaySequence ?? item.ContentRow?.FirstPosition.CommitPosition ?? item.Sequence;
+        if (recordIndex is null && item.ContentRow is { } contentRow)
+            recordIndex = contentRow.FirstPosition.EventIndex;
+        if (item.ContentRow is { Kind: SessionHistoryKind.Tool } incoming)
+        {
+            if (item.SessionId != Id || incoming.DisplayEntryId != item.Id) return;
+            var key = $"{item.RunId}:{item.InvocationId ?? item.CallId}";
+            if (_tools.TryGetValue(key, out var mounted))
+            {
+                var runningKey = $"{item.RunId ?? item.TurnId}:{item.CallId}";
+                if (_runningTools.TryGetValue(runningKey, out var placeholder) && !ReferenceEquals(placeholder, mounted))
+                {
+                    if (_processGroups.TryGetValue(item.RunId ?? item.TurnId, out var group))
+                        group.Items.Remove(placeholder);
+                    _runningTools[runningKey] = mounted;
+                }
+                if (mounted.ContentRow is { } prior)
+                {
+                    var winner = SessionContentQueryStore.ReconcileEntry(prior, incoming);
+                    if (ReferenceEquals(winner, prior))
+                    {
+                        if (prior.ToolOutcome != SessionContentToolOutcome.Pending) _runningTools.Remove(runningKey);
+                        return;
+                    }
+                }
+                else if (incoming.ToolOutcome == SessionContentToolOutcome.Pending) return;
+
+                if (incoming.ToolOutcome != SessionContentToolOutcome.Pending) _runningTools.Remove(runningKey);
+                mounted.ContentRow = incoming;
+                mounted.Settle(NewToolActivity(item, key) with { Seq = incoming.LastSettledCommitPosition }, 0);
+                RememberToolFact(mounted, item.Id);
+                _historyIds.Add(item.Id);
+                if (_processGroups.TryGetValue(item.RunId ?? item.TurnId, out var owner))
+                {
+                    RememberGroupFact(owner, item.Id);
+                    UpdateToolBytes(owner, mounted, item);
+                }
+                return;
+            }
+        }
         if (!_historyIds.Add(item.Id))
         {
             if (!live && displaySequence is { } explicitSequence && recordIndex is { } explicitIdx)
@@ -1931,11 +2017,12 @@ public sealed partial class SessionViewModel : ObservableObject
                 if (!GroupAcceptsHistoryItem(group, item, isPrepend)) return;
                 MountGroupItem(group, message, item);
                 ReplaceStream(group, message, stream);
+                group.RestoreExpansion(message);
                 return;
             }
 
             var finalGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, displaySequence, recordIndex);
-            RegisterMountedItem(message, item);
+            RegisterMountedItem(message, item, finalGroup, projected: true);
             ReplaceStream(finalGroup, message.GetProcessReasoningProjection(), stream);
             message.TurnCopyTextSource  = () => GetTurnCopyText(message);
             message.TurnCopyTextProvider = GetTurnCopyTextAsync;
@@ -1958,7 +2045,7 @@ public sealed partial class SessionViewModel : ObservableObject
             if (_processGroups.TryGetValue(item.RunId ?? item.TurnId, out var factOwner))
                 RememberGroupFact(factOwner, item.Id);
             // 展示位置取最早调用事实，结算只接受较晚事实：二者互不覆盖。
-            var moved   = existing.MoveToEarliest(item.Sequence, recordIndex);
+            var moved   = existing.MoveToEarliest(displaySequence, recordIndex);
             var settled = ExistingLaterFact(item, recordIndex, existing);
             if (!moved && !settled) return;
 
@@ -1971,30 +2058,34 @@ public sealed partial class SessionViewModel : ObservableObject
             {
                 _timelineNeedsSort = true;
                 if (_processGroups.TryGetValue(item.RunId ?? item.TurnId, out var owner))
-                    owner.AlignStart(item.Sequence, recordIndex);
+                    owner.AlignStart(displaySequence, recordIndex);
                 MarkGroupForSort(existing);
             }
 
             return;
         }
 
-        var processGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, item.Sequence, recordIndex);
+        var processGroup = EnsureProcessGroup(item.RunId ?? item.TurnId, displaySequence, recordIndex);
         // 同一 Run、同一 CallId 的运行中占位只在实时路径原地落定，不产生第二条工具行；
         // 历史重放（live == false）不得消费实时临时状态。
         // A running placeholder of the same run and call id settles here in place on the live path only without a
         // second tool row; history replay (live == false) must not consume live temporary state.
-        if (live && BindRunningTool(item, key, recordIndex, processGroup)) return;
+        if ((live || item.ContentRow is not null) && BindRunningTool(item, key, recordIndex, processGroup)) return;
         RememberGroupFact(processGroup, item.Id);
         if (!GroupAcceptsHistoryItem(processGroup, item, isPrepend)) return;
         var activity = NewToolActivity(item, key);
-        var tool     = new ToolActivityItemViewModel(activity);
+        var tool     = new ToolActivityItemViewModel(activity) { ContentRow = item.ContentRow };
+        if (item.ContentRow is { HasArguments: true })
+            tool.DeferArguments(() => _catalog is { } catalog ? ReadToolArgumentsAsync(catalog, item) : Task.FromResult<string?>(null));
         RememberToolFact(tool, item.Id);
-        tool.SetLogPosition(item.Sequence, recordIndex);
+        tool.SetLogPosition(displaySequence, recordIndex);
         _tools.Add(key, tool);
         tool.MarkInProcessGroup();
         MountGroupItem(processGroup, tool, item);
         BeginGroupBatch(processGroup);
         processGroup.Items.Add(tool);
+        // 同步加载可能立即淘汰整个组，此时工具必须已在集合中。
+        processGroup.RestoreExpansion(tool);
     }
 
     /// <summary>
@@ -2280,14 +2371,77 @@ public sealed partial class SessionViewModel : ObservableObject
             RunId                 = item.RunId,
             FormalHistorySequence = item.IsProjectedInput ? -1 : item.Sequence,
             ImageInput            = item.ImageInput,
-            ReadImage = item.ImageInput is not null && StoreDirectory is { } directory
-                ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
-                : null,
+            ReadImage = item.ImageInput is not null && IsolatedDatabase is not null
+                ? (image, token) => ReadContentImageAsync(item.SessionId, image, token)
+                : item.ImageInput is not null && StoreDirectory is { } directory
+                    ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
+                    : null,
             ImageDraft = item.ImageInput is null ? null : ImageDraft,
             ReportImageError = ShowError
         };
+        if (item.ContentRow is { HasReasoning: true } && IsolatedDatabase is not null)
+            message.DeferReasoning(() => ReadReasoningAsync(item));
         message.SetLogPosition(displaySequence, recordIndex);
         return message;
+    }
+
+    private async Task<byte[]> ReadContentImageAsync(string sessionId, UserImageAttachment image, CancellationToken token)
+    {
+        var generation = _historyGeneration;
+        var catalog = _catalog ?? await OpenCatalogAsync(StoreDirectory!, sessionId)
+                      ?? throw new InvalidOperationException("图片会话目录不可用。");
+        if (generation != _historyGeneration || sessionId != Id) throw new OperationCanceledException(token);
+        _catalog ??= catalog;
+        if (!ReferenceEquals(_catalog, catalog)) catalog = _catalog;
+        var bytes = await catalog.ReadContentImageAsync(image, token);
+        if (generation != _historyGeneration || sessionId != Id || !ReferenceEquals(_catalog, catalog))
+            throw new OperationCanceledException(token);
+        return bytes;
+    }
+
+    private async Task<string?> ReadReasoningAsync(SessionHistoryItem item)
+    {
+        var generation = _historyGeneration;
+        var token = _viewportCancellation?.Token ?? CancellationToken.None;
+        try
+        {
+            var catalog = _catalog;
+            if (catalog is null) return null;
+            var result = await catalog.ReadContentReasoningAsync(item.Id, MaxPageBytes, token);
+            if (token.IsCancellationRequested || generation != _historyGeneration || item.SessionId != Id ||
+                !ReferenceEquals(catalog, _catalog)) return null;
+            return result;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception error)
+        {
+            if (generation == _historyGeneration) ShowError(error);
+            return null;
+        }
+    }
+
+    private async Task<string?> ReadToolArgumentsAsync(SessionHistoryCatalog catalog, SessionHistoryItem item)
+    {
+        var generation = _historyGeneration;
+        var token = _viewportCancellation?.Token ?? CancellationToken.None;
+        try
+        {
+            var result = await catalog.ReadContentToolArgumentsAsync(item.Id, MaxPageBytes, token);
+            return generation == _historyGeneration && ReferenceEquals(_catalog, catalog) && !token.IsCancellationRequested
+                ? result : null;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception error)
+        {
+            if (generation == _historyGeneration) ShowError(error);
+            return null;
+        }
     }
 
     private ToolActivity NewToolActivity(SessionHistoryItem item, string key)
@@ -2295,6 +2449,7 @@ public sealed partial class SessionViewModel : ObservableObject
         var succeeded = item.Succeeded == true && item.State != "UnknownResult";
         var status = item.State switch
         {
+            "Pending" when item.ContentRow is not null => ToolActivityStatus.Running,
             "UnknownResult" => ToolActivityStatus.Unknown,
             "KnownNotStarted" => item.Approval?.Contains("den", StringComparison.OrdinalIgnoreCase) == true
                 ? ToolActivityStatus.Denied
@@ -2426,7 +2581,7 @@ public sealed partial class SessionViewModel : ObservableObject
             // 过程组即本轮起点；说明段按本条序号截止，其后落盘的段落不得并入更早回复的复制文本。
             if (Items[index] is ProcessGroupItemViewModel group)
                 foreach (var item in group.Items)
-                    if (item is MessageItemViewModel { HasProcessBody: true } note && note.Seq <= reply.Seq)
+                    if (item is MessageItemViewModel { HasProcessBody: true } note && (note.Seq, note.RecordIndex).CompareTo((reply.Seq, reply.RecordIndex)) <= 0)
                         segments.Add((note.Seq, note.Content));
 
             break;
@@ -2482,7 +2637,15 @@ public sealed partial class SessionViewModel : ObservableObject
         }
 
         var segments = new List<(long Seq, int RecordIndex, string Text)>();
-        AddSegment(segments, reply.Seq, reply.RecordIndex, reply.Content);
+        var pending = new List<SessionContentUnflushedReplySegment>();
+        void Collect(MessageItemViewModel message)
+        {
+            AddSegment(segments, message.Seq, message.RecordIndex, message.Content);
+            if (IsolatedDatabase is not null)
+                pending.Add(new(message.Id, new(message.Seq, message.RecordIndex), message.TurnId ?? string.Empty,
+                                message.RunId, message.IsInProcessGroup ? "process" : "final", message.Content));
+        }
+        Collect(reply);
         var mounted   = new HashSet<string>(StringComparer.Ordinal) { reply.Id };
         ProcessGroupItemViewModel? turnGroup = null;
         for (var index = Items.IndexOf(reply) - 1; index >= 0; index--)
@@ -2490,7 +2653,8 @@ public sealed partial class SessionViewModel : ObservableObject
             if (cancellationToken.IsCancellationRequested) return null;
             if (Items[index] is MessageItemViewModel { IsInProcessGroup: false, IsAssistantMessage: true } answer)
             {
-                AddSegment(segments, answer.Seq, answer.RecordIndex, answer.Content);
+                if (reply.RunId is not null && answer.RunId != reply.RunId) break;
+                Collect(answer);
                 mounted.Add(answer.Id);
                 continue;
             }
@@ -2498,6 +2662,7 @@ public sealed partial class SessionViewModel : ObservableObject
             // 过程组即本轮起点；说明段按本条序号截止，其后落盘的段落不得并入更早回复的复制文本。
             if (Items[index] is ProcessGroupItemViewModel group)
             {
+                if (reply.RunId is not null && group.RunId != reply.RunId) break;
                 turnGroup = group;
                 foreach (var item in group.Items)
                 {
@@ -2505,43 +2670,29 @@ public sealed partial class SessionViewModel : ObservableObject
                     if (item is not MessageItemViewModel note) continue;
                     mounted.Add(note.Id);
                     if (note.HasProcessBody && note.Seq <= reply.Seq)
-                        AddSegment(segments, note.Seq, note.RecordIndex, note.Content);
+                        Collect(note);
                 }
             }
 
             break;
         }
 
-        // 目录只补充时间线尚未挂载、且位于本轮过程组之前的更早记录；已挂载条目按稳定历史 ID 去重。
-        // 窗口淘汰可能移走本轮过程组：此时按回复自身的 Run 与序号回溯目录，沿用同一截止规则。
-        // The catalog only supplements earlier records before this turn's process group that the timeline has not
-        // mounted yet. Window eviction may have removed the group: then the reply's own run and sequence bound the
-        // walk with the same cutoff.
-        var catalogSegments = new List<(long Seq, int RecordIndex, string Text)>();
-        var ownerRunId = turnGroup?.RunId ?? reply.RunId ?? reply.TurnId;
-        var ownerSeq   = turnGroup is { Seq: >= 0 } ? turnGroup.Seq : reply.Seq;
-        if (ownerRunId is not null && ownerSeq >= 0 && _catalog is { } catalog)
+        var owner = reply.RunId ?? turnGroup?.RunId ?? reply.TurnId;
+        if (owner is not null && reply.Seq >= 0 && _catalog is { } catalog)
         {
-            // 按需读取期间的取消同样保留原剪贴板：目录门与扫描都会观察同一令牌。
-            // Cancellation during on-demand reads also keeps the clipboard: the catalog gate and scans observe the same token.
+            var generation = _historyGeneration;
             try
             {
-                var (version, entries) = catalog.SnapshotEntries();
-                foreach (var entry in entries)
+                var through = (reply.Seq, reply.RecordIndex);
+                if (IsolatedDatabase is not null && reply.TurnId is { } turn && Id is not null)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (entry.RunId != ownerRunId || entry.IsProjectedInput || mounted.Contains(entry.Id) ||
-                        entry.Kind is not (SessionHistoryKind.Process or SessionHistoryKind.Final) ||
-                        entry.DisplaySequence >= ownerSeq) continue;
-                    var item = await catalog.ReadEntryItemAsync(entry, version, cancellationToken);
-                    if (item is null) return null;
-                    if (!mounted.Add(item.Id)) continue;
-                    // 纯思考说明没有可见正文，不并入复制文本；其位置仍在更早批次，天然满足截止序号。
-                    // Reasoning-only notes carry no visible body and never join the copy; they sit in earlier
-                    // batches, so the reply cutoff holds by construction.
-                    if (item.Kind == SessionHistoryKind.Process && string.IsNullOrWhiteSpace(item.Text)) continue;
-                    AddSegment(catalogSegments, item.Sequence, entry.DisplayRecordIndex, item.Text ?? string.Empty);
+                    var text = await catalog.ReadContentTurnCopyAsync(turn, reply.RunId, through, pending, cancellationToken);
+                    return generation == _historyGeneration && ReferenceEquals(catalog, _catalog) &&
+                           !cancellationToken.IsCancellationRequested ? text : null;
                 }
+                var complete = await catalog.VisitReplySegmentsAsync(owner, through, mounted,
+                    (seq, index, body) => AddSegment(segments, seq, index, body), cancellationToken);
+                if (!complete || generation != _historyGeneration || !ReferenceEquals(catalog, _catalog)) return null;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -2549,13 +2700,9 @@ public sealed partial class SessionViewModel : ObservableObject
             }
         }
 
-        var ordered = catalogSegments.OrderBy(segment => segment.Seq).ThenBy(segment => segment.RecordIndex)
-                                     .Select(segment => segment.Text)
-                                     .Concat(segments.OrderBy(segment => segment.Seq)
-                                                     .ThenBy(segment => segment.RecordIndex)
-                                                     .Select(segment => segment.Text));
         if (cancellationToken.IsCancellationRequested) return null;
-        return string.Join("\n\n", ordered);
+        return string.Join("\n\n", segments.OrderBy(segment => segment.Seq).ThenBy(segment => segment.RecordIndex)
+                                          .Select(segment => segment.Text));
     }
 
     private void StopStream()
