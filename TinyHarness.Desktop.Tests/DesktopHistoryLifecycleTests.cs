@@ -15,6 +15,7 @@ using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
+using TinyHarness.Tests.SessionStorage.R2C;
 
 namespace TinyHarness.Desktop.Tests;
 
@@ -415,6 +416,13 @@ public sealed class DesktopHistoryLifecycleTests
         Assert.That(finals[1].TurnCopyText, Is.EqualTo("before\n\nfirst\n\nlate\n\nlast"), "同步提取规则保持不变。");
         Assert.That(finals[0].TurnCopyTextProvider, Is.Not.Null, "视图经注入的异步入口按需读取缺失正文。");
         Assert.That(finals[0].ReportCopyFailure, Is.Not.Null);
+        var catalog = page.CatalogForTests!;
+        await catalog.TestRebuildWithEntryCapAsync(2, default);
+        Assert.That(catalog.HasRelocatableEarlier, Is.True);
+        var copied = new List<string>();
+        Assert.That(await catalog.VisitReplySegmentsAsync(runId, (finals[1].Seq, finals[1].RecordIndex),
+                                                          new(), (_, _, body) => copied.Add(body), default), Is.True);
+        Assert.That(copied, Is.EqualTo(new[] { "before", "first", "late", "last" }));
     }
 
     /// <summary>
@@ -500,6 +508,145 @@ public sealed class DesktopHistoryLifecycleTests
 
     private static (string Kind, string Text)[] Notes(int count) =>
         Enumerable.Range(0, count).Select(index => (SessionHistoryKind.Process, $"note {index}")).ToArray();
+
+    [Test]
+    public async Task R4B_LongRunMatchesAcrossStoresAndSurvivesSelectionChanges()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        await using var workspace = await R2CTestWorkspace.CreateAsync();
+        var turn = R2CTestWorkspace.NewHex32();
+        var run = R2CTestWorkspace.NewHex32();
+        const int count = 875;
+        var expected = Enumerable.Range(1, count).Select(i => $"entry-body-{i}").ToArray();
+        var seed = await fixture.SeedPagedSessionAsync(expected.Select((text, i) =>
+            (i == count - 1 ? SessionHistoryKind.Final : SessionHistoryKind.Process, text)).ToArray(), turn, run);
+        await using (var connection = await workspace.OpenAsync())
+            R2CTestWorkspace.SeedSessionWithTurnAndEntries(connection, seed.SessionId, turn, run, count);
+
+        await using var manager = new DesktopSessionManager();
+        var factory = new DesktopSessionFactory();
+        var a = new SessionViewModel(manager, factory, fixture.Root, seed.SessionId, workspace.RootDirectory)
+        {
+            IsolatedDatabase = workspace.Database, IsSelected = true
+        };
+        var b = NewPage(manager, factory, fixture, seed.SessionId);
+        var resumeReadsBeforeOpen = workspace.Database.StrictResumeReadCount;
+        await a.LoadHistoryAsync();
+        var catalog = a.CatalogForTests!;
+        Assert.That(catalog.ContentRowsRead, Is.EqualTo(50));
+        Assert.That(catalog.ContentBodiesMaterialized, Is.EqualTo(50));
+        Assert.That(catalog.ContentBodyBytesMaterialized, Is.LessThan(expected.Sum(text => System.Text.Encoding.UTF8.GetByteCount(text))));
+        Assert.That(workspace.Database.StrictResumeReadCount, Is.EqualTo(resumeReadsBeforeOpen));
+        Assert.That(catalog.EntryCount, Is.LessThanOrEqualTo(201));
+        Assert.That(catalog.DescribeRunRange(run, null, null).LogicalCount, Is.EqualTo(count - 1));
+        var mounted = a.ResidentRecordCount;
+        var blocked = Signal();
+        var release = Signal();
+        catalog.TestPageGate = async _ =>
+        {
+            catalog.TestPageGate = null;
+            blocked.TrySetResult();
+            await release.Task.WaitAsync(Limit);
+        };
+        a.UpdateViewport(new TimelineViewport(600, 1, 2000, null, null));
+        var late = a.HistoryPumpCompletion;
+        try
+        {
+            await blocked.Task.WaitAsync(Limit);
+            a.IsSelected = false;
+            b.IsSelected = true;
+            await b.LoadHistoryAsync();
+            b.IsSelected = false;
+            a.IsSelected = true;
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        await late.WaitAsync(Limit);
+        Assert.That(a.ResidentRecordCount, Is.EqualTo(mounted));
+        Assert.That(a.Notice, Is.Empty);
+
+        foreach (var page in new[] { a, b })
+        {
+            var source = page.CatalogForTests!;
+            var reply = page.Items.OfType<MessageItemViewModel>().Single(m => m.Content == expected[^1]);
+            Assert.That(await page.GetTurnCopyTextAsync(reply, default), Is.EqualTo(string.Join("\n\n", expected)));
+            var window = await source.ReadRunWindowAsync(run, new(HistoryWindowDirection.Tail, null, 37, 65536), default);
+            var reverse = new List<SessionHistoryItem>();
+            while (true)
+            {
+                Assert.That(window.Items, Is.Not.Empty);
+                reverse.AddRange(window.Items.Reverse());
+                if (!window.HasEarlier) break;
+                window = await source.ReadRunWindowAsync(run,
+                    new(HistoryWindowDirection.Earlier, window.DisplayPositions[0], 37, 65536), default);
+            }
+            reverse.Reverse();
+            Assert.That(reverse.Select(item => item.Text), Is.EqualTo(expected[..^1]));
+            Assert.That(reverse.Select(item => item.Id).Distinct().Count(), Is.EqualTo(count - 1));
+            var forward = new List<string>();
+            while (true)
+            {
+                forward.AddRange(window.Items.Select(item => item.Id));
+                if (!window.HasLater) break;
+                window = await source.ReadRunWindowAsync(run,
+                    new(HistoryWindowDirection.Later, window.DisplayPositions[^1], 37, 65536), default);
+                Assert.That(window.Items, Is.Not.Empty);
+            }
+            Assert.That(forward, Is.EqualTo(reverse.Select(item => item.Id)));
+            var middle = await source.ReadRunWindowAroundAsync(run, reverse[400].Id, 11, 65536, default);
+            Assert.That(middle!.Items.Select(item => item.Text), Does.Contain(expected[400]));
+        }
+        Assert.That(catalog.EntryCount, Is.LessThanOrEqualTo(201));
+        await using (var connection = await workspace.OpenAsync())
+        using (var tx = connection.BeginTransaction())
+        {
+            var nextRun = R2CTestWorkspace.NewHex32();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            const long appendedPosition = count + 2;
+            const long nextPosition = count + 3;
+            R2CTestWorkspace.InsertCommitBatch(connection, tx, seed.SessionId, appendedPosition, "old-run-append", 1, now);
+            R2CTestWorkspace.InsertCommitBatch(connection, tx, seed.SessionId, nextPosition, "new-run", 1, now);
+            using var command = connection.CreateCommand();
+            command.Transaction = tx;
+            command.CommandText = """
+                INSERT INTO session_run (session_id,turn_id,run_id,run_order,started_commit_pos,started_utc)
+                VALUES ($sid,$tid,$rid,1,$pos,$now);
+                INSERT INTO timeline_entry (session_id,display_entry_id,first_commit_position,first_event_index,
+                    last_settled_commit_position,row_version,turn_id,run_id,entry_kind)
+                VALUES ($sid,'old-run-appended',$oldpos,0,$oldpos,1,$tid,$oldrun,'process');
+                UPDATE session SET last_commit_position=$pos WHERE session_id=$sid;
+                """;
+            command.Parameters.AddWithValue("$sid", seed.SessionId);
+            command.Parameters.AddWithValue("$tid", turn);
+            command.Parameters.AddWithValue("$rid", nextRun);
+            command.Parameters.AddWithValue("$pos", nextPosition);
+            command.Parameters.AddWithValue("$oldpos", appendedPosition);
+            command.Parameters.AddWithValue("$oldrun", run);
+            command.Parameters.AddWithValue("$now", now);
+            command.ExecuteNonQuery();
+            command.CommandText = """
+                INSERT INTO timeline_entry (session_id,display_entry_id,first_commit_position,first_event_index,
+                    last_settled_commit_position,row_version,turn_id,run_id,entry_kind)
+                VALUES ($sid,$id,$pos,$idx,$pos,1,$tid,$rid,'process');
+                """;
+            var idParameter = command.Parameters.Add("$id", Microsoft.Data.Sqlite.SqliteType.Text);
+            var indexParameter = command.Parameters.Add("$idx", Microsoft.Data.Sqlite.SqliteType.Integer);
+            for (var i = 0; i < 250; i++)
+            {
+                idParameter.Value = $"new-run-{i}";
+                indexParameter.Value = i;
+                command.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        await catalog.EnsureFreshAsync(default);
+        Assert.That(catalog.TryGetExactRunRange(run, null, null, out var oldRange), Is.True);
+        Assert.That(oldRange.LogicalCount, Is.EqualTo(count));
+        var oldTail = await catalog.ReadRunWindowAsync(run, new(HistoryWindowDirection.Tail, null, 10, 65536), default);
+        Assert.That(oldTail.Items[^1].Id, Is.EqualTo("old-run-appended"));
+    }
 
     private sealed record Seed(string SessionId, string TurnId, string RunId);
 

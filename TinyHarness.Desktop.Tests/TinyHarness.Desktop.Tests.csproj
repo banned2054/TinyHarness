@@ -23,6 +23,7 @@
     <Compile Include="../TinyHarness.Tests/McpStdioHostFixture.cs" Link="TestSupport/McpStdioHostFixture.cs" />
     <Compile Include="../TinyHarness.Tests/MockSseServer.cs" Link="TestSupport/MockSseServer.cs" />
     <Compile Include="../TinyHarness.Tests/TestTempDir.cs" Link="TestSupport/TestTempDir.cs" />
+    <Compile Include="../TinyHarness.Tests/SessionStorage/R2C/R2CTestWorkspace.cs" Link="TestSupport/R2CTestWorkspace.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\TinyHarness.Cli\TinyHarness.Cli.csproj" ReferenceOutputAssembly="false" />
