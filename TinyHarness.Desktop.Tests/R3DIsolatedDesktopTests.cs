@@ -1349,6 +1349,429 @@ public sealed class R3DIsolatedDesktopTests
         }
     }
 
+    [Test]
+    public async Task R4B_PageMergesRealPendingToolAndSettlement()
+    {
+        var root = CreateTempRoot("r4b-page-tool");
+        var tool = new GateReadTool();
+        try
+        {
+            var db = await SessionContentIsolatedRuntime.OpenOrCreateDatabaseAsync(Path.Combine(root, "store"), default);
+            await using var store = new SessionContentIncrementalStore(db);
+            await using var manager = new DesktopSessionManager();
+            var factory = new DesktopSessionFactory();
+            var page = new SessionViewModel(manager, factory, root, storeDirectory: db.StoreDirectory,
+                dispatch: action => { action(); return ValueTask.CompletedTask; })
+            {
+                IsolatedDatabase = db,
+                IsolatedRuntimeFactory = (events, approvals, token) => factory.OpenIsolatedV3Async(
+                    store, root, ModelId, CreateOptions(), new ToolThenReplyClient(), new ToolRegistry([tool]),
+                    SystemPrompt, onApprovalChanged: approvals, cancellationToken: token, onEvent: events)
+            };
+            try
+            {
+            page.Draft = "run read";
+            await page.SendAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            await tool.Entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.That(page.RunningToolCountForTests, Is.EqualTo(1));
+            await page.LoadHistoryAsync();
+            var history = await page.CatalogForTests!.ReadSegmentedWindowAsync(
+                new(HistoryWindowDirection.Tail, null, 50, 65536), default);
+            var pending = history.Items.Single(item => item.Kind == SessionHistoryKind.Tool);
+            var pendingCards = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                                   .OfType<ToolActivityItemViewModel>().ToArray();
+            Assert.That(pendingCards, Has.Length.EqualTo(1));
+            Assert.That(pendingCards[0].Status.ToString(), Is.EqualTo("Running"));
+            Assert.That(pendingCards[0].ContentRow!.RowVersion, Is.EqualTo(pending.ContentRow!.RowVersion));
+            Assert.That(page.RunningToolCountForTests, Is.EqualTo(1));
+            tool.Release.TrySetResult();
+            await page.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+            var live = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                           .OfType<ToolActivityItemViewModel>().ToArray();
+            Assert.That(live, Has.Length.EqualTo(1));
+            Assert.That(live[0].Status.ToString(), Is.EqualTo("Succeeded"));
+            Assert.That(live[0].ResultText, Is.EqualTo("read result"));
+            Assert.That(live[0].ContentRow!.RowVersion, Is.GreaterThan(pending.ContentRow.RowVersion));
+            Assert.That(page.RunningToolCountForTests, Is.Zero);
+            page.ApplyHistory(pending);
+            Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                            .OfType<ToolActivityItemViewModel>().Count(), Is.EqualTo(1));
+            Assert.That(live[0].Status.ToString(), Is.EqualTo("Succeeded"));
+            Assert.That(page.RunningToolCountForTests, Is.Zero);
+            var id = page.Id!;
+            await manager.RemoveAsync(id);
+            var reopened = new SessionViewModel(manager, factory, root, id, db.StoreDirectory) { IsolatedDatabase = db };
+            await reopened.LoadHistoryAsync();
+            var cold = reopened.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                               .OfType<ToolActivityItemViewModel>().Single();
+            Assert.That(cold.Status, Is.EqualTo(live[0].Status));
+            Assert.That(cold.ResultText, Is.EqualTo(live[0].ResultText));
+            }
+            finally
+            {
+                tool.Release.TrySetResult();
+                await page.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+                page.CancelViewportLoads();
+                await page.HistoryPumpCompletion;
+            }
+        }
+        finally
+        {
+            tool.Release.TrySetResult();
+            DeleteTempRoot(root);
+        }
+    }
+
+    private sealed class GateReadTool : ITool
+    {
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ToolDefinition Definition { get; } = new() { Name = "fake_read", Description = "Read test data", Parameters = new JsonObject { ["type"] = "object" } };
+        public ToolPreparation Prepare(ChatToolCall call) => new()
+        {
+            ToolName = Definition.Name, CallId = call.Id, Arguments = new JsonObject(),
+            Capability = "filesystem.read", Summary = "read test data"
+        };
+        public async Task<ToolResult> ExecuteAsync(ToolPreparation preparation, CancellationToken cancellationToken)
+        {
+            Entered.TrySetResult();
+            await Release.Task.WaitAsync(cancellationToken);
+            return new ToolResult { Succeeded = true, Content = "read result" };
+        }
+    }
+
+    private sealed class ToolThenReplyClient : IChatCompletionClient
+    {
+        private int _call;
+        public async IAsyncEnumerable<ChatStreamEvent> CompleteAsync(ChatCompletionRequest request,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await Task.CompletedTask;
+            if (_call++ == 0)
+            {
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.ToolCallDelta, ToolCallIndex = 0,
+                    ToolCallId = "read-call", ToolCallFunctionName = "fake_read", ToolCallArgumentsDelta = "{}" };
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" };
+            }
+            else
+            {
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "done" };
+                yield return new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" };
+            }
+        }
+    }
+
+    [Test]
+    public async Task R4B_ImageHistoryReopensAndReadsVerifiedOriginal()
+    {
+        var root = CreateTempRoot("r4b-image-history");
+        try
+        {
+            var bytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC");
+            var image = new UserImageAttachment(Guid.NewGuid(), 1, "image/png", bytes.Length,
+                Convert.ToHexStringLower(SHA256.HashData(bytes)), 1, 1);
+            var input = new UserImageInput(Guid.NewGuid(), [UserInputPart.FromText("image "), UserInputPart.FromImage(image.Id)], [image]);
+            var prepared = new PreparedUserImageInput(input, ImmutableDictionary<Guid, ImmutableArray<byte>>.Empty
+                .Add(image.Id, ImmutableArray.CreateRange(bytes)));
+            var db = await SessionContentIsolatedRuntime.OpenOrCreateDatabaseAsync(Path.Combine(root, "store"), default);
+            await using var store = new SessionContentIncrementalStore(db);
+            var factory = new DesktopSessionFactory();
+            var model = new ScriptedChatClient("image reply");
+            string id;
+            await using (var runtime = await factory.OpenIsolatedV3Async(store, root, ModelId, CreateOptions(),
+                model, new ToolRegistry([]), SystemPrompt))
+            {
+                id = runtime.Id;
+                var binding = new SessionModelBinding(ModelId, model, CreateOptions().Context, null,
+                    "route", "profile", null, ownsClient: false) { SupportsImageInput = true };
+                await runtime.Host.ChangeModelAsync(binding, default);
+                Assert.That((await runtime.SubmitAsync(prepared)).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+            }
+            await using var manager = new DesktopSessionManager();
+            var page = new SessionViewModel(manager, factory, root, id, db.StoreDirectory) { IsolatedDatabase = db };
+            await page.LoadHistoryAsync();
+            var message = page.Items.OfType<MessageItemViewModel>().Single(item => item.ImageInput is not null);
+            Assert.That(message.ImageInput!.Matches(input), Is.True);
+            Assert.That(await message.ReadImage!(image, default), Is.EqualTo(bytes));
+            var mountedBytes = page.ResidentBodyBytes;
+            page.EvictTopLevelForTests(message);
+            Assert.That(page.ResidentBodyBytes, Is.LessThan(mountedBytes));
+            Assert.That(page.CatalogForTests!.Metadata.ImageInputs, Is.Empty);
+            Assert.That(await page.ReadTailWindowForTestsAsync(50), Is.True);
+            message = page.Items.OfType<MessageItemViewModel>().Single(item => item.ImageInput is not null);
+            Assert.That(message.ImageInput!.Matches(input), Is.True);
+            Assert.That(await message.ReadImage!(image, default), Is.EqualTo(bytes));
+            Assert.That(page.ResidentBodyBytes, Is.EqualTo(mountedBytes));
+            Assert.That(page.CatalogForTests.Metadata.ImageInputs, Is.Empty);
+            await using var connection = await db.OpenVerifiedV3ConnectionAsync(default);
+            using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO session_tombstone (session_id,state,requested_utc,updated_utc) VALUES ($id,'pending',1,1)";
+            command.Parameters.AddWithValue("$id", id);
+            await command.ExecuteNonQueryAsync();
+            await Assert.CatchAsync<Exception>(async () => await message.ReadImage!(image, default));
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+        }
+    }
+
+    [Test]
+    public async Task R4B_PageRunsThroughIsolatedRuntimeAndReopens()
+    {
+        var root = CreateTempRoot("r4b-page-runtime");
+        try
+        {
+            var db = await SessionContentIsolatedRuntime.OpenOrCreateDatabaseAsync(Path.Combine(root, "store"), default);
+            await using var store = new SessionContentIncrementalStore(db);
+            await using var manager = new DesktopSessionManager();
+            var factory = new DesktopSessionFactory();
+            var page = new SessionViewModel(manager, factory, root, storeDirectory: db.StoreDirectory,
+                dispatch: action => { action(); return ValueTask.CompletedTask; })
+            {
+                IsolatedDatabase = db,
+                IsolatedRuntimeFactory = (events, approvals, token) => factory.OpenIsolatedV3Async(
+                    store, root, ModelId, CreateOptions(), new ScriptedChatClient("live reply"), new ToolRegistry([]),
+                    SystemPrompt, onApprovalChanged: approvals, cancellationToken: token, onEvent: events)
+            };
+            page.Draft = "live question";
+            await page.SendAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            await page.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.That(page.Status, Is.EqualTo("Completed"));
+            var id = page.Id!;
+            Assert.That(page.Items.OfType<MessageItemViewModel>().Select(message => message.Content),
+                        Does.Contain("live reply"));
+            await manager.RemoveAsync(id);
+            var reopened = new SessionViewModel(manager, factory, root, id, db.StoreDirectory) { IsolatedDatabase = db };
+            await reopened.LoadHistoryAsync();
+            Assert.That(reopened.Items.OfType<MessageItemViewModel>().Select(message => message.Content),
+                        Is.EquivalentTo(new[] { "live question", "live reply" }));
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+        }
+    }
+
+    [Test]
+    public async Task R4B_RealRecorderSettlesMountedPendingAndRejectsLatePage()
+    {
+        var root = CreateTempRoot("r4b-real-settlement");
+        try
+        {
+            var db = await SessionContentIsolatedRuntime.OpenOrCreateDatabaseAsync(Path.Combine(root, "store"), default);
+            await using var store = new SessionContentIncrementalStore(db);
+            await using var manager = new DesktopSessionManager();
+            var id = Guid.NewGuid().ToString("N");
+            var session = new ChatSession(id, root, ModelId);
+            var turn = new SessionTurn(Guid.NewGuid().ToString("N"), "question");
+            var run = new SessionRun(Guid.NewGuid().ToString("N"), id, turn.Id, modelSelection: session.ModelSelection);
+            turn.AddRun(run);
+            session.AddTurn(turn);
+            var context = new ConversationContext();
+            context.Append(ChatMessage.System(SystemPrompt));
+            context.Append(ChatMessage.User("question"));
+            using var writer = new SessionContentStoreWriter(store, id);
+            var page = new SessionViewModel(manager, new DesktopSessionFactory(), root, id, db.StoreDirectory);
+            SessionHistoryItem? settlement = null;
+            var recorder = (SessionContentRunRecorder)writer.CreateRunRecorder(id, turn.Id, run.Id,
+                ct => writer.CommitAsync(session, context, ct), (item, _) =>
+                {
+                    if (item.Kind == SessionHistoryKind.Tool) { settlement = item; page.ApplyHistory(item); }
+                    return ValueTask.CompletedTask;
+                });
+            await recorder.StartAsync(SystemPrompt, "question", default);
+            await recorder.RecordAssistantAsync(ChatMessage.Assistant(string.Empty, [new ChatToolCall("call", "read_file", "{\"path\":\"file.txt\"}")]), default);
+            var catalog = await SessionHistoryCatalog.OpenContentAsync(db, id, default);
+            var pendingPage = await catalog.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Tail, null, 50, 65536), default);
+            var pending = pendingPage.Items.Single(item => item.Kind == SessionHistoryKind.Tool);
+            page.ApplyHistory(pending);
+            var prep = new ToolPreparation
+            {
+                CallId = "call", ToolName = "read_file", Capability = "filesystem.read",
+                Summary = "read", Arguments = new JsonObject { ["path"] = "file.txt" }
+            };
+            await recorder.RecordPreparedAsync(prep, default);
+            await recorder.RecordStructuredPermissionAsync(prep, PermissionDecision.Allow,
+                SessionContentAuthorizationStatus.NotRequired, "allowed", null, default);
+            await recorder.RecordResultAsync(prep, new ToolResult { Succeeded = true, Content = "result" }, default);
+            Assert.That(settlement?.ContentRow, Is.Not.Null);
+            page.ApplyHistory(pending);
+            var tool = page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.OfType<ToolActivityItemViewModel>().Single();
+            Assert.That(tool.Status.ToString(), Is.EqualTo("Succeeded"));
+            Assert.That(tool.ResultText, Is.EqualTo("result"));
+            await catalog.EnsureFreshAsync(default);
+            var reopened = await catalog.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Tail, null, 50, 65536), default);
+            var persisted = reopened.Items.Single(item => item.Kind == SessionHistoryKind.Tool);
+            Assert.That(persisted.ContentRow!.RowVersion, Is.EqualTo(settlement!.ContentRow!.RowVersion));
+            Assert.That(persisted.Text, Is.EqualTo(settlement.Text));
+            var coldPage = new SessionViewModel(manager, new DesktopSessionFactory(), root, id, db.StoreDirectory)
+            {
+                IsolatedDatabase = db
+            };
+            await coldPage.LoadHistoryAsync();
+            var coldTool = coldPage.Items.OfType<ProcessGroupItemViewModel>().Single().Items.OfType<ToolActivityItemViewModel>().Single();
+            Assert.That(coldTool.ArgumentsText, Is.Null);
+            var coldGroup = coldPage.Items.OfType<ProcessGroupItemViewModel>().Single();
+            var beforeArguments = coldPage.ResidentBodyBytes;
+            var beforeGroupArguments = coldGroup.ResidentBodyBytes;
+            var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            coldPage.CatalogForTests!.TestPageGate = async _ =>
+            {
+                coldPage.CatalogForTests.TestPageGate = null;
+                reading.TrySetResult();
+                await resume.Task;
+            };
+            coldTool.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(ToolActivityItemViewModel.ArgumentsText)) loaded.TrySetResult();
+            };
+            coldPage.IsSelected = true;
+            coldTool.IsExpanded = true;
+            await reading.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            coldPage.IsSelected = false;
+            coldPage.IsSelected = true;
+            resume.TrySetResult();
+            await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(coldTool.ArgumentsText, Is.EqualTo("{\"path\":\"file.txt\"}"));
+            var argumentBytes = System.Text.Encoding.UTF8.GetByteCount(coldTool.ArgumentsText!);
+            Assert.That(coldPage.ResidentBodyBytes, Is.EqualTo(beforeArguments + argumentBytes));
+            Assert.That(coldGroup.ResidentBodyBytes, Is.EqualTo(beforeGroupArguments + argumentBytes));
+            coldTool.ArgumentsLoaded!(coldTool.ArgumentsText!);
+            Assert.That(coldPage.ResidentBodyBytes, Is.EqualTo(beforeArguments + argumentBytes));
+            Assert.That(coldGroup.ResidentBodyBytes, Is.EqualTo(beforeGroupArguments + argumentBytes));
+            coldTool.IsExpanded = false;
+            Assert.That(coldPage.ResidentBodyBytes, Is.EqualTo(beforeArguments + argumentBytes));
+            coldTool.IsExpanded = true;
+            coldPage.EvictGroupChildAt(coldGroup, coldGroup.Items.IndexOf(coldTool), false);
+            var baseline = (coldPage.ResidentBodyBytes, coldGroup.ResidentBodyBytes);
+            ToolActivityItemViewModel? remounted = null;
+            coldGroup.Items.CollectionChanged += (_, args) =>
+            {
+                if (args.NewItems?[0] is not ToolActivityItemViewModel card) return;
+                remounted = card;
+                card.DeferArguments(() => Task.FromResult(coldTool.ArgumentsText));
+            };
+            coldPage.ApplyHistory(persisted);
+            Assert.That(remounted, Is.Not.Null);
+            Assert.That(remounted!.IsExpanded, Is.True);
+            Assert.That(remounted.ArgumentsText, Is.EqualTo(coldTool.ArgumentsText));
+            Assert.That(coldPage.ResidentBodyBytes, Is.EqualTo(beforeArguments + argumentBytes));
+            Assert.That(coldGroup.ResidentBodyBytes, Is.EqualTo(beforeGroupArguments + argumentBytes));
+            coldPage.EvictGroupChildAt(coldGroup, coldGroup.Items.IndexOf(remounted), false);
+            Assert.That((coldPage.ResidentBodyBytes, coldGroup.ResidentBodyBytes), Is.EqualTo(baseline));
+            foreach (var earlier in coldPage.Items.TakeWhile(item => item != coldGroup).ToArray())
+                coldPage.EvictTopLevelForTests(earlier);
+            var remaining = coldPage.ResidentBodyBytes;
+            coldPage.TestHistoryBudget = new HistoryBudget(2400, 50, 600, remaining + beforeGroupArguments, 400, 4194304);
+            remounted = null;
+            coldPage.ApplyHistory(persisted);
+            Assert.That(remounted, Is.Not.Null);
+            Assert.That(remounted!.ArgumentsText, Is.EqualTo(coldTool.ArgumentsText));
+            Assert.That(coldPage.Items, Does.Not.Contain(coldGroup));
+            Assert.That(coldGroup.Items, Is.Empty);
+            Assert.That(coldGroup.ResidentBodyBytes, Is.Zero);
+            Assert.That(coldPage.ResidentBodyBytes, Is.EqualTo(remaining));
+            Assert.That(coldPage.HasToolResidencyForTests(remounted), Is.False);
+            Assert.That(remounted.ArgumentsLoadCurrent!(), Is.False);
+            remounted.ArgumentsLoaded!("stale");
+            Assert.That(coldPage.ResidentBodyBytes, Is.EqualTo(remaining));
+            await recorder.RecordAssistantAsync(ChatMessage.Assistant(string.Empty,
+                [new ChatToolCall("mcp-call", "mcp_tool", "{}")]), default);
+            var mcp = new ToolPreparation
+            {
+                CallId = "mcp-call", ToolName = "mcp_tool", Capability = ToolCapabilities.McpCall,
+                Summary = "mcp call: server \"srv\" tool \"lookup\" -> read", Arguments = new JsonObject()
+            };
+            await recorder.RecordPreparedAsync(mcp, default);
+            await recorder.RecordStructuredPermissionAsync(mcp, PermissionDecision.Deny,
+                SessionContentAuthorizationStatus.ExplicitlyDenied, "denied", "denied by user", default);
+            await catalog.EnsureFreshAsync(default);
+            var afterDenial = await catalog.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Tail, null, 50, 65536), default);
+            var denied = afterDenial.Items.Single(item => item.CallId == "mcp-call");
+            Assert.That(denied.Approval, Is.EqualTo("Denied"));
+            Assert.That(denied.NotStartedReason, Is.EqualTo("denied by user"));
+            Assert.That(denied.Summary, Is.EqualTo(mcp.Summary));
+            await recorder.RecordAssistantAsync(ChatMessage.Assistant(string.Empty,
+                [new ChatToolCall("bad-call", "bad_tool", "{")]), default);
+            await recorder.RecordNotStartedAsync(new ToolCallRecord
+            {
+                CallId = "bad-call", ToolName = "bad_tool", State = ToolCallExecutionState.KnownNotStarted,
+                PreparationError = "invalid arguments"
+            }, default);
+            await catalog.EnsureFreshAsync(default);
+            var afterFailure = await catalog.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Tail, null, 50, 65536), default);
+            Assert.That(afterFailure.Items.Single(item => item.CallId == "bad-call").PreparationError,
+                        Is.EqualTo("invalid arguments"));
+            await VerifySelectionRetryAsync(false);
+            await VerifySelectionRetryAsync(true);
+
+            async Task VerifySelectionRetryAsync(bool evictPage)
+            {
+                var retryPage = new SessionViewModel(manager, new DesktopSessionFactory(), root, id, db.StoreDirectory)
+                {
+                    IsolatedDatabase = db
+                };
+                await retryPage.LoadHistoryAsync();
+                retryPage.IsSelected = true;
+                var group = retryPage.Items.OfType<ProcessGroupItemViewModel>().Single();
+                foreach (var earlier in retryPage.Items.TakeWhile(item => item != group).ToArray())
+                    retryPage.EvictTopLevelForTests(earlier);
+                var cards = group.Items.OfType<ToolActivityItemViewModel>().ToArray();
+                Assert.That(cards, Has.Length.EqualTo(3));
+                retryPage.ApplyHistory(new SessionHistoryItem
+                {
+                    Id = "later", SessionId = id, RunId = "later-run", TurnId = turn.Id, Sequence = 10000,
+                    Kind = SessionHistoryKind.Tool, ToolName = "read_file", CallId = "later", Text = "ok", Succeeded = true
+                });
+                var laterGroup = retryPage.Items.OfType<ProcessGroupItemViewModel>().Single(item => item != group);
+                var later = laterGroup.Items.OfType<ToolActivityItemViewModel>().Single();
+                var original = retryPage.ResidentBodyBytes;
+                var groupBytes = group.ResidentBodyBytes;
+                var laterBytes = laterGroup.ResidentBodyBytes;
+                var attempts = new Dictionary<ToolActivityItemViewModel, int>();
+                var pending = new TaskCompletionSource<string?>();
+                foreach (var card in cards.Append(later))
+                {
+                    attempts[card] = 0;
+                    card.DeferArguments(() => ++attempts[card] == 1 ? pending.Task :
+                        Task.FromResult<string?>(card == cards[0] ? new string('x', 4096) : "x"));
+                    card.IsExpanded = true;
+                }
+                retryPage.IsSelected = false;
+                // 读取边界将取消转换为 null，切回时已没有在途请求。
+                pending.SetResult(null);
+                retryPage.TestHistoryBudget = new HistoryBudget(2400, 50, 600, evictPage ? original : 65536,
+                                                               400, evictPage ? 65536 : groupBytes);
+                Assert.DoesNotThrow(() => retryPage.IsSelected = true);
+                Assert.That(retryPage.IsSelected, Is.True);
+                Assert.That(attempts[cards[0]], Is.EqualTo(2));
+                Assert.That(retryPage.HasToolResidencyForTests(cards[0]), Is.False);
+                Assert.That(group.Items, Does.Not.Contain(cards[0]));
+                Assert.That(retryPage.Items.Contains(group), Is.EqualTo(!evictPage));
+                foreach (var card in cards.Skip(1))
+                {
+                    Assert.That(attempts[card], Is.EqualTo(evictPage ? 1 : 2));
+                    Assert.That(retryPage.HasToolResidencyForTests(card), Is.EqualTo(!evictPage));
+                    Assert.That(group.Items.Contains(card), Is.EqualTo(!evictPage));
+                }
+                Assert.That(attempts[later], Is.EqualTo(2));
+                Assert.That(later.ArgumentsText, Is.EqualTo("x"));
+                Assert.That(retryPage.HasToolResidencyForTests(later), Is.True);
+                Assert.That(laterGroup.ResidentBodyBytes, Is.EqualTo(laterBytes + 1));
+                var retained = evictPage ? 0 : groupBytes - beforeGroupArguments + 2;
+                Assert.That(group.ResidentBodyBytes, Is.EqualTo(retained));
+                Assert.That(retryPage.ResidentBodyBytes, Is.EqualTo(original - groupBytes + retained + 1));
+            }
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+        }
+    }
+
     private static readonly SessionModelIdentity ModelId =
         new("gpt-5-mini", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
     private const string SystemPrompt = "You are a concise R3-D desktop test assistant.";
@@ -1424,6 +1847,125 @@ public sealed class R3DIsolatedDesktopTests
     {
         if (Directory.Exists(dir))
             Directory.Delete(dir, recursive : true);
+    }
+
+    [Test]
+    public async Task R4B_LatePendingToolCannotReplaceSettlement()
+    {
+        await using var manager = new DesktopSessionManager();
+        var page = new SessionViewModel(manager, new DesktopSessionFactory(), Path.GetTempPath(), "session");
+        var pending = new SessionContentTimelineEntry("tool-id", new(1, 0), 1, 1, "turn", "run", "inv", "tool", "", null);
+        var settled = pending with
+        {
+            LastSettledCommitPosition = 2, RowVersion = 2, ToolOutcome = SessionContentToolOutcome.ConfirmedResult,
+            BodyText = "result", BusinessSucceeded = true
+        };
+        foreach (var row in new[] { pending, settled, pending })
+            page.ApplyHistory(new SessionHistoryItem
+            {
+                Id = row.DisplayEntryId, SessionId = "session", TurnId = row.TurnId, RunId = row.RunId,
+                Sequence = 1, InvocationId = row.InvocationId, Kind = row.Kind, ToolName = "read_file",
+                Text = row.BodyText, State = row.ToolOutcome.ToString(), Succeeded = row.BusinessSucceeded, ContentRow = row
+            });
+        var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
+        Assert.That(group.Items.OfType<ToolActivityItemViewModel>().Single().ContentRow, Is.EqualTo(settled));
+    }
+
+    [Test]
+    public async Task R4B_DesktopPagesAndCopiesIsolatedHistory()
+    {
+        var root = CreateTempRoot("r4b-query");
+        try
+        {
+            var db = await SessionContentIsolatedRuntime.OpenOrCreateDatabaseAsync(Path.Combine(root, "store"), default);
+            await using var store = new SessionContentIncrementalStore(db);
+            var factory = new DesktopSessionFactory();
+            await using var manager = new DesktopSessionManager();
+            var ids = new List<string>();
+            for (var i = 0; i < 3; i++)
+            {
+                var session = await manager.OpenAsync(null, ct => factory.OpenIsolatedV3Async(
+                    store, root, ModelId, CreateOptions(), new ScriptedChatClient("reply"), new ToolRegistry([]),
+                    SystemPrompt, cancellationToken: ct));
+                ids.Add(session.Id);
+                Assert.That((await session.SubmitAsync("question")).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+                if (i == 1)
+                    for (var turn = 0; turn < 26; turn++)
+                        Assert.That((await session.SubmitAsync($"turn-{turn}")).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+                await manager.RemoveAsync(session.Id);
+            }
+
+            var rows = await MainWindowViewModel.ReadContentRowsAsync(db, 1, default);
+            Assert.That(rows.Select(row => row.Summary!.Id), Is.EquivalentTo(ids));
+            var page = new SessionViewModel(manager, factory, root, ids[0], db.StoreDirectory) { IsolatedDatabase = db };
+            await page.LoadHistoryAsync();
+            var messages = page.Items.OfType<MessageItemViewModel>().ToArray();
+            Assert.That(messages.Select(m => m.Content), Is.EqualTo(new[] { "question", "reply" }));
+            Assert.That(await page.GetTurnCopyTextAsync(messages[^1], default), Is.EqualTo("reply"));
+            var legacyStore = Path.Combine(root, "jsonl");
+            var identity = new SessionModelIdentity("offline", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
+            var legacy = new ChatSession(Guid.NewGuid().ToString("N"), root, identity);
+            await DesktopSessionHistory.SubmitAsync(legacyStore, legacy, new ScriptedChatClient("reply"),
+                                                    SystemPrompt, "question", default);
+            var jsonPage = new SessionViewModel(manager, factory, root, legacy.Id, legacyStore);
+            await jsonPage.LoadHistoryAsync();
+            var jsonMessages = jsonPage.Items.OfType<MessageItemViewModel>().ToArray();
+            Assert.That(jsonMessages.Select(m => (m.IsAssistantMessage, m.Content)),
+                        Is.EqualTo(messages.Select(m => (m.IsAssistantMessage, m.Content))));
+            Assert.That(await jsonPage.GetTurnCopyTextAsync(jsonMessages[^1], default), Is.EqualTo("reply"));
+            var longPage = new SessionViewModel(manager, factory, root, ids[1], db.StoreDirectory) { IsolatedDatabase = db };
+            await longPage.LoadHistoryAsync();
+            var catalog = longPage.CatalogForTests!;
+            Assert.That(catalog.ContentRowsRead, Is.EqualTo(50));
+            var tail = await catalog.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Tail, null, 50, 65536), default);
+            var earlier = await catalog.ReadSegmentedWindowAsync(
+                new(HistoryWindowDirection.Earlier, tail.DisplayPositions[0], 50, 65536), default);
+            Assert.That(earlier.Items.Count, Is.EqualTo(4));
+            Assert.That(earlier.Items[0].Text, Is.EqualTo("question"));
+            Assert.That(earlier.Items.Concat(tail.Items).Select(item => item.Id).Distinct().Count(), Is.EqualTo(54));
+            var active = await manager.OpenAsync(ids[1], ct => factory.OpenIsolatedV3Async(
+                store, root, ModelId, CreateOptions(), new ScriptedChatClient("new reply"), new ToolRegistry([]),
+                SystemPrompt, sessionId: ids[1], cancellationToken: ct));
+            catalog.TestPageGate = async _ =>
+            {
+                catalog.TestPageGate = null;
+                Assert.That((await active.SubmitAsync("append")).Result?.Status, Is.EqualTo(AgentStatus.Completed));
+            };
+            var oldPage = await catalog.ReadSegmentedWindowAsync(
+                new(HistoryWindowDirection.Later, earlier.DisplayPositions[^1], 100, 65536), default);
+            Assert.That(oldPage.UpperSequence, Is.EqualTo(tail.UpperSequence));
+            Assert.That(oldPage.Items.Select(i => i.Id), Is.EqualTo(tail.Items.Select(i => i.Id)));
+            await catalog.EnsureFreshAsync(default);
+            var appended = await catalog.ReadSegmentedWindowAsync(
+                new(HistoryWindowDirection.Later, tail.DisplayPositions[^1], 100, 65536), default);
+            Assert.That(appended.Items.Select(i => i.Text), Is.EqualTo(new[] { "append", "new reply" }));
+            await manager.RemoveAsync(ids[1]);
+            var reopened = await SessionHistoryCatalog.OpenContentAsync(db, ids[1], default);
+            var latest = await reopened.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Tail, null, 2, 65536), default);
+            Assert.That(latest.Items, Is.EqualTo(appended.Items));
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            await Assert.CatchAsync<OperationCanceledException>(async () =>
+                await catalog.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Tail, null, 1, 1024), cancellation.Token));
+
+            await using var connection = await db.OpenVerifiedV3ConnectionAsync(default);
+            using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO session_tombstone (session_id,state,requested_utc,updated_utc) VALUES ($id,'pending',1,1)";
+            command.Parameters.AddWithValue("$id", ids[1]);
+            catalog.TestPageGate = async token =>
+            {
+                catalog.TestPageGate = null;
+                Assert.That(await command.ExecuteNonQueryAsync(token), Is.EqualTo(1));
+            };
+            await Assert.ThrowsAsync<SessionContentStoreException>(async () =>
+                await catalog.ReadSegmentedWindowAsync(new(HistoryWindowDirection.Earlier, tail.DisplayPositions[0], 1, 1024), default));
+            Assert.That(catalog.TestPageGate, Is.Null);
+            await Assert.ThrowsAsync<SessionContentStoreException>(async () => await catalog.EnsureFreshAsync(default));
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+        }
     }
 
     [Test]
