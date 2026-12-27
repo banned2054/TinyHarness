@@ -1,7 +1,7 @@
 # 会话存储统一契约（R1）
 
 > 状态：**R1、R2-A、R2-B 与 R2-C 均已完成并通过独立 Review**。本文统一收拢 R1 冻结的全部语义、持久化、查询、版本保护与双后端对照契约，作为 R2（隔离 SQLite 验证）及 R3～R5 实施的契约依据。
-> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-D 本轮实施与收尾已通过独立复核（仅实施审查），性能优化延期；但原冻结性能准入 3 项写入阈值未通过、零退避 40 次压力对照失败保留**（详见 [§9 R2-D 实测结论与架构决策](#r2-d-decisions)）。[R3-A～R3-D](../session-storage-refactor-plan.md#r3-plan) 已完成隔离实施与验收。[R4-A～R4-D](#r4-decisions) 已隔离收口，综合验收部分完成，真机待测，M6 暂缓。[R5](../session-storage-refactor-plan.md#r5-plan)～R6 尚未实施。生产默认仍用 JSONL（`schema_version = 2`），未授权生产切换或用户数据迁移。
+> 基线事实与规模样本仍独立见 [R0 事实与基线](session-storage-baseline.md)。当前 **R2-D 本轮实施与收尾已通过独立复核（仅实施审查），性能优化延期；但原冻结性能准入 3 项写入阈值未通过、零退避 40 次压力对照失败保留**（详见 [§9 R2-D 实测结论与架构决策](#r2-d-decisions)）。[R3-A～R3-D](../session-storage-refactor-plan.md#r3-plan) 已完成隔离实施与验收。[R4-A～R4-D](#r4-decisions) 已隔离收口，综合验收部分完成，真机待测，M6 暂缓。[R5](../session-storage-refactor-plan.md#r5-plan) 已进入隔离预检，R6 尚未实施。生产默认仍用 JSONL（`schema_version = 2`），未授权生产切换或用户数据迁移。
 
 - [1. 身份模型、顺序与提交幂等](#1-身份模型顺序与提交幂等) · [2. 不可变事实、工具状态机与事务 A/B](#2-不可变事实工具状态机与事务-ab) · [3. SQLite Schema v3、正文共享与附件](#3-sqlite-schema-v3正文共享与附件)
 - [4. 查询窗口、游标与行版本一致性](#4-查询窗口游标与行版本一致性) · [5. 版本、备份切换、错误分类与旧客户端保护](#5-版本备份切换错误分类与旧客户端保护)
@@ -333,7 +333,7 @@
 ### 4.1 强类型游标（`TimelineCursor`）
 
 游标为不透明逻辑令牌（禁止暴露或解析物理文件偏移），必须绑定 9 个字段：
-`StoreIdentity`、`SessionId`、`SelectionGeneration`、`StoreEpoch`（迁移/恢复/重建时递增）、`SnapshotUpperCommitPosition`、`Scope`（`MainTimeline` \| `RunInternal(RunId)`）、`AnchorPosition = (CommitPosition, EventIndex)`、`AnchorDisplayEntryId`、`AnchorRowVersion`。
+`StoreIdentity`、`SessionId`、`SelectionGeneration`、`StoreEpoch`（正 `long`，迁移/恢复/重建时递增）、`SnapshotUpperCommitPosition`、`Scope`（`MainTimeline` \| `RunInternal(RunId)`）、`AnchorPosition = (CommitPosition, EventIndex)`、`AnchorDisplayEntryId`、`AnchorRowVersion`。
 
 ### 4.2 七类读取契约
 
@@ -385,8 +385,14 @@
 | **S5. 库已完成、外标未完成（C3）** | `Completed`(v1/v2) | `Switching` | `Completed` | **拒绝** | **拒绝** | 补写匹配外标 | 仅 `FaultPreservationSnapshot` | 需显式核验 |
 | **S6. 外标已完成、库未完成/缺失（C4）** | `Completed` | `Completed` | `!= Completed`/丢库 | **拒绝** | **拒绝** | **禁重导旧源** | **仅限匹配权威备份恢复** | 需独立旧备份与授权 |
 | **S7. 正常新权威（已切换）** | `Completed`(v2) | `Completed` | `Completed` | **仅新库** | **仅新库** | 已完成 | `AuthoritativeRestorable` | **无论 `PostCutoverWriteCount` 为何值**，禁直接撤销；须先完整备份新库并在明确授权下经旧备份回退 |
-| **S8. 已切换但旧源漂移** | `Completed`(v2) | `Completed` | `Completed` | 读新库 + **报警** | 按策略报警/阻断（禁合并/双写） | 拒绝覆盖 | 允许 | 人工介入 |
+| **S8. 已切换但旧源漂移** | `Completed`(v2) | `Completed` | `Completed` | 读新库 + **报警** | 阻断（禁合并/双写） | 拒绝覆盖 | 允许 | 人工介入 |
 | **S9. 损坏 / 身份不符 / 未知版本 / 无外标仅库 Importing** | 任意 | `Damaged`/不符/未知/缺失 | 任意 | **拒绝** | **拒绝** | **拒绝** | 仅诊断 | 拒绝自动回退 |
+
+R5-A 只读诊断区分缺失和损坏。S2 遇 `pending` 墓碑或 `.pending-session-deletions/` 残留即阻断，不清理、不复活；`deleted` 会话列入排除集，跳过导入并对账。S1 由 R5-B 预保全，R5-C 编排组织迁移后重新核验 S2。
+
+隔离预检发现 `session-store-restore-recovery.json` 立即阻断，保留原文件，不执行自动恢复。R5-A 安全句柄保护当前仅支持 Windows，逐级固定目录、拒绝重解析点，读取前核对文件身份与最终路径，数据库保护句柄保持到最终证据复核和权威判定完成。其他平台保守拒绝预检（`UnsupportedVersion`），不降级为仅检查路径。缺锁禁止迁移推进，S8 仍可只读新库并报警。诊断仅输出分类与数值原码，不输出异常链。
+
+单份组织或正文标记最多 4 MiB（含 BOM），旧根快照最多 16,384 项（含目录），超限报 `BudgetExceeded`。正文标记 `Completed` 必含 `legacyRootSnapshot.legacyFileFingerprints`，以相对路径（分隔符 `/`）映射小写 SHA-256，图片目录键以 `/` 结尾、值为 `directory`。递归监测旧 JSON、日志和图片，排除权威标记、归档、`content-v2/` 和 `attachments/`。拒绝重解析点。S8 仅允许新库只读并报警，禁止写入。
 
 **数据库与外部标记故障切点（C1～C5）**：
 - **C1**：写外标 `Switching` 失败（DB=`Importing`, 标=`Importing`）→ 停在 S3，可续作或撤销。
@@ -397,6 +403,7 @@
 
 ### 5.2 完整备份 v2 与可分享导出边界
 
+- R5-B 的 `SessionContentBackupV2` 与生产备份 v1 分离。S1 旧文件预保全另设 SHA-256 清单，登记相对路径、类型、长度、SHA-256 与源指纹，拒绝越界、重名、缺件。`store_epoch` 使用正 `long` 的规范十进制文本（无符号、空白或前导零），v2 禁用，未持久化代次的隔离样本允许缺省。恢复时持久化高于备份及当前库代次的新值，溢出阻断，旧游标失效。
 - **完整备份必含内容**：① 经 SQLite **在线备份 API**（`SqliteConnection.BackupDatabase`）生成的 `session-store.db`（覆盖 WAL，禁直接复制活动主库）；② 全部活跃 `attachments/<sid>/<aid>.original`；③ 标记快照副本；④ `backup-manifest.json`（含 `BackupKind`、独立迁移 ID、标记与库 SHA-256、附件清单）。
 - **分类校验与隔离验证**：默认恢复入口 `VerifyForRestore` **仅接受 `AuthoritativeRestorable`（S7）**，按实际库与标记重判（即使篡改清单 `BackupKind` 也拒绝 S2/S3～S5）；S2/S3～S5 须经显式 `VerifyForPurpose` 核验且迁移前仍须独立保全旧 JSONL 与旧 `.images/`。备份后必须在隔离目录核验 `integrity_check`、`foreign_key_check`、身份版本与全部附件 SHA-256。
 - **恢复前提与长路径**：持租约、停读写、先保全 `pre-restore-<unixms>` 并隔离旧 `-wal`/`-shm`；路径预算计入最长临时后缀与 `win32-longpath` 前缀；永不自动删除原始旧文件或用户备份，仅清理可重建的 `session-index.db`。
@@ -430,7 +437,7 @@
 
 - **威胁模型**：**G1**（当前组织迁移感知客户端，仅认 `schema_version <= 2` 与 `migration/1`，若仍留 `migration/1` + live `.session.jsonl` 可能绕过业务库直接追加旧日志）；**G0**（更早期客户端，完全不认新标记与业务库，直接读写 `.session.jsonl` / `.images/` / 旧 JSON）。
 - **四项协同机制**：
-  1. **传统锁预检（G0 + G1）**：迁移预检除 `session-store-migration.lock` 外，逐个独占探测 `<store>/<sessionId>.lock`；被占用立即中止；切换前复核全部旧源指纹。
+  1. **传统锁预检（G0 + G1）**：迁移预检除 `session-store-migration.lock` 外，逐个独占探测 `<store>/<sessionId>.lock`；R5-A 仅打开已有锁，缺失或占用均阻断推进，不创建、不证明持续独占或可写。切换前复核全部旧源指纹。R5-D 删除须联动统一租约和传统会话锁。
   2. **协议阻断 G1**：库升至 `schema_version = 3`（G1 `SessionStoreDatabase` 判 `Unsupported`）且切换完成将 `session-store-migration.json` 升至 `tinyharness.session-store-migration/2`（G1 `SessionStoreAuthority` 判 `Blocked`，`SessionStoreWriter` 写前即拒）。
   3. **物理路径隔离（G0 + G1）**：已迁移 `.session.jsonl` 移至 `<store>/.legacy-jsonl-archive/<migrationId>/`（保留不删）；新图片原件存 `<store>/content-v2/images/<sid>/<aid>.original`，旧图片目录归档至 `.legacy-jsonl-archive/<migrationId>/images/`。
   4. **旧根漂移检测（发现 G0 重建）**：切换完成时在 `session-content-authority.json` 记录 `LegacyRootSnapshot`；后续打开/核对扫描旧根模式，发现 G0 重建 `.session.jsonl` / `.images` / 旧 JSON 即报 `LegacySourceModifiedAfterCutover`（S8），**绝不合并、双写或自动删除**。
@@ -439,6 +446,10 @@
 
 <a id="6-旧-jsonl-兼容与转换规则"></a>
 ## 6. 旧 JSONL 兼容与转换规则
+
+R5-C 不改冻结 v3 DDL。用 `store_meta` 的 `content_migration_v1.source` 保存源指纹，`content_migration_v1.progress.<sid>` 与 `content_migration_v1.mapping.<sid>` 保存逐会话进度和来源映射，与目标批次同事务提交。`commit_batch.legacy_batch_id` 用无歧义编码（如 JSON 数组 `[BatchId, part]`）保存原批次与分片号。独立记录 `Sequence`、`recordIndex`、目标位置和零事件映射，禁止仅凭 `#part` 反推。
+
+v2 禁残留新键；v3 的 `None` 禁正文迁移 ID、进度及切换计数。进入迁移后须核对键版本、会话标识、源指纹与库身份，分别匹配组织和正文迁移 ID，续作前逐项复核进度和映射。诊断只读打开静止副本，遇 WAL、SHM 或回滚日志暂拒判定，交一致备份流程处理。
 
 ### 6.1 全部 22 种旧 `kind` 逐项映射矩阵
 
@@ -566,7 +577,7 @@
 ### 9.3 单库与列表缓存架构决策及依据
 
 1. **单业务库（`session-store.db` v3）**：**保留为首选架构方向、暂不拆库**（R3 沿用该方案进行隔离验证，原冻结写入门槛仍未通过）。依据：跨会话 2W1R 探索性竞争经 Track 2 公平门禁治理后已全项 MET（`tight` 最大 `47.01 ms`、`paced` P95 `5.24 ms` / 最大 `31.86 ms`、`busy 0/2400`、写锁重叠 `0` 对、checkpoint 后 WAL 为 `0`）；单会话写入超原固定绝对门槛源于 `FULL` 同步提交与冻结 19 表每批约 52–54 WAL 页写入，拆库无法降低单会话每批提交开销，反而破坏项目归属、墓碑与一致性备份。
-2. **独立列表缓存（`session-index.db`）**：**仅在新权威库切换前过渡期保留作可重建派生缓存；切换完成且 R4 列表切到 v3 `ix_session_activity_keyset` 键集分页后废止独立文件、不再双写**。依据：2,000 会话基准中，v3 键集分页热中位 **`0.13 / 0.18 ms`**，独立 `session-index.db` 热查询 **`3.39 ms`**、每次 upsert **`15.36 ms`**（额外独立事务/同步）。当前生产 `session-index.db` 未动。
+2. **独立列表缓存（`session-index.db`）**：**仅在新权威库切换前过渡期保留作可重建派生缓存；切换完成且 R4 列表切到 v3 `ix_session_activity_keyset` 键集分页后废止独立文件、不再双写**。依据：2,000 会话基准中，v3 键集分页热中位 **`0.13 / 0.18 ms`**，独立 `session-index.db` 热查询 **`3.39 ms`**、每次 upsert **`15.36 ms`**（额外独立事务/同步）。R5-D 仅在隔离 S7 停用独立索引，生产废止 `session-index.db` 留 R6 评审。当前生产 `session-index.db` 未动。
 
 ### 9.4 恢复正常后 8 格复测、读取/空间/并发基线与回归汇总
 
@@ -650,7 +661,9 @@ TinyHarness.IndexProbe.exe content-natural-write-total <fresh-dir> 250 5
 
 以下为 R4-D Desktop 隔离验收记录。Windows 真机滚动回跳仍待验收，复现步骤与 `TINYHARNESS_HISTORY_TRACE` 开关见[长执行过程滚动回跳](desktop-long-run-scroll.md)。
 
-2026-12-27，代码基于 `265d4771`。**部分验收，暂缓 M6**。隔离 v3 冷开明显缩短，反向遍历却慢于当前 JSONL。原对照中 JSONL 短会话两项中位数超线，补校验后复测仅首屏超线。保留生产默认 JSONL、`schema_version = 2` 和 `session-index.db`。R2-D 三项写入门槛仍未达标，未实施 M6，未进入 R5。
+2026-12-27，代码基于 `265d4771`。**部分验收，暂缓 M6**。隔离 v3 冷开明显缩短，反向遍历却慢于当前 JSONL。原对照中 JSONL 短会话两项中位数超线，补校验后复测仅首屏超线。保留生产默认 JSONL、`schema_version = 2` 和 `session-index.db`。R2-D 三项写入门槛仍未达标，当时未实施 M6，未进入 R5。
+
+后续隔离演练准入依据 R3 已过和 R4 隔离收口，允许在隔离副本推进 R5-A～D。生产切换准入留 R6 统一评审，保留 R2-D 写入门槛、R4 真机未测项和独立授权要求。
 
 ### 10.1 环境与复测
 
