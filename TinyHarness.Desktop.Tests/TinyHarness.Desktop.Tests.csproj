@@ -17,6 +17,7 @@
     <PackageReference Include="Avalonia.Headless" Version="12.2.0" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../TinyHarness.Tests/SessionStorage/R2D/R2DDatasets.cs" Link="TestSupport/R2DDatasets.cs" />
     <Compile Include="../TinyHarness.Tests/IndexProbeProcess.cs" Link="TestSupport/IndexProbeProcess.cs" />
     <Compile Include="../TinyHarness.Tests/McpHostEntryFixture.cs" Link="TestSupport/McpHostEntryFixture.cs" />
     <Compile Include="../TinyHarness.Tests/McpLoopbackTestServer.cs" Link="TestSupport/McpLoopbackTestServer.cs" />
