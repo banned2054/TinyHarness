@@ -174,6 +174,16 @@ internal static partial class SessionContentSchema
                 $"Expected v2 business database before upgrading to v3, found schema_version='{version ?? "(null)"}'.");
 
         var storeIdentity = VerifyRequiredV2Metadata(connection, tx);
+        using (var residual = connection.CreateCommand())
+        {
+            residual.Transaction = tx;
+            residual.CommandText = """
+                SELECT 1 FROM store_meta WHERE key GLOB 'content_migration_*'
+                    OR key GLOB 'content_cutover_*' OR key IN ('post_cutover_write_count', 'store_epoch') LIMIT 1;
+                """;
+            if (residual.ExecuteScalar() != null)
+                throw new SessionStoreDatabaseException("Unexpected residual v3 metadata on v2 database.");
+        }
 
         // 拒绝 v2 库中残留的正文元数据，绝不静默覆盖。
         foreach (var residualKey in ResidualV3MetaKeysForbiddenInV2)
@@ -218,11 +228,17 @@ internal static partial class SessionContentSchema
         SqliteConnection connection, SqliteTransaction? tx,
         string? expectedStoreIdentity = null, bool requireNormalIsolatedCutoverNone = true)
     {
-        // 单条索引范围查询读取全部 5 个必需元数据键，保持原有逐项校验顺序与错误消息。
+        // 同一次查询检查 None 禁用的迁移键，避免每次常规打开追加往返。
         var metaValues = new Dictionary<string, string?>(5, StringComparer.Ordinal);
         var metaCmd = SessionContentCommandCache.Rent(connection, tx, """
             SELECT key, value FROM store_meta
-            WHERE key IN ($k1, $k2, $k3, $k4, $k5);
+            WHERE key IN ($k1, $k2, $k3, $k4, $k5)
+            UNION ALL
+            SELECT 'migration_residue', '1' WHERE EXISTS (
+                SELECT 1 FROM store_meta WHERE key GLOB 'content_migration_*'
+                    OR (key GLOB 'content_cutover_*' AND key <> 'content_cutover_state')
+                    OR key = 'post_cutover_write_count'
+            );
             """, "$k1", "$k2", "$k3", "$k4", "$k5");
         metaCmd[0] = SessionStoreDatabase.SchemaVersionKey;
         metaCmd[1] = SessionStoreDatabase.StoreIdentityKey;
@@ -271,6 +287,8 @@ internal static partial class SessionContentSchema
             throw new SessionStoreDatabaseException(
                 $"Isolated v3 database cannot serve normal operations while '{ContentCutoverStateKey}' is '{cutoverState}'; only '{ContentCutoverNone}' is allowed without authority verification.");
 
+        if (cutoverState == ContentCutoverNone && metaValues.ContainsKey("migration_residue"))
+            throw new SessionStoreDatabaseException("Unexpected residual v3 metadata before content cutover.");
         return (verifiedStoreIdentity, cutoverState);
     }
 
