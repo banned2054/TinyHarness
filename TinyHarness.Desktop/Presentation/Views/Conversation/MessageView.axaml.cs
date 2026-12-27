@@ -33,7 +33,6 @@ public partial class MessageView : UserControl
         {
             if (HistoryTrace.Enabled) TraceMessage(TraceKind.Detach);
             _copyCancellation?.Cancel();
-            DetachMarkdownRenderer();
         };
         DataContextChanged += (_, _) => _copyCancellation?.Cancel();
     }
@@ -48,10 +47,26 @@ public partial class MessageView : UserControl
     ///         an unloaded renderer subscribed; a later attach rebinds the current builder.
     ///     </para>
     /// </summary>
-    private void DetachMarkdownRenderer()
+    private void OnRendererAttached(object? sender, Avalonia.VisualTreeAttachmentEventArgs e) => OnRendererChanged(sender, e);
+
+    private void OnRendererUnloaded(object? sender, Avalonia.VisualTreeAttachmentEventArgs e) => OnRendererDetached(sender, e);
+
+    private void OnRendererChanged(object? sender, EventArgs e)
     {
-        foreach (var renderer in this.GetVisualDescendants().OfType<MarkdownRenderer>())
-            renderer.MarkdownBuilder = null;
+        if (sender is not MarkdownRenderer renderer || !renderer.IsAttachedToVisualTree()) return;
+        if (ReferenceEquals(renderer.Tag, renderer.DataContext)) return;
+        OnRendererDetached(renderer, e);
+        if (renderer.DataContext is not MessageItemViewModel message) return;
+        renderer.Tag = message;
+        renderer.MarkdownBuilder = message.AcquireMarkdown();
+    }
+
+    private void OnRendererDetached(object? sender, EventArgs e)
+    {
+        if (sender is not MarkdownRenderer { Tag: MessageItemViewModel message } renderer) return;
+        renderer.MarkdownBuilder = null;
+        renderer.Tag = null;
+        message.ReleaseMarkdown();
     }
 
     /// <summary>

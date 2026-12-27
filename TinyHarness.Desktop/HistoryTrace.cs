@@ -120,6 +120,19 @@ internal sealed class HistoryTrace : IDisposable
             json.WriteNumber("offset", Finite(e.Offset));
             json.WriteNumber("extent", Finite(e.Extent));
             json.WriteNumber("viewport", Finite(e.Viewport));
+            json.WriteNumber("anchor_error", Finite(e.AnchorError));
+            if (e.Kind == TraceKind.VisualWindow)
+            {
+                json.WriteNumber("mounted", e.Mounted);
+                json.WriteNumber("headers", e.Headers);
+                json.WriteNumber("blocks", 0);
+                json.WriteNumber("visual_before", Finite(e.EarlierSpacer));
+                json.WriteNumber("visual_after", Finite(e.LaterSpacer));
+                json.WriteNumber("renderers", e.Renderers);
+                json.WriteNumber("builders", e.Builders);
+                json.WriteNumber("created", e.Created);
+                json.WriteNumber("removed", e.Removed);
+            }
             json.WriteNumber("anchor_y", Finite(e.AnchorY));
             json.WriteBoolean("anchor_valid", e.AnchorValid);
             json.WriteBoolean("following", e.Following);
@@ -166,7 +179,7 @@ internal enum TraceKind
 {
     Selection, Catalog, Fresh, Page, Projection, FirstPage, FirstLayout, StableLayout, Layout, Scroll, Summary,
     Wheel, Anchor, Rebind, LostAnchor, GroupBounds, GroupRequest, GroupRead, GroupCommit, Evict,
-    Reasoning, Segment, Tool, Group, Attach, Detach, MarkdownSize
+    Reasoning, Segment, Tool, Group, Attach, Detach, MarkdownSize, VisualWindow
 }
 
 internal readonly record struct TraceEvent(
@@ -176,4 +189,6 @@ internal readonly record struct TraceEvent(
     double Viewport = 0, double AnchorY = 0, bool AnchorValid = false, bool Following = false,
     bool HasLater = false, int Source = 0, long ProcessAllocatedBytes = 0, long HeapBytes = 0,
     int InstanceId = 0, int Owner = 0, long Row = 0, long First = 0, long Last = 0, int Revision = 0,
-    double Delta = 0, double Height = 0, bool Expanded = false, double EarlierSpacer = 0, double LaterSpacer = 0);
+    double Delta = 0, double Height = 0, bool Expanded = false, double EarlierSpacer = 0, double LaterSpacer = 0,
+    double AnchorError = 0, int Mounted = 0, int Headers = 0, int Renderers = 0, int Builders = 0,
+    int Created = 0, int Removed = 0);

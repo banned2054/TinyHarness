@@ -33,29 +33,6 @@ public partial class ProcessGroupView : UserControl
     private void MeasureWindow(bool evictLater)
     {
         if (_observed is not { } group) return;
-        var list = this.GetVisualDescendants().OfType<ItemsControl>()
-                       .FirstOrDefault(c => ReferenceEquals(c.ItemsSource, group.SegmentedItems));
-        if (list?.ItemsPanelRoot is not { } panel) return;
-        foreach (var row in panel.Children)
-        {
-            if (row.DataContext is MessageItemViewModel message)
-                group.MeasureRow(message, row.Bounds.Height);
-            if (row.DataContext is not ProcessSegmentItemViewModel { Items.Count: > 0 } segment) continue;
-
-            var remaining = row.Bounds.Height;
-            if (segment.IsExpanded && segment.HasMultipleItems)
-            {
-                var nested = row.GetVisualDescendants().OfType<ItemsControl>()
-                                .FirstOrDefault(c => ReferenceEquals(c.ItemsSource, segment.Items));
-                if (nested?.ItemsPanelRoot is { } children)
-                    foreach (var child in children.Children)
-                    {
-                        if (child.DataContext is not ConversationItemViewModel item) continue;
-                        group.MeasureRow(item, child.Bounds.Height);
-                        remaining -= child.Bounds.Height;
-                    }
-            }
-            group.MeasureRow(evictLater ? segment.Items[0] : segment.Items[^1], remaining);
-        }
+        this.GetVisualDescendants().OfType<ProcessRowsPresenter>().FirstOrDefault()?.MeasureWindow(evictLater);
     }
 }

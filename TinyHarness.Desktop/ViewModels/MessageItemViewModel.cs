@@ -380,6 +380,19 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
     /// </summary>
     internal bool HasMarkdownBuilder => _markdownBuilder is not null;
 
+    private int _rendererCount;
+
+    internal ObservableStringBuilder? AcquireMarkdown()
+    {
+        _rendererCount++;
+        return MarkdownBuilder;
+    }
+
+    internal void ReleaseMarkdown()
+    {
+        if (--_rendererCount == 0) _markdownBuilder = null;
+    }
+
     public bool IsStreaming
     {
         get => _isStreaming;

@@ -36,18 +36,7 @@
                                 BorderBrush="{DynamicResource SubtleBorderBrush}">
                             <StackPanel>
                                 <Border Height="{Binding EarlierSpacerHeight}" IsHitTestVisible="False" />
-                                <ItemsControl ItemsSource="{Binding SegmentedItems}">
-                                    <ItemsControl.DataTemplates>
-                                        <DataTemplate DataType="vm:ProcessSegmentItemViewModel"
-                                                      x:DataType="vm:ProcessSegmentItemViewModel">
-                                            <conversation:ProcessSegmentView />
-                                        </DataTemplate>
-                                        <DataTemplate DataType="vm:MessageItemViewModel"
-                                                      x:DataType="vm:MessageItemViewModel">
-                                            <conversation:MessageView />
-                                        </DataTemplate>
-                                    </ItemsControl.DataTemplates>
-                                </ItemsControl>
+                                <conversation:ProcessRowsPresenter />
                                 <Border Height="{Binding LaterSpacerHeight}" IsHitTestVisible="False" />
                             </StackPanel>
                         </Border>

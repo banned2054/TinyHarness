@@ -41,6 +41,12 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private       string?              _readingAnchorKey;
     private       double               _anchorContentY;
     private       double               _anchorOffsetY;
+    private string? _anchorRun;
+    private (string Run, string Key, double Y, long Session, long Input)? _folded;
+    private long _inputGeneration;
+    private long _anchorGeneration;
+    private bool _awaitingRows;
+    private long _sessionGeneration;
     private       bool                 _adjustingAnchor;
     private       DispatcherTimer?     _traceQuietTimer;
     private       SessionViewModel?    _traceLayoutSession;
@@ -149,6 +155,9 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         if (e.Source == this || e.Source is not Control control) return;
         // 只有键盘导航才把焦点控件滚入视口；窗口激活恢复焦点、指针点击和程序设置焦点都保持当前阅读位置。
         if (e.NavigationMethod is not (NavigationMethod.Tab or NavigationMethod.Directional)) return;
+        _inputGeneration++;
+        _readingAnchor = null;
+        _readingAnchorKey = null;
         control.BringIntoView();
     }
 
@@ -169,7 +178,8 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         if (!e.Handled) return;
         if (Offset.Y != before)
         {
-            SetFollowing(IsAtBottom());
+            NoteScrollInput(Offset.Y - before);
+            SetFollowing(Offset.Y > before && IsAtBottom());
             CaptureAnchor();
             return;
         }
@@ -185,6 +195,9 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         CancelPendingViewportReport();
         _traceQuietTimer?.Stop();
         _traceLayoutSession = null;
+        _sessionGeneration++;
+        _awaitingRows = false;
+        _folded = null;
         _isFollowing = true;
         _readingAnchor = null;
         _readingAnchorKey = null;
@@ -259,18 +272,40 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private void OnPointerWheelCompleted(object? sender, PointerWheelEventArgs e)
     {
         if (HistoryTrace.Enabled) TraceViewport(1, 0);
-        if (Offset.Y != _wheelStartY || !e.Handled)
-            NoteScrollInput(-e.Delta.Y);
         if (Offset.Y != _wheelStartY)
         {
-            SetFollowing(IsAtBottom());
+            NoteScrollInput(Offset.Y - _wheelStartY);
+            SetFollowing(Offset.Y > _wheelStartY && IsAtBottom());
             CaptureAnchor();
             return;
         }
-        if (!e.Handled && e.Delta.Y < 0 && IsAtBottom()) SetFollowing(true);
+        if (e.Handled || e.Delta.Y == 0) return;
+
+        // 短会话没有可滚动空间时，只有明确的历史补读才改变阅读意图。
+        if (e.Delta.Y > 0 && DataContext is SessionViewModel { HasEarlierHistory: true })
+        {
+            NoteScrollInput(-e.Delta.Y);
+            SetFollowing(false);
+            CaptureAnchor();
+            return;
+        }
+        if (e.Delta.Y < 0 && IsAtBottom()) SetFollowing(true);
+        RecordDirection(-e.Delta.Y);
     }
 
     private void NoteScrollInput(double movement)
+    {
+        if (!double.IsFinite(movement) || movement == 0 || !this.IsAttachedToVisualTree()) return;
+        _inputGeneration++;
+        _readingAnchor = null;
+        _readingAnchorKey = null;
+        _anchorRun = null;
+        _folded = null;
+        _awaitingRows = false;
+        RecordDirection(movement);
+    }
+
+    private void RecordDirection(double movement)
     {
         if (!double.IsFinite(movement) || movement == 0 || !this.IsAttachedToVisualTree()) return;
         _inputDirection = Math.Sign(movement);
@@ -285,7 +320,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         if (Offset.Y != _gestureStartY)
         {
             NoteScrollInput(Offset.Y - _gestureStartY);
-            SetFollowing(IsAtBottom());
+            SetFollowing(_inputDirection > 0 && IsAtBottom());
             CaptureAnchor();
             return;
         }
@@ -307,7 +342,13 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     private void OnVerticalScrollBarScroll(object? sender, ScrollEventArgs e)
     {
         if (HistoryTrace.Enabled) TraceViewport(3, 0);
-        NoteScrollInput(e.NewValue - _reportedOffsetY);
+        var movement = e.NewValue - _reportedOffsetY;
+        if (!double.IsFinite(movement) || movement == 0)
+        {
+            _inputGeneration++;
+            _folded = null;
+        }
+        else NoteScrollInput(movement);
         SetFollowing(Math.Max(0, Extent.Height - Viewport.Height) - e.NewValue <= BottomTolerance);
         CaptureAnchor();
     }
@@ -349,10 +390,12 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         if (!_isFollowing || _pendingFollow is not null) return;
 
         // 等布局确定最终高度；只写纵向位置，保留水平阅读位置。
+        var input = _inputGeneration;
+        var session = _sessionGeneration;
         _pendingFollow = Dispatcher.UIThread.InvokeAsync(() =>
         {
             _pendingFollow = null;
-            FollowBottom();
+            if (input == _inputGeneration && session == _sessionGeneration) FollowBottom();
         }, DispatcherPriority.Loaded);
     }
 
@@ -384,15 +427,25 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     {
         _readingAnchor = null;
         _readingAnchorKey = null;
+        _awaitingRows = false;
+        _anchorGeneration = _inputGeneration;
         _anchorContentY = double.NaN;
         if (_isFollowing || Content is not Visual root) return;
 
-        var anchor = FindAnchor(root);
+        var anchor = FindRow(root) ?? FindAnchor(root);
         if (anchor is null) return;
         // 锚定到拥有稳定数据键的外层条目视图，保证 Reset 重建容器后坐标基准一致。
         var owner = FindStableAnchorOwner(anchor);
         var target = owner ?? anchor;
         if (target.TranslatePoint(default, root) is not { } position) return;
+        if (position.Y - Offset.Y >= Viewport.Height || position.Y + target.Bounds.Height <= Offset.Y)
+        {
+            _awaitingRows = true;
+            return;
+        }
+        _awaitingRows = target is ProcessGroupView && target.Bounds.Height > Viewport.Height;
+        if (_awaitingRows) return;
+        _anchorRun = (target.FindAncestorOfType<ProcessRowsPresenter>()?.DataContext as ProcessGroupItemViewModel)?.RunId;
         _readingAnchor    = target;
         _readingAnchorKey = StableAnchorKey(target.DataContext);
         _anchorContentY   = position.Y;
@@ -411,9 +464,10 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         return null;
     }
 
-    private static string? StableAnchorKey(object? dataContext) => dataContext switch
+    internal static string? StableAnchorKey(object? dataContext) => dataContext switch
     {
         MessageItemViewModel message    => $"m:{message.Id}:{message.HasProcessBody}",
+        ProcessSegmentItemViewModel { SingleItem: { } single } => StableAnchorKey(single),
         ProcessSegmentItemViewModel { Items.Count: > 0 } segment => $"s:{StableAnchorKey(segment.Items[0])}",
         ToolActivityItemViewModel tool  => $"t:{tool.CallId}",
         ProcessGroupItemViewModel group => $"g:{group.RunId}",
@@ -425,6 +479,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         foreach (var descendant in root.GetVisualDescendants())
         {
             if (descendant is not Control { IsEffectivelyVisible: true } control) continue;
+            if (control is ProcessSegmentView { DataContext: ProcessSegmentItemViewModel { IsSingleItem: true } }) continue;
             if (!string.Equals(StableAnchorKey(control.DataContext), key, StringComparison.Ordinal)) continue;
             if (control is MessageView or ToolActivityView or ProcessGroupView or ProcessSegmentView)
                 return control;
@@ -442,6 +497,22 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     ///         crossing the viewport top edge when none qualifies.
     ///     </para>
     /// </summary>
+    private Control? FindRow(Visual node)
+    {
+        Control? partial = null;
+        foreach (var child in node.GetVisualChildren())
+        {
+            if (child is not Control { IsEffectivelyVisible: true } control || child is ScrollViewer ||
+                child.TranslatePoint(default, this) is not { } point ||
+                point.Y + child.Bounds.Height <= 0.5 || point.Y >= Viewport.Height - 0.5) continue;
+            var row = child is ToolActivityView or MessageView ? control : FindRow(child);
+            if (row is null) continue;
+            if (row.TranslatePoint(default, this) is { Y: >= -0.5 }) return row;
+            partial ??= row;
+        }
+        return partial;
+    }
+
     private Control? FindAnchor(Visual node)
     {
         Control? fallback = null;
@@ -537,7 +608,15 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
             return false;
         }
 
+        if (_awaitingRows || _anchorGeneration != _inputGeneration ||
+            (_readingAnchorKey is null && FindRow(root) is not null))
+        {
+            CaptureAnchor();
+            return false;
+        }
+        RestoreFolded(root);
         if (_readingAnchor is not { } anchor || !anchor.IsAttachedToVisualTree() || !anchor.IsEffectivelyVisible ||
+            (_readingAnchorKey is not null && StableAnchorKey(anchor.DataContext) != _readingAnchorKey) ||
             anchor.TranslatePoint(default, root) is not { } position)
         {
             // 容器因 Reset 重建时按稳定逻辑键重新定位同一条目并继续补偿，避免阅读位置跳动。
@@ -552,20 +631,32 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
             }
             else
             {
+                if (_anchorRun is { } run && _readingAnchorKey is { } missing)
+                {
+                    var presenter = FindPresenter(root, run);
+                    if (presenter?.ContainsRow(missing) == true)
+                    {
+                        _readingAnchor = null;
+                        // 下一轮由视觉窗口按稳定键重新挂载。
+                        return false;
+                    }
+                    _folded = (run, missing, _anchorContentY - _anchorOffsetY, _sessionGeneration, _inputGeneration);
+                }
                 if (HistoryTrace.Enabled) TraceViewport(13, 0);
                 CaptureAnchor();
                 return false;
             }
         }
-        var delta = position.Y - _anchorContentY;
-        _anchorContentY = position.Y;
-        // 布局可能已把 Offset 钳制到新的底部。以变化前的偏移为基准，避免重复扣减。
-        var previousOffset = _anchorOffsetY;
-        _anchorOffsetY = Offset.Y;
+        if (_readingAnchorKey is null && Math.Abs(position.Y - _anchorContentY) <= AnchorEpsilon)
+        {
+            _anchorOffsetY = Offset.Y;
+            return false;
+        }
+        var relative = position.Y - Offset.Y;
+        var delta = relative - (_anchorContentY - _anchorOffsetY);
         if (!double.IsFinite(delta) || Math.Abs(delta) <= AnchorEpsilon) return false;
-
         var maximum = Math.Max(0, Extent.Height - Viewport.Height);
-        var target  = Math.Clamp(previousOffset + delta, 0, maximum);
+        var target = Math.Clamp(Offset.Y + delta, 0, maximum);
         var adjustment = target - Offset.Y;
         if (Math.Abs(adjustment) <= OffsetEpsilon) return false;
 
@@ -574,7 +665,6 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
         {
             _compensatedSinceReport = true;
             SetCurrentValue(OffsetProperty, new Vector(Offset.X, target));
-            _anchorOffsetY = Offset.Y;
             if (HistoryTrace.Enabled) TraceViewport(6, 0, adjustment);
             return true;
         }
@@ -588,6 +678,32 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
     ///     <para>记录首个内容布局及 200 毫秒无布局更新后的采样，不将其视为实际绘制完成。</para>
     ///     <para>Records the first content layout and a sample after 200 ms without layout updates, not actual paint completion.</para>
     /// </summary>
+    private static ProcessRowsPresenter? FindPresenter(Visual root, string run) =>
+        root.GetVisualDescendants().OfType<ProcessRowsPresenter>()
+            .FirstOrDefault(p => p.DataContext is ProcessGroupItemViewModel g && g.RunId == run);
+
+    internal (string Key, double Y)? ReadingPosition(string run) =>
+        !_isFollowing && !_awaitingRows && _anchorGeneration == _inputGeneration &&
+        CurrentAnchor is null && _anchorRun == run && _readingAnchorKey is { } key
+            ? (key, _anchorContentY - _anchorOffsetY) : null;
+
+    private void RestoreFolded(Visual root)
+    {
+        if (_folded is not { } saved) return;
+        if (saved.Session != _sessionGeneration || saved.Input != _inputGeneration)
+        {
+            _folded = null;
+            return;
+        }
+        if (FindPresenter(root, saved.Run)?.ContainsRow(saved.Key) != true) return;
+        _folded = null;
+        _anchorRun = saved.Run;
+        _readingAnchorKey = saved.Key;
+        _readingAnchor = null;
+        _anchorContentY = saved.Y;
+        _anchorOffsetY = 0;
+    }
+
     private void TraceLayoutState()
     {
         if (DataContext is not SessionViewModel { TraceFirstPageReady: true } session) return;
@@ -630,6 +746,7 @@ public sealed class BottomFollowScrollViewer : ScrollViewer
                                            Session: session.TraceSession, Selection: session.TraceSelection,
                                            DurationMs: duration, Offset: Offset.Y, Extent: Extent.Height,
                                            Viewport: Viewport.Height, AnchorY: point?.Y ?? 0, AnchorValid: point.HasValue,
+                                           AnchorError: point.HasValue ? point.Value.Y - (_anchorContentY - _anchorOffsetY) : 0,
                                            Following: _isFollowing, HasLater: HasLaterHistory, Source: source,
                                            Delta: delta, Revision: session.GroupWindowRevision,
                                            InstanceId: HistoryTrace.Instance(_readingAnchor?.DataContext),
