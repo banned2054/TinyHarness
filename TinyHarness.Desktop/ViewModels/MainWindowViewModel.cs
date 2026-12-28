@@ -74,6 +74,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     // 按 store 缓存的权威模式与业务库组织快照；迁移完成的 store 的组织状态只从业务库读取与写入。
     private readonly Dictionary<string, SessionStoreModeResolution> _storeModes = new(StoreKeyComparer);
 
+    // 按 store 缓存的 SQLite v3 运行时结果（S7 可读写 / S8 真只读）。
+    private readonly Dictionary<string, SessionStoreRuntimeResult> _storeRuntimes = new(StoreKeyComparer);
+
+    internal SessionStoreRuntimeResult? RuntimeForStore(string? storeDirectory) =>
+        storeDirectory is not null &&
+        _storeRuntimes.TryGetValue(SessionStoreOperations.StoreKey(storeDirectory), out var runtime)
+            ? runtime
+            : null;
+
+    private bool IsStoreReadOnlyS8(string? storeDirectory) =>
+        RuntimeForStore(storeDirectory)?.IsReadOnly == true;
+
+    internal bool IsStoreBlockedForWrite(string? storeDirectory)
+    {
+        if (storeDirectory is null) return false;
+        if (RuntimeForStore(storeDirectory) is { } runtime) return runtime.IsReadOnly;
+        return _storeModes.TryGetValue(SessionStoreOperations.StoreKey(storeDirectory), out var resolution) &&
+               resolution.Mode == SessionStoreMode.Blocked;
+    }
+
+    private SessionContentDatabase? DatabaseForStore(string? storeDirectory) =>
+        IsolatedDatabase is { } isolated && storeDirectory is not null &&
+        ProjectRoots.AreEqual(isolated.StoreDirectory, storeDirectory)
+            ? isolated
+            : RuntimeForStore(storeDirectory)?.Database;
+
     // 置顶、归档与删除的存储协调入口：按 store 持快照与可用性，串行门与索引维护收口在 Core。
     private readonly SessionStoreOperations _storeOperations = new();
 
@@ -1398,6 +1424,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     ///         thread and only the result application returns to the caller's context.
     ///     </para>
     /// </remarks>
+    internal bool UseLegacyStoreForTests { get; init; }
+
+    internal Action? BeforeRuntimeOpenForTests { get; init; }
+    internal Action? LegacyOrganizationAccessForTests { get; init; }
+
+    private void RequireLegacyStoreForTests()
+    {
+        if (!UseLegacyStoreForTests) throw new SessionStoreException("会话存储不可用。");
+    }
+
     internal SessionContentDatabase? IsolatedDatabase { get; init; }
     internal Func<string, Func<DesktopEvent, ValueTask>, Func<DesktopApproval?, ValueTask>, CancellationToken, Task<DesktopSession>>?
         IsolatedRuntimeFactory { get; init; }
@@ -1493,13 +1529,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             if (!_closing) await ApplySessionSummariesAsync(store, rows);
             return;
         }
-        var projection = ProjectionFor(store);
-        var (entries, degradedReason) = await Task.Run(() => LoadSessionEntriesAsync(projection), _lifetime.Token)
-                                                  .ConfigureAwait(true);
-        if (_closing) return;
-        if (degradedReason is not null)
-            Notice = $"会话索引不可用，已按摘要直接读取：{degradedReason}";
-        await ApplySessionSummariesAsync(store, entries).ConfigureAwait(true);
+
+        if (UseLegacyStoreForTests)
+        {
+            var projection = ProjectionFor(store);
+            var (entries, degradedReason) = await Task.Run(() => LoadSessionEntriesAsync(projection), _lifetime.Token)
+                                                      .ConfigureAwait(true);
+            if (_closing) return;
+            if (degradedReason is not null)
+                Notice = $"会话索引不可用，已按摘要直接读取：{degradedReason}";
+            await ApplySessionSummariesAsync(store, entries).ConfigureAwait(true);
+            return;
+        }
+
+        if (RuntimeForStore(store) is { } runtime)
+        {
+            var rows = await ReadContentRowsAsync(runtime.Database, ListRowBatchSize, _lifetime.Token);
+            if (!_closing) await ApplySessionSummariesAsync(store, rows);
+            return;
+        }
+
+        // 未打开合法 v3 存储（S1/S2 待迁移或 S3～S6/S9/损坏受阻）时停止旧索引与 JSONL 扫描。
+        if (!_closing) await ApplySessionSummariesAsync(store, []);
     }
 
     /// <summary>
@@ -1606,6 +1657,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                                        summary.Title, _dispatch, summary.ProjectId, summary.LastActivityUtc,
                                        summary.ProjectAssignmentState)
         {
+            UseLegacyCatalogForTests = UseLegacyStoreForTests,
             IsolatedDatabase    = IsolatedDatabase,
             IsolatedRuntimeFactory = IsolatedRuntimeFactory is { } factory
                 ? (events, approvals, token) => factory(summary.Id, events, approvals, token)
@@ -1616,6 +1668,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             // 缓存为空时与原实现同样得到当前可选项目数组；加载尾部的 RebuildProjects 会统一刷新到正式实例。
             ProjectOptions      = _cachedProjectOptions ?? Projects.Where(group => group.CanEdit).ToArray()
         };
+        if (IsolatedDatabase is null && RuntimeForStore(store) is { } runtime)
+            row.SetProductionDatabase(runtime.Database);
         // 标签来自最后选择；历史页面不解析凭据，目标缺失也保留页面。
         row.ApplyPermissionSettings(_permissionSettings);
         if (_imageConfig is { } imageConfig) row.ApplyImageConfig(imageConfig);
@@ -1635,6 +1689,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </summary>
     private void ApplySummaryMetadata(SessionViewModel row, SessionSummary summary)
     {
+        if (IsolatedDatabase is null && RuntimeForStore(row.StoreDirectory) is { } runtime)
+            row.SetProductionDatabase(runtime.Database);
         row.ApplyStoredMetadata(summary.ProjectId, summary.ProjectAssignmentState, summary.LastActivityUtc);
         row.SetArchived(IsSessionArchived(row));
         row.ApplyStoredPermissionMigration(summary.PermissionModeName, summary.TurnCount,
@@ -1844,16 +1900,24 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </summary>
     private Task<SessionIndexReconcileReport> RunIndexReconcileAsync(string store, CancellationToken token)
     {
-        var projection = ProjectionFor(store);
-        // Sqlite 的异步 API 仍是同步阻塞：对账放工作线程，UI 调用链不承担索引与日志 I/O。
-        return Task.Run(() => projection.ReconcileAsync(new SessionIndexReconcileOptions
+        // 生产路径已切换 SQLite v3 权威库，停止创建、更新或对账独立 session-index.db。
+        if (UseLegacyStoreForTests)
         {
-            SummaryCommitted = (summary, _) =>
+            var projection = ProjectionFor(store);
+            // Sqlite 的异步 API 仍是同步阻塞：对账放工作线程，UI 调用链不承担索引与日志 I/O。
+            return Task.Run(() => projection.ReconcileAsync(new SessionIndexReconcileOptions
             {
-                EnqueueSummaryRow(summary);
-                return Task.CompletedTask;
-            }
-        }, token), token);
+                SummaryCommitted = (summary, _) =>
+                {
+                    EnqueueSummaryRow(summary);
+                    return Task.CompletedTask;
+                }
+            }, token), token);
+        }
+
+        return Task.FromResult(new SessionIndexReconcileReport(
+            new SessionIndexAvailability(SessionIndexAvailabilityStatus.Missing, "Disabled on SQLite v3 store."),
+            0, 0, 0, 0, 0, false, []));
     }
 
     /// <summary>
@@ -1926,13 +1990,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </summary>
     private void StartIndexRefreshLoop(string store)
     {
+        // 生产路径已切换 SQLite v3 权威库，不再启动独立 session-index.db 刷新循环。
         _indexRefreshSource?.Cancel();
-        var source   = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _indexRefreshSource   = source;
-        _indexRefreshFinished = finished;
+        _indexRefreshSource   = null;
+        _indexRefreshFinished = null;
         _indexRefreshGeneration++;
-        _ = RunIndexRefreshLoopAsync(store, _indexRefreshGeneration, source, finished);
     }
 
     /// <summary>
@@ -2017,6 +2079,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </remarks>
     internal void StartProjectCatalogSyncLoop()
     {
+        // 生产 SQLite v3 权威库不使用 projects.json 目录册轮询循环。
+        if (IsolatedDatabase is not null) return;
+        if (_storeDirectory is { } current &&
+            _storeModes.TryGetValue(SessionStoreOperations.StoreKey(current), out var mode) &&
+            mode.Mode == SessionStoreMode.Blocked)
+            return;
         if (_closing || _storeDirectory is null || _projectSyncSource is not null) return;
         var source   = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2092,7 +2160,26 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         var store = _storeDirectory;
         if (store is null) return;
-        var result = await _catalogMonitor.CheckAsync(store, cancellationToken).ConfigureAwait(false);
+        ProjectCatalogCheckResult result;
+        if (RuntimeForStore(store) is { } runtime)
+        {
+            try
+            {
+                var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, cancellationToken)
+                                                                   .ConfigureAwait(false);
+                result = new ProjectCatalogCheckResult(ProjectCatalogCheckStatus.Loaded, catalog, default);
+            }
+            catch (Exception ex) when (ex is ProjectStoreException or SessionContentStoreException or IOException
+                                            or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                result = new ProjectCatalogCheckResult(ProjectCatalogCheckStatus.Failed, null, default);
+            }
+        }
+        else if (UseLegacyStoreForTests)
+            result = await _catalogMonitor.CheckAsync(store, cancellationToken).ConfigureAwait(false);
+        else
+            return;
+
         switch (result.Status)
         {
             case ProjectCatalogCheckStatus.Unchanged :
@@ -2259,23 +2346,87 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (_storeDirectory is null || !ProjectRoots.AreEqual(_storeDirectory, directory)) _storeRevision++;
         _storeDirectory = directory;
         revision        = _storeRevision;
+        var storeKey = SessionStoreOperations.StoreKey(directory);
+        if (UseLegacyStoreForTests)
+        {
+            try
+            {
+                var catalog = await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token);
+                if (revision != _storeRevision) return (_storeDirectory!, false);
+                _projects = catalog.Projects;
+            }
+            catch (Exception exception) when (exception is ProjectStoreException or IOException
+                                               or UnauthorizedAccessException)
+            {
+                // 同 store 瞬时读取失败保留最后成功快照；本轮已切换 store 时旧快照属于上一 store，仍清空避免跨 store 展示。
+                if (revision != _storeRevision) return (_storeDirectory!, false);
+                if (changed) _projects = [];
+                Notice                     = $"项目信息无法读取：{exception.Message}";
+                // 具体原因已提示：置位同步失败标志，同一持续故障不被循环改写成泛化的同步失败提示。
+                _projectSyncFailureNoticed = true;
+            }
+
+            await PreparePinStateAsync(directory, _lifetime.Token);
+            await PrepareArchiveStateAsync(directory, _lifetime.Token);
+            await PrepareStoreOrganizationAsync(directory, _lifetime.Token);
+
+            return (directory, changed);
+        }
+
+        if (IsolatedDatabase is { } isolated && ProjectRoots.AreEqual(isolated.StoreDirectory, directory))
+        {
+            try
+            {
+                var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(isolated, _lifetime.Token);
+                if (revision != _storeRevision) return (_storeDirectory!, false);
+                _projects = catalog.Projects;
+            }
+            catch (Exception exception) when (exception is ProjectStoreException or SessionContentStoreException
+                                               or IOException or UnauthorizedAccessException)
+            {
+                if (revision != _storeRevision) return (_storeDirectory!, false);
+                if (changed) _projects = [];
+            }
+
+            return (directory, changed);
+        }
+
         try
         {
-            var catalog = await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token);
+            BeforeRuntimeOpenForTests?.Invoke();
+            var runtime = await SessionStoreRuntime.OpenOrInitializeAsync(directory, _lifetime.Token);
+            if (revision != _storeRevision) return (_storeDirectory!, false);
+            _storeRuntimes[storeKey] = runtime;
+            if (runtime.IsReadOnly)
+            {
+                _storeModes[storeKey] = new SessionStoreModeResolution(
+                    SessionStoreMode.Blocked, SessionStoreMigrationStatus.InProgress, runtime.Warning);
+                Notice = $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止写入。";
+            }
+            else
+            {
+                _storeModes[storeKey] = new SessionStoreModeResolution(
+                    SessionStoreMode.Migrated, SessionStoreMigrationStatus.Completed, null);
+            }
+
+            var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, _lifetime.Token);
             if (revision != _storeRevision) return (_storeDirectory!, false);
             _projects = catalog.Projects;
         }
-        catch (Exception exception) when (exception is ProjectStoreException or IOException
-                                           or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            // 同 store 瞬时读取失败保留最后成功快照；本轮已切换 store 时旧快照属于上一 store，仍清空避免跨 store 展示。
             if (revision != _storeRevision) return (_storeDirectory!, false);
-            if (changed) _projects = [];
-            Notice                     = $"项目信息无法读取：{exception.Message}";
-            // 具体原因已提示：置位同步失败标志，同一持续故障不被循环改写成泛化的同步失败提示。
+            _storeRuntimes.Remove(storeKey);
+            _storeOrganizationSnapshots.Remove(storeKey);
+            _storeModes[storeKey] = new SessionStoreModeResolution(
+                SessionStoreMode.Blocked, SessionStoreMigrationStatus.InProgress, exception.Message);
+            _projects = [];
+            Notice    = exception.Message;
+            _storeOperations.MarkPinStateUnavailable(directory);
+            _storeOperations.MarkArchiveStateUnavailable(directory);
             _projectSyncFailureNoticed = true;
+            return (directory, changed);
         }
-
         await PreparePinStateAsync(directory, _lifetime.Token);
         await PrepareArchiveStateAsync(directory, _lifetime.Token);
         await PrepareStoreOrganizationAsync(directory, _lifetime.Token);
@@ -2296,6 +2447,29 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </summary>
     private async Task PreparePinStateAsync(string storeDirectory, CancellationToken cancellationToken)
     {
+        if (DatabaseForStore(storeDirectory) is { } v3Db)
+        {
+            try
+            {
+                var pins = await SessionStoreRuntimeOrganization.LoadPinsAsync(v3Db, cancellationToken);
+                _storeOperations.SetPinStateFromV3(storeDirectory, pins);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is SessionContentStoreException or SessionStorePinException
+                                               or SessionStoreException or IOException or UnauthorizedAccessException)
+            {
+                _storeOperations.MarkPinStateUnavailable(storeDirectory);
+                Notice = $"置顶信息无法读取：{exception.Message}";
+            }
+
+            return;
+        }
+
+        if (!UseLegacyStoreForTests) return;
+        LegacyOrganizationAccessForTests?.Invoke();
         // Core 解析成功前使用传入 store 的旧列表；解析结果不一致时入口先拒绝，旧列表不会被使用。
         var storeKey      = SessionStoreOperations.StoreKey(storeDirectory);
         var legacy        = StoreSidebarPreferences(storeKey);
@@ -2332,6 +2506,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     private async Task PrepareArchiveStateAsync(string storeDirectory, CancellationToken cancellationToken)
     {
+        if (DatabaseForStore(storeDirectory) is { } v3Db)
+        {
+            try
+            {
+                var archives = await SessionStoreRuntimeOrganization.LoadArchivesAsync(v3Db, cancellationToken);
+                _storeOperations.SetArchiveStateFromV3(storeDirectory, archives);
+                foreach (var session in Sessions.Where(session => session.StoreDirectory is { } source &&
+                                                                  ProjectRoots.AreEqual(source, storeDirectory)))
+                    session.SetArchived(archives.ArchivedSessionIds.Contains(session.Id, StringComparer.Ordinal));
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is SessionContentStoreException or SessionStoreArchiveException
+                                               or SessionStoreException or IOException or UnauthorizedAccessException)
+            {
+                _storeOperations.MarkArchiveStateUnavailable(storeDirectory);
+                Notice = $"归档信息无法读取，会话归档状态未知：{exception.Message}";
+            }
+
+            return;
+        }
+
+        if (!UseLegacyStoreForTests) return;
+        LegacyOrganizationAccessForTests?.Invoke();
         try
         {
             var archives =
@@ -2370,6 +2570,40 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task PrepareStoreOrganizationAsync(string storeDirectory, CancellationToken cancellationToken)
     {
         var storeKey = SessionStoreOperations.StoreKey(storeDirectory);
+        if (DatabaseForStore(storeDirectory) is { } v3Db)
+        {
+            try
+            {
+                if (!v3Db.IsReadOnly)
+                {
+                    var issues = await SessionStoreRuntimeOrganization.ResumePendingDeletionsAsync(v3Db, cancellationToken);
+                    if (issues.Count > 0)
+                        Notice = $"部分已删除会话的收尾未完成：{DescribeSessionCleanupIssues(issues)}";
+                }
+
+                var snapshot = await SessionStoreRuntimeOrganization.LoadOrganizationStateAsync(v3Db, cancellationToken);
+                _storeOrganizationSnapshots[storeKey] = snapshot;
+                _storeOrganizationPendingNoticed.Remove(storeKey);
+                _storeModes[storeKey] = v3Db.IsReadOnly
+                    ? new SessionStoreModeResolution(SessionStoreMode.Blocked, SessionStoreMigrationStatus.InProgress,
+                                                     SessionContentAccess.LegacyDriftWarning)
+                    : new SessionStoreModeResolution(SessionStoreMode.Migrated, SessionStoreMigrationStatus.Completed, null);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is SessionContentStoreException or SessionStoreMigrationException
+                                               or IOException or UnauthorizedAccessException)
+            {
+                Notice = $"侧栏组织状态无法读取：{exception.Message}";
+            }
+
+            return;
+        }
+
+        if (!UseLegacyStoreForTests) return;
+        LegacyOrganizationAccessForTests?.Invoke();
         try
         {
             var resolution = await SessionStoreAuthority.ResolveAsync(storeDirectory, cancellationToken);
@@ -2466,9 +2700,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string storeDirectory, Func<SidebarStorePreferences, SidebarStorePreferences> mutate)
     {
         var storeKey = SessionStoreOperations.StoreKey(storeDirectory);
-        if (_storeModes.TryGetValue(storeKey, out var resolution) && resolution.Mode == SessionStoreMode.Blocked)
+        if (IsStoreBlockedForWrite(storeDirectory))
         {
-            Notice = $"会话存储需要完成迁移或恢复后才能修改侧栏组织状态：{resolution.Status}";
+            Notice = IsStoreReadOnlyS8(storeDirectory)
+                ? $"会话存储为只读模式（{SessionContentAccess.LegacyDriftWarning}），无法修改侧栏组织状态。"
+                : $"会话存储需要完成迁移或恢复后才能修改侧栏组织状态：{(_storeModes.TryGetValue(storeKey, out var blocked) ? blocked.Status.ToString() : "Blocked")}";
             return false;
         }
 
@@ -2511,6 +2747,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         {
             await _storeOrganizationGate.WaitAsync(_lifetime.Token);
             acquired = true;
+            if (DatabaseForStore(storeDirectory) is { } v3Db)
+            {
+                await SessionStoreRuntimeOrganization.MutateOrganizationStateAsync(v3Db, current =>
+                {
+                    var next = current;
+                    if (!before.ManualProjectOrder.SequenceEqual(after.ManualProjectOrder, StringComparer.Ordinal))
+                        next = next with { ManualProjectOrder = after.ManualProjectOrder };
+                    if (!before.ManualSessionOrder.SequenceEqual(after.ManualSessionOrder, StringComparer.Ordinal))
+                        next = next with { ManualSessionOrder = after.ManualSessionOrder };
+                    var collapsed = new HashSet<string>(next.CollapsedGroupKeys, StringComparer.Ordinal);
+                    foreach (var key in after.CollapsedGroupKeys.Except(before.CollapsedGroupKeys, StringComparer.Ordinal))
+                        collapsed.Add(key);
+                    foreach (var key in before.CollapsedGroupKeys.Except(after.CollapsedGroupKeys, StringComparer.Ordinal))
+                        collapsed.Remove(key);
+                    next = next with { CollapsedGroupKeys = collapsed.Order(StringComparer.Ordinal).ToArray() };
+                    return current.ManualProjectOrder.SequenceEqual(next.ManualProjectOrder, StringComparer.Ordinal) &&
+                           current.ManualSessionOrder.SequenceEqual(next.ManualSessionOrder, StringComparer.Ordinal) &&
+                           current.CollapsedGroupKeys.SequenceEqual(next.CollapsedGroupKeys, StringComparer.Ordinal)
+                        ? null
+                        : next;
+                }, _lifetime.Token);
+                return;
+            }
+
+            if (!UseLegacyStoreForTests) return;
+            LegacyOrganizationAccessForTests?.Invoke();
             if (!before.ManualProjectOrder.SequenceEqual(after.ManualProjectOrder, StringComparer.Ordinal))
                 await SessionStoreOrganizationStore.SetManualProjectOrderAsync(storeDirectory, after.ManualProjectOrder,
                                                                                _lifetime.Token);
@@ -3301,6 +3563,26 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         try
         {
+            if (DatabaseForStore(storeDirectory) is { } v3Db)
+            {
+                await _storeOperations.MutationGate.WaitAsync(_lifetime.Token);
+                try
+                {
+                    if (IsProjectDeletionRunning) return;
+                    var pins = await SessionStoreRuntimeOrganization.SetProjectPinnedAsync(
+                        v3Db, projectId, isPinned, _lifetime.Token);
+                    _storeOperations.SetPinStateFromV3(storeDirectory, pins);
+                }
+                finally
+                {
+                    _storeOperations.MutationGate.Release();
+                }
+
+                RebuildProjects();
+                return;
+            }
+
+            RequireLegacyStoreForTests();
             var applied = await _storeOperations.SetProjectPinnedAsync(storeDirectory, projectId, isPinned,
                                                                        () => IsProjectDeletionRunning,
                                                                        _lifetime.Token);
@@ -3324,6 +3606,25 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         try
         {
+            if (DatabaseForStore(storeDirectory) is { } v3Db)
+            {
+                await _storeOperations.MutationGate.WaitAsync(_lifetime.Token);
+                try
+                {
+                    var pins = await SessionStoreRuntimeOrganization.SetSessionPinnedAsync(
+                        v3Db, sessionId, isPinned, _lifetime.Token);
+                    _storeOperations.SetPinStateFromV3(storeDirectory, pins);
+                }
+                finally
+                {
+                    _storeOperations.MutationGate.Release();
+                }
+
+                RebuildSidebarRows();
+                return;
+            }
+
+            RequireLegacyStoreForTests();
             await _storeOperations.SetSessionPinnedAsync(storeDirectory, sessionId, isPinned, _lifetime.Token);
             RebuildSidebarRows();
         }
@@ -3343,10 +3644,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         try
         {
-            await _storeOperations.SetSessionArchivedAsync(storeDirectory,
-                                                           token =>
-                                                               ResolveProtectedDirectoryAsync(workspaceRoot, token),
-                                                           sessionId, isArchived, _lifetime.Token);
+            if (DatabaseForStore(storeDirectory) is { } v3Db)
+            {
+                await _storeOperations.MutationGate.WaitAsync(_lifetime.Token);
+                try
+                {
+                    var protectedStore = await ResolveProtectedDirectoryAsync(workspaceRoot, _lifetime.Token);
+                    if (!ProjectRoots.AreEqual(protectedStore, storeDirectory))
+                        throw new SessionStoreException("The configured session-store directory changed before its archive state was saved.");
+                    var archives = await SessionStoreRuntimeOrganization.SetSessionArchivedAsync(
+                        v3Db, sessionId, isArchived, _lifetime.Token);
+                    _storeOperations.SetArchiveStateFromV3(storeDirectory, archives);
+                }
+                finally
+                {
+                    _storeOperations.MutationGate.Release();
+                }
+            }
+            else
+            {
+                RequireLegacyStoreForTests();
+                await _storeOperations.SetSessionArchivedAsync(storeDirectory,
+                                                               token =>
+                                                                   ResolveProtectedDirectoryAsync(workspaceRoot, token),
+                                                               sessionId, isArchived, _lifetime.Token);
+            }
             await InvokeOnUiAsync(() =>
             {
                 foreach (var row in Sessions.Where(row => row.Id == sessionId              &&
@@ -3381,6 +3703,26 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         try
         {
+            if (DatabaseForStore(storeDirectory) is { } v3Db)
+            {
+                await _storeOperations.MutationGate.WaitAsync(_lifetime.Token);
+                try
+                {
+                    if (IsProjectDeletionRunning) return;
+                    var pins = await SessionStoreRuntimeOrganization.MovePinnedProjectAsync(
+                        v3Db, sourceProjectId, targetProjectId, insertAfter, _lifetime.Token);
+                    _storeOperations.SetPinStateFromV3(storeDirectory, pins);
+                }
+                finally
+                {
+                    _storeOperations.MutationGate.Release();
+                }
+
+                RebuildProjects();
+                return;
+            }
+
+            RequireLegacyStoreForTests();
             var applied = await _storeOperations.MovePinnedProjectAsync(storeDirectory, sourceProjectId,
                                                                         targetProjectId, insertAfter,
                                                                         () => IsProjectDeletionRunning,
@@ -4146,12 +4488,27 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             var directory = await ResolveProtectedDirectoryAsync(root, _lifetime.Token);
             if (!CanApplyTarget(draft, revision) ||
                 (storeRevision != _storeRevision && !IsApplicableStore(directory, storeRevision))) return;
-            var project = await SessionProjectBinding.GetProjectAsync(directory, root, _lifetime.Token);
+            var runtime = UseLegacyStoreForTests ? null : await SessionStoreRuntime.OpenOrInitializeAsync(directory, _lifetime.Token);
+            if (runtime?.IsReadOnly == true)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.ReadOnly,
+                    $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止创建项目。");
+            var project = runtime is null
+                ? await SessionProjectBinding.GetProjectAsync(directory, root, _lifetime.Token)
+                : await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database, root, null, _lifetime.Token);
             if (!CanApplyTarget(draft, revision) ||
                 (storeRevision != _storeRevision && !IsApplicableStore(directory, storeRevision))) return;
-            var catalog = await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token);
+            var catalog = runtime is null
+                ? await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token)
+                : await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, _lifetime.Token);
             if (!CanApplyTarget(draft, revision) ||
                 (storeRevision != _storeRevision && !IsApplicableStore(directory, storeRevision))) return;
+            if (runtime is not null)
+            {
+                _storeRuntimes[SessionStoreOperations.StoreKey(directory)] = runtime;
+                _storeModes[SessionStoreOperations.StoreKey(directory)] = new SessionStoreModeResolution(
+                    SessionStoreMode.Migrated, SessionStoreMigrationStatus.Completed, null);
+            }
 
             var changed = _storeDirectory is not null && !ProjectRoots.AreEqual(_storeDirectory, directory);
             if (changed)
@@ -4226,7 +4583,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         var directory     = await ResolveProtectedDirectoryAsync(root, _lifetime.Token);
         if (!CanApplyTarget(page, revision) || !IsApplicableStore(directory, storeRevision)) return null;
         // 菜单和组头只读取当前 store 的目录册，不能复制旧 store 分组的项目 ID，也不预创建项目。
-        var catalog = await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token);
+        var v3Db = DatabaseForStore(directory);
+        if (v3Db is null) RequireLegacyStoreForTests();
+        var catalog = v3Db is not null
+            ? await SessionStoreRuntimeOrganization.LoadProjectsAsync(v3Db, _lifetime.Token)
+            : await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token);
         if (!CanApplyTarget(page, revision) || !IsApplicableStore(directory, storeRevision)) return null;
         var project = catalog.Projects.FirstOrDefault(item =>
                                                           item.Roots.Any(projectRoot =>
@@ -4245,8 +4606,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (_closing || IsProjectDeletionRunning || group.Project is not { } project) return;
         if (project.IsDeleting) throw new InvalidOperationException("项目正在删除，不能重命名。");
         var directory = await ResolveProtectedDirectoryAsync(project.PrimaryRoot, _lifetime.Token);
-        var renamed = await ProjectStore.RenameAsync(ProjectStore.FilePath(directory), project.Id, group.EditedName,
-                                                     project.Revision, cancellationToken : _lifetime.Token);
+        if (DatabaseForStore(directory) is null) RequireLegacyStoreForTests();
+        var renamed = DatabaseForStore(directory) is { } v3Db
+            ? await SessionStoreRuntimeOrganization.RenameProjectAsync(
+                v3Db, project.Id, group.EditedName, project.Revision, null, _lifetime.Token)
+            : await ProjectStore.RenameAsync(ProjectStore.FilePath(directory), project.Id, group.EditedName,
+                                             project.Revision, cancellationToken : _lifetime.Token);
         // 改名改变组名：按标签值差集通知相关页面；值未变的页面不刷新。
         var labels = CaptureWorkspaceTargetLabels();
         _projects = _projects.Select(item => item.Id == renamed.Id ? renamed : item).ToArray();
@@ -4326,8 +4691,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             ISessionProjectDeletionGateway gateway =
                 new ProjectDeletionGateway(this, project.Id, protectedStoreDirectory, drafts, projectSessions, group,
                                            dialogVersion);
-            await _storeOperations.DeleteProjectAsync(protectedStoreDirectory, project.Id, project.Revision, gateway,
-                                                      _lifetime.Token);
+            if (DatabaseForStore(protectedStoreDirectory) is { } v3Db)
+                await DeleteV3ProjectAsync(v3Db, protectedStoreDirectory, project.Id, project.Revision, gateway,
+                                           _lifetime.Token);
+            else if (UseLegacyStoreForTests)
+                await _storeOperations.DeleteProjectAsync(protectedStoreDirectory, project.Id, project.Revision,
+                                                          gateway, _lifetime.Token);
+            else throw new SessionStoreException("会话存储不可用。");
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -4435,12 +4805,26 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             // 迁移后项目组织状态在业务库：本钩子清理折叠分组键与手动顺序；置顶与普通顺序已由 Core 删除编排清理。
             try
             {
-                await SessionStoreOrganizationStore.RemoveProjectAsync(storeDirectory, projectId, [expansionKey],
-                                                                       cancellationToken);
+                if (DatabaseForStore(storeDirectory) is { } v3Db)
+                {
+                    await SessionStoreRuntimeOrganization.MutateOrganizationStateAsync(v3Db, state => state with
+                    {
+                        PinnedProjectIds   = state.PinnedProjectIds.Where(id => id != projectId).ToArray(),
+                        ManualProjectOrder = state.ManualProjectOrder.Where(id => id != projectId).ToArray(),
+                        CollapsedGroupKeys = state.CollapsedGroupKeys.Where(key => key != expansionKey).ToArray()
+                    }, cancellationToken);
+                }
+                else
+                {
+                    RequireLegacyStoreForTests();
+                    await SessionStoreOrganizationStore.RemoveProjectAsync(storeDirectory, projectId, [expansionKey],
+                                                                           cancellationToken);
+                }
+
                 await PrepareStoreOrganizationAsync(storeDirectory, cancellationToken);
             }
-            catch (Exception exception) when (exception is SessionStoreMigrationException or IOException
-                                               or UnauthorizedAccessException)
+            catch (Exception exception) when (exception is SessionContentStoreException or SessionStoreMigrationException
+                                               or IOException or UnauthorizedAccessException)
             {
                 throw new InvalidOperationException($"项目侧栏组织状态清理失败：{exception.Message}", exception);
             }
@@ -4587,7 +4971,39 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     ///         round and merges into any migration already running.
     ///     </para>
     /// </summary>
-    public async Task InitializeProjectsAsync()
+    private async Task DeleteV3ProjectAsync(
+        SessionContentDatabase v3Db, string storeDirectory, string projectId, long projectRevision,
+        ISessionProjectDeletionGateway gateway, CancellationToken cancellationToken)
+    {
+        var started = await SessionStoreRuntimeOrganization
+                           .BeginDeleteProjectAndUnassignAsync(v3Db, projectId, projectRevision, null, cancellationToken)
+                           .ConfigureAwait(false);
+        await gateway.DeletionMarkedAsync(started.Project, cancellationToken).ConfigureAwait(false);
+        await gateway.UnbindDraftPagesAsync(storeDirectory, projectId, cancellationToken).ConfigureAwait(false);
+        await gateway.UnbindOpenRuntimeSessionsAsync(storeDirectory, projectId, cancellationToken)
+                     .ConfigureAwait(false);
+        var applied = new SessionProjectUnassignmentResult(
+            started.UnassignedSessionIds
+                   .Select(id => new SessionProjectUnassignmentOutcome(id, SessionProjectUnassignmentStatus.Unassigned, null))
+                   .ToArray());
+        await gateway.UnassignmentAppliedAsync(applied, cancellationToken).ConfigureAwait(false);
+        var remaining = await SessionStoreRuntimeOrganization
+                             .ListProjectSessionIdsAsync(v3Db, projectId, cancellationToken)
+                             .ConfigureAwait(false);
+        if (remaining.Count > 0)
+            throw new SessionProjectUnassignmentIncompleteException(
+                new SessionProjectUnassignmentResult(
+                    remaining.Select(id => new SessionProjectUnassignmentOutcome(
+                        id, SessionProjectUnassignmentStatus.Pending,
+                        "the session was assigned to the project after the deletion transaction committed")).ToArray()));
+        await gateway.PrepareCompletionAsync(storeDirectory, projectId, cancellationToken).ConfigureAwait(false);
+        await SessionStoreRuntimeOrganization
+             .CompleteDeleteProjectAsync(v3Db, projectId, started.Project.Revision, cancellationToken)
+             .ConfigureAwait(false);
+        await gateway.CompletedAsync(started.Project, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task InitializeLegacyProjectsForTestsAsync()
     {
         if (!TryBeginMigration(out var source, out var finished)) return;
         SessionProjectInitializationResult result;
@@ -4627,6 +5043,140 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                  (result.Cancelled ? "已取消，可继续。" : result.HasMore ? "仍有日志，可继续。" : "本轮扫描完成，可重试待处理项。")                +
                  string.Join("", result.Outcomes.Where(item => item.Detail is not null)
                                        .Select(item => $"\n{item.SessionId}: {item.Detail}"));
+    }
+
+    public async Task InitializeProjectsAsync()
+    {
+        if (UseLegacyStoreForTests)
+        {
+            await InitializeLegacyProjectsForTestsAsync();
+            return;
+        }
+
+        if (IsolatedDatabase is not null)
+        {
+            await InitializeAsync();
+            return;
+        }
+
+        if (!TryBeginMigration(out var source, out var finished)) return;
+        string directory;
+        var boundCount = 0;
+        var pendingCount = 0;
+        var failedCount = 0;
+        var hasMore = false;
+        var details = new List<string>();
+        try
+        {
+            directory =
+                await ResolveProtectedDirectoryAsync(SelectedSession?.WorkspaceRoot ?? Environment.CurrentDirectory,
+                                                     source.Token);
+            if (!Directory.Exists(directory) || !Directory.EnumerateFileSystemEntries(directory).Any())
+            {
+                await InitializeAsync();
+                return;
+            }
+
+            if (_storeDirectory is null || !ProjectRoots.AreEqual(_storeDirectory, directory))
+                _initializationCursor = null;
+            if (_storeDirectory is not null && !ProjectRoots.AreEqual(_storeDirectory, directory))
+            {
+                _catalogMonitor.Reset();
+                ResetProjectSyncFailureState();
+            }
+
+            _storeDirectory = directory;
+            SessionStoreRuntimeResult runtime;
+            try
+            {
+                runtime = await SessionStoreRuntime.OpenExistingAsync(directory, source.Token);
+                _storeRuntimes[SessionStoreOperations.StoreKey(directory)] = runtime;
+            }
+            catch (SessionContentStoreException ex)
+            {
+                Notice = $"项目初始化已拒绝（未调用旧 JSONL 写者）：{_factory.Redact(ex.Message)}";
+                return;
+            }
+
+            if (runtime.IsReadOnly)
+            {
+                Notice = $"会话存储为只读模式（{SessionContentAccess.LegacyDriftWarning}），无法执行项目初始化。";
+                return;
+            }
+
+            // 仅通过 SQLite v3 权威库绑定缺失归属的未墓碑会话，禁止回退到旧 SessionProjectInitializer。
+            await using var conn = await runtime.Database.OpenVerifiedV3ConnectionAsync(source.Token);
+            var candidates = new List<(string SessionId, string WorkspaceRoot)>();
+            using (var tx = conn.BeginTransaction(deferred : true))
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = _initializationCursor is { Length: > 0 }
+                    ? """
+                      SELECT s.session_id, s.workspace_root
+                      FROM session s
+                      LEFT JOIN session_placement p ON p.session_id = s.session_id
+                      WHERE p.session_id IS NULL
+                        AND s.session_id >= $cursor
+                        AND NOT EXISTS (SELECT 1 FROM session_tombstone t WHERE t.session_id = s.session_id)
+                      ORDER BY s.session_id ASC
+                      LIMIT 101;
+                      """
+                    : """
+                      SELECT s.session_id, s.workspace_root
+                      FROM session s
+                      LEFT JOIN session_placement p ON p.session_id = s.session_id
+                      WHERE p.session_id IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM session_tombstone t WHERE t.session_id = s.session_id)
+                      ORDER BY s.session_id ASC
+                      LIMIT 101;
+                      """;
+                if (_initializationCursor is { Length: > 0 })
+                    cmd.Parameters.AddWithValue("$cursor", _initializationCursor.ToLowerInvariant());
+                using var reader = await cmd.ExecuteReaderAsync(source.Token);
+                while (await reader.ReadAsync(source.Token))
+                    candidates.Add((reader.GetString(0), reader.GetString(1)));
+            }
+
+            hasMore = candidates.Count > 100;
+            _initializationCursor = hasMore ? candidates[^1].SessionId : null;
+            if (hasMore) candidates.RemoveAt(candidates.Count - 1);
+
+            foreach (var (sessionId, workspaceRoot) in candidates)
+            {
+                source.Token.ThrowIfCancellationRequested();
+                try
+                {
+                    var project = await SessionStoreRuntimeOrganization
+                                       .GetOrCreateProjectAsync(runtime.Database, workspaceRoot, null, source.Token);
+                    var bound = await SessionStoreRuntimeOrganization
+                                     .TryInitializeProjectPlacementAsync(runtime.Database, sessionId, project.Id,
+                                                                         source.Token);
+                    if (bound) boundCount++;
+                    else pendingCount++;
+                }
+                catch (Exception ex) when (ex is SessionContentStoreException or SessionStoreException
+                                              or ProjectStoreException or IOException or UnauthorizedAccessException)
+                {
+                    failedCount++;
+                    details.Add($"\n{sessionId}: {ex.Message}");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (source.IsCancellationRequested)
+        {
+            Notice = "项目初始化：已取消，可继续。";
+            return;
+        }
+        finally
+        {
+            EndMigration(source, finished);
+        }
+
+        await InitializeAsync();
+        Notice = $"项目初始化：{boundCount} 已绑定，{pendingCount} 待处理，{failedCount} 失败；" +
+                 (hasMore ? "仍有会话，可继续。" : "本轮扫描完成，可重试待处理项。") +
+                 string.Concat(details);
     }
 
     /// <summary>占用迁移单飞槽位；已有迁移（整轮或保留的单批入口）在途时返回 false。</summary>
@@ -4682,7 +5232,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </summary>
     private Task? StartOrganizeRound(string? store)
     {
-        if (store is null || !TryBeginMigration(out var source, out var finished)) return null;
+        // 生产 SQLite v3 权威库及 S1/S2/S8/受阻态不再运行旧 JSONL 整理任务与 session-index.db 对账。
+        if (!UseLegacyStoreForTests || store is null) return null;
+        LegacyOrganizationAccessForTests?.Invoke();
+        if (IsolatedDatabase is not null || RuntimeForStore(store) is not null) return null;
+        if (_storeModes.TryGetValue(SessionStoreOperations.StoreKey(store), out var resolution) &&
+            resolution.Mode == SessionStoreMode.Blocked)
+            return null;
+        if (!TryBeginMigration(out var source, out var finished)) return null;
         _organizeGeneration++;
         var round = RunOrganizeRoundAsync(source, store, _organizeGeneration, finished);
         // 整轮可能在同步前缀内直接结束（如存储目录缺失）；仅当槽位仍由本轮占用时记录并返回任务。

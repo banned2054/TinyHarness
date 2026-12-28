@@ -8,6 +8,7 @@ using TinyHarness.Desktop.Runtime;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 
 namespace TinyHarness.Desktop.ViewModels;
@@ -618,6 +619,13 @@ public sealed partial class SessionViewModel
         if (_runtime.Host.Session.Title.Name is { } name) Title = name;
         _workspaceRoot         = _runtime.Host.Session.WorkspaceRoot;
         StoreDirectory         = Path.GetDirectoryName(_runtime.Host.PersistencePath);
+        if (!UseLegacyCatalogForTests && !_factory.UseLegacyStoreForTests &&
+            IsolatedDatabase is null && _productionDatabase is null && StoreDirectory is { } openedStore)
+        {
+            var openedRuntime = await SessionStoreRuntime.OpenExistingAsync(
+                openedStore, _openingCancellation?.Token ?? CancellationToken.None);
+            _productionDatabase = openedRuntime.Database;
+        }
         ProjectId              = _runtime.Host.Session.ProjectId;
         ProjectAssignmentState = _runtime.Host.Session.ProjectAssignmentState;
         if (_runtime.Host.Session.PermissionSelectionV2 is { } selectionV2)

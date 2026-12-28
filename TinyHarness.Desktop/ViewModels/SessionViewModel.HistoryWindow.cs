@@ -236,7 +236,7 @@ public sealed partial class SessionViewModel
         {
             _budget = value ?? HistoryBudget.Default;
             _budgetCappedGroups.Clear();
-            if (_catalog is not null) _windowed = IsolatedDatabase is not null || _catalog.EntryCount > _budget.FullTimelineRecords;
+            if (_catalog is not null) _windowed = ActiveContentDatabase is not null || _catalog.EntryCount > _budget.FullTimelineRecords;
         }
     }
 
@@ -420,13 +420,13 @@ public sealed partial class SessionViewModel
         // 目录条目数决定首屏策略：预算内一次补齐完整时间线，超预算只呈现尾部并启用双向窗口。
         // The catalog entry count decides the first-screen strategy: within budget the complete timeline is filled at
         // once; above budget only the tail is shown and the bidirectional window is enabled.
-        _windowed = IsolatedDatabase is not null || catalog.EntryCount > _budget.FullTimelineRecords;
+        _windowed = ActiveContentDatabase is not null || catalog.EntryCount > _budget.FullTimelineRecords;
         _catalogVersion = catalog.CatalogVersion;
         // 窗口模式首屏只读取窗口预算内的尾部条目，避免先超量加载再整体淘汰。
         // In windowed mode the first screen reads only a tail within the window budget, avoiding an oversized load
         // followed by wholesale eviction.
         var firstItems = _windowed ? Math.Clamp(_budget.WindowRecords, 1, MaxPageItems) : MaxPageItems;
-        if (IsolatedDatabase is not null) firstItems = Math.Min(firstItems, 50);
+        if (ActiveContentDatabase is not null) firstItems = Math.Min(firstItems, 50);
         await ReadAndCommitWindowAsync(HistoryWindowDirection.Tail, firstItems, CancellationToken.None,
                                        requireSelected: false);
         _historyLoaded = true;

@@ -18,6 +18,7 @@ using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
@@ -126,6 +127,8 @@ public sealed record DesktopSessionRequest(
 /// </summary>
 public sealed partial class DesktopSessionFactory
 {
+    internal bool UseLegacyStoreForTests { get; init; }
+
     private readonly ICredentialStore                                            _credentials;
     private readonly Func<TinyHarnessConfig, string, IChatCompletionClient>?     _modelFactory;
     private readonly ConditionalWeakTable<ChatSessionHost, ResolvedNetworkRoute> _networkRoutes = new();
@@ -487,24 +490,61 @@ public sealed partial class DesktopSessionFactory
         var identity     = new SessionModelIdentity(config.Model, config.Endpoint, config.ChatApi);
         var instructions = new ProjectInstructionLoader(new Workspace(root));
 
-        IChatCompletionClient? model  = null;
-        SessionStoreWriter?    writer = null;
-        ChatSessionHost?       host   = null;
+        IChatCompletionClient?          model        = null;
+        SessionContentIncrementalStore? contentStore = null;
+        SessionContentStoreWriter?      innerWriter  = null;
+        ISessionStoreWriter?            writer       = null;
+        FileStream?                     lockStream   = null;
+        ChatSessionHost?                host         = null;
         try
         {
             if (request.SessionId is { } sessionId)
             {
-                writer = await SessionStoreWriter.OpenExistingAsync(directory, sessionId, secrets, cancellationToken,
-                                                                    SessionIndexUpdaterFor(directory)
-                                                                       .HandleBatchCommittedAsync)
-                                                 .ConfigureAwait(false);
-                var snapshot = writer.LoadedSnapshot!;
+                var normalizedId = sessionId.ToLowerInvariant();
+                PersistedSession snapshot;
+                SessionStoreRuntimeResult? runtime = null;
+                if (UseLegacyStoreForTests)
+                {
+                    var legacy = await SessionStoreWriter.OpenExistingAsync(directory, sessionId, secrets, cancellationToken,
+                        SessionIndexUpdaterFor(directory).HandleBatchCommittedAsync).ConfigureAwait(false);
+                    writer = legacy;
+                    snapshot = legacy.LoadedSnapshot!;
+                }
+                else
+                {
+                    runtime = await SessionStoreRuntime
+                                       .OpenExistingAsync(directory, cancellationToken, normalizedId)
+                                       .ConfigureAwait(false);
+                    if (runtime.IsReadOnly)
+                        throw new SessionContentStoreException(
+                            SessionContentErrorCategory.ReadOnly,
+                            $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止续聊写入。");
+
+                    lockStream = SessionContentIsolatedRuntime.AcquireSessionLock(
+                        runtime.Database.StoreDirectory, normalizedId);
+                    snapshot = await SessionContentIsolatedRuntime
+                                        .ReadPersistedSessionAsync(runtime.Database, normalizedId, cancellationToken)
+                                        .ConfigureAwait(false);
+                }
                 // 会话沿用保存的系统提示；应用升级不改变历史指令，当前权限由执行引擎独立约束。
                 var systemPrompt = snapshot.Conversation?.Messages.FirstOrDefault()?.Content ??
                                    WorkspacePrompts.Current;
                 var restored = SessionResume.Restore(snapshot, root, systemPrompt, options.Context);
-                await SessionProjectBinding.BindRestoredAsync(directory, restored.Session, writer, cancellationToken)
-                                           .ConfigureAwait(false);
+                if (writer is SessionStoreWriter legacyWriter)
+                    await SessionProjectBinding.BindRestoredAsync(directory, restored.Session, legacyWriter, cancellationToken)
+                                               .ConfigureAwait(false);
+                else
+                {
+                    await SessionStoreRuntimeOrganization
+                         .BindRestoredAsync(runtime!.Database, restored.Session, cancellationToken)
+                         .ConfigureAwait(false);
+                    contentStore = new SessionContentIncrementalStore(runtime!.Database);
+                    innerWriter  = await SessionContentStoreWriter
+                                        .OpenExistingAsync(contentStore, normalizedId, secrets, ownsStore : true,
+                                                           cancellationToken)
+                                        .ConfigureAwait(false);
+                    writer = new SessionContentLockedWriter(innerWriter, lockStream!);
+                }
                 var     saved       = restored.Session.ModelSelection;
                 // 旧日志允许没有选择记录；宿主接管前按初始模型定位，缺失强度保持未知。
                 var     savedModel  = saved?.Model ?? restored.Session.InitialModel;
@@ -584,13 +624,23 @@ public sealed partial class DesktopSessionFactory
                 var credentialRoute =
                     CredentialRoute.Describe(profile?.Name, config.ApiKeyEnvironmentVariable,
                                              config.ApiKeyCredentialTarget);
-                var      networkRoute = NetworkRouteResolver.Resolve(user.Settings?.Network, profile?.Network);
-                var      initial      = await instructions.LoadAsync(null, [], cancellationToken).ConfigureAwait(false);
-                Project? project      = null;
+                var networkRoute = NetworkRouteResolver.Resolve(user.Settings?.Network, profile?.Network);
+                var initial      = await instructions.LoadAsync(null, [], cancellationToken).ConfigureAwait(false);
+                var runtime = UseLegacyStoreForTests ? null : await SessionStoreRuntime.OpenOrInitializeAsync(directory, cancellationToken)
+                                                       .ConfigureAwait(false);
+                if (runtime?.IsReadOnly == true)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.ReadOnly,
+                        $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止新建会话。");
+
+                Project? project = null;
                 if (request.ProjectAssignmentState != SessionProjectAssignmentState.NoProject)
                 {
-                    project = await SessionProjectBinding.GetProjectAsync(directory, root, cancellationToken)
-                                                         .ConfigureAwait(false);
+                    project = runtime is null
+                        ? await SessionProjectBinding.GetProjectAsync(directory, root, cancellationToken).ConfigureAwait(false)
+                        : await SessionStoreRuntimeOrganization
+                                   .GetOrCreateProjectAsync(runtime.Database, root, null, cancellationToken)
+                                   .ConfigureAwait(false);
                     if (request.ProjectId is { } expectedProject && expectedProject != project.Id)
                         throw new InvalidOperationException("项目归属已改变，请刷新项目后重试。");
                 }
@@ -606,8 +656,16 @@ public sealed partial class DesktopSessionFactory
                                               assignmentState);
                 var context = new ConversationContext(options.Context);
                 context.Append(ChatMessage.System(WorkspacePrompts.Current));
-                writer = new SessionStoreWriter(directory, session.Id, secrets,
-                                                SessionIndexUpdaterFor(directory).HandleBatchCommittedAsync);
+                if (runtime is null)
+                    writer = new SessionStoreWriter(directory, session.Id, secrets,
+                                                    SessionIndexUpdaterFor(directory).HandleBatchCommittedAsync);
+                else
+                {
+                    contentStore = new SessionContentIncrementalStore(runtime.Database);
+                    writer = SessionContentIsolatedRuntime.CreateLockedWriter(contentStore, session.Id, secrets, ownsStore : true);
+                    await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, session.Id, project?.Id,
+                                                                             cancellationToken).ConfigureAwait(false);
+                }
                 host = new ChatSessionHost(session, context, options, model, tools, WorkspacePrompts.Current,
                                            permissions, routedApprovals, sink, sessionWriter : writer,
                                            instructionLoader : instructions, initialInstructions : initial,
@@ -658,14 +716,28 @@ public sealed partial class DesktopSessionFactory
         }
         catch
         {
-            // 已构造宿主拥有 writer 与客户端；未构造时两者仍归本方法释放。
+            // 已构造宿主拥有 writer、store、锁与客户端；未构造时按创建进度逐层释放。
             if (host is not null)
             {
                 host.Dispose();
             }
             else
             {
-                writer?.Dispose();
+                if (writer is not null)
+                {
+                    writer.Dispose();
+                }
+                else if (innerWriter is not null)
+                {
+                    innerWriter.Dispose();
+                    lockStream?.Dispose();
+                }
+                else
+                {
+                    contentStore?.Dispose();
+                    lockStream?.Dispose();
+                }
+
                 (model as IDisposable)?.Dispose();
             }
 

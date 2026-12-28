@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Desktop.ViewModels;
 
@@ -122,6 +123,38 @@ public sealed partial class MainWindowViewModel
                 coreCleanupIssues =
                     await _storeOperations.CleanupDeletedSessionProjectionsAsync(protectedStoreDirectory, sessionId);
             }
+            else if (DatabaseForStore(protectedStoreDirectory) is { } v3Db)
+            {
+                if (v3Db.IsReadOnly)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.ReadOnly,
+                        $"会话存储为只读模式（{SessionContentAccess.LegacyDriftWarning}），禁止删除会话。");
+
+                try
+                {
+                    await SessionContentDeletion.DeleteProductionAsync(
+                        v3Db, sessionId.ToLowerInvariant(),
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), _lifetime.Token);
+                    coreCleanupIssues = [];
+                    await PreparePinStateAsync(protectedStoreDirectory, CancellationToken.None);
+                    await PrepareArchiveStateAsync(protectedStoreDirectory, CancellationToken.None);
+                    await PrepareStoreOrganizationAsync(protectedStoreDirectory, CancellationToken.None);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    if (!await IsSessionDeletionRecordedAsync(protectedStoreDirectory, sessionId)) throw;
+                    RemoveDeletedSessionRow(session);
+                    if (_sessionDeletionDialogVersion == dialogVersion) CloseSessionDeletion();
+                    Notice = $"会话已从列表移除，删除收尾未完成：{_factory.Redact(exception.Message)}";
+                    return;
+                }
+            }
+            else if (!UseLegacyStoreForTests || IsStoreBlockedForWrite(protectedStoreDirectory))
+            {
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.InconsistentMigrationState,
+                    "会话存储需要完成迁移或恢复后才能删除会话。");
+            }
             else
             {
                 try
@@ -141,7 +174,9 @@ public sealed partial class MainWindowViewModel
 
             // 旧侧栏偏好清理留在桌面资产内；失败并入清理提示，顺序保持在 Core 投影之后。
             var cleanupIssues = new List<SessionStoreCleanupIssue>(coreCleanupIssues);
-            var legacyIssue   = await RemoveDeletedSessionLegacyPreferencesAsync(protectedStoreDirectory, sessionId);
+            var legacyIssue = UseLegacyStoreForTests
+                ? await RemoveDeletedSessionLegacyPreferencesAsync(protectedStoreDirectory, sessionId)
+                : null;
             if (legacyIssue is not null) cleanupIssues.Add(legacyIssue);
             RemoveDeletedSessionRow(session);
 
@@ -177,12 +212,21 @@ public sealed partial class MainWindowViewModel
     {
         try
         {
+            if (DatabaseForStore(storeDirectory) is { } v3Db)
+            {
+                await using var conn = await v3Db.OpenVerifiedV3ConnectionAsync(_lifetime.Token);
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT 1 FROM session_tombstone WHERE session_id = $sid LIMIT 1;";
+                cmd.Parameters.AddWithValue("$sid", sessionId.ToLowerInvariant());
+                return await cmd.ExecuteScalarAsync(_lifetime.Token) is not null;
+            }
+
             var withdrawn =
                 await SessionStoreTombstoneStore.TryLoadForReadsAsync(storeDirectory, _lifetime.Token);
             return withdrawn?.Contains(sessionId.ToLowerInvariant()) == true;
         }
-        catch (Exception exception) when (exception is SessionStoreMigrationException or SessionStoreException
-                                           or IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is SessionContentStoreException or SessionStoreMigrationException
+                                           or SessionStoreException or IOException or UnauthorizedAccessException)
         {
             Trace.TraceWarning("Session deletion state could not be read: {0}", _factory.Redact(exception.Message));
             return false;

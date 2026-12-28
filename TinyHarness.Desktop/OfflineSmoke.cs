@@ -6,6 +6,7 @@ using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Desktop.Runtime;
@@ -65,6 +66,7 @@ internal static class OfflineSmoke
         try
         {
             string firstId;
+            SessionContentDatabase database;
             await using (var manager = new DesktopSessionManager())
             {
                 Task<DesktopSession> Open() =>
@@ -78,7 +80,8 @@ internal static class OfflineSmoke
 
                 var first    = await Open();
                 var second   = await Open();
-                var projects = await ProjectStore.LoadAsync(ProjectStore.FilePath(store), CancellationToken.None);
+                database = (await SessionStoreRuntime.OpenExistingAsync(store, CancellationToken.None)).Database;
+                var projects = await SessionStoreRuntimeOrganization.LoadProjectsAsync(database, CancellationToken.None);
                 if (projects.Projects.Count      != 1 || first.Host.Session.ProjectId != projects.Projects[0].Id ||
                     first.Host.Session.ProjectId != second.Host.Session.ProjectId)
                     throw new InvalidOperationException("Desktop sessions did not share the reliably saved project.");
@@ -137,7 +140,7 @@ internal static class OfflineSmoke
                     throw new InvalidOperationException("Resumed turn failed.");
             }
 
-            var saved = await SessionStoreReader.ReadAsync(store, firstId, CancellationToken.None);
+            var saved = await SessionContentIsolatedRuntime.ReadPersistedSessionAsync(database, firstId, CancellationToken.None);
             if (saved?.Turns.Count != 4 || saved.ProjectId is null || createdModels != 6 ||
                 saved.Title.Pending     || saved.Title.Name != "offline desktop response" || disposedTitleModels != 2)
                 throw new InvalidOperationException("Persistence or client ownership failed.");

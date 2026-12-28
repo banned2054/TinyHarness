@@ -1037,16 +1037,26 @@ public sealed partial class SessionViewModel : ObservableObject
     }
 
     internal SessionContentDatabase? IsolatedDatabase { get; init; }
+    internal bool UseLegacyCatalogForTests { get; init; }
+    private SessionContentDatabase? _productionDatabase;
+    internal void SetProductionDatabase(SessionContentDatabase? database) => _productionDatabase = database;
+    private SessionContentDatabase? ActiveContentDatabase => IsolatedDatabase ?? _productionDatabase;
+
     internal Func<Func<DesktopEvent, ValueTask>, Func<DesktopApproval?, ValueTask>, CancellationToken, Task<DesktopSession>>?
         IsolatedRuntimeFactory { get; init; }
 
-    private Task<SessionHistoryCatalog?> OpenCatalogAsync(string directory, string sessionId) =>
-        IsolatedDatabase is null
-            ? SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None)
-            : OpenContentCatalogAsync(sessionId);
+    private async Task<SessionHistoryCatalog?> OpenCatalogAsync(string directory, string sessionId)
+    {
+        if (UseLegacyCatalogForTests)
+            return await SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None);
 
-    private async Task<SessionHistoryCatalog?> OpenContentCatalogAsync(string sessionId) =>
-        await SessionHistoryCatalog.OpenContentAsync(IsolatedDatabase!, sessionId, CancellationToken.None);
+        if (ActiveContentDatabase is { } existing)
+            return await SessionHistoryCatalog.OpenContentAsync(existing, sessionId, CancellationToken.None);
+
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(directory, CancellationToken.None, sessionId);
+        _productionDatabase = runtime.Database;
+        return await SessionHistoryCatalog.OpenContentAsync(runtime.Database, sessionId, CancellationToken.None);
+    }
 
     private async Task LoadMetadataAsync()
     {
@@ -2371,7 +2381,7 @@ public sealed partial class SessionViewModel : ObservableObject
             RunId                 = item.RunId,
             FormalHistorySequence = item.IsProjectedInput ? -1 : item.Sequence,
             ImageInput            = item.ImageInput,
-            ReadImage = item.ImageInput is not null && IsolatedDatabase is not null
+            ReadImage = item.ImageInput is not null && ActiveContentDatabase is not null
                 ? (image, token) => ReadContentImageAsync(item.SessionId, image, token)
                 : item.ImageInput is not null && StoreDirectory is { } directory
                     ? (image, token) => SessionImageFiles.ReadAsync(directory, item.SessionId, image, token)
@@ -2379,7 +2389,7 @@ public sealed partial class SessionViewModel : ObservableObject
             ImageDraft = item.ImageInput is null ? null : ImageDraft,
             ReportImageError = ShowError
         };
-        if (item.ContentRow is { HasReasoning: true } && IsolatedDatabase is not null)
+        if (item.ContentRow is { HasReasoning: true } && ActiveContentDatabase is not null)
             message.DeferReasoning(() => ReadReasoningAsync(item));
         message.SetLogPosition(displaySequence, recordIndex);
         return message;
@@ -2641,7 +2651,7 @@ public sealed partial class SessionViewModel : ObservableObject
         void Collect(MessageItemViewModel message)
         {
             AddSegment(segments, message.Seq, message.RecordIndex, message.Content);
-            if (IsolatedDatabase is not null)
+            if (ActiveContentDatabase is not null)
                 pending.Add(new(message.Id, new(message.Seq, message.RecordIndex), message.TurnId ?? string.Empty,
                                 message.RunId, message.IsInProcessGroup ? "process" : "final", message.Content));
         }
@@ -2684,7 +2694,7 @@ public sealed partial class SessionViewModel : ObservableObject
             try
             {
                 var through = (reply.Seq, reply.RecordIndex);
-                if (IsolatedDatabase is not null && reply.TurnId is { } turn && Id is not null)
+                if (ActiveContentDatabase is not null && reply.TurnId is { } turn && Id is not null)
                 {
                     var text = await catalog.ReadContentTurnCopyAsync(turn, reply.RunId, through, pending, cancellationToken);
                     return generation == _historyGeneration && ReferenceEquals(catalog, _catalog) &&
