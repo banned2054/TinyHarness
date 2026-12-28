@@ -42,6 +42,8 @@ internal static class SessionContentRestoreDrill
                             saved.ContentMigrationId == manifest.ContentMigrationId);
                     using var old = Open(Resolve(preserved, Database));
                     previous = Read(old);
+                    using var candidate = Open(Resolve(backup, Database));
+                    SessionContentDeletion.VerifyRestorePreservesTombstones(old, candidate);
                 }
 
                 var path = Resolve(temp, Database);

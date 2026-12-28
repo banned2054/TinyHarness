@@ -64,14 +64,10 @@ internal sealed partial class SessionContentAttachmentStore
     ///     <para>落入 <c>pending</c> 墓碑：经已核验的 v3 连接与写事务立即阻断该会话全部读写与提交。</para>
     ///     <para>Records a <c>pending</c> tombstone through a verified v3 connection and transaction, blocking all access.</para>
     /// </summary>
-    internal async Task MarkSessionTombstonePendingAsync(
-        string sessionId, long requestedUtcMs, CancellationToken cancellationToken)
+    internal static void MarkSessionTombstonePendingInTransaction(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, long requestedUtcMs)
     {
         RequireValidHex32(sessionId, nameof(sessionId));
-        await using var lease      = await _database.AcquireStoreLeaseAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await _database.OpenVerifiedV3ConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var       tx         = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
-
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -82,6 +78,109 @@ internal sealed partial class SessionContentAttachmentStore
         cmd.Parameters.AddWithValue("$sid", sessionId);
         cmd.Parameters.AddWithValue("$utc", requestedUtcMs);
         cmd.ExecuteNonQuery();
+    }
+
+    internal static string[] CollectAndVerifyPendingAttachmentsInTransaction(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId)
+    {
+        if (ReadTombstoneState(connection, tx, sessionId) != "pending")
+            throw new SessionStoreDatabaseException(
+                $"Tombstone state for '{sessionId}' is not 'pending' before cleanup pre-check.");
+
+        VerifyNoAbnormalAttachmentPathsTargetingSession(connection, tx, sessionId);
+        var paths = new List<string>();
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT relative_path FROM session_attachment WHERE session_id = $sid;";
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            paths.Add(reader.GetString(0));
+        return paths.ToArray();
+    }
+
+    internal static void DeleteSessionAttachmentDirectoryUnderLease(
+        string storeDirectory, string sessionId, CancellationToken cancellationToken,
+        Action<string>? beforeDeleteFile = null)
+    {
+        var sessionDir = ResolveContainedRelativePath(
+            storeDirectory, Path.Combine(ContentV2DirectoryName, ImagesDirectoryName, sessionId));
+        if (!ValidateDirectoryChainForCleanup(storeDirectory, sessionDir)) return;
+
+        // 固定目标目录链后按句柄核验并标记 delete-on-close，消除枚举到删除期间的替换/链接重定向窗口。
+        var imagesDir = Path.GetDirectoryName(sessionDir)!;
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Handle-pinned attachment cleanup requires Windows.");
+
+        using var dirPins = SessionMigrationReadHandles.PinForPublish(sessionDir);
+        var entries = new List<string>();
+        foreach (var entry in Directory.EnumerateFileSystemEntries(sessionDir))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureHierarchyContainedAndNotReparse(storeDirectory, entry, createMissingDirectories : false);
+            var attrs = TryGetAttributesStrict(entry)
+                     ?? throw new SessionStoreDatabaseException($"Cleanup entry '{entry}' is unreadable.");
+            var ext  = Path.GetExtension(entry);
+            var stem = Path.GetFileNameWithoutExtension(entry);
+            if ((attrs & FileAttributes.Directory) != 0 ||
+                (ext is not (OriginalSuffix or PendingSuffix)) ||
+                !IsValidHex32(stem))
+                throw new SessionStoreDatabaseException(
+                    $"Refusing to delete unexpected entry '{entry}' in session attachment directory '{sessionDir}'.");
+
+            entries.Add(entry);
+        }
+
+        foreach (var entry in entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SessionMigrationReadHandles.DeleteVerifiedFileByHandle(
+                dirPins.DirectoryHandle, Path.GetFileName(entry), entry, beforeDeleteFile);
+        }
+
+        dirPins.Dispose();
+        using var parentPins = SessionMigrationReadHandles.PinForPublish(imagesDir);
+        SessionMigrationReadHandles.DeleteEmptyDirectoryByHandle(
+            parentPins.DirectoryHandle, Path.GetFileName(sessionDir), sessionDir);
+    }
+
+    internal static void DeleteV3SessionRowsInTransaction(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId)
+    {
+        foreach (var table in SessionContentSchema.ReverseFkDeleteOrder)
+        {
+            using var del = connection.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = $"DELETE FROM {table} WHERE session_id = $sid;";
+            del.Parameters.AddWithValue("$sid", sessionId);
+            del.ExecuteNonQuery();
+        }
+    }
+
+    internal static void MarkSessionTombstoneDeletedInTransaction(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, long updatedUtcMs)
+    {
+        using var mark = connection.CreateCommand();
+        mark.Transaction = tx;
+        mark.CommandText = """
+            UPDATE session_tombstone
+            SET state = 'deleted', updated_utc = $utc
+            WHERE session_id = $sid;
+            """;
+        mark.Parameters.AddWithValue("$utc", updatedUtcMs);
+        mark.Parameters.AddWithValue("$sid", sessionId);
+        mark.ExecuteNonQuery();
+    }
+
+    internal async Task MarkSessionTombstonePendingAsync(
+        string sessionId, long requestedUtcMs, CancellationToken cancellationToken)
+    {
+        RequireValidHex32(sessionId, nameof(sessionId));
+        await using var lease      = await _database.AcquireStoreLeaseAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _database.OpenVerifiedV3ConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var       tx         = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
+
+        MarkSessionTombstonePendingInTransaction(connection, tx, sessionId, requestedUtcMs);
         tx.Commit();
     }
 
@@ -116,74 +215,19 @@ internal sealed partial class SessionContentAttachmentStore
 
         // 1. 删除任何文件前，先在 BEGIN IMMEDIATE 核验 DB 中附件路径登记无异常且无跨会话指向本目录。
         using (var checkTx = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken))
-        {
-            if (ReadTombstoneState(connection, checkTx, sessionId) != "pending")
-                throw new SessionStoreDatabaseException(
-                    $"Tombstone state for '{sessionId}' changed before cleanup pre-check.");
-
-            VerifyNoAbnormalAttachmentPathsTargetingSession(connection, checkTx, sessionId);
-        }
+            _ = CollectAndVerifyPendingAttachmentsInTransaction(connection, checkTx, sessionId);
 
         // 2. 严格逐级核验路径组件并先全量预检目录内条目，发现任何未知条目或非法占位立即拒绝且不删任何文件。
-        var sessionDir = ResolveContainedRelativePath(
-            _database.StoreDirectory, Path.Combine(ContentV2DirectoryName, ImagesDirectoryName, sessionId));
-        if (ValidateDirectoryChainForCleanup(_database.StoreDirectory, sessionDir))
-        {
-            var filesToDelete = new List<string>();
-            foreach (var entry in Directory.EnumerateFileSystemEntries(sessionDir))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                EnsureHierarchyContainedAndNotReparse(_database.StoreDirectory, entry, createMissingDirectories : false);
-                var attrs = TryGetAttributesStrict(entry)
-                         ?? throw new SessionStoreDatabaseException($"Cleanup entry '{entry}' is unreadable.");
-                var ext  = Path.GetExtension(entry);
-                var stem = Path.GetFileNameWithoutExtension(entry);
-                if ((attrs & FileAttributes.Directory) != 0 ||
-                    (ext is not (OriginalSuffix or PendingSuffix)) ||
-                    !IsValidHex32(stem))
-                    throw new SessionStoreDatabaseException(
-                        $"Refusing to delete unexpected entry '{entry}' in session attachment directory '{sessionDir}'.");
+        DeleteSessionAttachmentDirectoryUnderLease(_database.StoreDirectory, sessionId, cancellationToken);
 
-                filesToDelete.Add(entry);
-            }
-
-            foreach (var file in filesToDelete)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                File.Delete(file);
-            }
-
-            if (!Directory.EnumerateFileSystemEntries(sessionDir).Any())
-                Directory.Delete(sessionDir);
-        }
-
-        // 2. 在已核验的 v3 BEGIN IMMEDIATE 事务内按外键逆序清理全部 19 张 v3 表并推进墓碑至永久 deleted。
+        // 3. 在已核验的 v3 BEGIN IMMEDIATE 事务内按外键逆序清理全部 19 张 v3 表并推进墓碑至永久 deleted。
         using var tx = _database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
         if (ReadTombstoneState(connection, tx, sessionId) != "pending")
             throw new SessionStoreDatabaseException(
                 $"Tombstone state for '{sessionId}' changed before cleanup commit.");
 
-        foreach (var table in SessionContentSchema.ReverseFkDeleteOrder)
-        {
-            using var del = connection.CreateCommand();
-            del.Transaction = tx;
-            del.CommandText = $"DELETE FROM {table} WHERE session_id = $sid;";
-            del.Parameters.AddWithValue("$sid", sessionId);
-            del.ExecuteNonQuery();
-        }
-
-        using (var mark = connection.CreateCommand())
-        {
-            mark.Transaction = tx;
-            mark.CommandText = """
-                UPDATE session_tombstone
-                SET state = 'deleted', updated_utc = $utc
-                WHERE session_id = $sid;
-                """;
-            mark.Parameters.AddWithValue("$utc", updatedUtcMs);
-            mark.Parameters.AddWithValue("$sid", sessionId);
-            mark.ExecuteNonQuery();
-        }
+        DeleteV3SessionRowsInTransaction(connection, tx, sessionId);
+        MarkSessionTombstoneDeletedInTransaction(connection, tx, sessionId, updatedUtcMs);
 
         beforeDbCommitFaultHook?.Invoke(connection, tx);
         tx.Commit();
@@ -582,7 +626,7 @@ internal sealed partial class SessionContentAttachmentStore
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
-    private static string? ReadTombstoneState(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
+    internal static string? ReadTombstoneState(SqliteConnection connection, SqliteTransaction? tx, string sessionId)
     {
         using var cmd = connection.CreateCommand();
         cmd.Transaction = tx;

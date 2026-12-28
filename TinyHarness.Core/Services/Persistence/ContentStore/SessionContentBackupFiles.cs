@@ -128,6 +128,114 @@ internal sealed partial class SessionMigrationReadHandles
         }
     }
 
+    internal static (uint Volume, ulong Index) VerifyRegularFile(SafeFileHandle handle, string path) =>
+        Verify(handle, path, false);
+
+    internal static void VerifyTargetRegularFile(string path)
+    {
+        RequireSupportedPlatform(OperatingSystem.IsWindows());
+        const uint flags = OpenReparsePoint | BackupSemantics;
+        using var target = OpenExisting(path, ReadAttributes, FileShare.ReadWrite | FileShare.Delete, flags);
+        Verify(target, path, false);
+    }
+
+    /// <summary>
+    ///     <para>固定父目录并以禁止跟随重解析点方式独占打开或创建传统会话锁，同时核验单链接与最终路径。</para>
+    ///     <para>Pins the parent directory and exclusively opens or creates a legacy lock without following reparse points, verifying single-link identity.</para>
+    /// </summary>
+    internal static FileStream OpenOrCreateRegularLockNoFollow(string parentDirectory, string lockPath)
+    {
+        RequireSupportedPlatform(OperatingSystem.IsWindows());
+        using var parentPins = PinForPublish(parentDirectory);
+        const uint genericWrite = 0x40000000u;
+        const uint openAlways = 4u;
+        var handle = CreateFileW(lockPath, GenericRead | genericWrite, 0, 0, openAlways,
+                                 OpenReparsePoint | BackupSemantics, 0);
+        if (handle.IsInvalid)
+        {
+            var hr = Marshal.GetHRForLastWin32Error();
+            handle.Dispose();
+            if ((hr & 0xffff) is 32 or 33)
+                throw SessionContentMigrationErrors.Map(
+                    SessionStoreFailureKind.Locked, new IOException("Legacy session lock is busy.", hr),
+                    MigrationContext.Database);
+            if ((hr & 0xffff) == 5)
+                throw new UnauthorizedAccessException("Legacy session lock access denied.");
+            throw new IOException("Cannot open legacy session lock.", hr);
+        }
+
+        try
+        {
+            Verify(handle, lockPath, false);
+            return new FileStream(handle, FileAccess.ReadWrite, 1, isAsync: false);
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    internal static SafeFileHandle OpenForVerifiedMove(string path)
+    {
+        RequireSupportedPlatform(OperatingSystem.IsWindows());
+        const uint flags = OpenReparsePoint | BackupSemantics;
+        using var anchor = OpenExisting(path, ReadAttributes, FileShare.ReadWrite | FileShare.Delete, flags);
+        var expected = Verify(anchor, path, false);
+        // 持有读取与 DELETE 权限且仅允许 Read 共享，确保哈希复核到按句柄重命名期间无法被写入、删除或替换。
+        var handle = OpenExisting(path, ReadAttributes | GenericRead | 0x00010000u, FileShare.Read, flags);
+        try
+        {
+            Require(Verify(handle, path, false) == expected, Error.IdentityOrOwnershipConflict);
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static void DeleteVerifiedFileByHandle(
+        SafeFileHandle parentDirectory, string childName, string expectedPath, Action<string>? beforeDelete = null)
+    {
+        const uint access = Native.DeleteAccess | Native.Synchronize | ReadAttributes;
+        using var handle = Native.OpenChild(parentDirectory, childName, access, out var error, Native.FileShareReadWrite)
+                        ?? throw new Win32Exception(error);
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new IOException("Cannot inspect cleanup file.", Marshal.GetHRForLastWin32Error());
+        var attrs = (FileAttributes)info.Attributes;
+        Require(!attrs.HasFlag(FileAttributes.ReparsePoint) &&
+                !attrs.HasFlag(FileAttributes.Directory) &&
+                info.Links == 1 &&
+                string.Equals(SandboxFinalPathResolver.TryReadFinalPath(handle),
+                              SandboxFinalPathResolver.StripWin32ExtendedPrefix(expectedPath),
+                              StringComparison.OrdinalIgnoreCase),
+                Error.IdentityOrOwnershipConflict);
+        beforeDelete?.Invoke(expectedPath);
+        if (!Native.TryMarkDeleteOnClose(handle, out error))
+            throw new Win32Exception(error);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static void DeleteEmptyDirectoryByHandle(
+        SafeFileHandle parentDirectory, string childName, string expectedPath)
+    {
+        const uint access = Native.DeleteAccess | Native.Synchronize | ReadAttributes | ListDirectory;
+        using var handle = Native.OpenChild(parentDirectory, childName, access, out var error, Native.FileShareReadWrite)
+                        ?? throw new Win32Exception(error);
+        Verify(handle, expectedPath, true);
+        var count = 0;
+        var (children, truncated) = Native.EnumerateChildNames(handle, expectedPath, 1, ref count, CancellationToken.None);
+        if (truncated || children.Count > 0)
+            throw new SessionContentStoreException(
+                Error.IdentityOrOwnershipConflict,
+                $"Directory '{expectedPath}' is not empty and will not be deleted.");
+        if (!Native.TryMarkDeleteOnClose(handle, out error))
+            throw new Win32Exception(error);
+    }
+
     [SupportedOSPlatform("windows")]
     internal static void DeleteOwned(SafeFileHandle directory, string path)
     {
@@ -276,16 +384,66 @@ internal static partial class SessionContentBackupFiles
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool SetFileInformationByHandle(SafeFileHandle handle, int info, byte[] buffer, uint size);
 
-    private static void Rename(SafeFileHandle handle, string target)
+    private static void Rename(SafeFileHandle handle, string target, bool replaceIfExists = false)
     {
-        // FILE_RENAME_INFO 中 RootDirectory 按指针宽度对齐，不允许覆盖现有目标。
+        // FILE_RENAME_INFO 中 RootDirectory 按指针宽度对齐；buffer[0] 为 ReplaceIfExists。
         var offset = 2 * IntPtr.Size;
         var name = Encoding.Unicode.GetBytes(@"\\?\" + target);
         var buffer = new byte[offset + sizeof(int) + name.Length];
+        buffer[0] = replaceIfExists ? (byte)1 : (byte)0;
         BitConverter.TryWriteBytes(buffer.AsSpan(offset), name.Length);
         name.CopyTo(buffer, offset + sizeof(int));
         if (!SetFileInformationByHandle(handle, 3, buffer, (uint)buffer.Length))
             throw new IOException("Cannot publish staged store.", Marshal.GetHRForLastWin32Error());
+    }
+
+    internal static async Task MoveFileVerifiedByHandleAsync(
+        string sourcePath, string targetPath, string? expectedSha256, long? expectedLength,
+        bool replaceIfExists, CancellationToken token, Action? beforeMove = null)
+    {
+        SessionMigrationReadHandles.RequireSupportedPlatform(OperatingSystem.IsWindows());
+        using var handle = SessionMigrationReadHandles.OpenForVerifiedMove(sourcePath);
+        var actualLength = RandomAccess.GetLength(handle);
+        if (expectedLength.HasValue)
+            Require(actualLength == expectedLength.Value, Error.IdentityOrOwnershipConflict);
+        if (expectedSha256 != null)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[65536];
+            long offset = 0;
+            while (offset < actualLength)
+            {
+                var read = await RandomAccess.ReadAsync(handle, buffer, offset, token).ConfigureAwait(false);
+                if (read == 0) break;
+                hash.AppendData(buffer, 0, read);
+                offset += read;
+            }
+            Require(offset == actualLength && Convert.ToHexStringLower(hash.GetHashAndReset()) == expectedSha256,
+                    Error.IdentityOrOwnershipConflict);
+        }
+        beforeMove?.Invoke();
+        // 目标已存在且允许替换时，核验目标本身为普通单链接非重解析文件；按同一源句柄重命名消除 TOCTOU。
+        if (replaceIfExists)
+        {
+            var deadline = Environment.TickCount64 + AtomicFileReplacement.DefaultRetryTimeoutMs;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (File.Exists(targetPath))
+                    SessionMigrationReadHandles.VerifyTargetRegularFile(targetPath);
+                try
+                {
+                    Rename(handle, targetPath, replaceIfExists: true);
+                    return;
+                }
+                catch (IOException ex) when (AtomicFileReplacement.IsTransientCommitFailure(ex) &&
+                                             Environment.TickCount64 < deadline)
+                {
+                    await Task.Delay(AtomicFileReplacement.DefaultRetryDelayMs, token).ConfigureAwait(false);
+                }
+            }
+        }
+        Rename(handle, targetPath, replaceIfExists: false);
     }
 
     internal const string Database = SessionStoreDatabase.DatabaseFileName;
@@ -439,8 +597,11 @@ internal static partial class SessionContentBackupFiles
     internal sealed class Lease : IDisposable
     {
         private readonly List<IDisposable> _held = [];
+        private readonly HashSet<string> _heldLocks = new(StringComparer.OrdinalIgnoreCase);
 
-        internal Lease(string root, CancellationToken token)
+        internal bool HoldsLock(string lockName) => _heldLocks.Contains(lockName);
+
+        internal Lease(string root, CancellationToken token, bool allowMissingLegacyLocksForReadOnlyS8 = false)
         {
             try
             {
@@ -454,7 +615,12 @@ internal static partial class SessionContentBackupFiles
                     foreach (var suffix in new[] { SessionStoreWriter.LogFileSuffix, ".images", ".lock" })
                         if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) &&
                             (suffix != ".lock" || IsId(name[..^suffix.Length])))
-                            locks.Add(name[..^suffix.Length] + ".lock");
+                        {
+                            var lockName = name[..^suffix.Length] + ".lock";
+                            // 仅在 S8 只读保全模式下跳过 G0 新建但缺失锁文件的会话，绝不创建缺失锁。
+                            if (!allowMissingLegacyLocksForReadOnlyS8 || names.Contains(lockName))
+                                locks.Add(lockName);
+                        }
                 }
                 foreach (var name in locks) Lock(name);
                 foreach (var name in new[] { Database, Database + "-wal", Database + "-shm" })
@@ -474,6 +640,7 @@ internal static partial class SessionContentBackupFiles
                 try
                 {
                     _held.Add(SessionMigrationReadHandles.Read(Resolve(root, name), exclusive: true));
+                    _heldLocks.Add(name);
                 }
                 catch (IOException ex)
                 {

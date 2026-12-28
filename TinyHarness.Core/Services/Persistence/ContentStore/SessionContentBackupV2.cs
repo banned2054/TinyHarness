@@ -13,6 +13,9 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 /// </summary>
 internal static class SessionContentBackupV2
 {
+    private const string BackupSnapshotKindKey = "backup_snapshot_kind";
+    private const string BackupObservedLegacyFpKey = "backup_observed_legacy_fingerprint";
+
     internal static Task<SessionContentBackupManifest> CreateAsync(
         string source, string target, CancellationToken token, Action<string>? beforeDatabaseCreate = null,
         Action<string>? beforeSqliteWrite = null) =>
@@ -21,13 +24,39 @@ internal static class SessionContentBackupV2
             source = Root(source);
             target = Root(target);
             Separate(source, target);
-            using var lease = new Lease(source, token);
-            return await CreateLockedAsync(source, target, token, 0, beforeDatabaseCreate, beforeSqliteWrite).ConfigureAwait(false);
+            var isDriftedS8 = await IsLikelyDriftedS8Async(source, token).ConfigureAwait(false);
+            using var lease = new Lease(source, token, allowMissingLegacyLocksForReadOnlyS8: isDriftedS8);
+            return await CreateLockedAsync(source, target, token, 0, beforeDatabaseCreate, beforeSqliteWrite,
+                                           requireDriftedS8: isDriftedS8).ConfigureAwait(false);
         });
+
+    private static async Task<bool> IsLikelyDriftedS8Async(string source, CancellationToken token)
+    {
+        try
+        {
+            using var pins = SessionMigrationReadHandles.Pin(source);
+            var names = Names(source);
+            if (!names.Contains(Database) || !names.Contains(Organization) || !names.Contains(ContentFile))
+                return false;
+            var hasWal = names.Contains(Database + "-wal");
+            if (hasWal != names.Contains(Database + "-shm")) return false;
+            var org = ParseOrganization(await SessionContentCutover.ReadMarkerBytesAsync(source, Organization, token).ConfigureAwait(false));
+            var content = ParseContent(await SessionContentCutover.ReadMarkerBytesAsync(source, ContentFile, token).ConfigureAwait(false));
+            var snapshot = await SessionLegacyRootSnapshot.CaptureAsync(source, token).ConfigureAwait(false);
+            using var db = Open(Resolve(source, Database), SqliteOpenMode.ReadOnly, live: hasWal);
+            var evidence = Inspect(db, token);
+            return SessionContentAuthority.Evaluate(org, content, evidence, snapshot).State == MigrationState.S8;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException or
+                                   SessionContentStoreException or Exceptions.SessionStoreDatabaseException)
+        {
+            return false;
+        }
+    }
 
     internal static Task<SessionContentBackupManifest> CreateLockedAsync(
         string source, string target, CancellationToken token, long reserved = 0, Action<string>? beforeDatabaseCreate = null,
-        Action<string>? beforeSqliteWrite = null) =>
+        Action<string>? beforeSqliteWrite = null, bool requireDriftedS8 = false) =>
         PublishAsync(target, async temp =>
         {
             var names = Names(source);
@@ -42,6 +71,9 @@ internal static class SessionContentBackupV2
             var before = version.ExecuteScalar();
             var evidence = Inspect(db, token);
             var expected = await DescribeAsync(source, db, evidence, legacy, true, token).ConfigureAwait(false);
+            // 仅在确实仍处于 S8 时才允许缺失外部重建日志锁的只读保全路径。
+            if (requireDriftedS8)
+                Require(expected.BackupKind == BackupKind.DriftedReadOnlySnapshot.ToString(), Error.InconsistentMigrationState);
             using var size = db.CreateCommand();
             size.CommandText = "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size";
             var databaseBytes = (long)size.ExecuteScalar()!;
@@ -62,6 +94,14 @@ internal static class SessionContentBackupV2
                 command.CommandText = "PRAGMA journal_mode=TRUNCATE";
                 Require(command.ExecuteScalar() as string == "truncate");
                 db.BackupDatabase(copy);
+                // S8 漂移标记直接持久化到备份库副本内，防止仅通过篡改清单将 S8 升级为 S7 权威备份。
+                if (expected.BackupKind == BackupKind.DriftedReadOnlySnapshot.ToString())
+                {
+                    using var tx = copy.BeginTransaction();
+                    SessionContentSchema.UpsertMeta(copy, tx, BackupSnapshotKindKey, BackupKind.DriftedReadOnlySnapshot.ToString());
+                    SessionContentSchema.UpsertMeta(copy, tx, BackupObservedLegacyFpKey, legacy.Fingerprint());
+                    tx.Commit();
+                }
             });
             pin.CheckDatabase(destination);
 
@@ -120,13 +160,32 @@ internal static class SessionContentBackupV2
         var content = Names(root).Contains(ContentFile)
             ? ParseContent(await MarkerAsync(ContentFile).ConfigureAwait(false)) : null;
         var state = SessionContentAuthority.Evaluate(organization, content, evidence, legacy).State;
+        var persistedKind = SessionContentSchema.ReadMetaString(db, null, BackupSnapshotKindKey);
+        var persistedObservedFp = SessionContentSchema.ReadMetaString(db, null, BackupObservedLegacyFpKey);
         var kind = state switch
         {
             MigrationState.S2 => BackupKind.OrganizationOnly,
             MigrationState.S3 or MigrationState.S4 or MigrationState.S5 => BackupKind.FaultPreservationSnapshot,
             MigrationState.S7 => BackupKind.AuthoritativeRestorable,
+            MigrationState.S8 => BackupKind.DriftedReadOnlySnapshot,
             _ => throw new SessionContentStoreException(Error.InconsistentMigrationState, "Ineligible backup state.")
         };
+        if (!source)
+        {
+            // S8 分类必须同时满足 Evaluate 返回 S8 且两个持久化证据键完整匹配；非 S8 严禁残留任何漂移证据键。
+            if (kind == BackupKind.DriftedReadOnlySnapshot)
+            {
+                Require(persistedKind == BackupKind.DriftedReadOnlySnapshot.ToString() &&
+                        persistedObservedFp == legacy.Fingerprint(), Error.InconsistentMigrationState);
+            }
+            else
+            {
+                Require(persistedKind == null && persistedObservedFp == null, Error.InconsistentMigrationState);
+                if (kind == BackupKind.AuthoritativeRestorable)
+                    Require(content?.LegacyRootSnapshot != null && legacy.Compare(content.LegacyRootSnapshot).IsEmpty,
+                            Error.InconsistentMigrationState);
+            }
+        }
         if (evidence.Version == 3)
         {
             using var command = db.CreateCommand();
@@ -147,6 +206,19 @@ internal static class SessionContentBackupV2
                                  .ConfigureAwait(false);
                 Require(file.Length == reader.GetInt64(3) && file.Sha256 == reader.GetString(4), Error.AttachmentMissingOrDamaged);
                 files.Add(file);
+            }
+        }
+        // S7 权威备份同时保全 LegacyRootSnapshot 记录的剩余旧根文件，确保隔离恢复后仍重判为 S7。
+        if (kind == BackupKind.AuthoritativeRestorable && content?.LegacyRootSnapshot is { } remainingLegacy)
+        {
+            foreach (var (relKey, expectedSha) in remainingLegacy.LegacyFileFingerprints.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                if (expectedSha == "directory") continue;
+                var backupName = "legacy-root/" + relKey;
+                var entry = await TransferAsync(root, source ? relKey : backupName, "legacy", token,
+                                                destinationName: backupName).ConfigureAwait(false);
+                Require(entry.Sha256 == expectedSha, Error.IdentityOrOwnershipConflict);
+                files.Add(entry);
             }
         }
         return new(BackupJson.Schema, kind.ToString(), evidence.StoreIdentity, evidence.MigrationId,
@@ -170,6 +242,13 @@ internal static class SessionContentBackupV2
 
     internal static string SourcePath(BackupEntry entry, SqliteConnection db)
     {
+        if (entry.Type == "legacy")
+        {
+            const string prefix = "legacy-root/";
+            Require(entry.Path.StartsWith(prefix, StringComparison.Ordinal) && entry.Path.Length > prefix.Length,
+                    Error.DataCorruption);
+            return entry.Path[prefix.Length..];
+        }
         if (entry.Type != "attachment") return entry.Path;
         var parts = entry.Path.Split('/');
         var sid = parts[1];

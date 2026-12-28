@@ -6,7 +6,7 @@ using Error = TinyHarness.Core.Services.Persistence.ContentStore.SessionContentE
 
 namespace TinyHarness.Core.Services.Persistence.ContentStore;
 
-internal enum BackupKind { OrganizationOnly, FaultPreservationSnapshot, AuthoritativeRestorable }
+internal enum BackupKind { OrganizationOnly, FaultPreservationSnapshot, AuthoritativeRestorable, DriftedReadOnlySnapshot }
 
 internal sealed record BackupEntry(string Path, string Type, long Length, string Sha256);
 

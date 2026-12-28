@@ -27,6 +27,19 @@ internal static partial class SessionContentStoreEpoch
         return epoch;
     }
 
+    internal static long AdvanceInTransaction(SqliteConnection db, SqliteTransaction transaction, long current)
+    {
+        Require(current > 0);
+        Require(SessionContentSchema.ReadMetaString(db, transaction, "schema_version") == "3");
+        var next = checked(Math.Max(current, Read(db, transaction)) + 1);
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT OR REPLACE INTO store_meta(key,value) VALUES ('store_epoch',$epoch)";
+        command.Parameters.AddWithValue("$epoch", next.ToString(CultureInfo.InvariantCulture));
+        command.ExecuteNonQuery();
+        return next;
+    }
+
     internal static long Advance(string path, SessionMigrationReadHandles pin, long current, CancellationToken token)
     {
         Require(current > 0);
@@ -34,13 +47,7 @@ internal static partial class SessionContentStoreEpoch
         using (var db = OpenRestored(path, pin))
         {
             using var transaction = db.BeginTransaction();
-            Require(SessionContentSchema.ReadMetaString(db, transaction, "schema_version") == "3");
-            next = checked(Math.Max(current, Read(db, transaction)) + 1);
-            using var command = db.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "INSERT OR REPLACE INTO store_meta(key,value) VALUES ('store_epoch',$epoch)";
-            command.Parameters.AddWithValue("$epoch", next.ToString(CultureInfo.InvariantCulture));
-            command.ExecuteNonQuery();
+            next = AdvanceInTransaction(db, transaction, current);
             token.ThrowIfCancellationRequested();
             transaction.Commit();
             using var checkpoint = db.CreateCommand();

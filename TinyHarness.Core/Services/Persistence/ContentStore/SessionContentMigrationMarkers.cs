@@ -20,7 +20,8 @@ internal sealed record OrganizationBatch(string State, string SourceFingerprint)
 internal sealed record OrganizationMarker(
     string Schema, string MigrationId, string StoreIdentity, long StartedUtcMs, long UpdatedUtcMs,
     ImmutableDictionary<string, OrganizationBatch> Batches, string? LastError,
-    string? UpgradedForContentMigrationId, long? UpgradedUtcMs);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? UpgradedForContentMigrationId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? UpgradedUtcMs);
 
 /// <summary>
 ///     <para>分别记录两类迁移身份及完成时的旧根快照。</para>
@@ -100,6 +101,68 @@ internal static class SessionContentMigrationMarkers
     }
 
     internal static bool IsId(string? value) => value is { Length: 32 } && value.All(char.IsAsciiHexDigitLower);
+
+    /// <summary>
+    ///     <para>保留组织 v1 全部事实并将协议升级为 v2，绑定正文迁移标识。</para>
+    ///     <para>Preserves all organization v1 facts and upgrades the marker to v2 bound to the content migration id.</para>
+    /// </summary>
+    internal static OrganizationMarker UpgradeOrganization(
+        OrganizationMarker source, string contentMigrationId, long upgradedUtcMs)
+    {
+        Require(source.Schema == SessionStoreMigrationMarker.CurrentSchema && IsId(contentMigrationId));
+        var effectiveUtc = Math.Max(upgradedUtcMs, source.UpdatedUtcMs);
+        CheckTime(source.UpdatedUtcMs, effectiveUtc);
+        return source with
+        {
+            Schema = V2,
+            UpgradedForContentMigrationId = contentMigrationId,
+            UpgradedUtcMs = effectiveUtc
+        };
+    }
+
+    internal static async Task WriteOrganizationMarkerAsync(
+        string root, OrganizationMarker marker, CancellationToken token)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(marker, MigrationMarkerContext.Default.OrganizationMarker);
+        ParseOrganization(bytes);
+        await WriteMarkerFileAtomicAsync(root, SessionStoreMigration.MarkerFileName, bytes, token).ConfigureAwait(false);
+    }
+
+    internal static async Task WriteContentMarkerAsync(
+        string root, ContentAuthorityMarker marker, CancellationToken token)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(marker, MigrationMarkerContext.Default.ContentAuthorityMarker);
+        ParseContent(bytes);
+        await WriteMarkerFileAtomicAsync(root, ContentFile, bytes, token).ConfigureAwait(false);
+    }
+
+    private static async Task WriteMarkerFileAtomicAsync(
+        string root, string fileName, byte[] bytes, CancellationToken token)
+    {
+        var target = SessionContentBackupFiles.Resolve(root, fileName);
+        var temp = target + ".tmp-" + Guid.NewGuid().ToString("N");
+        // 全程固定 store 根目录并按已校验源句柄原子重命名，消除临时文件与目录被替换的 TOCTOU 窗口。
+        using var pins = SessionMigrationReadHandles.PinForPublish(root);
+        try
+        {
+            if (File.Exists(target)) SessionMigrationReadHandles.VerifyTargetRegularFile(target);
+            var expectedSha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            await using (var stream = SessionContentBackupFiles.NewFile(temp))
+            {
+                await stream.WriteAsync(bytes, token).ConfigureAwait(false);
+                await stream.FlushAsync(token).ConfigureAwait(false);
+                stream.Flush(true);
+            }
+            await SessionContentBackupFiles.MoveFileVerifiedByHandleAsync(
+                temp, target, expectedSha, bytes.LongLength, replaceIfExists: true, token).ConfigureAwait(false);
+        }
+        catch
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); }
+            catch { /* 保留主错误；残留临时文件由外层核对报告。 */ }
+            throw;
+        }
+    }
 
     private static void CheckTime(long start, long end) =>
         Require(start > 0 && start <= end && end <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds());
