@@ -4,6 +4,7 @@ using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 
@@ -351,8 +352,8 @@ internal sealed class ChatSessionConsole : IDisposable
                 await _output.WriteLineAsync(TerminalDisplay.Format($"cannot start a turn: {ex.Message}", _redactor));
                 return;
             }
-            catch (Exception ex) when (ex is SessionStoreException or IOException or InvalidDataException
-                                          or UnauthorizedAccessException or ConfigException)
+            catch (Exception ex) when (ex is SessionStoreException or SessionContentStoreException or IOException
+                                          or InvalidDataException or UnauthorizedAccessException or ConfigException)
             {
                 // 空白草稿的凭据迟至首发工厂才解析；缺凭据等配置失败在此报告并保持空白态可重试。
                 await _output.WriteLineAsync(TerminalDisplay.Format($"cannot start a turn: {ex.Message}", _redactor));
@@ -648,17 +649,55 @@ internal sealed class ChatSessionConsole : IDisposable
             {
                 case "/sessions" :
                 {
-                    var entries = await SessionStoreReader.ListAsync(_sessionStoreDirectory, cancellationToken);
                     await _output.WriteLineAsync("Sessions (* current):");
-                    if (entries.Count == 0)
-                        await _output.WriteLineAsync("  (no stored sessions; type a request to create one)");
-                    foreach (var entry in entries)
+                    if (!Directory.Exists(_sessionStoreDirectory) ||
+                        !Directory.EnumerateFileSystemEntries(_sessionStoreDirectory).Any())
                     {
-                        var marker = entry.Id == Host?.Session.Id ? "*" : " ";
-                        var detail = entry.Session is { } session
-                            ? $"updated {session.UpdatedUtc.LocalDateTime:yyyy-MM-dd HH:mm:ss}  turns {session.Turns.Count}  {session.Model?.ModelId}  {session.WorkspaceRoot}"
-                            : $"damaged: {entry.Error}";
-                        await _output.WriteLineAsync(TerminalDisplay.Format($"{marker} {entry.Id}  {detail}",
+                        await _output.WriteLineAsync("  (no stored sessions; type a request to create one)");
+                        return;
+                    }
+
+                    var runtime = await SessionStoreRuntime
+                                       .OpenExistingAsync(_sessionStoreDirectory, cancellationToken)
+                                       .ConfigureAwait(false);
+                    if (runtime.Warning is { Length: > 0 } warning)
+                        await _output.WriteLineAsync(TerminalDisplay.Format($"warning: {warning} (read-only)", _redactor));
+
+                    await using var conn = await runtime.Database.OpenVerifiedV3ConnectionAsync(cancellationToken)
+                                                        .ConfigureAwait(false);
+                    using var tx = conn.BeginTransaction(deferred : true);
+                    var items = new List<(SessionContentSessionListItem Item, int TurnCount)>();
+                    SessionContentSessionListCursor? cursor = null;
+                    do
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var page = SessionContentQueryStore.ListSessions(conn, tx, 200, cursor);
+                        foreach (var item in page.Items)
+                        {
+                            using var countCmd = conn.CreateCommand();
+                            countCmd.Transaction = tx;
+                            countCmd.CommandText =
+                                "SELECT COUNT(*) FROM session_turn WHERE session_id = $sid AND created_commit_pos <= $upper;";
+                            countCmd.Parameters.AddWithValue("$sid", item.SessionId);
+                            countCmd.Parameters.AddWithValue("$upper", item.LastCommitPosition);
+                            var turns = Convert.ToInt32(countCmd.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture);
+                            items.Add((item, turns));
+                        }
+
+                        cursor = page.NextCursor;
+                    } while (cursor is not null);
+
+                    if (items.Count == 0)
+                        await _output.WriteLineAsync("  (no stored sessions; type a request to create one)");
+                    foreach (var (item, turns) in items)
+                    {
+                        var marker = string.Equals(item.SessionId, Host?.Session.Id, StringComparison.OrdinalIgnoreCase)
+                            ? "*"
+                            : " ";
+                        var updated = DateTimeOffset.FromUnixTimeMilliseconds(item.UpdatedUtc).LocalDateTime;
+                        var detail =
+                            $"updated {updated:yyyy-MM-dd HH:mm:ss}  turns {turns}  {item.InitialModelId}  {item.WorkspaceRoot}";
+                        await _output.WriteLineAsync(TerminalDisplay.Format($"{marker} {item.SessionId}  {detail}",
                                                                             _redactor));
                     }
 
@@ -719,9 +758,9 @@ internal sealed class ChatSessionConsole : IDisposable
         {
             throw;
         }
-        catch (Exception ex) when (ex is SessionStoreException or IOException or InvalidDataException
-                                      or InvalidOperationException or UnauthorizedAccessException or ArgumentException
-                                      or ConfigException)
+        catch (Exception ex) when (ex is SessionStoreException or SessionContentStoreException or IOException
+                                      or InvalidDataException or InvalidOperationException or UnauthorizedAccessException
+                                      or ArgumentException or ConfigException)
         {
             await _output.WriteLineAsync(TerminalDisplay.Format($"Session command failed: {ex.Message}", _redactor));
         }

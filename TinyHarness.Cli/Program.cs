@@ -24,6 +24,7 @@ using TinyHarness.Core.Services.Mcp;
 using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Runtime.WindowsSandbox;
@@ -295,40 +296,71 @@ internal static class Program
         var instructionLoader   = new ProjectInstructionLoader(new Workspace(composition.Config.WorkspaceRoot));
         var initialInstructions = await instructionLoader.LoadAsync(null, [], cts.Token).ConfigureAwait(false);
 
-        var project = await SessionProjectBinding.GetProjectAsync(composition.SessionStoreDirectory!,
-                                                                  composition.Config.WorkspaceRoot, cts.Token)
-                                                 .ConfigureAwait(false);
+        SessionStoreRuntimeResult runtime;
+        try
+        {
+            runtime = await SessionStoreRuntime.OpenOrInitializeAsync(composition.SessionStoreDirectory!, cts.Token)
+                                               .ConfigureAwait(false);
+        }
+        catch (SessionContentStoreException ex)
+        {
+            await Console.Error.WriteLineAsync(ex.Message).ConfigureAwait(false);
+            return 1;
+        }
+
+        if (runtime.IsReadOnly)
+        {
+            await Console.Error
+                         .WriteLineAsync($"Session store is read-only ({runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}); refusing write.")
+                         .ConfigureAwait(false);
+            return 1;
+        }
+
+        var project = await SessionStoreRuntimeOrganization
+                           .GetOrCreateProjectAsync(runtime.Database, composition.Config.WorkspaceRoot, null, cts.Token)
+                           .ConfigureAwait(false);
         var session = new ChatSession(Guid.NewGuid().ToString("N"), composition.Config.WorkspaceRoot,
                                       new SessionModelIdentity(composition.Config.Model, composition.Config.Endpoint,
                                                                composition.Config.ChatApi), null, project.Id);
         var context = new ConversationContext(composition.Options.Context);
         context.Append(ChatMessage.System(WorkspacePrompts.Current));
-        using var host = new ChatSessionHost(session, context,
-                                             composition.Options,
-                                             composition.Model!,
-                                             composition.Tools,
-                                             WorkspacePrompts.Current,
-                                             composition.Permissions,
-                                             approver,
-                                             events,
-                                             sessionWriter : new SessionStoreWriter(composition.SessionStoreDirectory!,
-                                                 session.Id, composition.KnownSecrets,
-                                                 composition.SessionIndexUpdater is { } runUpdater
-                                                     ? runUpdater.HandleBatchCommittedAsync
-                                                     : null),
-                                             instructionLoader : instructionLoader,
-                                             initialInstructions : initialInstructions,
-                                             knownSecrets : composition.KnownSecrets,
-                                             credentialRoute : composition.CredentialRoute,
-                                             modelTimeouts : (composition.Model as MicrosoftAiChatClient)
-                                           ?.EffectiveTimeouts,
-                                             compositionGuard : composition.CompositionGuard,
-                                             mcpTools : CreateMcpToolProvider(composition.Permissions, composition.Access.State, events))
+        var contentStore = new SessionContentIncrementalStore(runtime.Database);
+        var writer = SessionContentIsolatedRuntime.CreateLockedWriter(
+            contentStore, session.Id, composition.KnownSecrets, ownsStore : true);
+        ChatSessionHost? createdHost = null;
+        try
         {
-            EnsureMcpStdioSandboxReadyAsync = input.Interactive
-                ? token => CheckMcpStdioSandboxReadyAsync(composition, token, stdioTest?.SandboxReady)
-                : null
-        };
+            createdHost = new ChatSessionHost(session, context,
+                                              composition.Options,
+                                              composition.Model!,
+                                              composition.Tools,
+                                              WorkspacePrompts.Current,
+                                              composition.Permissions,
+                                              approver,
+                                              events,
+                                              sessionWriter : writer,
+                                              instructionLoader : instructionLoader,
+                                              initialInstructions : initialInstructions,
+                                              knownSecrets : composition.KnownSecrets,
+                                              credentialRoute : composition.CredentialRoute,
+                                              modelTimeouts : (composition.Model as MicrosoftAiChatClient)
+                                            ?.EffectiveTimeouts,
+                                              compositionGuard : composition.CompositionGuard,
+                                              mcpTools : CreateMcpToolProvider(composition.Permissions, composition.Access.State, events))
+            {
+                EnsureMcpStdioSandboxReadyAsync = input.Interactive
+                    ? token => CheckMcpStdioSandboxReadyAsync(composition, token, stdioTest?.SandboxReady)
+                    : null
+            };
+        }
+        catch
+        {
+            if (createdHost is not null) createdHost.Dispose();
+            else writer.Dispose();
+            throw;
+        }
+
+        using var host = createdHost;
         activeHost = host;
 
         await host.ChangeApprovalModeAsync(composition.DefaultApprovalMode, cts.Token).ConfigureAwait(false);
@@ -355,7 +387,7 @@ internal static class Program
         }
 
         await Console.Out.WriteLineAsync($"final      : {TerminalDisplay.Format(result.FinalMessage)}");
-        await Console.Out.WriteLineAsync("storage    : append-only JSONL session log");
+        await Console.Out.WriteLineAsync("storage    : SQLite v3 session store");
         if (host.PersistencePath is { } persistencePath && File.Exists(persistencePath))
             await Console.Out.WriteLineAsync($"session    : {persistencePath}").ConfigureAwait(false);
         if (host.PersistenceWarning is { Length: > 0 } warning)
@@ -483,18 +515,24 @@ internal static class Program
                 throw new InvalidOperationException("Select a configured model with /models use before sending.");
 
             token.ThrowIfCancellationRequested();
-            var project = await SessionProjectBinding.GetProjectAsync(composition.SessionStoreDirectory!,
-                                                                      config.WorkspaceRoot,
-                                                                      token).ConfigureAwait(false);
+            var runtime = await SessionStoreRuntime
+                               .OpenOrInitializeAsync(composition.SessionStoreDirectory!, token)
+                               .ConfigureAwait(false);
+            if (runtime.IsReadOnly)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.ReadOnly,
+                    $"Session store is read-only ({runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}); refusing write.");
+
+            var project = await SessionStoreRuntimeOrganization
+                               .GetOrCreateProjectAsync(runtime.Database, config.WorkspaceRoot, null, token)
+                               .ConfigureAwait(false);
             var session = new ChatSession(Guid.NewGuid().ToString("N"), config.WorkspaceRoot, selectedIdentity,
                                           null, project.Id);
             var context = new ConversationContext(selectedOptions.Context);
             context.Append(ChatMessage.System(WorkspacePrompts.Current));
-            var writer =
-                new SessionStoreWriter(composition.SessionStoreDirectory!, session.Id, composition.KnownSecrets,
-                                       composition.SessionIndexUpdater is { } creationUpdater
-                                           ? creationUpdater.HandleBatchCommittedAsync
-                                           : null);
+            var contentStore = new SessionContentIncrementalStore(runtime.Database);
+            var writer = SessionContentIsolatedRuntime.CreateLockedWriter(
+                contentStore, session.Id, composition.KnownSecrets, ownsStore : true);
             ChatSessionHost? createdHost = null;
             var              newStack    = CreateChatExecutionStack(composition);
             var newApprover = CreateSessionApprover(reader, Console.Out, composition.KnownSecrets,
@@ -563,26 +601,42 @@ internal static class Program
 
         async Task<ChatSessionHost> ResumeHostAsync(string sessionId, CancellationToken token)
         {
-            var writer = await SessionStoreWriter.OpenExistingAsync(composition.SessionStoreDirectory!, sessionId,
-                                                                    composition.KnownSecrets, token,
-                                                                    composition.SessionIndexUpdater is { } resumeUpdater
-                                                                        ? resumeUpdater.HandleBatchCommittedAsync
-                                                                        : null)
-                                                 .ConfigureAwait(false);
-            ChatSessionHost?                  host     = null;
-            ChatResumeBinding.ResolvedTarget? resolved = null;
+            var normalizedId = sessionId.ToLowerInvariant();
+            var runtime = await SessionStoreRuntime
+                               .OpenExistingAsync(composition.SessionStoreDirectory!, token, normalizedId)
+                               .ConfigureAwait(false);
+            if (runtime.IsReadOnly)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.ReadOnly,
+                    $"Session store is read-only ({runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}); refusing resume write.");
+
+            var lockStream = SessionContentIsolatedRuntime.AcquireSessionLock(
+                runtime.Database.StoreDirectory, normalizedId);
+            SessionContentIncrementalStore? contentStore = null;
+            SessionContentStoreWriter?      innerWriter  = null;
+            SessionContentLockedWriter?     writer       = null;
+            ChatSessionHost?                host         = null;
+            ChatResumeBinding.ResolvedTarget? resolved   = null;
             try
             {
-                var snapshot = writer.LoadedSnapshot!;
-                // 先恢复历史事实：验证日志、完整历史与选择链，不以目标模型可用性为前提；
-                // 历史模型已删除不构成日志损坏，也不解析其凭据或构造其客户端。
+                var snapshot = await SessionContentIsolatedRuntime
+                                    .ReadPersistedSessionAsync(runtime.Database, normalizedId, token)
+                                    .ConfigureAwait(false);
+                // 先恢复历史事实：验证业务库、完整历史与选择链，不以目标模型可用性为前提；
+                // 历史模型已删除不构成损坏，也不解析其凭据或构造其客户端。
                 // 会话沿用保存的系统提示；应用升级不改变历史指令，当前权限由执行引擎独立约束。
                 var systemPrompt = snapshot.Conversation?.Messages.FirstOrDefault()?.Content ??
                                    WorkspacePrompts.Current;
                 var restored = SessionResume.Restore(snapshot, config.WorkspaceRoot, systemPrompt,
                                                      composition.Options.Context);
-                await SessionProjectBinding.BindRestoredAsync(composition.SessionStoreDirectory!, restored.Session,
-                                                              writer, token).ConfigureAwait(false);
+                await SessionStoreRuntimeOrganization
+                     .BindRestoredAsync(runtime.Database, restored.Session, token).ConfigureAwait(false);
+                contentStore = new SessionContentIncrementalStore(runtime.Database);
+                innerWriter  = await SessionContentStoreWriter
+                                    .OpenExistingAsync(contentStore, normalizedId, composition.KnownSecrets,
+                                                       ownsStore : true, token)
+                                    .ConfigureAwait(false);
+                writer = new SessionContentLockedWriter(innerWriter, lockStream);
                 var resumeStack = CreateChatExecutionStack(composition);
                 var resumeApprover = CreateSessionApprover(reader, Console.Out, composition.KnownSecrets,
                                                            !Console.IsInputRedirected, resumeStack.Permissions, () => host);
@@ -698,14 +752,27 @@ internal static class Program
             }
             catch
             {
-                // 已构造宿主拥有 writer 与已转交客户端；未构造时仅释放本方法构造的候选客户端与 writer。
+                // 已构造宿主拥有 writer 与已转交客户端；未构造时仅释放本方法构造的候选客户端、writer 与锁。
                 if (host is not null)
                 {
                     host.Dispose();
                 }
                 else
                 {
-                    writer.Dispose();
+                    if (writer is not null)
+                        writer.Dispose();
+                    else if (innerWriter is not null)
+                    {
+                        innerWriter.Dispose();
+                        lockStream.Dispose();
+                    }
+                    else
+                    {
+                        if (contentStore is not null)
+                            contentStore.Dispose();
+                        lockStream.Dispose();
+                    }
+
                     if (resolved is not null && !ReferenceEquals(resolved.Client, composition.Model))
                         (resolved.Client as IDisposable)?.Dispose();
                 }
@@ -1392,12 +1459,8 @@ internal static class Program
             }
         };
 
-        // 会话索引更新器随组合共享：writer 每次可靠提交后增量推进列表索引，故障不阻断提交。
-        // The session-index updater is shared through the composition: writers advance the list index incrementally
-        // after every durable commit, and index faults never block commits.
-        var sessionIndexUpdater = sessionStoreDirectory is null
-            ? null
-            : new SessionIndexUpdater(new SessionIndexStore(sessionStoreDirectory));
+        // 生产路径已切换 SQLite v3 权威库，不再创建独立 session-index.db 更新器。
+        SessionIndexUpdater? sessionIndexUpdater = null;
 
         // 组合授权指纹守卫：捕获组合实际消费的可信用户配置指纹，并注入同一函数的取值器——run 与
         // chat 的宿主在每次发送/派发前重读该配置重算，失配或取值失败即撤销授权并闩死会话。
