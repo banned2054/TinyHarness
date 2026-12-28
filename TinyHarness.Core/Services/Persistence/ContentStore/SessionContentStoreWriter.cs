@@ -181,6 +181,8 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         bool                                 ownsStore         = false,
         CancellationToken                    cancellationToken = default)
     {
+        await incrementalStore.Database.EnsureProductionWritableAsync(cancellationToken, sessionId)
+                                       .ConfigureAwait(false);
         var snapshot = await incrementalStore.ReadSessionSnapshotAsync(sessionId, cancellationToken)
                                              .ConfigureAwait(false);
         var writer = new SessionContentStoreWriter(incrementalStore, sessionId, knownSecrets, ownsStore)
@@ -345,6 +347,8 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         try
         {
             EnsureHealthy();
+            await _incrementalStore.Database.EnsureProductionWritableAsync(cancellationToken, SessionId)
+                                            .ConfigureAwait(false);
             var storeRoot = _incrementalStore.Database.StoreDirectory;
             foreach (var attachment in images.Input.Attachments)
             {

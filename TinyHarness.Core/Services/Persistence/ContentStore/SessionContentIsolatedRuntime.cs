@@ -52,9 +52,13 @@ internal sealed class SessionContentLockedWriter : IIncrementalSessionStoreWrite
         SessionId   = inner.SessionId;
     }
 
+    public bool IsHealthy => _inner.IsHealthy;
+    public string? WriteFailure => _inner.WriteFailure;
     public string SessionId { get; }
     public string SnapshotPath => _inner.SnapshotPath;
+    public string StoreDirectory => _inner.StoreDirectory;
     public long CommitSequence => _inner.CommitSequence;
+    public int PersistedModelSelectionCount => _inner.PersistedModelSelectionCount;
 
     public void Dispose()
     {
@@ -184,13 +188,14 @@ internal static class SessionContentIsolatedRuntime
     internal static SessionContentLockedWriter CreateLockedWriter(
         SessionContentIncrementalStore       store,
         string                               sessionId,
-        IReadOnlyDictionary<string, string>? knownSecrets = null)
+        IReadOnlyDictionary<string, string>? knownSecrets = null,
+        bool                                 ownsStore    = false)
     {
         ArgumentNullException.ThrowIfNull(store);
         var lockStream = AcquireSessionLock(store.Database.StoreDirectory, sessionId);
         try
         {
-            var writer = new SessionContentStoreWriter(store, sessionId, knownSecrets);
+            var writer = new SessionContentStoreWriter(store, sessionId, knownSecrets, ownsStore);
             return new SessionContentLockedWriter(writer, lockStream);
         }
         catch

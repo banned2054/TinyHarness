@@ -27,6 +27,21 @@ internal static partial class SessionContentStoreEpoch
         return epoch;
     }
 
+    /// <summary>
+    ///     <para>读取 v3 库内必须显式持久化的正整数 <c>store_epoch</c>；缺失或非法时拒绝放行。</para>
+    ///     <para>Reads the explicitly persisted positive integer <c>store_epoch</c> from a v3 database; rejects missing or invalid values.</para>
+    /// </summary>
+    internal static long ReadRequired(SqliteConnection db, SqliteTransaction? transaction = null)
+    {
+        var version = SessionContentSchema.ReadMetaString(db, transaction, "schema_version");
+        Require(version == "3", Error.UnsupportedVersion);
+        var value = SessionContentSchema.ReadMetaString(db, transaction, "store_epoch");
+        Require(value is not null &&
+                long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var epoch) &&
+                epoch > 0 && value == epoch.ToString(CultureInfo.InvariantCulture), Error.InconsistentMigrationState);
+        return long.Parse(value!, NumberStyles.None, CultureInfo.InvariantCulture);
+    }
+
     internal static long AdvanceInTransaction(SqliteConnection db, SqliteTransaction transaction, long current)
     {
         Require(current > 0);
@@ -109,6 +124,7 @@ internal static partial class SessionContentStoreEpoch
             builder.DataSource = @"\\?\" + path;
         }
         if (!live && mode == SqliteOpenMode.ReadOnly)
+            // SQLite win32-longpath 同样解析 file URI，需保留 Vfs 设置并附加 immutable=1 避免创建边车。
             builder.DataSource = new Uri(path).AbsoluteUri + "?immutable=1";
         var db = new SqliteConnection(builder.ToString());
         try

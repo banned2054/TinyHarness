@@ -5,6 +5,17 @@ using TinyHarness.Core.Exceptions;
 namespace TinyHarness.Core.Services.Persistence.ContentStore;
 
 /// <summary>
+///     <para>会话正文业务库的运行模式：隔离 None、生产 S7 Completed 可读写、生产 S8 只读。</para>
+///     <para>Operating mode of a session-content database: isolated None, production S7 Completed read/write, or production S8 read-only.</para>
+/// </summary>
+internal enum SessionContentDatabaseMode
+{
+    IsolatedNone,
+    ProductionCompleted,
+    ProductionReadOnlyS8
+}
+
+/// <summary>
 ///     <para>隔离会话正文业务库（schema v3）的探测状态。</para>
 ///     <para>Probed availability status of an isolated session-content business database (schema v3).</para>
 /// </summary>
@@ -65,29 +76,77 @@ internal sealed class SessionContentDatabase
     /// </summary>
     internal const int ExpectedWalAutoCheckpointPages = 8192;
 
-    private readonly SessionStoreDatabase _v2Database;
-    private readonly Lock                 _stateLock = new();
-    private          string?              _verifiedStoreIdentity;
-    private          long?                _verifiedSchemaCookie;
+    private readonly SessionStoreDatabase       _v2Database;
+    private readonly SessionContentDatabaseMode _mode;
+    private readonly string?                    _expectedStoreIdentity;
+    private readonly long?                      _expectedStoreEpoch;
+    private readonly Lock                       _stateLock = new();
+    private          string?                    _verifiedStoreIdentity;
+    private          long?                      _verifiedSchemaCookie;
 
     /// <summary>
     ///     <para>绑定隔离存储根目录（必须为绝对路径）；构造不访问文件系统。</para>
     ///     <para>Binds an isolated store root directory (must be absolute); construction performs no file-system I/O.</para>
     /// </summary>
     internal SessionContentDatabase(string storeDirectory)
+        : this(storeDirectory, SessionContentDatabaseMode.IsolatedNone, expectedStoreIdentity : null, expectedStoreEpoch : null)
+    {
+    }
+
+    private SessionContentDatabase(
+        string                     storeDirectory,
+        SessionContentDatabaseMode mode,
+        string?                    expectedStoreIdentity,
+        long?                      expectedStoreEpoch)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(storeDirectory);
         if (!Path.IsPathFullyQualified(storeDirectory))
             throw new SessionStoreDatabaseException(
                 $"Isolated session-content store directory '{storeDirectory}' must be an absolute path.");
 
-        StoreDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(storeDirectory));
-        DatabasePath   = SessionStoreDatabase.PathFor(StoreDirectory);
-        _v2Database    = new SessionStoreDatabase(StoreDirectory, isBusinessStore : false);
+        if (mode != SessionContentDatabaseMode.IsolatedNone)
+        {
+            if (!SessionContentMigrationMarkers.IsId(expectedStoreIdentity))
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                    "Production session-content database requires a 32-character lowercase hex store identity.");
+            if (expectedStoreEpoch is not > 0)
+                throw new SessionContentStoreException(
+                    SessionContentErrorCategory.InconsistentMigrationState,
+                    "Production session-content database requires a positive persisted store_epoch.");
+        }
+
+        StoreDirectory         = Path.TrimEndingDirectorySeparator(Path.GetFullPath(storeDirectory));
+        DatabasePath           = SessionStoreDatabase.PathFor(StoreDirectory);
+        _v2Database            = new SessionStoreDatabase(StoreDirectory, isBusinessStore : false);
+        _mode                  = mode;
+        _expectedStoreIdentity = expectedStoreIdentity;
+        _expectedStoreEpoch    = expectedStoreEpoch;
+        _verifiedStoreIdentity = expectedStoreIdentity;
     }
+
+    /// <summary>
+    ///     <para>创建绑定 S7 权威身份与代次的生产可读写业务库句柄；构造不访问文件系统。</para>
+    ///     <para>Creates a production read/write database handle pinned to an S7 store identity and epoch without file I/O.</para>
+    /// </summary>
+    internal static SessionContentDatabase ForProductionCompleted(
+        string storeDirectory, string expectedStoreIdentity, long expectedStoreEpoch) =>
+        new(storeDirectory, SessionContentDatabaseMode.ProductionCompleted, expectedStoreIdentity, expectedStoreEpoch);
+
+    /// <summary>
+    ///     <para>创建绑定 S8 权威身份与代次的生产只读业务库句柄；禁止一切写入与写 PRAGMA。</para>
+    ///     <para>Creates a production read-only database handle pinned to an S8 store identity and epoch; forbids writes and write PRAGMAs.</para>
+    /// </summary>
+    internal static SessionContentDatabase ForProductionReadOnlyS8(
+        string storeDirectory, string expectedStoreIdentity, long expectedStoreEpoch) =>
+        new(storeDirectory, SessionContentDatabaseMode.ProductionReadOnlyS8, expectedStoreIdentity, expectedStoreEpoch);
 
     internal string StoreDirectory { get; }
     internal string DatabasePath { get; }
+    internal SessionContentDatabaseMode Mode => _mode;
+    internal string? ExpectedStoreIdentity => _expectedStoreIdentity;
+    internal long? ExpectedStoreEpoch => _expectedStoreEpoch;
+    internal bool IsReadOnly => _mode == SessionContentDatabaseMode.ProductionReadOnlyS8;
 
     /// <summary>
     ///     <para>
@@ -113,9 +172,11 @@ internal sealed class SessionContentDatabase
 
         try
         {
-            await using var connection = await _v2Database
-                                              .OpenAsync(SqliteOpenMode.ReadWrite, configureForWrite : false, cancellationToken)
-                                              .ConfigureAwait(false);
+            await using var connection = IsReadOnly
+                ? OpenReadOnlyS8RawConnection()
+                : await _v2Database
+                       .OpenAsync(SqliteOpenMode.ReadWrite, configureForWrite : false, cancellationToken)
+                       .ConfigureAwait(false);
             return InspectConnection(connection, tx : null);
         }
         catch (Exception ex) when ((ex is SessionStoreDatabaseException or SqliteException) &&
@@ -152,7 +213,17 @@ internal sealed class SessionContentDatabase
     {
         Directory.CreateDirectory(StoreDirectory);
         await using var lease = await AcquireStoreLeaseAsync(cancellationToken).ConfigureAwait(false);
+        await CreateNewLockedAsync(cancellationToken, afterDdlFaultHook).ConfigureAwait(false);
+    }
 
+    /// <summary>
+    ///     <para>在调用方已持有 store 租约时创建全新隔离 v3（None）业务库；内部不再重复获取租约。</para>
+    ///     <para>Creates a new isolated v3 (None) database while the caller already holds the store lease.</para>
+    /// </summary>
+    internal async Task CreateNewLockedAsync(
+        CancellationToken                            cancellationToken,
+        Action<SqliteConnection, SqliteTransaction>? afterDdlFaultHook = null)
+    {
         var availability = await ProbeAvailabilityAsync(cancellationToken).ConfigureAwait(false);
         switch (availability.Status)
         {
@@ -168,6 +239,43 @@ internal sealed class SessionContentDatabase
         // 仅在确认缺失或空白时复用 v2 建库入口；绝不对已有 v2/v3 调用 InitializeAsync。
         await _v2Database.InitializeAsync(cancellationToken).ConfigureAwait(false);
         await UpgradeV2ToV3LockedAsync(cancellationToken, afterDdlFaultHook).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在调用方已持有 store 租约且确认目录严格为空时，复用冻结 DDL 创建全新生产 <c>Completed</c> v3 业务库，
+    ///         写入组织/正文迁移 ID、空根指纹、<c>post_cutover_write_count='0'</c> 与 <c>store_epoch='1'</c>，
+    ///         并在提交后执行 TRUNCATE 检查点以确保无残留旁文件。
+    ///     </para>
+    ///     <para>
+    ///         Creates a fresh production <c>Completed</c> v3 database from the frozen DDL while the caller holds
+    ///         the store lease, populates authority metadata with <c>store_epoch='1'</c>, and truncates WAL on exit.
+    ///     </para>
+    /// </summary>
+    internal async Task<string> CreateNewProductionCompletedLockedAsync(
+        string            orgMigrationId,
+        string            contentMigrationId,
+        string            emptySourceFingerprint,
+        CancellationToken cancellationToken)
+    {
+        SessionContentMigrationMarkers.Require(SessionContentMigrationMarkers.IsId(orgMigrationId));
+        SessionContentMigrationMarkers.Require(SessionContentMigrationMarkers.IsId(contentMigrationId));
+        SessionContentMigrationMarkers.Require(
+            emptySourceFingerprint is { Length: 64 } && emptySourceFingerprint.All(char.IsAsciiHexDigitLower));
+
+        var availability = await ProbeAvailabilityAsync(cancellationToken).ConfigureAwait(false);
+        if (availability.Status is not SessionContentDatabaseStatus.Missing)
+            throw new SessionStoreDatabaseException(
+                $"Cannot bootstrap a new production v3 database at '{DatabasePath}' while status is {availability.Status}: " +
+                $"{availability.Detail ?? "database already exists"}.");
+
+        await _v2Database.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        var identity = await UpgradeV2ToV3LockedAsync(
+            cancellationToken,
+            afterDdlFaultHook : null,
+            completedBootstrap : (orgMigrationId, contentMigrationId, emptySourceFingerprint))
+            .ConfigureAwait(false);
+        return identity;
     }
 
     /// <summary>
@@ -236,6 +344,67 @@ internal sealed class SessionContentDatabase
     ///         if the cookie changed).
     ///     </para>
     /// </summary>
+    /// <summary>
+    ///     <para>阻止 S8 只读模式发起任何写入（含事务外外部附件落盘）。</para>
+    ///     <para>Blocks any write attempt (including out-of-transaction attachment staging) under read-only S8 mode.</para>
+    /// </summary>
+    internal void EnsureNotReadOnly()
+    {
+        if (IsReadOnly)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.ReadOnly,
+                $"{SessionContentAccess.LegacyDriftWarning}: store is open in read-only S8 mode; writes are forbidden.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         生产写前门控：S8 立即拒写；生产 <c>Completed</c> 模式复核 S7 权威状态、墓碑未阻断，
+    ///         且当前 <c>store_identity</c> 与持久化 <c>store_epoch</c> 与绑定值一致；隔离 <c>None</c> 模式为无操作。
+    ///     </para>
+    ///     <para>
+    ///         Pre-write production gate: rejects S8, re-verifies S7 authority, tombstones, identity, and epoch in
+    ///         production <c>Completed</c> mode, and is a no-op in isolated <c>None</c> mode.
+    ///     </para>
+    /// </summary>
+    internal async Task EnsureProductionWritableAsync(
+        CancellationToken cancellationToken, string? sessionId = null)
+    {
+        EnsureNotReadOnly();
+        if (_mode != SessionContentDatabaseMode.ProductionCompleted) return;
+
+        var access = await SessionContentAccess.RequireWritableAsync(StoreDirectory, cancellationToken, sessionId)
+                                               .ConfigureAwait(false);
+        if (!string.Equals(access.StoreIdentity, _expectedStoreIdentity, StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                $"Store identity mismatch before write: expected '{_expectedStoreIdentity}', found '{access.StoreIdentity}'.");
+        if (access.StoreEpoch != _expectedStoreEpoch!.Value)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                $"Store epoch mismatch before write: expected {_expectedStoreEpoch.Value}, found {access.StoreEpoch}.");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         事务内生产写入收尾门控：复核 <c>Completed</c>、身份与持久化代次并原子递增
+    ///         <c>post_cutover_write_count</c>；隔离 <c>None</c> 模式不改动该计数。
+    ///     </para>
+    ///     <para>
+    ///         In-transaction production write gate: re-checks <c>Completed</c>, store identity, and persisted epoch
+    ///         and atomically increments <c>post_cutover_write_count</c>; no-op in isolated <c>None</c> mode.
+    ///     </para>
+    /// </summary>
+    internal void RecordProductionWriteInTransaction(SqliteConnection connection, SqliteTransaction tx)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(tx);
+        EnsureNotReadOnly();
+        if (_mode != SessionContentDatabaseMode.ProductionCompleted) return;
+
+        VerifyProductionState(connection, tx);
+        SessionContentCutover.IncrementPostCutoverWriteCountInTransaction(connection, tx);
+    }
+
     internal SessionContentWriteTransaction BeginVerifiedV3WriteTransaction(
         SqliteConnection connection,
         SessionContentCommitStageTimings? stageTimings = null,
@@ -243,6 +412,7 @@ internal sealed class SessionContentDatabase
         Action<SqliteConnection, SqliteTransaction?>? restoreBusyTimeoutFaultHook = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
+        EnsureNotReadOnly();
         // 统一单调时间预算（ExpectedBusyTimeoutMs = 5000ms）：覆盖门禁等待与 SQLite BEGIN IMMEDIATE。
         // 空闲路径（gateElapsedMs == 0）零额外 PRAGMA、不改动 DefaultTimeout。
         // 取舍：Microsoft.Data.Sqlite 的 DefaultTimeout 最小非无限粒度为 1s（0 表示无限等待），
@@ -462,6 +632,24 @@ internal sealed class SessionContentDatabase
             throw new SessionStoreDatabaseException(
                 $"Isolated v3 database '{DatabasePath}' is not an existing regular file ({leaf}): {leafDetail ?? "missing"}.");
 
+        if (IsReadOnly)
+        {
+            var readOnlyConn = OpenReadOnlyS8RawConnection();
+            try
+            {
+                using (var verifyTx = readOnlyConn.BeginTransaction(deferred : true))
+                    VerifyV3OnConnection(readOnlyConn, verifyTx, forceDeepSchemaCheck);
+
+                // S8 只读模式严禁执行任何写 PRAGMA。
+                return readOnlyConn;
+            }
+            catch
+            {
+                await readOnlyConn.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
         // 先按 configureForWrite=false 打开并核验版本/身份/结构，防止在拒绝不支持或损坏库之前改写 journal 模式。
         var connection = await _v2Database
                               .OpenAsync(SqliteOpenMode.ReadWrite, configureForWrite : false, cancellationToken)
@@ -480,6 +668,18 @@ internal sealed class SessionContentDatabase
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private SqliteConnection OpenReadOnlyS8RawConnection()
+    {
+        var hasWal = File.Exists(DatabasePath + "-wal");
+        var hasShm = File.Exists(DatabasePath + "-shm");
+        if (hasWal != hasShm)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.InconsistentMigrationState,
+                $"Read-only S8 database '{DatabasePath}' has an inconsistent WAL/SHM sidecar pair.");
+
+        return SessionContentStoreEpoch.Open(DatabasePath, SqliteOpenMode.ReadOnly, live : hasWal);
     }
 
     private async Task<SqliteConnection> OpenV2ConnectionForUpgradeLockedAsync(CancellationToken cancellationToken)
@@ -506,45 +706,72 @@ internal sealed class SessionContentDatabase
         }
     }
 
-    private async Task UpgradeV2ToV3LockedAsync(
+    private async Task<string> UpgradeV2ToV3LockedAsync(
         CancellationToken                            cancellationToken,
-        Action<SqliteConnection, SqliteTransaction>? afterDdlFaultHook)
+        Action<SqliteConnection, SqliteTransaction>? afterDdlFaultHook,
+        (string OrgMigrationId, string ContentMigrationId, string EmptySourceFingerprint)? completedBootstrap = null)
     {
         await using var connection = await OpenV2ConnectionForUpgradeLockedAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var tx = BeginImmediateTransaction(connection);
-
-            // 在 BEGIN IMMEDIATE 写事务内重新核对 v2 前提、无残留 v3 元数据与无同名 v3 冲突。
-            var v2Identity = SessionContentSchema.VerifyV2UpgradePreconditions(connection, tx);
-
-            using (var ddl = connection.CreateCommand())
+            string v2Identity;
+            using (var tx = BeginImmediateTransaction(connection))
             {
-                ddl.Transaction = tx;
-                ddl.CommandText = SessionContentSchema.V3UpgradeSql;
-                ddl.ExecuteNonQuery();
+                // 在 BEGIN IMMEDIATE 写事务内重新核对 v2 前提、无残留 v3 元数据与无同名 v3 冲突。
+                v2Identity = SessionContentSchema.VerifyV2UpgradePreconditions(connection, tx);
+
+                using (var ddl = connection.CreateCommand())
+                {
+                    ddl.Transaction = tx;
+                    ddl.CommandText = SessionContentSchema.V3UpgradeSql;
+                    ddl.ExecuteNonQuery();
+                }
+
+                SessionContentSchema.UpsertMeta(connection, tx, SessionStoreDatabase.SchemaVersionKey,
+                                                SessionContentSchema.TargetSchemaVersion.ToString(CultureInfo.InvariantCulture));
+                SessionContentSchema.UpsertMeta(connection, tx, SessionContentSchema.ContentFormatVersionKey,
+                                                SessionContentSchema.TargetContentFormatVersion.ToString(CultureInfo.InvariantCulture));
+
+                if (completedBootstrap is { } bootstrap)
+                {
+                    SessionContentSchema.UpsertMeta(connection, tx, "migration_id", bootstrap.OrgMigrationId);
+                    SessionContentSchema.UpsertMeta(connection, tx, SessionContentSchema.ContentMigrationIdKey,
+                                                    bootstrap.ContentMigrationId);
+                    SessionContentSchema.UpsertMeta(connection, tx, SessionContentSchema.ContentCutoverStateKey,
+                                                    SessionContentSchema.ContentCutoverCompleted);
+                    SessionContentSchema.UpsertMeta(connection, tx, SessionContentMigrationJournal.FingerprintKey,
+                                                    bootstrap.EmptySourceFingerprint);
+                    SessionContentSchema.UpsertMeta(connection, tx, SessionContentCutover.PostCutoverWriteCountKey, "0");
+                    SessionContentSchema.UpsertMeta(connection, tx, "store_epoch", "1");
+                }
+                else
+                {
+                    SessionContentSchema.UpsertMeta(connection, tx, SessionContentSchema.ContentCutoverStateKey,
+                                                    SessionContentSchema.ContentCutoverNone);
+                }
+
+                // 仅供测试注入中途 DDL/元数据后失败以证明整事务回滚。
+                afterDdlFaultHook?.Invoke(connection, tx);
+
+                SessionContentSchema.VerifyV3Structure(
+                    connection, tx,
+                    expectedStoreIdentity : v2Identity,
+                    requireNormalIsolatedCutoverNone : completedBootstrap is null);
+                // 与深验在同一事务内读取 schema_version cookie，避免提交后另一 DDL 的 cookie 被误缓存为已验证。
+                var cookie = ReadPragmaInt64(connection, "PRAGMA schema_version;", tx);
+                tx.Commit();
+
+                lock (_stateLock)
+                {
+                    _verifiedStoreIdentity = v2Identity;
+                    _verifiedSchemaCookie  = cookie;
+                }
             }
 
-            SessionContentSchema.UpsertMeta(connection, tx, SessionStoreDatabase.SchemaVersionKey,
-                                            SessionContentSchema.TargetSchemaVersion.ToString(CultureInfo.InvariantCulture));
-            SessionContentSchema.UpsertMeta(connection, tx, SessionContentSchema.ContentFormatVersionKey,
-                                            SessionContentSchema.TargetContentFormatVersion.ToString(CultureInfo.InvariantCulture));
-            SessionContentSchema.UpsertMeta(connection, tx, SessionContentSchema.ContentCutoverStateKey,
-                                            SessionContentSchema.ContentCutoverNone);
+            if (completedBootstrap is not null)
+                SessionContentCutover.CheckpointWalTruncate(connection);
 
-            // 仅供测试注入中途 DDL/元数据后失败以证明整事务回滚。
-            afterDdlFaultHook?.Invoke(connection, tx);
-
-            SessionContentSchema.VerifyV3Structure(connection, tx, expectedStoreIdentity : v2Identity);
-            // 与深验在同一事务内读取 schema_version cookie，避免提交后另一 DDL 的 cookie 被误缓存为已验证。
-            var cookie = ReadPragmaInt64(connection, "PRAGMA schema_version;", tx);
-            tx.Commit();
-
-            lock (_stateLock)
-            {
-                _verifiedStoreIdentity = v2Identity;
-                _verifiedSchemaCookie  = cookie;
-            }
+            return v2Identity;
         }
         catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException
                                       or NotSupportedException or PathTooLongException)
@@ -556,34 +783,67 @@ internal sealed class SessionContentDatabase
 
     private void VerifyV3OnConnection(SqliteConnection connection, SqliteTransaction? tx, bool forceDeepSchemaCheck)
     {
+        var requireIsolatedNone = _mode == SessionContentDatabaseMode.IsolatedNone;
         string? expectedIdentity;
         long?   cachedCookie;
         lock (_stateLock)
         {
-            expectedIdentity = _verifiedStoreIdentity;
+            expectedIdentity = requireIsolatedNone ? _verifiedStoreIdentity : _expectedStoreIdentity;
             cachedCookie     = _verifiedSchemaCookie;
         }
 
         var currentCookie = ReadPragmaInt64(connection, "PRAGMA schema_version;", tx);
         string verifiedIdentity;
+        string cutoverState;
         if (forceDeepSchemaCheck || cachedCookie is null || cachedCookie.Value != currentCookie)
         {
             if (!TableExists(connection, tx, SessionStoreDatabase.MetaTableName))
                 throw new SessionStoreDatabaseException(
                     $"Isolated v3 database '{DatabasePath}' is missing '{SessionStoreDatabase.MetaTableName}'.");
 
-            verifiedIdentity = SessionContentSchema.VerifyV3Structure(connection, tx, expectedIdentity).StoreIdentity;
+            (verifiedIdentity, cutoverState) = SessionContentSchema.VerifyV3Structure(
+                connection, tx, expectedIdentity, requireIsolatedNone);
         }
         else
         {
-            verifiedIdentity = SessionContentSchema.VerifyV3Metadata(connection, tx, expectedIdentity).StoreIdentity;
+            (verifiedIdentity, cutoverState) = SessionContentSchema.VerifyV3Metadata(
+                connection, tx, expectedIdentity, requireIsolatedNone);
         }
+
+        if (!requireIsolatedNone)
+            VerifyProductionState(cutoverState, connection, tx);
 
         lock (_stateLock)
         {
             _verifiedStoreIdentity = verifiedIdentity;
             _verifiedSchemaCookie  = currentCookie;
         }
+    }
+
+    private void VerifyProductionState(SqliteConnection connection, SqliteTransaction? tx)
+    {
+        var (verifiedIdentity, cutoverState) = SessionContentSchema.VerifyV3Metadata(
+            connection, tx, _expectedStoreIdentity, requireNormalIsolatedCutoverNone : false);
+        if (!string.Equals(verifiedIdentity, _expectedStoreIdentity, StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                $"Store identity mismatch: expected '{_expectedStoreIdentity}', found '{verifiedIdentity}'.");
+
+        VerifyProductionState(cutoverState, connection, tx);
+    }
+
+    private void VerifyProductionState(string cutoverState, SqliteConnection connection, SqliteTransaction? tx)
+    {
+        if (!string.Equals(cutoverState, SessionContentSchema.ContentCutoverCompleted, StringComparison.Ordinal))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.InconsistentMigrationState,
+                $"Production v3 database requires cutover state '{SessionContentSchema.ContentCutoverCompleted}', found '{cutoverState}'.");
+
+        var epoch = SessionContentStoreEpoch.ReadRequired(connection, tx);
+        if (epoch != _expectedStoreEpoch!.Value)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                $"Store epoch mismatch: expected {_expectedStoreEpoch.Value}, found {epoch}.");
     }
 
     private static void ConfigureAndVerifyWritePragmas(SqliteConnection connection)
@@ -696,11 +956,12 @@ internal sealed class SessionContentDatabase
             }
         }
 
-        // version == 3：先区分识别到的切换态与允许的常规隔离状态，并在同一事务快照内核验。
+        // version == 3：先区分识别到的切换态与当前模式允许的状态，并在同一事务快照内核验。
         try
         {
+            var requireIsolatedNone = _mode == SessionContentDatabaseMode.IsolatedNone;
             string? expectedIdentity;
-            lock (_stateLock) expectedIdentity = _verifiedStoreIdentity;
+            lock (_stateLock) expectedIdentity = requireIsolatedNone ? _verifiedStoreIdentity : _expectedStoreIdentity;
 
             using var readTx = tx is null ? connection.BeginTransaction(deferred : true) : null;
             var effectiveTx = tx ?? readTx!;
@@ -708,11 +969,17 @@ internal sealed class SessionContentDatabase
                 connection, effectiveTx, expectedIdentity, requireNormalIsolatedCutoverNone : false);
             var cookie = ReadPragmaInt64(connection, "PRAGMA schema_version;", effectiveTx);
 
-            if (cutoverState != SessionContentSchema.ContentCutoverNone)
+            var expectedCutover = requireIsolatedNone
+                ? SessionContentSchema.ContentCutoverNone
+                : SessionContentSchema.ContentCutoverCompleted;
+            if (cutoverState != expectedCutover)
                 return new SessionContentDatabaseAvailability(
                     SessionContentDatabaseStatus.CutoverBlocked,
                     3,
-                    $"Isolated v3 database is in cutover state '{cutoverState}' and does not allow normal isolated operations.");
+                    $"v3 database is in cutover state '{cutoverState}' and does not allow mode {_mode}.");
+
+            if (!requireIsolatedNone)
+                VerifyProductionState(cutoverState, connection, effectiveTx);
 
             lock (_stateLock)
             {
@@ -721,6 +988,14 @@ internal sealed class SessionContentDatabase
             }
 
             return SessionContentDatabaseAvailability.OkV3;
+        }
+        catch (SessionContentStoreException ex)
+        {
+            return new SessionContentDatabaseAvailability(
+                SessionContentDatabaseStatus.Damaged,
+                3,
+                ex.Message,
+                ex);
         }
         catch (SessionStoreDatabaseException ex)
         {

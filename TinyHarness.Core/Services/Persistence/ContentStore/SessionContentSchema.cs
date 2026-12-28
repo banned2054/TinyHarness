@@ -26,6 +26,7 @@ internal static partial class SessionContentSchema
     internal const string ContentCutoverStateKey  = "content_cutover_state";
     internal const string ContentMigrationIdKey   = "content_migration_id";
     internal const string ContentCutoverNone      = "None";
+    internal const string ContentCutoverCompleted = "Completed";
 
     internal static readonly string[] RequiredV2Tables =
     [
