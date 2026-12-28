@@ -187,8 +187,16 @@ public class RestoreDrillTests
         var target = Path.Combine(dir.Root, "restore");
         await CreateAsync(source.Root, backup, default);
         await VerifyForRestore(backup, default);
-        await Assert.ThrowsAsync<MigrationFailure>(() => RestoreIsolatedAsync(backup, target, Full, default));
-        Assert.That(Directory.Exists(target), Is.False);
+        await RestoreIsolatedAsync(backup, target, Full, default);
+        Assert.That(File.Exists(Path.Combine(target, "projects.json")), Is.True);
+
+        // 若备份中缺失所记录的剩余旧根证据，恢复与发布必须阻断且不产生目标目录。
+        using var blockedTarget = new TestTempDir();
+        var blockedPath = Path.Combine(blockedTarget.Root, "restore");
+        File.Delete(Path.Combine(backup, "legacy-root", "projects.json"));
+        await Assert.ThrowsAsync<MigrationFailure>(() => VerifyForRestore(backup, default));
+        await Assert.ThrowsAsync<MigrationFailure>(() => RestoreIsolatedAsync(backup, blockedPath, Full, default));
+        Assert.That(Directory.Exists(blockedPath), Is.False);
     }
 
     [TestCase("0")]
@@ -246,10 +254,12 @@ public class RestoreDrillTests
             Assert.That(failure!.Category, Is.EqualTo(SessionContentErrorCategory.LockConflictOrBusy));
         }
         await Assert.CatchAsync<OperationCanceledException>(() => CreateAsync(source.Root, target, new CancellationToken(true)));
-        File.Delete(session);
-        source.WriteFile(Store + SessionStoreWriter.LogFileSuffix, "legacy");
-        await Assert.ThrowsAsync<MigrationFailure>(() => CreateAsync(source.Root, target, default));
-        Assert.That(File.Exists(session), Is.False);
+        // 非 S8（如 S2）缺失传统会话锁时仍必须阻断普通备份且不得创建缺失锁。
+        using var s2Source = new TestTempDir();
+        Seed(s2Source.Root, 2);
+        s2Source.WriteFile(Store + SessionStoreWriter.LogFileSuffix, "legacy");
+        await Assert.ThrowsAsync<MigrationFailure>(() => CreateAsync(s2Source.Root, target, default));
+        Assert.That(File.Exists(Path.Combine(s2Source.Root, Store + ".lock")), Is.False);
         Assert.That(Directory.GetFileSystemEntries(dir.Root), Is.Empty);
     }
 
