@@ -23,14 +23,14 @@ internal sealed partial class SessionContentIncrementalStore
                         session_id, turn_id, run_id, invocation_id, call_id, declaration_ordinal, round_index,
                         tool_name, capability, side_effects, display_entry_id, arguments_content_id,
                         lifecycle, outcome, business_succeeded, authorization_status,
-                        last_outcome_commit_position, row_version
+                        last_outcome_commit_position, row_version, invocation_id_is_synthetic
                     ) VALUES (
                         $sid, $tid, $rid, $iid, $cid, $ord, $rnd,
                         $tname, NULL, 0, $did, $argCid,
                         'Declared', 'Pending', NULL, 'None',
-                        $pos, 1
+                        $pos, 1, $synthetic
                     );
-                    """, "$sid", "$tid", "$rid", "$iid", "$cid", "$ord", "$rnd", "$tname", "$did", "$argCid", "$pos");
+                    """, "$sid", "$tid", "$rid", "$iid", "$cid", "$ord", "$rnd", "$tname", "$did", "$argCid", "$pos", "$synthetic");
             tcCmd[0] = sessionId;
             tcCmd[1] = f.TurnId;
             tcCmd[2] = f.RunId;
@@ -42,6 +42,7 @@ internal sealed partial class SessionContentIncrementalStore
             tcCmd[8] = f.DisplayEntryId;
             tcCmd[9] = (object?)argsRef?.ContentId ?? DBNull.Value;
             tcCmd[10] = pos;
+            tcCmd[11] = f.Synthetic ? 1 : 0;
             tcCmd.ExecuteNonQuery();
         }
 
@@ -347,6 +348,13 @@ internal sealed partial class SessionContentIncrementalStore
         VerifyAndOptionallyAdvanceCompleteBoundary(connection, tx, sessionId, f.CompleteProtocolBoundary,
                                                    requireAllRunToolsSettled : false, activeRunUnsettledCount : null, ref sessionState, gateCache, txState);
 
+        WriteIntentEvidence(connection, tx, sessionId, pos, ref nextEventIndex, f, gateCache, txState, tc);
+    }
+
+    private static void WriteIntentEvidence(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
+        CommitExecutionIntentFact f, SessionGateCache gateCache, InTransactionWriteState txState, ToolCallRow tc)
+    {
         var hasMcpIntent = false;
         if (tc.RequiresMcpImageObservationIntent)
         {

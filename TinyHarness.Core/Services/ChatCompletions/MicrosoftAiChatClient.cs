@@ -983,7 +983,14 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
     ///         falling back to Content when no items exist.
     ///     </para>
     /// </summary>
-    private IList<ChatMessage> ToMicrosoftMessages(ChatCompletionRequest request)
+    private IList<ChatMessage> ToMicrosoftMessages(ChatCompletionRequest request) =>
+        ProjectMessagesForProtocol(request, _api);
+
+    /// <summary>
+    ///     <para>按指定协议离线构造 M.E.AI 请求消息列表，供对账与测试验证双协议等价性，不发起网络调用。</para>
+    ///     <para>Projects internal protocol messages to M.E.AI messages offline for a given API kind without network I/O.</para>
+    /// </summary>
+    internal static IList<ChatMessage> ProjectMessagesForProtocol(ChatCompletionRequest request, ChatApiKind api)
     {
         var result = new List<ChatMessage>(request.Messages.Count);
 
@@ -1028,7 +1035,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                     // Responses only: reasoning entries come first in arrival
                     // order. Chat Completions does not inject them — unverified
                     // content on that path would risk breaking existing behavior.
-                    if (_api == ChatApiKind.Responses && message.Reasoning is { Count: > 0 })
+                    if (api == ChatApiKind.Responses && message.Reasoning is { Count: > 0 })
                         foreach (var entry in message.Reasoning)
                         {
                             var reasoning = new TextReasoningContent(entry.Text)
@@ -1048,7 +1055,7 @@ public sealed class MicrosoftAiChatClient : IChatCompletionClient, IDisposable
                             contents.Add(reasoning);
                         }
 
-                    if (_api == ChatApiKind.Responses && message.TextItems is { Count: > 0 })
+                    if (api == ChatApiKind.Responses && message.TextItems is { Count: > 0 })
                         foreach (var text in message.TextItems)
                             contents.Add(ToAssistantTextContent(text));
                     else if (!string.IsNullOrEmpty(message.Content)) contents.Add(new TextContent(message.Content));

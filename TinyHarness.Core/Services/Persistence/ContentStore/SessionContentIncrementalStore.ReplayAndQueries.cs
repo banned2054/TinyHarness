@@ -570,7 +570,7 @@ internal sealed partial class SessionContentIncrementalStore
         SessionContentMcpImageObservationFact? obs) =>
         obs?.Images is null ? obs : obs with { Images = obs.Images.ToArray() };
 
-    private static int CountAuthoritativeSlots(IReadOnlyList<SessionContentFact> facts)
+    internal static int CountAuthoritativeSlots(IReadOnlyList<SessionContentFact> facts)
     {
         var count = 0;
         foreach (var fact in facts)
@@ -603,7 +603,7 @@ internal sealed partial class SessionContentIncrementalStore
         return count;
     }
 
-    private static string BuildCanonicalBatchPayload(SessionContentBatchRequest request)
+    internal static string BuildCanonicalBatchPayload(SessionContentBatchRequest request)
     {
         var buffer = new ArrayBufferWriter<byte>(4096);
         AppendField(buffer, CanonicalBatchDomain);
@@ -646,6 +646,7 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.DisplayEntryId);
                     AppendNullableField(buffer, f.ArgumentsJson);
                     AppendField(buffer, f.EventId);
+                    if (f.Synthetic) AppendField(buffer, "synthetic");
                     break;
                 case PrepareToolCallFact f :
                     AppendField(buffer, f.TurnId);
@@ -862,6 +863,15 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.TurnId);
                     AppendField(buffer, f.DisplayEntryId);
                     AppendField(buffer, f.UserText);
+                    AppendNullableField(buffer, f.ImageInputId);
+                    break;
+                case RecordImportedTimelineEntryFact f :
+                    AppendField(buffer, f.TurnId);
+                    AppendNullableField(buffer, f.RunId);
+                    AppendField(buffer, f.DisplayEntryId);
+                    AppendField(buffer, f.EntryKind);
+                    AppendNullableField(buffer, f.Text);
+                    AppendNullableField(buffer, f.Reasoning);
                     AppendNullableField(buffer, f.ImageInputId);
                     break;
             }

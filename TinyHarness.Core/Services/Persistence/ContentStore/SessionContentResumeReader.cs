@@ -92,7 +92,7 @@ internal static class SessionContentResumeReader
         return persisted;
     }
 
-    private static (PersistedSession Session, List<(string AttachmentId, string RelativePath, string MimeType, int ByteLength, string Sha256)> ReferencedAttachments)
+    internal static (PersistedSession Session, List<(string AttachmentId, string RelativePath, string MimeType, int ByteLength, string Sha256)> ReferencedAttachments)
         ReadPersistedSessionInTransaction(SqliteConnection connection, SqliteTransaction tx, string sessionId)
     {
         if (SessionContentBatchCommitter.IsSessionTombstoned(connection, tx, sessionId))

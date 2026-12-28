@@ -102,7 +102,8 @@ internal static class SessionContentBatchCommitter
         int                                               eventCount,
         string                                            canonicalPayload,
         long                                              writtenUtcMs,
-        Action<SqliteConnection, SqliteTransaction, long> writeFacts)
+        Action<SqliteConnection, SqliteTransaction, long> writeFacts,
+        string? legacyBatchId = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(tx);
@@ -126,7 +127,7 @@ internal static class SessionContentBatchCommitter
 
         var currentHead = ReadAndVerifySessionCommitHead(connection, tx, sessionId);
         return WriteNewBatchCore(connection, tx, sessionId, commitId, eventCount, payloadSha, writtenUtcMs,
-                                 checked(currentHead + 1), writeFacts);
+                                 checked(currentHead + 1), writeFacts, legacyBatchId);
     }
 
     /// <summary>
@@ -169,8 +170,8 @@ internal static class SessionContentBatchCommitter
     ///     <para>Reserves an event slot inside a transaction for one of the five authoritative fact tables; rejects <c>session_lifecycle</c>.</para>
     /// </summary>
     private const string InsertCommitBatchSql = """
-        INSERT INTO commit_batch (session_id, commit_position, commit_id, event_count, payload_sha256, written_utc)
-        VALUES ($sid, $pos, $cid, $cnt, $sha, $utc);
+        INSERT INTO commit_batch (session_id, commit_position, commit_id, event_count, payload_sha256, written_utc, legacy_batch_id)
+        VALUES ($sid, $pos, $cid, $cnt, $sha, $utc, $legacy);
         """;
 
     private const string AdvanceSessionHeadSql = """
@@ -190,16 +191,17 @@ internal static class SessionContentBatchCommitter
     private static SessionContentCommitReceipt WriteNewBatchCore(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string commitId,
         int eventCount, string payloadSha, long writtenUtcMs, long nextPosition,
-        Action<SqliteConnection, SqliteTransaction, long> writeFacts)
+        Action<SqliteConnection, SqliteTransaction, long> writeFacts, string? legacyBatchId = null)
     {
         var insert = SessionContentCommandCache.Rent(connection, tx, InsertCommitBatchSql,
-                                                     "$sid", "$pos", "$cid", "$cnt", "$sha", "$utc");
+                                                     "$sid", "$pos", "$cid", "$cnt", "$sha", "$utc", "$legacy");
         insert[0] = sessionId;
         insert[1] = nextPosition;
         insert[2] = commitId;
         insert[3] = eventCount;
         insert[4] = payloadSha;
         insert[5] = writtenUtcMs;
+        insert[6] = (object?)legacyBatchId ?? DBNull.Value;
         insert.ExecuteNonQuery();
 
         var advance = SessionContentCommandCache.Rent(connection, tx, AdvanceSessionHeadSql,

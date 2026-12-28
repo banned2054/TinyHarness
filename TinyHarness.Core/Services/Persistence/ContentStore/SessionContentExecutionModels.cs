@@ -216,7 +216,8 @@ internal sealed record DeclareToolCallFact(
     string  ToolName,
     string  DisplayEntryId,
     string? ArgumentsJson,
-    string  EventId) : SessionContentFact;
+    string  EventId,
+    bool    Synthetic = false) : SessionContentFact;
 
 /// <summary>
 ///     <para>T2：记录工具准备与能力分类（副作用严格由 <c>ToolCapabilities.IsReadOnly</c> 推导）。</para>
@@ -604,4 +605,17 @@ internal sealed record RecordAmendmentTimelineEntryFact(
     string  TurnId,
     string  DisplayEntryId,
     string  UserText,
+    string? ImageInputId = null) : SessionContentFact;
+
+/// <summary>
+///     <para>导入旧日志中的独立非工具展示条目（保留原始展示身份、种类、正文、可读推理与图片引用）。</para>
+///     <para>Imports a standalone non-tool display entry from legacy history, preserving display id, kind, body, readable reasoning, and image reference.</para>
+/// </summary>
+internal sealed record RecordImportedTimelineEntryFact(
+    string  TurnId,
+    string? RunId,
+    string  DisplayEntryId,
+    string  EntryKind,
+    string? Text,
+    string? Reasoning    = null,
     string? ImageInputId = null) : SessionContentFact;

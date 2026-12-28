@@ -290,14 +290,25 @@ public static partial class SessionStoreMigration
     ///         identity contradicts the marker, the database is lost or damaged, or the lease is held.
     ///     </para>
     /// </exception>
-    public static async Task<SessionStoreMigrationResult> MigrateAsync(
-        SessionStoreMigrationOptions options, CancellationToken cancellationToken)
+    public static Task<SessionStoreMigrationResult> MigrateAsync(
+        SessionStoreMigrationOptions options, CancellationToken cancellationToken) =>
+        MigrateAsync(options, cancellationToken, null);
+
+    internal static async Task<SessionStoreMigrationResult> MigrateAsync(
+        SessionStoreMigrationOptions options, CancellationToken cancellationToken, Func<Task>? verifyPreservation)
     {
         ArgumentNullException.ThrowIfNull(options);
         var             storeDirectory = NormalizeStoreDirectory(options.StoreDirectory);
         await using var lease = await AcquireLeaseAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
         // 迁移前先收尾中断的恢复：隔离中的旧日志未归位时，后续导入会读到缺少最新数据的旧主库。
-        await SessionStoreRestoreRecovery.RecoverLockedAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
+        if (verifyPreservation == null)
+            await SessionStoreRestoreRecovery.RecoverLockedAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
+        else
+        {
+            await verifyPreservation().ConfigureAwait(false);
+            if (SessionStoreRestoreRecovery.HasPendingRecord(storeDirectory))
+                throw new InvalidDataException("Pending session store recovery blocks content migration.");
+        }
         using var settled = SessionStoreRestoreRecovery.HoldSettled(storeDirectory);
 
         var markerRead = await ReadMarkerAsync(storeDirectory, cancellationToken).ConfigureAwait(false);

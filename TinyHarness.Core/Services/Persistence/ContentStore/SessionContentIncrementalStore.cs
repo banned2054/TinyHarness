@@ -505,65 +505,70 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         {
             await using var connection = await _database.OpenVerifiedV3ConnectionAsync(cancellationToken).ConfigureAwait(false);
             using var readTx = connection.BeginTransaction(deferred : true);
-
-            if (SessionContentBatchCommitter.IsSessionTombstoned(connection, readTx, sessionId))
-                throw new SessionContentStoreException(
-                    SessionContentErrorCategory.IdentityOrOwnershipConflict,
-                    $"Session '{sessionId}' is tombstoned.");
-
-            // 1. 校验 session.last_commit_position 与 commit_batch 尾部一致。
-            VerifySessionCommitHeadMatchesLedger(connection, readTx, sessionId);
-
-            var session = ReadSessionRow(connection, readTx, sessionId);
-
-            // 2. 反洗白校验：session.acknowledged_through_commit_position 必须精确等于 inspection_acknowledgement 最大值。
-            var authAckPos = ReadAuthoritativeAckPosition(connection, readTx, sessionId);
-            if (session.AcknowledgedThroughCommitPosition != authAckPos)
-                throw new SessionContentStoreException(
-                    SessionContentErrorCategory.DataCorruption,
-                    $"Session '{sessionId}' acknowledged_through_commit_position ({session.AcknowledgedThroughCommitPosition}) " +
-                    $"does not match authoritative inspection_acknowledgement watermark ({authAckPos}).");
-
-            var runs           = ReadRunSnapshots(connection, readTx, sessionId);
-            var patches        = ReadPatchFilesByInvocation(connection, readTx, sessionId);
-            var authToolEvents = ReadAuthoritativeToolEventSummaries(connection, readTx, sessionId);
-            var tools          = ReadToolCallSnapshots(connection, readTx, sessionId, authAckPos, patches, authToolEvents);
-            var unackedHostObs = ReadUnacknowledgedHostMcpObservations(connection, readTx, sessionId, authAckPos);
-
-            var unackedTools = tools
-                              .Where(t => t.RequiresInspection)
-                              .Select(t => $"{t.RunId}:{t.InvocationId}")
-                              .ToArray();
-            var hasCorrupted       = tools.Any(t => t.Outcome == SessionContentToolOutcome.Corrupted);
-            var requiresInspection = unackedTools.Length > 0 || unackedHostObs.Count > 0;
-
-            var protoCount    = CountActiveProtocolMessages(connection, readTx, sessionId);
-            var toolEvtCount  = (int)CountRows(connection, readTx, "tool_call_event", sessionId);
-            var timelineCount = (int)CountRows(connection, readTx, "timeline_entry", sessionId);
-
-            return new SessionContentSessionSnapshot(
-                session.SessionId,
-                session.WorkspaceRoot,
-                session.InitialModelId,
-                session.LastCommitPosition,
-                session.CompleteProtocolBoundary,
-                authAckPos,
-                session.ActiveRunId,
-                RequiresInspection : requiresInspection,
-                CanStrictResume : !hasCorrupted,
-                CanDispatchSideEffects : !hasCorrupted && !requiresInspection,
-                UnacknowledgedUnknownInvocations : unackedTools,
-                UnacknowledgedHostMcpObservations : unackedHostObs,
-                Runs : runs,
-                ToolCalls : tools,
-                ProtocolMessageCount : protoCount,
-                ToolCallEventCount : toolEvtCount,
-                TimelineEntryCount : timelineCount);
+            return ReadSessionSnapshotInTransaction(connection, readTx, sessionId);
         }
         catch (Exception ex) when (ex is not SessionContentStoreException and not OperationCanceledException)
         {
             throw WrapException(ex, duringCommit : false);
         }
+    }
+
+    internal static SessionContentSessionSnapshot ReadSessionSnapshotInTransaction(
+        SqliteConnection connection, SqliteTransaction readTx, string sessionId)
+    {
+        if (SessionContentBatchCommitter.IsSessionTombstoned(connection, readTx, sessionId))
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                $"Session '{sessionId}' is tombstoned.");
+
+        // 1. 校验 session.last_commit_position 与 commit_batch 尾部一致。
+        VerifySessionCommitHeadMatchesLedger(connection, readTx, sessionId);
+
+        var session = ReadSessionRow(connection, readTx, sessionId);
+
+        // 2. 反洗白校验：session.acknowledged_through_commit_position 必须精确等于 inspection_acknowledgement 最大值。
+        var authAckPos = ReadAuthoritativeAckPosition(connection, readTx, sessionId);
+        if (session.AcknowledgedThroughCommitPosition != authAckPos)
+            throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption,
+                $"Session '{sessionId}' acknowledged_through_commit_position ({session.AcknowledgedThroughCommitPosition}) " +
+                $"does not match authoritative inspection_acknowledgement watermark ({authAckPos}).");
+
+        var runs           = ReadRunSnapshots(connection, readTx, sessionId);
+        var patches        = ReadPatchFilesByInvocation(connection, readTx, sessionId);
+        var authToolEvents = ReadAuthoritativeToolEventSummaries(connection, readTx, sessionId);
+        var tools          = ReadToolCallSnapshots(connection, readTx, sessionId, authAckPos, patches, authToolEvents);
+        var unackedHostObs = ReadUnacknowledgedHostMcpObservations(connection, readTx, sessionId, authAckPos);
+
+        var unackedTools = tools
+                          .Where(t => t.RequiresInspection)
+                          .Select(t => $"{t.RunId}:{t.InvocationId}")
+                          .ToArray();
+        var hasCorrupted       = tools.Any(t => t.Outcome == SessionContentToolOutcome.Corrupted);
+        var requiresInspection = unackedTools.Length > 0 || unackedHostObs.Count > 0;
+
+        var protoCount    = CountActiveProtocolMessages(connection, readTx, sessionId);
+        var toolEvtCount  = (int)CountRows(connection, readTx, "tool_call_event", sessionId);
+        var timelineCount = (int)CountRows(connection, readTx, "timeline_entry", sessionId);
+
+        return new SessionContentSessionSnapshot(
+            session.SessionId,
+            session.WorkspaceRoot,
+            session.InitialModelId,
+            session.LastCommitPosition,
+            session.CompleteProtocolBoundary,
+            authAckPos,
+            session.ActiveRunId,
+            RequiresInspection : requiresInspection,
+            CanStrictResume : !hasCorrupted,
+            CanDispatchSideEffects : !hasCorrupted && !requiresInspection,
+            UnacknowledgedUnknownInvocations : unackedTools,
+            UnacknowledgedHostMcpObservations : unackedHostObs,
+            Runs : runs,
+            ToolCalls : tools,
+            ProtocolMessageCount : protoCount,
+            ToolCallEventCount : toolEvtCount,
+            TimelineEntryCount : timelineCount);
     }
 
     private async Task<SqliteConnection> EnsureActiveConnectionAsync(CancellationToken cancellationToken)
@@ -668,7 +673,51 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
-    private void ApplyIncrementalFacts(
+    internal static void ApplyImportedFacts(
+        SqliteConnection connection, SqliteTransaction tx, SessionContentBatchRequest batch, long position)
+    {
+        var row = ReadSessionRow(connection, tx, batch.SessionId);
+        // 仅复原已有意图证据，不制造授权记录，也不进入运行时调度。
+        if (batch.Facts is [CommitExecutionIntentFact intent])
+        {
+            var call = ReadToolCallRow(connection, tx, batch.SessionId, intent.RunId, intent.InvocationId);
+            VerifyToolOwnership(call, intent.TurnId, intent.CallId, intent.ToolName);
+            SessionContentMigrationMarkers.Require(call.SideEffects && call.Capability == intent.Capability &&
+                call.Lifecycle == SessionContentToolLifecycle.Prepared && call.Outcome == SessionContentToolOutcome.Pending &&
+                row.ActiveRunId == intent.RunId && row.CompleteProtocolBoundary == intent.CompleteProtocolBoundary);
+            var index = 0;
+            WriteIntentEvidence(connection, tx, batch.SessionId, position, ref index, intent, new(), new(), call);
+            return;
+        }
+        // 旧日志中晚到 history 可能落在 Run 已结束之后的批次；仅在导入路径按已验证归属补齐终态结算。
+        InTransactionWriteState? importedTxState = null;
+        if (row.ActiveRunId is null && batch.Facts is [SettleToolConfirmedResultFact or SettleToolUnknownResultFact])
+        {
+            var (lateTurnId, lateRunId) = batch.Facts[0] switch
+            {
+                SettleToolConfirmedResultFact c => (c.TurnId, c.RunId),
+                SettleToolUnknownResultFact u   => (u.TurnId, u.RunId),
+                _                               => (null, null)
+            };
+            if (lateTurnId is not null && lateRunId is not null)
+            {
+                using var checkRun = connection.CreateCommand();
+                checkRun.Transaction = tx;
+                checkRun.CommandText = "SELECT 1 FROM session_run WHERE session_id = $sid AND turn_id = $tid AND run_id = $rid LIMIT 1;";
+                checkRun.Parameters.AddWithValue("$sid", batch.SessionId);
+                checkRun.Parameters.AddWithValue("$tid", lateTurnId);
+                checkRun.Parameters.AddWithValue("$rid", lateRunId);
+                SessionContentMigrationMarkers.Require(checkRun.ExecuteScalar() is not null);
+                row = row with { ActiveRunId = lateRunId };
+                importedTxState = new InTransactionWriteState { VerifiedActiveRun = (lateTurnId, lateRunId) };
+            }
+        }
+        int? unsettled = null;
+        ApplyIncrementalFacts(connection, tx, batch.SessionId, position, batch.WrittenUtcMs, batch.Facts,
+                              ref row, ref unsettled, new SessionGateCache(), importedTxState);
+    }
+
+    private static void ApplyIncrementalFacts(
         SqliteConnection                  connection,
         SqliteTransaction                 tx,
         string                            sessionId,
@@ -677,11 +726,12 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         IReadOnlyList<SessionContentFact> facts,
         ref SessionRowState               sessionState,
         ref int?                          activeRunUnsettledCount,
-        SessionGateCache                  gateCache)
+        SessionGateCache                  gateCache,
+        InTransactionWriteState?          initialTxState = null)
     {
         var nextEventIndex         = 0;
         var nextTimelineEventIndex = 0;
-        var txState                = new InTransactionWriteState();
+        var txState                = initialTxState ?? new InTransactionWriteState();
 
         foreach (var fact in facts)
         {
@@ -757,6 +807,9 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     break;
                 case RecordAmendmentTimelineEntryFact f :
                     ApplyRecordAmendmentTimelineEntry(connection, tx, sessionId, commitPosition, ref nextTimelineEventIndex, writtenUtcMs, f);
+                    break;
+                case RecordImportedTimelineEntryFact f :
+                    ApplyRecordImportedTimelineEntry(connection, tx, sessionId, commitPosition, ref nextTimelineEventIndex, writtenUtcMs, f);
                     break;
                 default :
                     throw new SessionContentStoreException(

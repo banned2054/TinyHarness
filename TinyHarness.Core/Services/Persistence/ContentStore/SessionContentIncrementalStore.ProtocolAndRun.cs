@@ -1816,6 +1816,72 @@ internal sealed partial class SessionContentIncrementalStore
         tlCmd.ExecuteNonQuery();
     }
 
+    private static void ApplyRecordImportedTimelineEntry(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos,
+        ref int nextTimelineEventIndex, long writtenUtcMs, RecordImportedTimelineEntryFact f)
+    {
+        var scope = f.EntryKind switch
+        {
+            "user"                 => SessionContentSourceScope.UserInput,
+            "process" or "final"   => SessionContentSourceScope.AssistantText,
+            "project-instructions" => SessionContentSourceScope.ProjectInstructions,
+            _                      => throw new SessionContentStoreException(
+                SessionContentErrorCategory.DataCorruption, $"Unsupported imported timeline entry kind '{f.EntryKind}'.")
+        };
+        var owner = $"history:{f.DisplayEntryId}";
+        var bodyBlob = f.Text is null
+            ? null
+            : SessionContentBlobStore.PutOrShare(
+                connection, tx, sessionId, scope, owner, f.Text, writtenUtcMs, tombstoneVerifiedInTransaction : true);
+        var reasoningBlob = f.Reasoning is null
+            ? null
+            : SessionContentBlobStore.PutOrShare(
+                connection, tx, sessionId, SessionContentSourceScope.AssistantReasoning,
+                owner, f.Reasoning, writtenUtcMs, tombstoneVerifiedInTransaction : true);
+
+        var tlEvIdx = nextTimelineEventIndex++;
+        using var tlCmd = connection.CreateCommand();
+        tlCmd.Transaction = tx;
+        tlCmd.CommandText = """
+            INSERT INTO timeline_entry (
+                session_id, display_entry_id, first_commit_position, first_event_index,
+                last_settled_commit_position, row_version, turn_id, run_id, invocation_id,
+                entry_kind, primary_content_id, reasoning_content_id, image_input_id
+            ) VALUES ($sid, $did, $pos, $eidx, $pos, 1, $tid, $rid, NULL, $kind, $cid, $rcid, $iid);
+            """;
+        tlCmd.Parameters.AddWithValue("$sid", sessionId);
+        tlCmd.Parameters.AddWithValue("$did", f.DisplayEntryId);
+        tlCmd.Parameters.AddWithValue("$pos", pos);
+        tlCmd.Parameters.AddWithValue("$eidx", tlEvIdx);
+        tlCmd.Parameters.AddWithValue("$tid", f.TurnId);
+        tlCmd.Parameters.AddWithValue("$rid", (object?)f.RunId ?? DBNull.Value);
+        tlCmd.Parameters.AddWithValue("$kind", f.EntryKind);
+        tlCmd.Parameters.AddWithValue("$cid", (object?)bodyBlob?.ContentId ?? DBNull.Value);
+        tlCmd.Parameters.AddWithValue("$rcid", (object?)reasoningBlob?.ContentId ?? DBNull.Value);
+        tlCmd.Parameters.AddWithValue("$iid", (object?)f.ImageInputId ?? DBNull.Value);
+        tlCmd.ExecuteNonQuery();
+    }
+
+    internal static void InsertStandaloneImportedTimelineEntries(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, long anchorPosition,
+        long writtenUtcMs, IReadOnlyList<RecordImportedTimelineEntryFact> entries)
+    {
+        if (entries.Count == 0) return;
+        SessionContentMigrationMarkers.Require(anchorPosition > 0);
+        using var maxCmd = connection.CreateCommand();
+        maxCmd.Transaction = tx;
+        maxCmd.CommandText = """
+            SELECT COALESCE(MAX(first_event_index), -1) + 1
+            FROM timeline_entry
+            WHERE session_id = $sid AND first_commit_position = $pos;
+            """;
+        maxCmd.Parameters.AddWithValue("$sid", sessionId);
+        maxCmd.Parameters.AddWithValue("$pos", anchorPosition);
+        var nextIdx = Convert.ToInt32(maxCmd.ExecuteScalar()!);
+        foreach (var entry in entries)
+            ApplyRecordImportedTimelineEntry(connection, tx, sessionId, anchorPosition, ref nextIdx, writtenUtcMs, entry);
+    }
+
     internal static (int NextProtocolIndex, int HiddenCount, int LogicalCompleteBoundary, int UnrecoveredTailCount)
         ReadProtocolCursorState(SqliteConnection connection, string sessionId, int completeProtocolBoundary)
     {

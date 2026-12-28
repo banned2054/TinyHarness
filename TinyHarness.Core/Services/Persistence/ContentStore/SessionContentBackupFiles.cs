@@ -66,6 +66,50 @@ internal sealed partial class SessionMigrationReadHandles
         }
     }
 
+    internal static SessionMigrationReadHandles EnsureDirectoryForPublish(string root, string path)
+    {
+        var pins = Pin(root);
+        try
+        {
+            if (path == root) return pins;
+            var current = root;
+            var parts = Path.GetRelativePath(root, path).Split('\\');
+            for (var i = 0; i < parts.Length; i++)
+            {
+                current = SessionContentBackupFiles.Resolve(current, parts[i]);
+                Directory.CreateDirectory(current);
+                // 目标父目录以 ReadWrite（禁 Delete）固定：允许同目录安全原子重命名与清理，同时阻止删除或重解析替换。
+                var isLeaf = i == parts.Length - 1;
+                pins._directories.Push(isLeaf ? OpenDirectoryForPublish(current) : Open(current, true, false, null));
+            }
+            return pins;
+        }
+        catch
+        {
+            pins.Dispose();
+            throw;
+        }
+    }
+
+    private static SafeFileHandle OpenDirectoryForPublish(string path)
+    {
+        RequireSupportedPlatform(OperatingSystem.IsWindows());
+        const uint flags = OpenReparsePoint | BackupSemantics;
+        using var original = OpenExisting(path, ReadAttributes, FileShare.ReadWrite | FileShare.Delete, flags);
+        var expected = Verify(original, path, true);
+        var handle = OpenExisting(path, ReadAttributes | ListDirectory, FileShare.ReadWrite, flags);
+        try
+        {
+            Require(Verify(handle, path, true) == expected, SessionContentErrorCategory.IdentityOrOwnershipConflict);
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
     [SupportedOSPlatform("windows")]
     internal static SafeFileHandle Reopen(SafeFileHandle created, string path, bool deleting)
     {
