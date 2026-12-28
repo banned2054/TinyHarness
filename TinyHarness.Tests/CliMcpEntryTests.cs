@@ -6,6 +6,7 @@ using TinyHarness.Cli.Services;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 
 namespace TinyHarness.Tests;
@@ -262,13 +263,14 @@ public sealed class CliMcpEntryTests
 
         var (firstOutput, _) = await RunCliAsync(fixture, ["chat"], "first request", token);
         AssertRedirectedTurn(model, initial, McpHostEntryFixture.InitialTool, 0, firstOutput, "first answer offline");
-        var session = (await SessionStoreReader.ListAsync(fixture.SessionStore, token)).Single();
-        Assert.That(session.Error, Is.Null);
+        var sessionId = (await SessionContentIsolatedRuntime.ListSessionsAsync(
+            (await SessionStoreRuntime.OpenExistingAsync(fixture.SessionStore, token)).Database, 10, token))
+            .Single().SessionId;
         var oldRequestCount = initial.Exchanges.Count;
 
         await fixture.SaveConfigAsync(model, current, McpHostEntryFixture.CurrentTool, token);
         McpHostEntryFixture.ScriptTurn(model, McpHostEntryFixture.CurrentTool, "call_resume", "resumed answer offline");
-        var (resumedOutput, _) = await RunCliAsync(fixture, ["chat", "--session", session.Id], "continue request", token);
+        var (resumedOutput, _) = await RunCliAsync(fixture, ["chat", "--session", sessionId], "continue request", token);
 
         AssertRedirectedTurn(model, current, McpHostEntryFixture.CurrentTool, 2, resumedOutput, "resumed answer offline");
         Assert.Multiple(() =>
@@ -276,7 +278,9 @@ public sealed class CliMcpEntryTests
             Assert.That(initial.Exchanges, Has.Count.EqualTo(oldRequestCount));
             Assert.That(model.Requests[2].Body, Does.Contain("first answer offline"));
         });
-        Assert.That((await SessionStoreReader.ListAsync(fixture.SessionStore, token)).Single().Id, Is.EqualTo(session.Id));
+        Assert.That((await SessionContentIsolatedRuntime.ListSessionsAsync(
+            (await SessionStoreRuntime.OpenExistingAsync(fixture.SessionStore, token)).Database, 10, token))
+            .Single().SessionId, Is.EqualTo(sessionId));
     }
 
     private static Task TrustTestWorkspaceAsync(McpHostEntryFixture fixture, CancellationToken cancellationToken) =>

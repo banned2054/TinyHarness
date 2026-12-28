@@ -5,6 +5,7 @@ using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using static TinyHarness.Tests.MultimodalVisionModelTests;
@@ -201,6 +202,81 @@ public sealed partial class MultimodalMcpSessionTests
         Assert.That(methods.Count(method => method == "tools/list"), Is.EqualTo(1));
         Assert.That(methods.Count(method => method == "tools/call"), Is.EqualTo(1));
         Assert.That((await receiver.ReceiptAsync(token))["images"]!.AsArray(), Has.Count.EqualTo(3));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public async Task UnavailableAndDeniedMcpImageApprovalRecordKnownNotStartedExactlyOnceOnV3(
+        bool denied, bool cancel)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var token = deadline.Token;
+        using var fixture = new McpProviderFixture();
+        using var dir = new TestTempDir();
+        await using var receiver = new McpImageReceiver();
+        await receiver.AddAsync(fixture, "images-v1", false, false, token);
+        var runtime = await SessionStoreRuntime.OpenOrInitializeAsync(dir.Root, token);
+        var input = CreateImages();
+        var model = Model(input, preRead : false);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var approver = new McpApprover(prompt =>
+        {
+            if (!prompt.IsExternalCall) return ApprovalResolution.Granted(GrantScope.SingleOperation);
+            if (cancel) stop.Cancel();
+            return denied ? ApprovalResolution.Denied("blocked") : ApprovalResolution.Unavailable("channel closed");
+        });
+
+        string sessionId;
+        string runId;
+        await using (var store = new SessionContentIncrementalStore(runtime.Database))
+        using (var host = new ChatSessionHost(
+            fixture.Workspace.Root, Identity, Options(), model, new ToolRegistry([]), "system",
+            fixture.Engine, approver,
+            sessionWriterFactory : id => SessionContentIsolatedRuntime.CreateLockedWriter(store, id),
+            mcpTools : fixture.CreateProvider())
+        {
+            EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true)
+        })
+        {
+            host.ConfigureImageAssistance(Config(fixture, "images-v1", preRead : false), null);
+            await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
+            var run = await host.SubmitTurnAsync(input, stop.Token);
+            Assert.That(run.Result?.Status, Is.EqualTo(cancel ? AgentStatus.Cancelled : AgentStatus.Completed), run.Result?.Error + fixture.Sink.Text);
+            Assert.That(host.PersistenceWarning, Is.Null);
+            Assert.That(host.InspectionPending, Is.False);
+            Assert.That(run.Result!.ToolExecutions, Is.Zero);
+            sessionId = host.Session.Id;
+            runId = run.Id;
+        }
+
+        // 核验 tool_call 恰好结算为 KnownNotStarted 一次（无漏记、无重复事件），且未发往远端 tools/call。
+        var methods = await receiver.MethodsAsync(token);
+        Assert.That(methods, Does.Not.Contain("tools/call"));
+        await using var conn = await runtime.Database.OpenVerifiedV3ConnectionAsync(token);
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT outcome FROM tool_call WHERE session_id = $sid AND run_id = $rid;";
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            cmd.Parameters.AddWithValue("$rid", runId);
+            Assert.That(await cmd.ExecuteScalarAsync(token), Is.EqualTo("KnownNotStarted"));
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT COUNT(*) FROM tool_call_event
+                WHERE session_id = $sid AND run_id = $rid AND outcome_after = 'KnownNotStarted';
+                """;
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            cmd.Parameters.AddWithValue("$rid", runId);
+            Assert.That(await cmd.ExecuteScalarAsync(token), Is.EqualTo(1L));
+        }
+
+        var persisted = await SessionContentIsolatedRuntime.ReadPersistedSessionAsync(runtime.Database, sessionId, token);
+        Assert.That(persisted.ImageObservations, Is.Not.Empty);
+        var expectedStatus = denied ? ImageObservationStatus.Rejected : ImageObservationStatus.NotDispatched;
+        Assert.That(persisted.ImageObservations.Last().Status, Is.EqualTo(expectedStatus));
     }
 
     private static PreparedUserImageInput Input(string mapping)
