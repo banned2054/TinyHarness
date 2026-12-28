@@ -666,6 +666,11 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.PreparationError);
                     AppendNullableField(buffer, f.ProtocolExplanationText);
                     AppendField(buffer, f.EventId);
+                    if (f.McpServerId is not null || f.McpOriginalToolName is not null)
+                    {
+                        AppendNullableField(buffer, f.McpServerId);
+                        AppendNullableField(buffer, f.McpOriginalToolName);
+                    }
                     break;
                 case AuthorizeToolCallFact f :
                     AppendField(buffer, f.TurnId);

@@ -86,6 +86,8 @@ internal sealed record SessionContentTimelineEntry(
     internal string? Capability { get; init; }
     internal string? Approval { get; init; }
     internal string? NotStartedReason { get; init; }
+    internal string? McpServerId { get; init; }
+    internal string? McpOriginalToolName { get; init; }
     internal string? PreparationError { get; init; }
     internal bool HasArguments { get; init; }
     internal string? PreparationSummary { get; init; }

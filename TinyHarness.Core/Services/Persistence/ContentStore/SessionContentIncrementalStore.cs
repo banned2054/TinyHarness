@@ -156,6 +156,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         await _connectionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await _database.EnsureProductionWritableAsync(cancellationToken, sessionId).ConfigureAwait(false);
             var connection = await EnsureActiveConnectionAsync(cancellationToken).ConfigureAwait(false);
             using var tx   = _database.BeginVerifiedV3WriteTransaction(connection, stageTimings : null, cancellationToken);
             using var cmd  = connection.CreateCommand();
@@ -170,6 +171,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
             cmd.Parameters.AddWithValue("$model", initialModelId);
             cmd.Parameters.AddWithValue("$utc", createdUtcMs);
             cmd.ExecuteNonQuery();
+            _database.RecordProductionWriteInTransaction(connection, tx);
             tx.Commit();
         }
         catch (Exception ex) when (ex is not SessionContentStoreException and not OperationCanceledException)
@@ -255,6 +257,8 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         try
         {
             EnsureNotPoisoned();
+            await _database.EnsureProductionWritableAsync(cancellationToken, frozenRequest.SessionId)
+                           .ConfigureAwait(false);
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var connection = await EnsureActiveConnectionAsync(cancellationToken).ConfigureAwait(false);
             using var tx   = _database.BeginVerifiedV3WriteTransaction(connection, stageClock, cancellationToken);
@@ -348,6 +352,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                 stageClock.TxCommitStartTimestamp = txCommitStart;
             try
             {
+                _database.RecordProductionWriteInTransaction(connection, tx);
                 tx.Commit();
                 if (stageClock is not null)
                 {

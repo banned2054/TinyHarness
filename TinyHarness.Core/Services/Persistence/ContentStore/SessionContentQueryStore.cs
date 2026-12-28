@@ -226,10 +226,15 @@ internal static class SessionContentQueryStore
                        WHERE e.session_id=t.session_id AND e.commit_position BETWEEN t.first_commit_position AND t.last_settled_commit_position
                              AND e.run_id=t.run_id AND e.invocation_id=t.invocation_id AND e.event_kind='Prepared'
                        LIMIT 1
-                   ) ELSE NULL END, CASE WHEN t.entry_kind='user' THEN t.image_input_id END
+                   ) ELSE NULL END, CASE WHEN t.entry_kind='user' THEN t.image_input_id END,
+                   json_extract(failed.payload_json, '$.mcpServerId'),
+                   json_extract(failed.payload_json, '$.mcpOriginalToolName')
             FROM timeline_entry t
             LEFT JOIN content_blob b ON b.session_id = t.session_id AND b.content_id = t.primary_content_id
             LEFT JOIN tool_call tc ON tc.session_id = t.session_id AND tc.run_id = t.run_id AND tc.invocation_id = t.invocation_id
+            LEFT JOIN tool_call_event failed ON tc.preparation_error IS NOT NULL AND failed.session_id=t.session_id
+                AND failed.commit_position=tc.last_outcome_commit_position AND failed.run_id=t.run_id
+                AND failed.invocation_id=t.invocation_id AND failed.event_kind='KnownNotStarted'
             """;
     }
 
@@ -1724,6 +1729,8 @@ internal static class SessionContentQueryStore
             NotStartedReason = reader.IsDBNull(21) ? null : reader.GetString(21),
             PreparationError = reader.IsDBNull(22) ? null : reader.GetString(22),
             HasArguments = reader.GetInt32(23) == 1,
+            McpServerId = reader.IsDBNull(26) ? null : reader.GetString(26),
+            McpOriginalToolName = reader.IsDBNull(27) ? null : reader.GetString(27),
             ImageInputId = reader.IsDBNull(25) ? null : reader.GetString(25),
             PreparationSummary = reader.IsDBNull(24) ? null : reader.GetString(24)
         };
@@ -1980,7 +1987,7 @@ internal static class SessionContentQueryStore
         "user_input" or "assistant_text" or "tool_arguments" or
         "tool_protocol_result" or "tool_ui_result" or "project_instructions";
 
-    private static void EnsureDisplayBodyScopeOrThrow(string? scope, string displayEntryId)
+    internal static void EnsureDisplayBodyScopeOrThrow(string? scope, string displayEntryId)
     {
         // NULL 引用/真实缺失不读正文；只有非空正文引用必须落在展示白名单内。
         if (scope is null) return;

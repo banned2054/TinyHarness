@@ -661,7 +661,9 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 InvocationId : invocationId,
                 PreparationError : record.PreparationError,
                 ProtocolExplanationText : reason,
-                EventId : _writer.NextEventId()));
+                EventId : _writer.NextEventId(),
+                McpServerId : _redactor.RedactNullable(record.ExternalCallTarget?.ServerId),
+                McpOriginalToolName : _redactor.RedactNullable(record.ExternalCallTarget?.OriginalToolName)));
         }
         else
         {

@@ -74,6 +74,15 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
     public const int  MaxSnapshotBytes = 8    * 1024 * 1024;
     public const long MaxLogBytes      = 256L * 1024 * 1024;
 
+    internal static readonly AsyncLocal<Action<string>?> LegacyAccessForTests = new();
+
+    internal static string LegacyLogPath(string directory, string id)
+    {
+        var path = Path.Combine(directory, id + LogFileSuffix);
+        LegacyAccessForTests.Value?.Invoke(path);
+        return path;
+    }
+
     public const string LogFileSuffix = ".session.jsonl";
 
     // Win32 ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION 的 HRESULT，仅 Windows 的共享检查会返回。
@@ -131,7 +140,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         Directory.CreateDirectory(directory);
         _directory      = Path.GetFullPath(directory);
         SessionId       = sessionId.ToLowerInvariant();
-        SnapshotPath    = Path.Combine(directory, SessionId + LogFileSuffix);
+        SnapshotPath    = LegacyLogPath(directory, SessionId);
         _knownSecrets   = knownSecrets;
         _redactor       = new SecretRedactor(_knownSecrets);
         _batchCommitted = batchCommitted;
@@ -936,7 +945,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
             throw new ArgumentException("A session id must contain exactly 32 hexadecimal characters.",
                                         nameof(sessionId));
         sessionId = sessionId.ToLowerInvariant();
-        var path = Path.Combine(directory, sessionId + LogFileSuffix);
+        var path = SessionStoreWriter.LegacyLogPath(directory, sessionId);
         if (!File.Exists(path))
             throw new SessionStoreException($"No JSONL session log '{path}' exists.");
 
@@ -990,7 +999,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
             throw new ArgumentException("A session id must contain exactly 32 hexadecimal characters.",
                                         nameof(sessionId));
         sessionId = sessionId.ToLowerInvariant();
-        var path = Path.Combine(directory, sessionId + LogFileSuffix);
+        var path = SessionStoreWriter.LegacyLogPath(directory, sessionId);
         if (!File.Exists(path))
             return SessionWriterOpenResult
                .FromFailure(new SessionStoreException($"No JSONL session log '{path}' exists."));
@@ -1321,6 +1330,7 @@ public static class SessionStoreReader
         var deleted = await SessionStoreTombstoneStore.TryLoadForReadsAsync(directory, cancellationToken)
                                                       .ConfigureAwait(false);
         var entries = new List<SessionStoreEntry>();
+        SessionStoreWriter.LegacyAccessForTests.Value?.Invoke(Path.Combine(directory, "*" + SessionStoreWriter.LogFileSuffix));
         foreach (var path in Directory.EnumerateFiles(directory, "*" + SessionStoreWriter.LogFileSuffix))
         {
             cancellationToken.ThrowIfCancellationRequested();

@@ -187,7 +187,11 @@ internal sealed partial class SessionContentIncrementalStore
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
-                            "KnownNotStarted", "KnownNotStarted", BuildSimpleJson("preparationError", f.PreparationError));
+                            "KnownNotStarted", "KnownNotStarted",
+                            f.McpServerId is not null && f.McpOriginalToolName is not null
+                                ? BuildSimpleJson("preparationError", f.PreparationError, "mcpServerId", f.McpServerId,
+                                                  "mcpOriginalToolName", f.McpOriginalToolName)
+                                : BuildSimpleJson("preparationError", f.PreparationError));
 
         txState.SetToolCall(f.RunId, tc with
         {

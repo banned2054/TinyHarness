@@ -266,7 +266,7 @@ internal sealed partial class SessionHistoryCatalog
                                                       .ConfigureAwait(false);
         if (deleted is not null && deleted.Contains(sessionId))
             throw new SessionStoreException($"Session '{sessionId}' has been deleted and cannot be reopened.");
-        var path = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        var path = SessionStoreWriter.LegacyLogPath(directory, sessionId);
         SessionStorePaths.EnsureStoreLeaf(directory, path);
         if (!File.Exists(path)) return null;
         var catalog = new SessionHistoryCatalog(directory, path, sessionId);

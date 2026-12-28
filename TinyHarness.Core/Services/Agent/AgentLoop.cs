@@ -709,40 +709,63 @@ public sealed partial class AgentLoop
 
                 var                       authorized      = new List<AuthorizedRoundCall>(round.Count);
                 InstructionBoundaryCheck? approvalRefresh = null;
-                foreach (var item in round)
+                try
                 {
-                    if (item.Preparation!.McpImageApproval is not null) McpImages?.Track(item.Preparation, roundRecords[item.Call.Id]);
-                    var authorization = _permissions is null
-                        ? AuthorizationOutcome.Granted
-                        : await AuthorizeAsync(item.Preparation!, roundRecords, cancellationToken);
-                    authorized.Add(new AuthorizedRoundCall(item, authorization));
-                    if (!authorization.Allowed)
+                    foreach (var item in round)
                     {
-                        roundRefusals[item.Call.Id] = authorization.Reason;
-                        if (authorization.PersistedAsDenied)
+                        if (item.Preparation!.McpImageApproval is not null) McpImages?.Track(item.Preparation, roundRecords[item.Call.Id]);
+                        var authorization = _permissions is null
+                            ? AuthorizationOutcome.Granted
+                            : await AuthorizeAsync(item.Preparation!, roundRecords, cancellationToken);
+                        authorized.Add(new AuthorizedRoundCall(item, authorization));
+                        if (!authorization.Allowed)
                         {
-                            roundNotStartedRecorded.Add(item.Call.Id);
-                            NotifyConfirmedToolDelta(roundRecords[item.Call.Id]);
+                            roundRefusals[item.Call.Id] = authorization.Reason;
+                            if (authorization.PersistedAsDenied)
+                            {
+                                roundNotStartedRecorded.Add(item.Call.Id);
+                                NotifyConfirmedToolDelta(roundRecords[item.Call.Id]);
+                            }
                         }
+                        if (!authorization.Allowed && item.Preparation.McpImageApproval is not null && McpImages is not null)
+                        {
+                            // FinishAsync 仅落盘图片观察终态，不写入 tool_call 的 KnownNotStarted，故不得提前标记已落盘。
+                            await McpImages.FinishAsync(item.Preparation, authorization.RefusalStatus, authorization.Reason)
+                                           .ConfigureAwait(false);
+                        }
+                        if (_control?.HasAmendments == true) break;
+                        if (_instructionBoundary is null || _permissions is null) continue;
+                        var check =
+                            await _instructionBoundary
+                                 .RecheckBeforeDispatchAsync(round.Select(candidate => candidate.Preparation!).ToArray(),
+                                                             cancellationToken).ConfigureAwait(false);
+                        if (check.Status == InstructionBoundaryStatus.Unchanged) continue;
+                        approvalRefresh = check;
+                        break;
                     }
-                    if (!authorization.Allowed && item.Preparation.McpImageApproval is not null && McpImages is not null)
-                        await McpImages.FinishAsync(item.Preparation, authorization.RefusalStatus, authorization.Reason)
-                                        .ConfigureAwait(false);
-                    if (_control?.HasAmendments == true) break;
-                    if (_instructionBoundary is null || _permissions is null) continue;
-                    var check =
-                        await _instructionBoundary
-                             .RecheckBeforeDispatchAsync(round.Select(candidate => candidate.Preparation!).ToArray(),
-                                                         cancellationToken).ConfigureAwait(false);
-                    if (check.Status == InstructionBoundaryStatus.Unchanged) continue;
-                    approvalRefresh = check;
-                    break;
+
+                    // 每轮工具循环边界 drain：授权求值、消费与批准产生的授权事件即时落盘，不跨轮积压。
+                    await DrainGrantEventsToRecorderAsync(cancellationToken).ConfigureAwait(false);
+
+                    await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
                 }
-
-                // 每轮工具循环边界 drain：授权求值、消费与批准产生的授权事件即时落盘，不跨轮积压。
-                await DrainGrantEventsToRecorderAsync(cancellationToken).ConfigureAwait(false);
-
-                await WaitForControlAsync(cancellationToken).ConfigureAwait(false);
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested &&
+                                                         round.Any(call => call.Preparation?.McpImageApproval is not null))
+                {
+                    var warning = await SettleDeferredCallsAsync(
+                        round, roundRecords, "The run was cancelled before dispatch.", roundAssistantIndex,
+                        roundNotStartedRecorded, roundRefusals, CancellationToken.None, swallowPersistenceErrors : true)
+                        .ConfigureAwait(false);
+                    return await FinishAsync(new AgentResult
+                    {
+                        Status             = AgentStatus.Cancelled,
+                        Error              = "Run cancelled",
+                        PersistenceWarning = warning,
+                        Steps              = steps,
+                        ToolExecutions     = toolExecutions,
+                        Compactions        = compactions
+                    }).ConfigureAwait(false);
+                }
                 if (_control?.HasAmendments == true)
                 {
                     await DeferForAmendmentAsync(round, roundRecords, cancellationToken,
@@ -876,6 +899,17 @@ public sealed partial class AgentLoop
 
                         if (!item.Authorization.Allowed)
                         {
+                            // 审批通道不可用等未落盘拒绝路径须在续发模型前补齐 KnownNotStarted 与 Tool 配对消息。
+                            if (_recorder is not null && !roundNotStartedRecorded.Contains(item.RoundCall.Call.Id))
+                            {
+                                record.State            = ToolCallExecutionState.KnownNotStarted;
+                                record.NotStartedReason = item.Authorization.Reason;
+                                await _recorder.RecordNotStartedAsync(record.Snapshot(), cancellationToken)
+                                               .ConfigureAwait(false);
+                                roundNotStartedRecorded.Add(item.RoundCall.Call.Id);
+                                NotifyConfirmedToolDelta(record);
+                            }
+
                             _context.Append(ChatMessage.Tool(item.RoundCall.Call.FunctionName, item.RoundCall.Call.Id,
                                                              item.Authorization.Reason));
                             continue;

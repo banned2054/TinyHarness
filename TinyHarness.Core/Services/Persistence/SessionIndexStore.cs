@@ -166,7 +166,12 @@ public sealed class SessionIndexStore
     ///     <para>返回 session store 目录对应的索引数据库路径。</para>
     ///     <para>Returns the index database path for a session-store directory.</para>
     /// </summary>
-    public static string PathFor(string storeDirectory) => Path.Combine(storeDirectory, DatabaseFileName);
+    public static string PathFor(string storeDirectory)
+    {
+        var path = Path.Combine(storeDirectory, DatabaseFileName);
+        SessionStoreWriter.LegacyAccessForTests.Value?.Invoke(path);
+        return path;
+    }
 
     /// <summary>
     ///     <para>判断索引数据库文件是否已存在。</para>

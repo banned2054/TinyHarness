@@ -15,6 +15,7 @@ internal sealed partial class SessionHistoryCatalog
 {
     // 这些数值衡量逻辑读取与解析的 payload/字段量，不表示 SQLite 页或文件的物理读取量。
     // 图片字节累计实际投影到托管对象的身份字段；窗口载入完整图片输入时计入完整 metadata blob。
+    internal long LastUnknownHostObservationPosition { get; private set; }
     internal int ContentControlEventsRead { get; private set; }
     internal int ContentControlPayloadsParsed { get; private set; }
     internal long ContentControlPayloadUtf8Bytes { get; private set; }
@@ -206,6 +207,10 @@ internal sealed partial class SessionHistoryCatalog
         ContentControlEventsRead = controlCount;
         ContentControlPayloadsParsed = controlCount;
         ContentControlPayloadUtf8Bytes = controlBytes;
+        LastUnknownHostObservationPosition = observations.Values
+            .Where(entry => entry.Obs.Status == ImageObservationStatus.Unknown &&
+                            (entry.InvocationId is null || entry.Obs.ToolCallId is null))
+            .Select(entry => entry.CommitPos).DefaultIfEmpty().Max();
         return new SessionCatalogMetadata
         {
             SessionId = _sessionId, WorkspaceRoot = workspace, Title = title, CreatedUtc = created,

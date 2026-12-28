@@ -244,7 +244,9 @@ internal sealed record FailToolPreparationFact(
     string  InvocationId,
     string  PreparationError,
     string? ProtocolExplanationText,
-    string  EventId) : SessionContentFact;
+    string  EventId,
+    string? McpServerId = null,
+    string? McpOriginalToolName = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>T4 / T5：记录结构化授权决定（拒绝时同批结算为 <c>KnownNotStarted</c>，不持久化可执行 grant）。</para>

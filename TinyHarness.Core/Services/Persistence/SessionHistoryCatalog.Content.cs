@@ -408,8 +408,89 @@ internal sealed partial class SessionHistoryCatalog
         }
     }
 
+    /// <summary>
+    ///     <para>在同一快照内分块校验并输出展示正文或工具参数。</para>
+    ///     <para>Verifies and streams display text or tool arguments in chunks from one snapshot.</para>
+    /// </summary>
+    internal async IAsyncEnumerable<string> StreamDisplayTextAsync(
+        SessionHistoryItem item, bool arguments, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
+    {
+        await using var connection = await _contentDatabase!.OpenVerifiedV3ConnectionAsync(token).ConfigureAwait(false);
+        using var tx = connection.BeginTransaction(deferred: true);
+        CheckContentSnapshot(connection, tx);
+        using var command = connection.CreateCommand();
+        command.Transaction = tx;
+        var content = arguments ? "c.arguments_content_id" : "t.primary_content_id";
+        command.CommandText = $"""
+            SELECT b.content_id, b.byte_length, b.sha256, b.source_scope, b.source_owner_id
+            FROM timeline_entry t
+            LEFT JOIN tool_call c ON c.session_id=t.session_id AND c.run_id=t.run_id AND c.invocation_id=t.invocation_id
+            JOIN content_blob b ON b.session_id=t.session_id AND b.content_id={content}
+            WHERE t.session_id=$sid AND t.display_entry_id=$id AND t.row_version=$version
+                  AND octet_length(b.body_text)=b.byte_length
+            """;
+        command.Parameters.AddWithValue("$sid", _sessionId);
+        command.Parameters.AddWithValue("$id", item.Id);
+        command.Parameters.AddWithValue("$version", item.ContentRow!.RowVersion);
+        using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        if (!await reader.ReadAsync(token).ConfigureAwait(false))
+            throw new SessionStoreException("展示记录已失效。");
+        var id = reader.GetString(0);
+        var length = reader.GetInt64(1);
+        var expected = reader.GetString(2);
+        if (arguments)
+        {
+            var owner = SessionContentBlobStore.FormatToolInvocationOwner(item.RunId!, item.InvocationId!);
+            if (reader.GetString(3) != "tool_arguments" || reader.GetString(4) != owner)
+                throw new SessionStoreException("工具参数身份校验失败。");
+        }
+        else Query.EnsureDisplayBodyScopeOrThrow(reader.GetString(3), item.Id);
+        reader.Close();
+
+        // 先验证完整性再输出，避免损坏参数部分写入终端。两次读取共享同一只读事务。
+        command.CommandText = """
+            SELECT substr(CAST(body_text AS BLOB), $offset, $size)
+            FROM content_blob WHERE session_id=$sid AND content_id=$content
+            """;
+        command.Parameters.AddWithValue("$content", id);
+        command.Parameters.AddWithValue("$size", Query.BodySliceChunkBytes);
+        var offset = command.Parameters.AddWithValue("$offset", 1L);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var decoder = new UTF8Encoding(false, true).GetDecoder();
+        var buffer = new char[Query.BodySliceChunkBytes + 2];
+        for (var pass = 0; pass < 2; pass++)
+        {
+            long position = 0;
+            do
+            {
+                token.ThrowIfCancellationRequested();
+                offset.Value = position + 1;
+                if (await command.ExecuteScalarAsync(token).ConfigureAwait(false) is not byte[] bytes ||
+                    bytes.Length != Math.Min(Query.BodySliceChunkBytes, length - position))
+                    throw new SessionStoreException("展示正文长度校验失败。");
+                position += bytes.Length;
+                if (pass == 0) hash.AppendData(bytes);
+                else
+                {
+                    var count = decoder.GetChars(bytes, buffer, position == length);
+                    yield return new string(buffer, 0, count);
+                }
+            } while (position < length);
+
+            if (pass == 0 && Convert.ToHexStringLower(hash.GetHashAndReset()) != expected)
+                throw new SessionStoreException("展示正文完整性校验失败。");
+        }
+    }
+
+    internal Task<HistoryWindow> ReadSequentialWindowAsync(
+        string? firstKey, (long, int)? after, CancellationToken token) =>
+        ReadContentWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Later, after,
+            SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes), null, firstKey, token,
+            sequential: true);
+
     private Task<HistoryWindow> ReadContentWindowAsync(
-        HistoryWindowRequest request, string? runId, string? stableKey, CancellationToken token) => Task.Run(async () =>
+        HistoryWindowRequest request, string? runId, string? stableKey, CancellationToken token,
+        bool sequential = false) => Task.Run(async () =>
     {
         if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(request));
@@ -434,7 +515,7 @@ internal sealed partial class SessionHistoryCatalog
             if (stableKey is not null || (request.Direction == HistoryWindowDirection.Tail && current != _upperSequence))
             {
                 var target = ResolveContentTarget(connection, tx, runId, stableKey);
-                var before = stableKey is null ? count - 1 : count / 2;
+                var before = sequential ? 0 : stableKey is null ? count - 1 : count / 2;
                 page = Query.ReadAroundKey(connection, tx, _sessionId, scope, target, before,
                                            count - before - 1, bytes, _upperSequence, _selection, _selection);
             }
@@ -450,8 +531,8 @@ internal sealed partial class SessionHistoryCatalog
                     : Query.ReadLater(connection, tx, cursor, count, bytes, _selection);
             }
 
-            if (_partialContent) CacheContentRanges(connection, tx, page.Items, token);
-            var pageRevisions = ReadContentRunRevisions(connection, tx, _upperSequence,
+            if (!sequential && _partialContent) CacheContentRanges(connection, tx, page.Items, token);
+            var pageRevisions = sequential ? [] : ReadContentRunRevisions(connection, tx, _upperSequence,
                                                        page.Items.Select(item => item.RunId), token);
             var imageInputs = new Dictionary<string, (UserImageInput Input, long Bytes)>(StringComparer.Ordinal);
             var used = page.Items.Sum(row => (long)Encoding.UTF8.GetByteCount(row.BodyText ?? string.Empty));
@@ -491,11 +572,14 @@ internal sealed partial class SessionHistoryCatalog
             token.ThrowIfCancellationRequested();
             // 重新按路径打开连接，避免原文件句柄掩盖数据库替换。
             await VerifyContentIdentityAsync(token).ConfigureAwait(false);
-            var knownRuns = _metadata.RunRevisions.Select(run => run.RunId).ToHashSet(StringComparer.Ordinal);
-            _metadata = _metadata with
+            if (!sequential)
             {
-                RunRevisions = _metadata.RunRevisions.Concat(pageRevisions.Where(run => knownRuns.Add(run.RunId))).ToArray()
-            };
+                var knownRuns = _metadata.RunRevisions.Select(run => run.RunId).ToHashSet(StringComparer.Ordinal);
+                _metadata = _metadata with
+                {
+                    RunRevisions = _metadata.RunRevisions.Concat(pageRevisions.Where(run => knownRuns.Add(run.RunId))).ToArray()
+                };
+            }
             ContentRowsRead += page.Items.Count;
             var items = new List<SessionHistoryItem>();
             var positions = new List<(long, int)>();
@@ -505,7 +589,7 @@ internal sealed partial class SessionHistoryCatalog
                 token.ThrowIfCancellationRequested();
                 if (runId is not null && row.Kind is not (SessionHistoryKind.Process or SessionHistoryKind.Tool)) continue;
                 var (seq, index) = row.FirstPosition;
-                if (row.IsBodyOmittedDueToBudget)
+                if (row.IsBodyOmittedDueToBudget && !sequential)
                 {
                     var size = page.OversizedItems.First(o => o.DisplayEntryId == row.DisplayEntryId).ActualUtf8Bytes;
                     overflow.Add(new HistoryWindowOverflow(row.DisplayEntryId, seq, index, size));
@@ -516,7 +600,7 @@ internal sealed partial class SessionHistoryCatalog
                 {
                     Id = row.DisplayEntryId, Sequence = seq, SessionId = _sessionId, TurnId = row.TurnId,
                     RunId = row.RunId, Kind = row.Kind, InvocationId = row.InvocationId, CallId = row.CallId,
-                    ToolName = row.ToolName,
+                    ToolName = row.ToolName, McpServerId = row.McpServerId, McpOriginalToolName = row.McpOriginalToolName,
                     Text = row.Kind == SessionHistoryKind.Tool && row.ToolOutcome is
                         (SessionContentToolOutcome.Pending or SessionContentToolOutcome.KnownNotStarted) ? null : row.BodyText,
                     Summary = row.PreparationSummary ?? row.Summary,
