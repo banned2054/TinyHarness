@@ -222,7 +222,7 @@ public static class SessionStorePlacementStore
     ///     <para>读取单个会话的归属；不打开连接。</para>
     ///     <para>Reads one session placement without opening a connection.</para>
     /// </summary>
-    private static async Task<SessionStorePlacement> GetCoreAsync(
+    internal static async Task<SessionStorePlacement> GetCoreAsync(
         SqliteConnection connection, SqliteTransaction? transaction, string sessionId,
         CancellationToken cancellationToken)
     {
@@ -270,7 +270,7 @@ public static class SessionStorePlacementStore
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static void ValidateSessionId(string sessionId)
+    internal static void ValidateSessionId(string sessionId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         if (!SessionStorePaths.IsValidSessionId(sessionId) || sessionId.Any(char.IsUpper))
@@ -279,7 +279,7 @@ public static class SessionStorePlacementStore
                                         nameof(sessionId));
     }
 
-    private static void ValidateProjectId(string projectId)
+    internal static void ValidateProjectId(string projectId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(projectId);
         if (!SessionLogProjectBinding.IsValidProjectId(projectId))

@@ -29,6 +29,169 @@ internal static class SessionContentDeletion
         string directory, string sessionId, long updatedUtcMs, CancellationToken token, Action<string>? cut = null) =>
         ExecuteAsync(directory, sessionId, updatedUtcMs, isResume: true, token, cut);
 
+    /// <summary>
+    ///     <para>
+    ///         生产环境单会话两阶段删除：仅获取目录互斥与目标会话锁（允许其他活跃会话并行），
+    ///         在打开任何写连接前及每次写事务内复核 S7、store_identity 与 store_epoch，且完全跳过 <c>session-index.db</c>。
+    ///     </para>
+    ///     <para>
+    ///         Production single-session two-phase deletion: acquires only the directory mutex and target session lock
+    ///         (leaving other active sessions unblocked), re-verifies S7, store_identity, and store_epoch before opening
+    ///         any write connection and inside each write transaction, and never touches <c>session-index.db</c>.
+    ///     </para>
+    /// </summary>
+    internal static Task DeleteProductionAsync(
+        SessionContentDatabase database, string sessionId, long requestedUtcMs, CancellationToken token,
+        Action<string>? cut = null) =>
+        ExecuteProductionAsync(database, sessionId, requestedUtcMs, isResume: false, token, cut);
+
+    /// <summary>
+    ///     <para>生产环境续作待收尾（pending）墓碑删除；锁范围、身份/代次门控与停用索引契约同 <see cref="DeleteProductionAsync" />。</para>
+    ///     <para>
+    ///         Resumes a pending production tombstone deletion under the same narrow lock scope, identity/epoch gates,
+    ///         and disabled standalone index contract as <see cref="DeleteProductionAsync" />.
+    ///     </para>
+    /// </summary>
+    internal static Task ResumeProductionAsync(
+        SessionContentDatabase database, string sessionId, long updatedUtcMs, CancellationToken token,
+        Action<string>? cut = null) =>
+        ExecuteProductionAsync(database, sessionId, updatedUtcMs, isResume: true, token, cut);
+
+    private static async Task ExecuteProductionAsync(
+        SessionContentDatabase database, string sessionId, long utcMs, bool isResume,
+        CancellationToken token, Action<string>? cut)
+    {
+        ArgumentNullException.ThrowIfNull(database);
+        database.EnsureNotReadOnly();
+        if (database.Mode != SessionContentDatabaseMode.ProductionCompleted)
+            throw new SessionContentStoreException(
+                Error.IdentityOrOwnershipConflict,
+                $"Production deletion requires ProductionCompleted database mode, found {database.Mode}.");
+        Require(IsId(sessionId), Error.IdentityOrOwnershipConflict);
+
+        var root = Root(database.StoreDirectory);
+        // 仅获取目录互斥锁与目标会话锁，禁止枚举并独占其他活跃会话锁。
+        using var deleteLock = new ProductionDeleteLock(root, sessionId, token, cut);
+
+        // 打开任何写连接或设置写 PRAGMA 前，先复核完整 S7 权威状态与绑定身份/代次。
+        await database.EnsureProductionWritableAsync(token).ConfigureAwait(false);
+
+        await using var db = await database.OpenExistingV3Async(token).ConfigureAwait(false);
+
+        string? currentState;
+        using (var tx = db.BeginTransaction(deferred: true))
+        {
+            currentState = SessionContentAttachmentStore.ReadTombstoneState(db, tx, sessionId);
+        }
+
+        if (currentState == "deleted") return;
+
+        if (isResume)
+        {
+            if (currentState != "pending")
+                throw new SessionContentStoreException(
+                    Error.InconsistentMigrationState,
+                    $"Resume deletion requires 'pending' tombstone for '{sessionId}', found '{currentState ?? "(none)"}'.");
+        }
+        else if (currentState == null)
+        {
+            cut?.Invoke("before-pending");
+            await database.EnsureProductionWritableAsync(token).ConfigureAwait(false);
+            using var pendingTx = database.BeginVerifiedV3WriteTransaction(db, cancellationToken: token);
+            SessionContentAttachmentStore.MarkSessionTombstonePendingInTransaction(db, pendingTx, sessionId, utcMs);
+            database.RecordProductionWriteInTransaction(db, pendingTx);
+            pendingTx.Commit();
+            cut?.Invoke("after-pending");
+        }
+
+        // 删除附件前在事务内确认 pending 并核验附件路径无越界或重解析点。
+        using (var checkTx = database.BeginVerifiedV3WriteTransaction(db, cancellationToken: token))
+        {
+            _ = SessionContentAttachmentStore.CollectAndVerifyPendingAttachmentsInTransaction(db, checkTx, sessionId);
+            checkTx.Rollback();
+        }
+
+        cut?.Invoke("before-attachments");
+        await database.EnsureProductionWritableAsync(token).ConfigureAwait(false);
+        SessionContentAttachmentStore.DeleteSessionAttachmentDirectoryUnderLease(root, sessionId, token);
+        cut?.Invoke("after-attachments");
+
+        // 生产删除完全跳过派生 session-index.db，不在单事务外触碰旧索引文件。
+        using var txFinal = database.BeginVerifiedV3WriteTransaction(db, cancellationToken: token);
+        if (SessionContentAttachmentStore.ReadTombstoneState(db, txFinal, sessionId) != "pending")
+            throw new SessionContentStoreException(
+                Error.InconsistentMigrationState,
+                $"Tombstone state for '{sessionId}' changed before final deletion commit.");
+
+        cut?.Invoke("before-org-tables");
+        foreach (var table in OrganizationSessionTables)
+        {
+            using var del = db.CreateCommand();
+            del.Transaction = txFinal;
+            del.CommandText = $"DELETE FROM {table} WHERE session_id = $sid;";
+            del.Parameters.AddWithValue("$sid", sessionId);
+            del.ExecuteNonQuery();
+        }
+
+        cut?.Invoke("before-content-tables");
+        SessionContentAttachmentStore.DeleteV3SessionRowsInTransaction(db, txFinal, sessionId);
+
+        cut?.Invoke("before-mark-deleted");
+        SessionContentAttachmentStore.MarkSessionTombstoneDeletedInTransaction(db, txFinal, sessionId, utcMs);
+        database.RecordProductionWriteInTransaction(db, txFinal);
+
+        cut?.Invoke("before-final-commit");
+        // 写事务持有线程绑定的互斥量，提交和释放必须留在取得锁的线程。
+        database.EnsureProductionWritableAsync(token).GetAwaiter().GetResult();
+        txFinal.Commit();
+        cut?.Invoke("after-final-commit");
+    }
+
+    private sealed class ProductionDeleteLock : IDisposable
+    {
+        private readonly SessionMigrationReadHandles _pins;
+        private readonly FileStream                  _leaseLock;
+        private readonly FileStream                  _sessionLock;
+
+        internal ProductionDeleteLock(string root, string sessionId, CancellationToken token, Action<string>? cut)
+        {
+            token.ThrowIfCancellationRequested();
+            _pins = SessionMigrationReadHandles.PinForPublish(root);
+            try
+            {
+                var leasePath = Resolve(root, SessionStoreMigration.LeaseFileName);
+                _leaseLock = SessionMigrationReadHandles.OpenOrCreateRegularLockNoFollow(root, leasePath);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    var sessionLockPath = Resolve(root, sessionId + ".lock");
+                    _sessionLock = SessionMigrationReadHandles.OpenOrCreateRegularLockNoFollow(root, sessionLockPath);
+                    cut?.Invoke("before-db-pin");
+                    var dbPath = Resolve(root, Database);
+                    if (File.Exists(dbPath)) _pins.PinLive(dbPath);
+                }
+                catch
+                {
+                    _sessionLock?.Dispose();
+                    _leaseLock.Dispose();
+                    throw;
+                }
+            }
+            catch
+            {
+                _pins.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            _sessionLock.Dispose();
+            _leaseLock.Dispose();
+            _pins.Dispose();
+        }
+    }
+
     private static async Task ExecuteAsync(
         string directory, string sessionId, long utcMs, bool isResume, CancellationToken token, Action<string>? cut)
     {

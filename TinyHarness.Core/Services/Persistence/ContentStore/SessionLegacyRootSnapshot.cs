@@ -41,9 +41,20 @@ internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, str
             foreach (var path in Directory.EnumerateFileSystemEntries(item.Directory))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                CheckPath(path);
                 var key = Path.GetRelativePath(root, path).Replace('\\', '/');
-                if (File.GetAttributes(path).HasFlag(FileAttributes.Directory))
+                FileAttributes attributes;
+                try
+                {
+                    CheckPath(path);
+                    attributes = File.GetAttributes(path);
+                }
+                catch (FileNotFoundException) when (!item.Images && IsKnownTransientRootFile(key))
+                {
+                    // 仅忽略根目录内已知 SQLite 边车或临时文件并发消失；.images 及任意其他缺失变化均照常抛出。
+                    continue;
+                }
+
+                if (attributes.HasFlag(FileAttributes.Directory))
                 {
                     if (Excluded(key)) continue;
                     var images = item.Images || key.EndsWith(".images", StringComparison.OrdinalIgnoreCase);
@@ -80,6 +91,20 @@ internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, str
         key.EndsWith(".json", StringComparison.OrdinalIgnoreCase) &&
         !key.Equals(SessionStoreMigration.MarkerFileName, StringComparison.OrdinalIgnoreCase) &&
         !key.Equals(ContentFile, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsKnownTransientRootFile(string key)
+    {
+        if (key.Contains('/') || key.EndsWith(".images", StringComparison.OrdinalIgnoreCase) || Watched(key))
+            return false;
+
+        return key.Equals(SessionStoreDatabase.DatabaseFileName + "-wal", StringComparison.OrdinalIgnoreCase)     ||
+               key.Equals(SessionStoreDatabase.DatabaseFileName + "-shm", StringComparison.OrdinalIgnoreCase)     ||
+               key.Equals(SessionStoreDatabase.DatabaseFileName + "-journal", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals(SessionIndexStore.DatabaseFileName + "-wal", StringComparison.OrdinalIgnoreCase)        ||
+               key.Equals(SessionIndexStore.DatabaseFileName + "-shm", StringComparison.OrdinalIgnoreCase)        ||
+               key.Equals(SessionIndexStore.DatabaseFileName + "-journal", StringComparison.OrdinalIgnoreCase)    ||
+               key.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     ///     <para>拒绝不安全的相对路径、别名和非法摘要。</para>

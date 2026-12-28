@@ -437,7 +437,7 @@ public static class SessionStoreProjectCatalogStore
     internal static string RootKey(string normalizedRoot) =>
         OperatingSystem.IsWindows() ? normalizedRoot.ToUpperInvariant() : normalizedRoot;
 
-    private static async Task<ProjectCatalog> LoadCoreAsync(
+    internal static async Task<ProjectCatalog> LoadCoreAsync(
         SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
     {
         var command = connection.CreateCommand();
@@ -473,7 +473,7 @@ public static class SessionStoreProjectCatalogStore
         return project;
     }
 
-    private static async Task<Project?> FindByIdAsync(SqliteConnection connection, SqliteTransaction? transaction,
+    internal static async Task<Project?> FindByIdAsync(SqliteConnection connection, SqliteTransaction? transaction,
                                                       string           projectId,  CancellationToken  cancellationToken)
     {
         var command = connection.CreateCommand();
@@ -485,7 +485,7 @@ public static class SessionStoreProjectCatalogStore
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadProject(reader) : null;
     }
 
-    private static async Task<Project?> FindByRootKeyAsync(SqliteConnection connection, SqliteTransaction? transaction,
+    internal static async Task<Project?> FindByRootKeyAsync(SqliteConnection connection, SqliteTransaction? transaction,
                                                            string rootKey, CancellationToken cancellationToken)
     {
         var command = connection.CreateCommand();
@@ -497,7 +497,7 @@ public static class SessionStoreProjectCatalogStore
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadProject(reader) : null;
     }
 
-    private static async Task InsertAsync(SqliteConnection  connection, SqliteTransaction transaction, Project project,
+    internal static async Task InsertAsync(SqliteConnection  connection, SqliteTransaction transaction, Project project,
                                           CancellationToken cancellationToken)
     {
         var command = connection.CreateCommand();
@@ -525,7 +525,7 @@ public static class SessionStoreProjectCatalogStore
         }
     }
 
-    private static async Task UpdateAsync(SqliteConnection  connection, SqliteTransaction transaction, Project project,
+    internal static async Task UpdateAsync(SqliteConnection  connection, SqliteTransaction transaction, Project project,
                                           CancellationToken cancellationToken)
     {
         var command = connection.CreateCommand();

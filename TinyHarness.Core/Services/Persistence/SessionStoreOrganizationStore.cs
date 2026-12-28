@@ -328,7 +328,7 @@ public static class SessionStoreOrganizationStore
     ///     <para>在给定连接与事务内读取组织状态。</para>
     ///     <para>Reads the organization state on the given connection and transaction.</para>
     /// </summary>
-    private static async Task<SessionStoreOrganizationState> ReadStateAsync(
+    internal static async Task<SessionStoreOrganizationState> ReadStateAsync(
         SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
     {
         var archived = await ReadIdsAsync(connection, transaction, "SELECT session_id FROM archived_session",

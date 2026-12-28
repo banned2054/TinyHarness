@@ -1103,6 +1103,30 @@ public sealed class SessionStoreOperations
         return issues;
     }
 
+    internal void SetPinStateFromV3(string storeDirectory, SessionStorePins pins) =>
+        UpdatePinState(storeDirectory, pins);
+
+    internal void MarkPinStateUnavailable(string storeDirectory)
+    {
+        var storeKey = StoreKey(storeDirectory);
+        _pinStatesByStore.Remove(storeKey);
+        _pinStateUnavailableStores.Add(storeKey);
+        _pinnedSessionIdsByStore.Clear();
+        _archivedSessionIdsByStore.Clear();
+    }
+
+    internal void SetArchiveStateFromV3(string storeDirectory, SessionStoreArchives archives) =>
+        UpdateArchiveState(storeDirectory, archives);
+
+    internal void MarkArchiveStateUnavailable(string storeDirectory)
+    {
+        var storeKey = StoreKey(storeDirectory);
+        _archiveStatesByStore.Remove(storeKey);
+        _archiveStateUnavailableStores.Add(storeKey);
+        _pinnedSessionIdsByStore.Clear();
+        _archivedSessionIdsByStore.Clear();
+    }
+
     private void UpdatePinState(string storeDirectory, SessionStorePins pins)
     {
         var storeKey = StoreKey(storeDirectory);

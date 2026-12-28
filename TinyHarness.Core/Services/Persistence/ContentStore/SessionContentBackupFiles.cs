@@ -586,8 +586,20 @@ internal static partial class SessionContentBackupFiles
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in Directory.EnumerateFileSystemEntries(root))
         {
-            SessionLegacyRootSnapshot.CheckPath(path);
-            Require(names.Add(Path.GetFileName(path)));
+            var name = Path.GetFileName(path);
+            try
+            {
+                SessionLegacyRootSnapshot.CheckPath(path);
+            }
+            catch (FileNotFoundException) when (
+                name.Equals(Database + "-wal", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals(Database + "-shm", StringComparison.OrdinalIgnoreCase))
+            {
+                // 并发 SQLite WAL 截断关闭时边车可能恰好在枚举与属性检查之间消失。
+                continue;
+            }
+
+            Require(names.Add(name));
         }
         Require(!names.Contains(".pending-session-deletions") && !names.Contains(SessionStoreRestoreRecovery.RecordFileName) &&
                 !names.Contains(Database + "-journal"), Error.InconsistentMigrationState);
