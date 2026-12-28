@@ -45,15 +45,22 @@ public sealed class DesktopSessionTitleTests
             await first.SubmitAsync("第一条输入\n继续说明");
             await first.WaitForTitleGenerationAsync();
             Assert.That(first.Host.Session.Title.Pending, Is.True);
-            Assert.That((await SessionSummaryBuilder.BuildAsync(fixture.Store, id, default))!.Summary.Title,
+            Assert.That((await TinyHarness.Desktop.ViewModels.MainWindowViewModel.ReadContentRowsAsync(
+                await DesktopSessionHistory.DatabaseAsync(fixture.Store), 50, default)).Single().Summary!.Title,
                         Is.EqualTo("第一条输入"));
             Assert.That(events.Any(item => item.Kind == "title"), Is.False);
         }
 
-        var pending = (await SessionStoreReader.ReadAsync(fixture.Store, id, default))!;
+        var pending = (await DesktopSessionHistory.ReadAsync(fixture.Store, id, default))!;
         Assert.That(pending.Title.Pending, Is.True);
-        Assert.That(await File.ReadAllTextAsync(Path.Combine(fixture.Store, id + ".session.jsonl")),
-                    Does.Contain("session-title"));
+        var database = await DesktopSessionHistory.DatabaseAsync(fixture.Store);
+        await using (var connection = await database.OpenVerifiedV3ConnectionAsync(default))
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM session_control_event WHERE session_id=$id AND event_kind='session-title'";
+            command.Parameters.AddWithValue("$id", id);
+            Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(1L));
+        }
 
         await using (var resumed = await fixture.OpenAsync(factory, events, id))
         {
@@ -142,7 +149,7 @@ public sealed class DesktopSessionTitleTests
         }
 
         Assert.That(titleClient!.DisposeCount, Is.EqualTo(1));
-        Assert.That((await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default))!.Title.Pending, Is.True);
+        Assert.That((await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default))!.Title.Pending, Is.True);
     }
 
     [Test]

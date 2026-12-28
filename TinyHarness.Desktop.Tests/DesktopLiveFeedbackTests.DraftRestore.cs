@@ -73,7 +73,7 @@ public sealed partial class DesktopLiveFeedbackTests
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(page.Draft, Is.Empty);
         Assert.That(page.ImageDraft.HasImages, Is.False);
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         Assert.That(stored!.Turns.Single().UserInput, Is.EqualTo(expectedDraft));
         Assert.That(stored.Turns.Single().ImageInput is not null, Is.EqualTo(withImage));
     }
@@ -107,7 +107,7 @@ public sealed partial class DesktopLiveFeedbackTests
                     "未落盘失败移除待确认气泡。");
         Assert.That(page.Draft, Is.EqualTo(expected), "CompleteRunAsync 未确认即失败时自动回填原草稿。");
         Assert.That(page.ImageDraft.HasImages, Is.EqualTo(withImage));
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         Assert.That(stored!.Turns, Has.Count.EqualTo(1), "失败尝试未写入任何用户回合。");
     }
 

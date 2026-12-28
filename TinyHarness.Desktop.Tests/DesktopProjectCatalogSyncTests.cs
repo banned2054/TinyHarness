@@ -12,6 +12,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
@@ -117,7 +118,7 @@ public sealed class DesktopProjectCatalogSyncTests
     public async Task ExternalRenameNotifiesChangedWorkspaceTargetLabelsOnce()
     {
         var             fixture = await CatalogFixture.CreateAsync();
-        await using var model   = fixture.Window();
+        await using var model   = fixture.Window(legacy : false);
         await model.InitializeAsync();
         await model.OpenProjectAsync(fixture.First);
         var group = model.Projects.Single(item => item.CanEdit);
@@ -130,7 +131,8 @@ public sealed class DesktopProjectCatalogSyncTests
             if (args.PropertyName == nameof(SessionViewModel.WorkspaceTargetLabel)) raised++;
         };
 
-        var renamed = await RenameExternalAsync(fixture.Store, group.Project!.Id, "改名后的标签");
+        var renamed = await SessionStoreRuntimeOrganization.RenameProjectAsync(
+            await DesktopSessionHistory.DatabaseAsync(fixture.Store), group.Project!.Id, "改名后的标签", group.Project.Revision, null, CancellationToken.None);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
         Assert.That(group.Name, Is.EqualTo(renamed.Name), "前置：组名已更新。");
@@ -452,8 +454,8 @@ public sealed class DesktopProjectCatalogSyncTests
     public async Task TwoViewModelsOnOneStoreConvergeIndependently()
     {
         var             fixture = await CatalogFixture.CreateAsync();
-        await using var modelA  = fixture.Window();
-        await using var modelB  = fixture.Window();
+        await using var modelA  = fixture.Window(legacy : false);
+        await using var modelB  = fixture.Window(legacy : false);
         await modelA.InitializeAsync();
         await modelB.InitializeAsync();
 
@@ -465,7 +467,7 @@ public sealed class DesktopProjectCatalogSyncTests
                     "B 必须经检查发现 A 建立的项目。");
         Assert.That(modelA.Projects, Has.Count.EqualTo(1), "A 不受 B 的检查影响。");
 
-        await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(fixture.Store), fixture.Second, null,
+        await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), fixture.Second, null,
                                             CancellationToken.None);
         await modelA.CheckProjectCatalogAsync(CancellationToken.None);
         await modelB.CheckProjectCatalogAsync(CancellationToken.None);
@@ -828,11 +830,11 @@ public sealed class DesktopProjectCatalogSyncTests
             return new Model();
         }, Credentials, Config);
 
-        public MainWindowViewModel Window() => new(Factory, Config, action =>
+        public MainWindowViewModel Window(bool legacy = true) => new(Factory, Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        });
+        }) { UseLegacyStoreForTests = legacy };
 
         public static async Task<CatalogFixture> CreateAsync()
         {

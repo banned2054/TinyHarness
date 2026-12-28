@@ -994,13 +994,13 @@ public sealed class DesktopStartupOrganizeTests
         {
             Models++;
             return new Model();
-        }, Credentials, Config);
+        }, Credentials, Config) { UseLegacyStoreForTests = true };
 
         public MainWindowViewModel Window() => new(Factory, Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        });
+        }) { UseLegacyStoreForTests = true };
 
         public static async Task<Fixture> CreateAsync(TestTempDir? temp = null)
         {

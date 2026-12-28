@@ -97,7 +97,7 @@ public sealed class DesktopHistoryTraceTests
         {
             await using var manager = new DesktopSessionManager();
             var page = new SessionViewModel(manager, new DesktopSessionFactory(), temp.Root, id, store,
-                dispatch: action => { action(); return ValueTask.CompletedTask; });
+                dispatch: action => { action(); return ValueTask.CompletedTask; }) { UseLegacyCatalogForTests = true };
             page.IsSelected = true;
             await page.EnsureHistoryLoadedAsync();
             await page.HistoryPumpCompletion;

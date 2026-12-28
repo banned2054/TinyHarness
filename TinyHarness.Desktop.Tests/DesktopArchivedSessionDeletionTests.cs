@@ -7,6 +7,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Runtime;
@@ -65,10 +66,11 @@ public sealed class DesktopArchivedSessionDeletionTests
         Assert.That(restored.Settings.General.ShowArchivedSessionDeletionPrompt, Is.True);
     }
 
-    [Test]
-    public async Task DisabledConfirmation_DeletesArchivedSessionWithoutOpeningPanel()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DisabledConfirmation_DeletesArchivedSessionWithoutOpeningPanel(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -80,26 +82,25 @@ public sealed class DesktopArchivedSessionDeletionTests
         Assert.That(model.IsSessionDeletionOpen, Is.False);
         await WaitUntilAsync(() => !model.IsSessionDeletionRunning && !model.Sessions.Contains(row));
 
-        Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.False);
-        Assert.That((await SessionStoreArchiveStore.LoadAsync(fixture.Store, CancellationToken.None))
-                   .ArchivedSessionIds,
+        await fixture.AssertPresenceAsync(id, false);
+        Assert.That((await fixture.ArchivesAsync()).ArchivedSessionIds, Does.Not.Contain(id));
+        Assert.That((await fixture.PinsAsync()).PinnedSessionIds,
                     Does.Not.Contain(id));
-        Assert.That((await SessionStorePinStore.LoadAsync(fixture.Store, CancellationToken.None)).PinnedSessionIds,
-                    Does.Not.Contain(id));
-        Assert.That(await new SessionIndexStore(fixture.Store).GetRowAsync(id, CancellationToken.None), Is.Null);
+        if (!v3) Assert.That(await new SessionIndexStore(fixture.Store).GetRowAsync(id, CancellationToken.None), Is.Null);
     }
 
-    [Test]
-    public async Task DisabledConfirmation_WriterOccupancyReportsNoticeAndPreservesSession()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DisabledConfirmation_WriterOccupancyReportsNoticeAndPreservesSession(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
         model.ToggleArchiveViewCommand.Execute(null);
         var row = model.Sessions.Single(session => session.Id == id);
         model.Settings.General.ShowArchivedSessionDeletionPrompt = false;
-        using var writer = await SessionStoreWriter.OpenExistingAsync(fixture.Store, id, null, CancellationToken.None);
+        using var writer = await fixture.HoldWriterAsync(id, CancellationToken.None);
         model.Notice = string.Empty;
 
         model.OpenSessionDeletionCommand.Execute(row);
@@ -107,13 +108,14 @@ public sealed class DesktopArchivedSessionDeletionTests
 
         Assert.That(model.IsSessionDeletionOpen, Is.False);
         Assert.That(model.Sessions, Does.Contain(row));
-        Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.True);
+        await fixture.AssertPresenceAsync(id, true);
     }
 
-    [Test]
-    public async Task ConfirmDeletion_RemovesLogAndProjections_AndRefreshDoesNotRestoreRow()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ConfirmDeletion_RemovesLogAndProjections_AndRefreshDoesNotRestoreRow(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -131,25 +133,24 @@ public sealed class DesktopArchivedSessionDeletionTests
         model.ConfirmSessionDeletionCommand.Execute(null);
         await WaitUntilAsync(() => !model.Sessions.Contains(row));
 
-        Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.False);
+        await fixture.AssertPresenceAsync(id, false);
         Assert.That(row.HasOpenRuntime, Is.False, "删除前应释放本地 runtime 与 writer。 ");
         Assert.That(model.SelectedSession, Is.Not.SameAs(row), "删除仍在当前页时切换到新建会话。 ");
-        Assert.That((await SessionStoreArchiveStore.LoadAsync(fixture.Store, CancellationToken.None))
-                   .ArchivedSessionIds,
+        Assert.That((await fixture.ArchivesAsync()).ArchivedSessionIds, Does.Not.Contain(id));
+        Assert.That((await fixture.PinsAsync()).PinnedSessionIds,
                     Does.Not.Contain(id));
-        Assert.That((await SessionStorePinStore.LoadAsync(fixture.Store, CancellationToken.None)).PinnedSessionIds,
-                    Does.Not.Contain(id));
-        Assert.That(await new SessionIndexStore(fixture.Store).GetRowAsync(id, CancellationToken.None), Is.Null);
+        if (!v3) Assert.That(await new SessionIndexStore(fixture.Store).GetRowAsync(id, CancellationToken.None), Is.Null);
 
         await model.InitializeAsync();
         Assert.That(model.Sessions.Any(session => session.Id == id), Is.False,
                     "刷新不得从旧索引投影恢复已删除会话。 ");
     }
 
-    [Test]
-    public async Task CancelDeletion_LeavesArchivedSessionAndLogIntact()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CancelDeletion_LeavesArchivedSessionAndLogIntact(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -161,14 +162,15 @@ public sealed class DesktopArchivedSessionDeletionTests
 
         Assert.That(model.IsSessionDeletionOpen, Is.False);
         Assert.That(model.Sessions, Does.Contain(row));
-        Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.True);
+        await fixture.AssertPresenceAsync(id, true);
         Assert.That(row.IsArchived, Is.True, "取消删除应保留恢复归档入口。 ");
     }
 
-    [Test]
-    public async Task ExternalWriterOccupancy_FailsWithoutRemovingSession()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ExternalWriterOccupancy_FailsWithoutRemovingSession(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -176,8 +178,7 @@ public sealed class DesktopArchivedSessionDeletionTests
         var row = model.Sessions.Single(session => session.Id == id);
         model.SelectSessionCommand.Execute(row);
         await row.EnsureHistoryLoadedAsync();
-        using var writer = await SessionStoreWriter.OpenExistingAsync(fixture.Store, id, null,
-                                                                      CancellationToken.None);
+        using var writer = await fixture.HoldWriterAsync(id, CancellationToken.None);
 
         model.OpenSessionDeletionCommand.Execute(row);
         model.ConfirmSessionDeletionCommand.Execute(null);
@@ -185,9 +186,9 @@ public sealed class DesktopArchivedSessionDeletionTests
 
         Assert.That(model.Sessions, Does.Contain(row));
         Assert.That(model.SelectedSession, Is.SameAs(row));
-        Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.True);
-        Assert.That(SessionStoreDeletion.HasPendingLegacyLog(fixture.Store, id), Is.False);
-        Assert.That(await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None), Is.Not.Null);
+        await fixture.AssertPresenceAsync(id, true);
+        if (!v3) Assert.That(SessionStoreDeletion.HasPendingLegacyLog(fixture.Store, id), Is.False);
+        if (!v3) Assert.That(await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None), Is.Not.Null);
         Assert.That(row.HasOpenRuntime, Is.False);
     }
 
@@ -254,10 +255,11 @@ public sealed class DesktopArchivedSessionDeletionTests
         Assert.That(reopened.Sessions.Select(session => session.Id), Is.EqualTo(new[] { adjacentId }));
     }
 
-    [Test]
-    public async Task DeleteFailureAfterRuntimeRelease_LeavesSessionReopenable()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DeleteFailureAfterRuntimeRelease_LeavesSessionReopenable(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -272,7 +274,7 @@ public sealed class DesktopArchivedSessionDeletionTests
 
         model.DeleteSessionLogOverride = async (store, _, sessionId, token) =>
         {
-            using var reopened = await SessionStoreWriter.OpenExistingAsync(store, sessionId, null, token);
+            using var reopened = await fixture.HoldWriterAsync(sessionId, token);
             throw new IOException("Injected deletion failure after runtime release.");
         };
         model.OpenSessionDeletionCommand.Execute(row);
@@ -282,7 +284,7 @@ public sealed class DesktopArchivedSessionDeletionTests
         Assert.That(model.Sessions, Does.Contain(row));
         Assert.That(model.SelectedSession, Is.SameAs(row), "删除失败应保持原页面。 ");
         Assert.That(row.HasOpenRuntime, Is.False, "失败路径不得保留已释放 runtime 的引用。 ");
-        Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.True);
+        await fixture.AssertPresenceAsync(id, true);
 
         model.DeleteSessionLogOverride = null;
         row.Draft                      = "reopen after deletion failure";
@@ -298,10 +300,11 @@ public sealed class DesktopArchivedSessionDeletionTests
     ///         still fully deleted with its projections.
     ///     </para>
     /// </summary>
-    [Test]
-    public async Task ConfirmDeletion_SucceedsWithoutPreloadedHistory()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ConfirmDeletion_SucceedsWithoutPreloadedHistory(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -313,11 +316,9 @@ public sealed class DesktopArchivedSessionDeletionTests
         model.ConfirmSessionDeletionCommand.Execute(null);
         await WaitUntilAsync(() => !model.Sessions.Contains(row));
 
-        Assert.That(File.Exists(Path.Combine(fixture.Store, id + SessionStoreWriter.LogFileSuffix)), Is.False);
-        Assert.That((await SessionStoreArchiveStore.LoadAsync(fixture.Store, CancellationToken.None))
-                   .ArchivedSessionIds,
-                    Does.Not.Contain(id));
-        Assert.That((await SessionStorePinStore.LoadAsync(fixture.Store, CancellationToken.None)).PinnedSessionIds,
+        await fixture.AssertPresenceAsync(id, false);
+        Assert.That((await fixture.ArchivesAsync()).ArchivedSessionIds, Does.Not.Contain(id));
+        Assert.That((await fixture.PinsAsync()).PinnedSessionIds,
                     Does.Not.Contain(id));
     }
 
@@ -360,10 +361,11 @@ public sealed class DesktopArchivedSessionDeletionTests
     ///         removes the persisted state.
     ///     </para>
     /// </summary>
-    [Test]
-    public async Task ToggleSessionPin_PersistsThroughCoreEntryAndUpdatesRow()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ToggleSessionPin_PersistsThroughCoreEntryAndUpdatesRow(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateUnpinnedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -372,20 +374,21 @@ public sealed class DesktopArchivedSessionDeletionTests
 
         model.ToggleSessionPinCommand.Execute(row);
         await WaitUntilAsync(() => row.IsPinned);
-        Assert.That((await SessionStorePinStore.LoadAsync(fixture.Store, CancellationToken.None)).PinnedSessionIds,
+        Assert.That((await fixture.PinsAsync()).PinnedSessionIds,
                     Does.Contain(id));
 
         model.ToggleSessionPinCommand.Execute(row);
         await WaitUntilAsync(() => !row.IsPinned);
-        Assert.That((await SessionStorePinStore.LoadAsync(fixture.Store, CancellationToken.None)).PinnedSessionIds,
+        Assert.That((await fixture.PinsAsync()).PinnedSessionIds,
                     Does.Not.Contain(id));
         Assert.That(row.IsPinned, Is.False);
     }
 
-    [Test]
-    public async Task DeletionWaitsForRefreshSnapshotBeforeRemovingRow()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DeletionWaitsForRefreshSnapshotBeforeRemovingRow(bool v3)
     {
-        using var       fixture = Fixture.Create();
+        using var       fixture = Fixture.Create(v3);
         var             id      = await fixture.CreateArchivedSessionAsync();
         await using var model   = fixture.Window();
         await model.InitializeAsync();
@@ -405,11 +408,18 @@ public sealed class DesktopArchivedSessionDeletionTests
             return fixture.Store;
         };
 
-        var refresh = model.InitializeAsync();
+        if (v3)
+            fixture.BeforeOpen = () =>
+            {
+                refreshEntered.TrySetResult();
+                allowRefresh.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            };
+        var refresh = v3 ? Task.Run(model.InitializeAsync) : model.InitializeAsync();
         await refreshEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         model.OpenSessionDeletionCommand.Execute(row);
         model.ConfirmSessionDeletionCommand.Execute(null);
         await WaitUntilAsync(() => model.IsSessionDeletionRunning);
+        Assert.That(model.Sessions, Does.Contain(row));
         allowRefresh.TrySetResult();
         await refresh;
         await WaitUntilAsync(() => !model.Sessions.Contains(row));
@@ -458,21 +468,66 @@ public sealed class DesktopArchivedSessionDeletionTests
             }
         }
 
-        public static Fixture Create() => new();
+        public Action? BeforeOpen { get; set; }
+        private bool V3 { get; init; }
+
+        public static Fixture Create(bool v3 = false) => new() { V3 = v3 };
+
+        public async Task<IDisposable> HoldWriterAsync(string id, CancellationToken token) =>
+            V3 ? File.Open(Path.Combine(Store, id + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+               : await SessionStoreWriter.OpenExistingAsync(Store, id, null, token);
+
+        public async Task<SessionStorePins> PinsAsync() => V3
+            ? await SessionStoreRuntimeOrganization.LoadPinsAsync(await DesktopSessionHistory.DatabaseAsync(Store), CancellationToken.None)
+            : await SessionStorePinStore.LoadAsync(Store, CancellationToken.None);
+
+        public async Task<SessionStoreArchives> ArchivesAsync() => V3
+            ? await SessionStoreRuntimeOrganization.LoadArchivesAsync(await DesktopSessionHistory.DatabaseAsync(Store), CancellationToken.None)
+            : await SessionStoreArchiveStore.LoadAsync(Store, CancellationToken.None);
+
+        public async Task AssertPresenceAsync(string id, bool present)
+        {
+            if (!V3)
+            {
+                Assert.That(File.Exists(Path.Combine(Store, id + SessionStoreWriter.LogFileSuffix)), Is.EqualTo(present));
+                return;
+            }
+
+            var db = await DesktopSessionHistory.DatabaseAsync(Store);
+            await using var connection = await db.OpenVerifiedV3ConnectionAsync(CancellationToken.None);
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT state FROM session_tombstone WHERE session_id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            Assert.That(await cmd.ExecuteScalarAsync(), Is.EqualTo(present ? null : "deleted"));
+            Assert.That((await DesktopSessionHistory.SessionIdsAsync(Store)).Contains(id), Is.EqualTo(present));
+            if (present) Assert.That(await DesktopSessionHistory.ReadAsync(Store, id, CancellationToken.None), Is.Not.Null);
+        }
 
         public MainWindowViewModel Window() => new(
                                                    new DesktopSessionFactory((_, _) => new OfflineClient(),
-                                                                             new Credentials(), Config), Config,
+                                                                             new Credentials(), Config) { UseLegacyStoreForTests = !V3 }, Config,
                                                    action =>
                                                    {
                                                        action();
                                                        return ValueTask.CompletedTask;
-                                                   });
+                                                   })
+        {
+            UseLegacyStoreForTests = !V3, BeforeRuntimeOpenForTests = () => BeforeOpen?.Invoke()
+        };
 
         public async Task<string> CreateArchivedSessionAsync()
         {
             var session = new ChatSession(Guid.NewGuid().ToString("N"), Workspace, Identity, null, null,
                                           SessionProjectAssignmentState.NoProject);
+            if (V3)
+            {
+                var runtime = await DesktopSessionHistory.SubmitV3Async(Store, session, new OfflineClient(),
+                    "session deletion tests", "seed session", CancellationToken.None);
+                await SessionStoreRuntimeOrganization.SetSessionArchivedAsync(runtime.Database, session.Id, true, CancellationToken.None);
+                await SessionStoreRuntimeOrganization.SetSessionPinnedAsync(runtime.Database, session.Id, true, CancellationToken.None);
+                await DesktopOfflineConfig.SaveAsync(Config, Store, Identity.Endpoint);
+                return session.Id;
+            }
             await DesktopSessionHistory.SubmitAsync(Store, session, new OfflineClient(), "session deletion tests",
                                                    "seed archived session", CancellationToken.None);
 
@@ -491,6 +546,13 @@ public sealed class DesktopArchivedSessionDeletionTests
         {
             var session = new ChatSession(Guid.NewGuid().ToString("N"), Workspace, Identity, null, null,
                                           SessionProjectAssignmentState.NoProject);
+            if (V3)
+            {
+                await DesktopSessionHistory.SubmitV3Async(Store, session, new OfflineClient(),
+                    "session deletion tests", "seed session", CancellationToken.None);
+                await DesktopOfflineConfig.SaveAsync(Config, Store, Identity.Endpoint);
+                return session.Id;
+            }
             await DesktopSessionHistory.SubmitAsync(Store, session, new OfflineClient(), "session deletion tests",
                                                    "seed unpinned session", CancellationToken.None);
 

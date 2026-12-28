@@ -534,7 +534,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    });
+                                    }) { UseLegacyCatalogForTests = true };
         typeof(SessionViewModel).GetField("_runtime", BindingFlags.Instance | BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
 
@@ -1703,6 +1703,7 @@ public sealed partial class DesktopLiveFeedbackTests
         page = new SessionViewModel(manager, fixture.Factory, fixture.First, session.Id, fixture.Store,
                                     dispatch : Dispatch)
         {
+            UseLegacyCatalogForTests = true,
             TestTimeProvider = clock
         };
         typeof(SessionViewModel).GetField("_runtime", BindingFlags.Instance | BindingFlags.NonPublic)!

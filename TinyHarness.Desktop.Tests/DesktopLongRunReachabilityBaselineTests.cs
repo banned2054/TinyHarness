@@ -405,6 +405,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
             return ValueTask.CompletedTask;
         })
         {
+            UseLegacyCatalogForTests = true,
             ModelOptions = [new ModelChoice("offline", "offline")]
         };
 

@@ -25,7 +25,8 @@ public sealed class DesktopArchiveNavigationTests
         model.SelectSessionCommand.Execute(row);
 
         model.ToggleSessionArchiveCommand.Execute(row);
-        await WaitUntilAsync(() => row.IsArchived);
+        await WaitUntilAsync(() => row.IsArchived || model.Notice.Contains("失败", StringComparison.Ordinal));
+        Assert.That(row.IsArchived, Is.True, model.Notice);
 
         Assert.That(model.SelectedSession, Is.Not.SameAs(row));
         Assert.That(model.IsNewConversationSelected, Is.True);
@@ -182,8 +183,8 @@ public sealed class DesktopArchiveNavigationTests
             var session = new ChatSession(Guid.NewGuid().ToString("N"), workspaceRoot, Identity);
             var client = new OfflineClient();
             client.EnqueueText("offline");
-            await DesktopSessionHistory.SubmitAsync(Store, session, client, "archive navigation tests",
-                                                  "seed session", CancellationToken.None);
+            await DesktopSessionHistory.SubmitV3Async(Store, session, client, "archive navigation tests",
+                                                      "seed session", CancellationToken.None);
             return session.Id;
         }
     }

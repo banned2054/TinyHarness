@@ -60,7 +60,7 @@ public sealed class DesktopBlankConversationTests
         Assert.That(category.Key, Is.EqualTo("projects"));
         Assert.That(model.SidebarRows, Is.EquivalentTo(new object[] { category, firstGroup, secondGroup }),
                     "侧栏只呈现项目分类与项目组头，不出现草稿行。");
-        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty);
+        Assert.That((await DesktopSessionHistory.SessionIdsAsync(fixture.Store)), Is.Empty);
         Assert.That(fixture.Credentials.Reads, Is.Zero);
         Assert.That(fixture.ClientOpens, Is.Zero);
     }
@@ -69,7 +69,7 @@ public sealed class DesktopBlankConversationTests
     public async Task BlankPageKeepsTextAndPreselectionsAcrossHistoryAndProjectNavigation()
     {
         var             fixture = await Fixture.CreateAsync();
-        var             id      = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var             id      = await CommitSessionAsync(fixture.Store, fixture.First);
         await using var model   = fixture.Window();
         await model.InitializeAsync();
         var blank = model.SelectedSession!;
@@ -148,7 +148,7 @@ public sealed class DesktopBlankConversationTests
         await blank.SendAsync();
         await blank.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(model.Sessions.Count, Is.EqualTo(1), "重试复用既有会话，不重复创建。");
-        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix).Length, Is.EqualTo(1));
+        Assert.That((await DesktopSessionHistory.SessionIdsAsync(fixture.Store)).Length, Is.EqualTo(1));
     }
 
     [TestCase(false)]
@@ -177,7 +177,7 @@ public sealed class DesktopBlankConversationTests
         Assert.That(blank.ImageDraft.HasImages, Is.EqualTo(imageOnly));
         Assert.That(blank.SelectedModel?.ModelId ?? "offline", Is.EqualTo("offline"));
         Assert.That(model.Sessions, Is.Empty);
-        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty,
+        Assert.That((await DesktopSessionHistory.SessionIdsAsync(fixture.Store)), Is.Empty,
                     "客户端构造失败不落任何会话日志。");
         model.NewSessionCommand.Execute(null);
         Assert.That(model.SelectedSession, Is.SameAs(blank), "无真实 ID 的失败仍是唯一空白页。");
@@ -186,11 +186,11 @@ public sealed class DesktopBlankConversationTests
         await blank.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(blank.Id, Is.Not.Null);
         Assert.That(model.Sessions.Single(), Is.SameAs(blank));
-        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix).Length, Is.EqualTo(1));
+        Assert.That((await DesktopSessionHistory.SessionIdsAsync(fixture.Store)).Length, Is.EqualTo(1));
         if (imageOnly)
         {
             Assert.That(blank.ImageDraft.HasImages, Is.False);
-            var stored = await SessionStoreReader.ReadAsync(fixture.Store, blank.Id!, CancellationToken.None);
+            var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, blank.Id!, CancellationToken.None);
             Assert.That(stored!.Turns.Single().ImageInput!.Input.Attachments, Has.Length.EqualTo(1));
         }
     }
@@ -227,7 +227,7 @@ public sealed class DesktopBlankConversationTests
         await page.SendAsync();
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(pendingPaste, Is.Not.Null);
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         var turn = stored!.Turns.Single();
         Assert.That(turn.UserInput, Is.EqualTo(sentText));
         Assert.That(turn.ImageInput is not null, Is.EqualTo(imageOnly));
@@ -271,7 +271,7 @@ public sealed class DesktopBlankConversationTests
         draft.ReleaseSelection(pendingPaste!);
         Assert.That(page.Draft, Is.EqualTo(" continued"));
 
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         var sent = stored!.Turns.Single().ImageInput!.Input;
         var original = sent.Attachments.Single();
         Assert.That(local.Original, Is.Null);
@@ -299,8 +299,8 @@ public sealed class DesktopBlankConversationTests
     {
         using var root = new TestTempDir();
         var fixture = await Fixture.CreateAsync(root.Root, supportsImageInput: supportsImages);
-        var id = await CommitLegacySessionAsync(fixture.Store, fixture.First, namedSelection);
-        await using var model = fixture.Window();
+        var id = await CommitSessionAsync(fixture.Store, fixture.First, namedSelection, legacy : !namedSelection);
+        await using var model = fixture.Window(legacy : !namedSelection);
         await model.InitializeAsync();
         var page = model.Sessions.Single(session => session.Id == id);
         await page.EnsureHistoryLoadedAsync();
@@ -372,7 +372,7 @@ public sealed class DesktopBlankConversationTests
         Assert.That(page.ApprovalHeader, Is.EqualTo("确认向视觉模型发送图片"));
         Assert.That(page.ApprovalImages.Single().Bytes.ToArray(), Is.EqualTo(originalBytes));
         Assert.That(page.ApprovalText, Does.Contain("https://vision.invalid/v1"));
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         Assert.That(stored!.Turns.Single().ImageInput!.Input.Attachments, Has.Length.EqualTo(1));
         Assert.That(mainRequested.Task.IsCompleted, Is.False);
         if (cancel)
@@ -421,7 +421,7 @@ public sealed class DesktopBlankConversationTests
         Assert.That(page.HasApproval, Is.False);
         resume.TrySetResult();
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         Assert.That(stored!.Amendments, Is.Empty);
         Assert.That(page.ImageSendHint, Does.Contain("按需").And.Contain("vision / vision"));
     }
@@ -530,7 +530,7 @@ public sealed class DesktopBlankConversationTests
     public async Task PristineNextDraftIsReclaimedByAFailedFlightWithoutStealingSelection()
     {
         var fixture     = await Fixture.CreateAsync();
-        var historyId   = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var historyId   = await CommitSessionAsync(fixture.Store, fixture.First);
         var openEntered = Signal();
         var openGate    = Signal();
         fixture.ClientFactory = (_, _) =>
@@ -660,7 +660,7 @@ public sealed class DesktopBlankConversationTests
     public async Task FailureDoesNotReclaimTheCurrentlySelectedPristineNextDraft()
     {
         var fixture     = await Fixture.CreateAsync();
-        var historyId   = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var historyId   = await CommitSessionAsync(fixture.Store, fixture.First);
         var openEntered = Signal();
         var openGate    = Signal();
         fixture.ClientFactory = (_, _) =>
@@ -750,7 +750,7 @@ public sealed class DesktopBlankConversationTests
         using var       releaseOnExit = new GateRelease(aRelease);
         if (fromHistory)
         {
-            var id = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+            var id = await CommitSessionAsync(fixture.Store, fixture.First);
             await model.InitializeAsync();
             model.SelectedSession = model.Sessions.Single(page => page.Id == id);
         }
@@ -918,7 +918,7 @@ public sealed class DesktopBlankConversationTests
         Assert.That(model.SelectedSession, Is.SameAs(blank));
         Assert.That(blank.WorkspaceRoot, Is.EqualTo(fixture.Second), "刷新采用相同 store 不得丢弃显式打开意图。");
         Assert.That(blank.StoreDirectory, Is.EqualTo(newStore));
-        var catalog = await ProjectStore.LoadAsync(ProjectStore.FilePath(newStore), CancellationToken.None);
+        var catalog = await TinyHarness.Core.Services.Persistence.ContentStore.SessionStoreRuntimeOrganization.LoadProjectsAsync(await DesktopSessionHistory.DatabaseAsync(newStore), CancellationToken.None);
         Assert.That(blank.ProjectId, Is.EqualTo(catalog.Projects.Single().Id));
     }
 
@@ -926,7 +926,7 @@ public sealed class DesktopBlankConversationTests
     public async Task ExplicitHumanApprovalSelectionProtectsAnOtherwisePristineNextDraft()
     {
         var fixture   = await Fixture.CreateAsync();
-        var historyId = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var historyId = await CommitSessionAsync(fixture.Store, fixture.First);
         var entered   = Signal();
         var release   = Signal();
         fixture.ClientFactory = (_, _) =>
@@ -1010,7 +1010,7 @@ public sealed class DesktopBlankConversationTests
     public async Task MultipleFailedDraftsStayRecoverableInRotation()
     {
         var fixture     = await Fixture.CreateAsync();
-        var historyId   = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var historyId   = await CommitSessionAsync(fixture.Store, fixture.First);
         var gateEntered = Signal();
         var gateRelease = Signal();
         var calls       = 0;
@@ -1079,7 +1079,7 @@ public sealed class DesktopBlankConversationTests
     public async Task UnboundPagesShowProjectSelectionPromptWhenNullProjectGroupsExist()
     {
         var fixture = await Fixture.CreateAsync();
-        await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        await CommitSessionAsync(fixture.Store, fixture.First);
         await using var model = fixture.Window();
         await model.InitializeAsync();
         var legacy = model.Sessions.Single(session => session.Id is not null);
@@ -1123,12 +1123,12 @@ public sealed class DesktopBlankConversationTests
         Assert.That(category.Key, Is.EqualTo("recent"));
         Assert.That(model.SidebarRows, Is.EqualTo(new object[] { category, blank }),
                     "无项目会话直接显示在最近分类中，不显示项目组头。");
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, blank.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, blank.Id!, CancellationToken.None);
         Assert.That(stored!.ProjectId, Is.Null);
         Assert.That(stored.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject));
         Assert.That(stored.WorkspaceRoot, Is.EqualTo(fixture.First));
         Assert.That(File.Exists(ProjectStore.FilePath(fixture.Store)), Is.False, "首发不隐式创建项目。");
-        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix).Length, Is.EqualTo(1));
+        Assert.That((await DesktopSessionHistory.SessionIdsAsync(fixture.Store)).Length, Is.EqualTo(1));
     }
 
     [Test]
@@ -1205,8 +1205,8 @@ public sealed class DesktopBlankConversationTests
         var formalBeforeRefresh = formalEvents;
         var failedBeforeRefresh = failedEvents;
         var blankBeforeRefresh  = blankEvents;
-        await ProjectStore.RenameAsync(ProjectStore.FilePath(fixture.Store), group.Project!.Id, "external",
-                                       group.Project.Revision);
+        await TinyHarness.Core.Services.Persistence.ContentStore.SessionStoreRuntimeOrganization.RenameProjectAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), group.Project!.Id, "external",
+                                       group.Project.Revision, null, CancellationToken.None);
         await model.InitializeAsync();
         Assert.That(formalEvents, Is.GreaterThan(formalBeforeRefresh), "目录册投影更新后正式页必须收到通知。");
         Assert.That(failedEvents, Is.GreaterThan(failedBeforeRefresh), "目录册投影更新后失败草稿必须收到通知。");
@@ -1255,7 +1255,7 @@ public sealed class DesktopBlankConversationTests
         return image;
     }
 
-    private static async Task<string> CommitLegacySessionAsync(string store, string root, bool namedSelection = false)
+    private static async Task<string> CommitSessionAsync(string store, string root, bool namedSelection = false, bool legacy = false)
     {
         var session = new ChatSession(Guid.NewGuid().ToString("N"), root, Fixture.Identity);
         if (namedSelection)
@@ -1269,9 +1269,13 @@ public sealed class DesktopBlankConversationTests
                 ReasoningMappingVersion = ReasoningEffortMappings.CurrentVersion,
                 ProjectionVersion       = SessionModelSelection.CurrentProjectionVersion
             });
-        using var writer = new SessionStoreWriter(store, session.Id);
-        await writer.CommitAsync(session, new ConversationContext(new ContextOptions()),
-                                 CancellationToken.None);
+        if (legacy)
+        {
+            using var writer = new SessionStoreWriter(store, session.Id);
+            await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
+        }
+        else
+            await DesktopSessionHistory.CommitAsync(store, session);
         return session.Id;
     }
 
@@ -1298,11 +1302,11 @@ public sealed class DesktopBlankConversationTests
 
         public DesktopSessionFactory Factory => new(ClientFactory ?? DefaultClient, Credentials, Config);
 
-        public MainWindowViewModel Window() => new(Factory, Config, action =>
+        public MainWindowViewModel Window(bool legacy = false) => new(Factory, Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        });
+        }) { UseLegacyStoreForTests = legacy };
 
         public static async Task<Fixture> CreateAsync(string? parentDirectory = null, bool supportsImageInput = false)
         {

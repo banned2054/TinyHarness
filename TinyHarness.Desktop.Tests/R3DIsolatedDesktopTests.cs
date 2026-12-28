@@ -431,7 +431,7 @@ public sealed class R3DIsolatedDesktopTests
             await using var manager = new DesktopSessionManager();
             var factory = new DesktopSessionFactory();
             var contentPage = new SessionViewModel(manager, factory, root, id, db.StoreDirectory) { IsolatedDatabase = db };
-            var jsonPage = new SessionViewModel(manager, factory, root, id, jsonDirectory);
+            var jsonPage = new SessionViewModel(manager, factory, root, id, jsonDirectory) { UseLegacyCatalogForTests = true };
             await contentPage.LoadHistoryAsync();
             await jsonPage.LoadHistoryAsync();
             Assert.That(contentPage.WorkItems.Select(item => item.Title), Is.EqualTo(jsonPage.WorkItems.Select(item => item.Title)));
@@ -633,7 +633,10 @@ public sealed class R3DIsolatedDesktopTests
             {
                 IsolatedDatabase = database
             };
-            var jsonPage = new SessionViewModel(manager, new DesktopSessionFactory(), root, id, jsonDirectory);
+            var jsonPage = new SessionViewModel(manager, new DesktopSessionFactory(), root, id, jsonDirectory)
+            {
+                UseLegacyCatalogForTests = true
+            };
             await contentPage.LoadHistoryAsync();
             await jsonPage.LoadHistoryAsync();
             var pageCatalog = contentPage.CatalogForTests!;
@@ -1907,7 +1910,7 @@ public sealed class R3DIsolatedDesktopTests
             var legacy = new ChatSession(Guid.NewGuid().ToString("N"), root, identity);
             await DesktopSessionHistory.SubmitAsync(legacyStore, legacy, new ScriptedChatClient("reply"),
                                                     SystemPrompt, "question", default);
-            var jsonPage = new SessionViewModel(manager, factory, root, legacy.Id, legacyStore);
+            var jsonPage = new SessionViewModel(manager, factory, root, legacy.Id, legacyStore) { UseLegacyCatalogForTests = true };
             await jsonPage.LoadHistoryAsync();
             var jsonMessages = jsonPage.Items.OfType<MessageItemViewModel>().ToArray();
             Assert.That(jsonMessages.Select(m => (m.IsAssistantMessage, m.Content)),

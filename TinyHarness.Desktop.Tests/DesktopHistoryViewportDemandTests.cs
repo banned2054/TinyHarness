@@ -155,6 +155,7 @@ public sealed class DesktopHistoryViewportDemandTests
             var page = new SessionViewModel(manager, new DesktopSessionFactory(), root, session.Id, store,
                 dispatch: action => { action(); return ValueTask.CompletedTask; })
             {
+                UseLegacyCatalogForTests = true,
                 ModelOptions = [new ModelChoice("offline", "offline")],
                 TestHistoryBudget = HistoryBudget.Default with { FullTimelineRecords = 40, WindowRecords = 20 }
             };

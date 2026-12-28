@@ -118,7 +118,7 @@ public sealed class DesktopPermissionModeTests
             Assert.That(restored.Host.Session.PermissionSelectionV2.Revision, Is.EqualTo(3));
         });
         await restored.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval);
-        var snapshot = await SessionStoreReader.ReadAsync(fixture.Store, id, default);
+        var snapshot = await DesktopSessionHistory.ReadAsync(fixture.Store, id, default);
         Assert.That(snapshot!.PermissionSelectionV2!.ApprovalMode, Is.EqualTo(SessionApprovalMode.HumanApproval));
     }
 
@@ -386,7 +386,7 @@ public sealed class DesktopPermissionModeTests
         Assert.That(instructions, Has.None.Contains(idleAssistant));
         // 前置证据：探测工具确实产生了工具输出（含探针路径），空闲文本确实进入了助手消息；
         // 审核窗口断言已证明这些内容不进入授权上下文。
-        var snapshot = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
+        var snapshot = await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default);
         var messages = snapshot!.Conversation!.Messages;
         Assert.That(messages.Any(message => message.Role == "Tool" &&
                                             message.Content.Contains("Applied patch to")), Is.True);
@@ -493,7 +493,7 @@ public sealed class DesktopPermissionModeTests
         Assert.That(reviewRequests, Has.Length.EqualTo(2));
         // AI 拒绝不再转人工：没有人审卡。
         Assert.That(approvals, Is.Empty);
-        var snapshot = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
+        var snapshot = await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default);
         var toolMessages = snapshot!.Conversation!.Messages.Where(message => message.Role == "Tool")
                                     .Select(message => message.Content).ToArray();
         Assert.That(toolMessages.Count(message => message.Contains("Applied patch to")), Is.EqualTo(1));
@@ -610,7 +610,7 @@ public sealed class DesktopPermissionModeTests
                 Assert.That(approvals, Is.Zero);
                 Assert.That(run.Result.ToolExecutions, Is.Zero);
             });
-            var snapshot = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
+            var snapshot = await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default);
             Assert.That(snapshot!.Conversation!.Messages.Where(message => message.Role == "Tool")
                                  .Any(message => message.Content.Contains("Sandbox unavailable")), Is.True);
         }
@@ -885,7 +885,7 @@ public sealed class DesktopPermissionModeTests
 
     private static async Task<IReadOnlyList<string>> ToolMessagesAsync(Fixture fixture, string sessionId)
     {
-        var snapshot = await SessionStoreReader.ReadAsync(fixture.Store, sessionId, default);
+        var snapshot = await DesktopSessionHistory.ReadAsync(fixture.Store, sessionId, default);
         return snapshot!.Conversation!.Messages.Where(message => message.Role == "Tool")
                         .Select(message => message.Content).ToArray();
     }

@@ -50,7 +50,7 @@ public sealed class DesktopLazySandboxTests
         Assert.That(Directory.Exists(fixture.SandboxHome), Is.False, "聊天不能创建沙箱运行目录。");
         if (rulesPathIsFile)
             Assert.That(await File.ReadAllTextAsync(fixture.RulesDirectory), Is.EqualTo(blocker));
-        var persisted = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
+        var persisted = await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default);
         Assert.That(persisted!.Conversation!.Messages.Any(message => message.Role    == "User" &&
                                                                      message.Content == "hello"), Is.True);
     }
@@ -152,7 +152,7 @@ public sealed class DesktopLazySandboxTests
             }, default);
 
         var run = await session.SubmitAsync("approve after replacing the rules directory").WaitAsync(Limit);
-        var persisted = await SessionStoreReader.ReadAsync(fixture.Store, session.Id, default);
+        var persisted = await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default);
         Assert.Multiple(() =>
         {
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));

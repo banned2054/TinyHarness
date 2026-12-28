@@ -12,6 +12,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.Services;
@@ -39,11 +40,12 @@ public sealed class DesktopStoreOrganizationTests
     private static string GroupKey(string projectId) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(projectId)));
 
-    private static async Task<Fixture> CreateAsync(bool migrated)
+    private static async Task<Fixture> CreateAsync(bool migrated, bool v3 = false)
     {
         var root    = Path.Combine(Path.GetTempPath(), "tinyharness-org-" + Guid.NewGuid().ToString("N"));
         var fixture = new Fixture
         {
+            V3 = v3,
             Root    = root,
             First   = Path.Combine(root, "work"),
             Store   = Path.Combine(root, "sessions"),
@@ -66,14 +68,25 @@ public sealed class DesktopStoreOrganizationTests
             Settings = new UserConfigSettings { SessionStoreDirectory = fixture.Store }
         }, CancellationToken.None);
 
-        // 旧文件来源：项目目录册与两个归属会话日志（迁移前以旧文件为准）。
-        var project = await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(fixture.Store), fixture.First, null,
+        // 两种存储均创建一个项目及两个归属会话。
+        var db = v3 ? await DesktopSessionHistory.DatabaseAsync(fixture.Store) : null;
+        var project = db is not null
+            ? await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(db, fixture.First, null, CancellationToken.None)
+            : await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(fixture.Store), fixture.First, null,
                                                           CancellationToken.None);
         fixture.ProjectId = project.Id;
         for (var index = 0; index < 2; index++)
         {
             var session = new ChatSession(Guid.NewGuid().ToString("N"), fixture.First, Identity, null, project.Id,
                                           SessionProjectAssignmentState.Project);
+            if (db is not null)
+            {
+                await DesktopSessionHistory.CommitAsync(fixture.Store, session);
+                await SessionStoreRuntimeOrganization.TryInitializeProjectPlacementAsync(
+                    db, session.Id, project.Id, CancellationToken.None);
+                fixture.SessionIds.Add(session.Id);
+                continue;
+            }
             using var writer = new SessionStoreWriter(fixture.Store, session.Id);
             await writer.CommitAsync(session,
                                      new ConversationContext(new ContextOptions()),
@@ -94,14 +107,20 @@ public sealed class DesktopStoreOrganizationTests
                 new
                 {
                     storeDirectory      = fixture.Store,
-                    manualProjectOrder  = new[] { project.Id },
-                    manualSessionOrder  = fixture.SessionIds.ToArray(),
-                    collapsedGroupKeys  = new[] { collapsedKey }
+                    manualProjectOrder  = v3 ? Array.Empty<string>() : new[] { project.Id },
+                    manualSessionOrder  = v3 ? Array.Empty<string>() : fixture.SessionIds.ToArray(),
+                    collapsedGroupKeys  = v3 ? Array.Empty<string>() : new[] { collapsedKey }
                 }
             }
         }), CancellationToken.None);
 
-        if (migrated)
+        if (db is not null)
+            await SessionStoreRuntimeOrganization.MutateOrganizationStateAsync(db, state => state with
+            {
+                ManualProjectOrder = [project.Id], ManualSessionOrder = fixture.SessionIds.ToArray(),
+                CollapsedGroupKeys = [collapsedKey]
+            }, CancellationToken.None);
+        else if (migrated)
             await SessionStoreMigration.MigrateAsync(new SessionStoreMigrationOptions(fixture.Store)
             {
                 SidebarPreferencesPath = fixture.Sidebar
@@ -109,10 +128,11 @@ public sealed class DesktopStoreOrganizationTests
         return fixture;
     }
 
-    [Test]
-    public async Task MigratedStore_ReadsCollapsedStateFromBusinessDatabase()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task MigratedStore_ReadsCollapsedStateFromBusinessDatabase(bool v3)
     {
-        var fixture = await CreateAsync(migrated : true);
+        var fixture = await CreateAsync(migrated : true, v3 : v3);
         try
         {
             await using var model = fixture.Window();
@@ -134,10 +154,11 @@ public sealed class DesktopStoreOrganizationTests
         }
     }
 
-    [Test]
-    public async Task MigratedStore_ToggleCollapseWritesBusinessDatabaseNotDesktopFile()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task MigratedStore_ToggleCollapseWritesBusinessDatabaseNotDesktopFile(bool v3)
     {
-        var fixture = await CreateAsync(migrated : true);
+        var fixture = await CreateAsync(migrated : true, v3 : v3);
         try
         {
             await using var model = fixture.Window();
@@ -149,7 +170,10 @@ public sealed class DesktopStoreOrganizationTests
             var key = GroupKey(fixture.ProjectId);
             await WaitUntilAsync(async () =>
             {
-                var state = await SessionStoreOrganizationStore.LoadAsync(fixture.Store, CancellationToken.None);
+                var state = v3
+                    ? await SessionStoreRuntimeOrganization.LoadOrganizationStateAsync(
+                        await DesktopSessionHistory.DatabaseAsync(fixture.Store), CancellationToken.None)
+                    : await SessionStoreOrganizationStore.LoadAsync(fixture.Store, CancellationToken.None);
                 return !state.CollapsedGroupKeys.Contains(key, StringComparer.Ordinal);
             }, "折叠状态未写入业务库。");
 
@@ -210,6 +234,7 @@ public sealed class DesktopStoreOrganizationTests
 
     private sealed class Fixture : IDisposable
     {
+        public bool V3 { get; init; }
         public required string Root    { get; init; }
         public required string First   { get; init; }
         public required string Store   { get; init; }
@@ -221,12 +246,12 @@ public sealed class DesktopStoreOrganizationTests
         public MainWindowViewModel Window() => new(new DesktopSessionFactory((_, _) =>
                                                                                 throw new InvalidOperationException(
                                                                                     "Tests must not invoke the model."),
-                                                                            new Credentials(), Config), Config,
+                                                                            new Credentials(), Config) { UseLegacyStoreForTests = !V3 }, Config,
                                                    action =>
                                                    {
                                                        action();
                                                        return ValueTask.CompletedTask;
-                                                   });
+                                                   }) { UseLegacyStoreForTests = !V3 };
 
         public void Dispose()
         {

@@ -157,6 +157,7 @@ public sealed class DesktopHistoryBudgetRegressionTests
             var page = new SessionViewModel(manager, new DesktopSessionFactory(), root, sessionId, root)
             {
                 IsSelected = true,
+                UseLegacyCatalogForTests = true,
                 TestHistoryBudget = HistoryBudget.Default with { FullTimelineRecords = 10, WindowRecords = 10 }
             };
             page.ApplyLiveEvent(new DesktopEvent("state", "run", "running"));
@@ -199,6 +200,7 @@ public sealed class DesktopHistoryBudgetRegressionTests
             var gapPage = new SessionViewModel(manager, new DesktopSessionFactory(), root, sessionId, root)
             {
                 IsSelected = true,
+                UseLegacyCatalogForTests = true,
                 TestHistoryBudget = HistoryBudget.Default with { FullTimelineRecords = 10, WindowRecords = 20 }
             };
             gapPage.ApplyLiveEvent(new DesktopEvent("state", "run", "running"));

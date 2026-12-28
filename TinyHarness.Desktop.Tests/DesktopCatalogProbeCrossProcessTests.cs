@@ -119,7 +119,7 @@ public sealed class DesktopCatalogProbeCrossProcessTests
         {
             action();
             return ValueTask.CompletedTask;
-        });
+        }) { UseLegacyStoreForTests = true };
 
         public static async Task<CatalogProbeFixture> CreateAsync()
         {

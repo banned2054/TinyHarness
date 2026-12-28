@@ -430,7 +430,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.Factory, fixture.First);
+        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "turn 1 prompt";
@@ -509,7 +509,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.Factory, fixture.First);
+        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
         page.IsSelected = true;
 
         // 1-3. 首轮发送，等待正式用户历史实时确认并进入时间线。
@@ -534,7 +534,7 @@ public sealed partial class DesktopLiveFeedbackTests
         page.IsSelected = false;
         for (var index = 0; index < 4; index++)
         {
-            var decoy = Page(manager, fixture.Factory, fixture.First);
+            var decoy = Page(manager, fixture.LegacyFactory, fixture.First);
             decoy.IsSelected = true;
             decoy.IsSelected = false;
         }
@@ -722,7 +722,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.Factory, fixture.First);
+        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "继续";
@@ -802,7 +802,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.Factory, fixture.First);
+        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "继续";
@@ -870,7 +870,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.Factory, fixture.First);
+        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "继续";
@@ -1269,7 +1269,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    });
+                                    }) { UseLegacyCatalogForTests = true };
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
         page.IsSelected = true;
@@ -1357,7 +1357,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                               {
                                                   action();
                                                   return ValueTask.CompletedTask;
-                                              });
+                                              }) { UseLegacyCatalogForTests = true };
             typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                     .SetValue(budgetPage, new DesktopSession(realBudgetHost, approvals));
             budgetPage.IsSelected = true;
@@ -1577,6 +1577,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         return ValueTask.CompletedTask;
                                     })
         {
+            UseLegacyCatalogForTests = true,
             TestTimeProvider = clock
         };
         page.PropertyChanged += (_, args) =>
@@ -1753,6 +1754,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         return ValueTask.CompletedTask;
                                     })
         {
+            UseLegacyCatalogForTests = true,
             TestTimeProvider = clock
         };
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!

@@ -50,7 +50,7 @@ public sealed class DesktopHistoryLifecycleTests
         var release = Signal();
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(entered, finish),
-                                                              new Credentials(), fixture.Config), fixture, seed.SessionId);
+                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, seed.SessionId);
         await page.EnsureMetadataLoadedAsync();
         page.CatalogForTests!.TestPageGate = async _ =>
         {
@@ -93,7 +93,7 @@ public sealed class DesktopHistoryLifecycleTests
         var seed = await fixture.SeedPagedSessionAsync(Notes(3));
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config), fixture, seed.SessionId);
+                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, seed.SessionId);
         await page.EnsureMetadataLoadedAsync();
         var calls = 0;
         page.CatalogForTests!.TestPageGate = _ => ++calls == 1
@@ -116,7 +116,7 @@ public sealed class DesktopHistoryLifecycleTests
         var id = operation == "migration" ? await fixture.CreateLegacySessionAsync(seed.SessionId) : seed.SessionId;
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config), fixture, id);
+                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, id);
         await page.EnsureMetadataLoadedAsync();
         await page.MetadataConfigCompletion.WaitAsync(Limit);
         var blocked = Signal();
@@ -165,7 +165,7 @@ public sealed class DesktopHistoryLifecycleTests
         var finish = Signal();
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(entered, finish),
-                                                              new Credentials(), fixture.Config), fixture, legacyId);
+                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, legacyId);
         await page.EnsureHistoryLoadedAsync();
         Assert.That(page.PermissionMigrationPending, Is.True);
         await page.MetadataConfigCompletion.WaitAsync(Limit);
@@ -206,7 +206,7 @@ public sealed class DesktopHistoryLifecycleTests
         var       entered = Signal();
         var       finish  = Signal();
         var factory = new DesktopSessionFactory((_, _) => new ScriptedModel(entered, finish), new Credentials(),
-                                                fixture.Config);
+                                                fixture.Config) { UseLegacyStoreForTests = true };
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, factory, fixture, id);
         await page.EnsureMetadataLoadedAsync();
@@ -313,7 +313,7 @@ public sealed class DesktopHistoryLifecycleTests
         var id      = (await fixture.SeedPagedSessionAsync(Notes(205))).SessionId;
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config), fixture, id);
+                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, id);
         await page.EnsureMetadataLoadedAsync();
         var release = Signal();
         var blocked = Signal();
@@ -391,7 +391,7 @@ public sealed class DesktopHistoryLifecycleTests
             separateBatches : true)).SessionId;
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config), fixture, id);
+                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, id);
         await page.LoadHistoryAsync();
         var finals = page.Items.OfType<MessageItemViewModel>()
                          .Where(item => item.IsAssistantMessage && item.Content is "first" or "last").ToArray();
@@ -497,6 +497,7 @@ public sealed class DesktopHistoryLifecycleTests
             return ValueTask.CompletedTask;
         })
     {
+        UseLegacyCatalogForTests = true,
         ModelOptions = [new ModelChoice("offline", "offline")]
     };
 

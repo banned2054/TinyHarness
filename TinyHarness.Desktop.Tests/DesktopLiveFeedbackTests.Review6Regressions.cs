@@ -86,7 +86,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                               {
                                                   action();
                                                   return ValueTask.CompletedTask;
-                                              });
+                                              }) { UseLegacyCatalogForTests = true };
         controlled.IsSelected = true;
         await controlled.EnsureMetadataLoadedAsync();
         controlled.CatalogForTests!.TestPageGate = async ct =>
@@ -210,7 +210,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        });
+                                        }) { UseLegacyCatalogForTests = true };
         page.IsSelected = true;
         await page.EnsureMetadataLoadedAsync();
         page.CatalogForTests!.TestPageGate = async ct =>
@@ -405,7 +405,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        });
+                                        }) { UseLegacyCatalogForTests = true };
         page.IsSelected = true;
         await page.EnsureMetadataLoadedAsync();
 
@@ -451,7 +451,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                          {
                                              action();
                                              return ValueTask.CompletedTask;
-                                         });
+                                         }) { UseLegacyCatalogForTests = true };
         page2.IsSelected = true;
         await page2.EnsureMetadataLoadedAsync();
         var freshEntered = Signal();
@@ -572,7 +572,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    });
+                                    }) { UseLegacyCatalogForTests = true };
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
         page.IsSelected = true;

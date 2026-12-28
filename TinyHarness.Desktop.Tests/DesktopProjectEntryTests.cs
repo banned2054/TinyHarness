@@ -13,6 +13,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
@@ -57,7 +58,7 @@ public sealed class DesktopProjectEntryTests
         };
         await File.WriteAllTextAsync(sidebarPath, JsonSerializer.Serialize(legacy), CancellationToken.None);
 
-        await using (var model = fixture.Window())
+        await using (var model = fixture.Window(legacy : true))
         {
             await model.InitializeAsync();
 
@@ -86,7 +87,7 @@ public sealed class DesktopProjectEntryTests
             await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
         }
 
-        await using var model = fixture.Window();
+        await using var model = fixture.Window(legacy : true);
         await model.InitializeProjectsAsync();
         var first = await SessionStoreReader.ListAsync(fixture.Store, CancellationToken.None);
         Assert.That(first.Count(entry => entry.Session!.ProjectId is not null), Is.EqualTo(100));
@@ -162,7 +163,7 @@ public sealed class DesktopProjectEntryTests
             await page.SendAsync();
             await page.Completion;
             id = page.Id!;
-            var stored = await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None);
+            var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, id, CancellationToken.None);
             Assert.That(stored!.ProjectId, Is.EqualTo(projectId));
             Assert.That(stored.WorkspaceRoot, Is.EqualTo(fixture.First));
         }
@@ -198,11 +199,11 @@ public sealed class DesktopProjectEntryTests
         Assert.That(blank.WorkspaceRoot, Is.EqualTo(fixture.Second));
         Assert.That(blank.LastActivityUtc, Is.EqualTo(activity));
         Assert.That(fixture.Credentials.Reads, Is.Zero);
-        var saved = await ProjectStore.LoadAsync(ProjectStore.FilePath(fixture.Store), CancellationToken.None);
+        var saved = await SessionStoreRuntimeOrganization.LoadProjectsAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), CancellationToken.None);
         Assert.That(saved.Projects.Single(project => project.Id == secondGroup.Project.Id).Name,
                     Is.EqualTo("renamed"));
-        await ProjectStore.RenameAsync(ProjectStore.FilePath(fixture.Store), secondGroup.Project!.Id, "external",
-                                       secondGroup.Project.Revision);
+        await SessionStoreRuntimeOrganization.RenameProjectAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), secondGroup.Project!.Id, "external",
+                                       secondGroup.Project.Revision, null, CancellationToken.None);
         secondGroup.EditedName = "stale";
         await Assert.ThrowsAsync<ProjectStoreException>(() => model.RenameProjectAsync(secondGroup));
     }
@@ -221,7 +222,7 @@ public sealed class DesktopProjectEntryTests
 
         var             path     = Path.Combine(fixture.Store, session.Id + SessionStoreWriter.LogFileSuffix);
         var             original = await File.ReadAllBytesAsync(path);
-        await using var model    = fixture.Window();
+        await using var model    = fixture.Window(legacy : true);
         await model.InitializeAsync();
         var page = model.Sessions.Single(item => item.Id == session.Id);
         model.SelectedSession = page;
@@ -244,7 +245,7 @@ public sealed class DesktopProjectEntryTests
     public async Task DamagedCatalogPreservesDraftAndMissingProjectHistoryRemainsReadable()
     {
         var fixture = await Fixture.CreateAsync();
-        await using (var model = fixture.Window())
+        await using (var model = fixture.Window(legacy : true))
         {
             await model.OpenProjectAsync(fixture.First);
             var page = model.SelectedSession!;
@@ -254,7 +255,7 @@ public sealed class DesktopProjectEntryTests
         }
 
         await File.WriteAllTextAsync(ProjectStore.FilePath(fixture.Store), "damaged");
-        await using var restarted = fixture.Window();
+        await using var restarted = fixture.Window(legacy : true);
         await restarted.InitializeAsync();
         var historical = restarted.Sessions.Single(page => page.Id is not null);
         await historical.EnsureHistoryLoadedAsync();
@@ -270,7 +271,7 @@ public sealed class DesktopProjectEntryTests
     public async Task FactoryRejectsChangedStoreAndProjectWithoutSendingModelRequests()
     {
         var fixture = await Fixture.CreateAsync();
-        var project = await SessionProjectBinding.GetProjectAsync(fixture.Store, fixture.First, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), fixture.First, null, CancellationToken.None);
         await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Factory.OpenAsync(
                                                              new DesktopSessionRequest(fixture.Second)
                                                                  { ProjectId = project.Id },
@@ -291,7 +292,7 @@ public sealed class DesktopProjectEntryTests
         await using var model   = fixture.Window();
         await model.OpenProjectAsync(fixture.First);
         var page = model.SelectedSession!;
-        await SessionProjectBinding.GetProjectAsync(fixture.Store, fixture.Second, CancellationToken.None);
+        await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), fixture.Second, null, CancellationToken.None);
         await model.InitializeAsync();
         var target = model.Projects.Single(group => group.Project?.PrimaryRoot == fixture.Second);
 
@@ -319,7 +320,7 @@ public sealed class DesktopProjectEntryTests
     {
         var             fixture   = await Fixture.CreateAsync();
         var             sessionId = await CommitLegacySessionWithHistoryAsync(fixture.Store, fixture.First);
-        await using var model     = fixture.Window();
+        await using var model     = fixture.Window(legacy : true);
         await model.InitializeAsync();
         var page     = model.Sessions.Single(item => item.Id == sessionId);
         var activity = page.LastActivityUtc;
@@ -377,10 +378,10 @@ public sealed class DesktopProjectEntryTests
         await blank.SendAsync();
         await blank.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(blank.Id, Is.Not.Null);
-        Assert.That(Directory.GetFiles(secondStore, "*" + SessionStoreWriter.LogFileSuffix).Length, Is.EqualTo(1));
+        Assert.That((await DesktopSessionHistory.SessionIdsAsync(secondStore)).Length, Is.EqualTo(1));
         Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty,
                     "旧 store 不得落新会话日志。");
-        var stored = await SessionStoreReader.ReadAsync(secondStore, blank.Id!, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(secondStore, blank.Id!, CancellationToken.None);
         Assert.That(stored!.ProjectId, Is.Null, "首发不得重新建立旧 store 的项目归属。");
         Assert.That(stored.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject));
         Assert.That(File.Exists(ProjectStore.FilePath(secondStore)), Is.False);
@@ -400,7 +401,7 @@ public sealed class DesktopProjectEntryTests
         await model.SelectConversationProjectAsync(blank, null);
 
         Directory.CreateDirectory(secondStore);
-        await SessionProjectBinding.GetProjectAsync(secondStore, fixture.First, CancellationToken.None);
+        await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(await DesktopSessionHistory.DatabaseAsync(secondStore), fixture.First, null, CancellationToken.None);
         var user = await UserConfigStore.LoadAsync(fixture.Config, CancellationToken.None);
         await UserConfigStore.SaveAsync(fixture.Config, user with
         {
@@ -477,17 +478,19 @@ public sealed class DesktopProjectEntryTests
         public          TaskCompletionSource? Entered     { get; set; }
         public          TaskCompletionSource? Release     { get; set; }
 
-        public DesktopSessionFactory Factory => new((_, _) =>
+        public DesktopSessionFactory Factory => CreateFactory(false);
+
+        private DesktopSessionFactory CreateFactory(bool legacy) => new((_, _) =>
         {
             Models++;
             return new Model(Entered, Release);
-        }, Credentials, Config);
+        }, Credentials, Config) { UseLegacyStoreForTests = legacy };
 
-        public MainWindowViewModel Window() => new(Factory, Config, action =>
+        public MainWindowViewModel Window(bool legacy = false) => new(CreateFactory(legacy), Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        });
+        }) { UseLegacyStoreForTests = legacy };
 
         public static async Task<Fixture> CreateAsync()
         {

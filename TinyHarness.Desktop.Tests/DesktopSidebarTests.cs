@@ -7,6 +7,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
@@ -171,11 +172,11 @@ public sealed class DesktopSidebarTests
         await WaitUntilAsync(() => !model.IsProjectRenameOpen);
         Assert.That(model.IsProjectRenameOpen, Is.False);
         Assert.That(group.Name, Is.EqualTo("sidebar renamed"));
-        var saved = await ProjectStore.LoadAsync(ProjectStore.FilePath(fixture.Store), CancellationToken.None);
+        var saved = await SessionStoreRuntimeOrganization.LoadProjectsAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), CancellationToken.None);
         Assert.That(saved.Projects.Single(item => item.Id == group.Project!.Id).Name, Is.EqualTo("sidebar renamed"));
 
-        await ProjectStore.RenameAsync(ProjectStore.FilePath(fixture.Store), group.Project!.Id, "external",
-                                       group.Project.Revision);
+        await SessionStoreRuntimeOrganization.RenameProjectAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), group.Project!.Id, "external",
+                                       group.Project.Revision, null, CancellationToken.None);
         model.OpenProjectRenameCommand.Execute(group);
         Assert.That(model.ProjectRenameDraftText, Is.EqualTo("sidebar renamed"));
         model.ProjectRenameDraftText = "stale confirm";
@@ -192,7 +193,7 @@ public sealed class DesktopSidebarTests
     public async Task ProjectRenameInFlightSuccessDoesNotCloseOrClearAnotherProjectsPopup()
     {
         var             fixture = await SidebarFixture.CreateAsync();
-        await using var model   = fixture.Window();
+        await using var model   = fixture.Window(legacy : true);
         await model.OpenProjectAsync(fixture.First);
         await model.OpenProjectAsync(fixture.Second);
         var firstGroup = model.Projects.Single(group => group.Project is not null &&
@@ -237,7 +238,7 @@ public sealed class DesktopSidebarTests
     public async Task ProjectRenameInFlightFailureDoesNotWriteErrorIntoAnotherProjectsPopup()
     {
         var             fixture = await SidebarFixture.CreateAsync();
-        await using var model   = fixture.Window();
+        await using var model   = fixture.Window(legacy : true);
         await model.OpenProjectAsync(fixture.First);
         await model.OpenProjectAsync(fixture.Second);
         var firstGroup = model.Projects.Single(group => group.Project is not null &&
@@ -295,17 +296,19 @@ public sealed class DesktopSidebarTests
         public          Credentials Credentials { get; } = new();
         public          int         Models      { get; private set; }
 
-        public DesktopSessionFactory Factory => new((_, _) =>
+        public DesktopSessionFactory Factory => CreateFactory(false);
+
+        private DesktopSessionFactory CreateFactory(bool legacy) => new((_, _) =>
         {
             Models++;
             return new Model();
-        }, Credentials, Config);
+        }, Credentials, Config) { UseLegacyStoreForTests = legacy };
 
-        public MainWindowViewModel Window() => new(Factory, Config, action =>
+        public MainWindowViewModel Window(bool legacy = false) => new(CreateFactory(legacy), Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        });
+        }) { UseLegacyStoreForTests = legacy };
 
         public static async Task<SidebarFixture> CreateAsync()
         {

@@ -1,3 +1,4 @@
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using NUnit.Framework;
 using System.Runtime.CompilerServices;
 using System.Xml.Linq;
@@ -149,8 +150,9 @@ public sealed class DesktopWorkItemsPanelTests
         Assert.That(session.IsWorkItemsHeaderSpinnerActive, Is.False);
     }
 
-    [Test]
-    public async Task WorkItemToolUpdatesCollapsedPanelBeforeRunCompletes()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task WorkItemToolUpdatesCollapsedPanelBeforeRunCompletes(bool legacy)
     {
         using var temp = new TestTempDir();
         await using var manager = new DesktopSessionManager();
@@ -166,15 +168,19 @@ public sealed class DesktopWorkItemsPanelTests
             vm!.ApplyLiveEvent(update);
             return ValueTask.CompletedTask;
         }, new Dictionary<string, string>(), false);
+        await using var content = legacy ? null : new SessionContentIncrementalStore(
+            await DesktopSessionHistory.DatabaseAsync(temp.Root));
         var host = new ChatSessionHost(temp.Root, Identity, options, model, new ToolRegistry([]), "offline",
                                        approver : approvals, events : sink,
-                                       sessionWriterFactory : id => new SessionStoreWriter(temp.Root, id));
+                                       sessionWriterFactory : id => content is null
+                                           ? new SessionStoreWriter(temp.Root, id)
+                                           : SessionContentIsolatedRuntime.CreateLockedWriter(content, id));
         var session = await manager.OpenAsync(null, _ => Task.FromResult(new DesktopSession(host, approvals)));
         vm = new SessionViewModel(manager, new DesktopSessionFactory(), temp.Root, session.Id, dispatch : action =>
         {
             action();
             return ValueTask.CompletedTask;
-        }) { Draft = "plan work", IsWorkItemsExpanded = false };
+        }) { UseLegacyCatalogForTests = legacy, Draft = "plan work", IsWorkItemsExpanded = false };
 
         var updated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         vm.PropertyChanged += (_, args) =>
@@ -229,8 +235,9 @@ public sealed class DesktopWorkItemsPanelTests
         }
     }
 
-    [Test]
-    public async Task LoadHistoryRestoresPersistedWorkItemsFromCatalogMetadata()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task LoadHistoryRestoresPersistedWorkItemsFromCatalogMetadata(bool legacy)
     {
         using var temp       = new TestTempDir();
         await using var manager    = new DesktopSessionManager();
@@ -269,8 +276,12 @@ public sealed class DesktopWorkItemsPanelTests
             Model = "offline", MaxAgentSteps = 10, DefaultToolTimeoutSeconds = 30, EnableWorkItems = true
         };
         string sessionId;
+        await using var content = legacy ? null : new SessionContentIncrementalStore(
+            await DesktopSessionHistory.DatabaseAsync(store));
         using (var host = new ChatSessionHost(work, Identity, options, model, new ToolRegistry([]), "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store, id)))
+                                              sessionWriterFactory : id => content is null
+                                                  ? new SessionStoreWriter(store, id)
+                                                  : SessionContentIsolatedRuntime.CreateLockedWriter(content, id)))
         {
             var run = await host.SubmitTurnAsync("plan work", CancellationToken.None);
             Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed), run.Result?.Error);
@@ -284,7 +295,7 @@ public sealed class DesktopWorkItemsPanelTests
                                       {
                                           action();
                                           return ValueTask.CompletedTask;
-                                      });
+                                      }) { UseLegacyCatalogForTests = legacy };
         await vm.LoadHistoryAsync();
 
         Assert.That(vm.HasWorkItems, Is.True);

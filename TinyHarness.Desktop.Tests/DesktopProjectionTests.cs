@@ -135,7 +135,7 @@ public sealed class DesktopProjectionTests
         Assert.That(page.Draft, Is.Empty);
         finish.SetResult();
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
-        var saved = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var saved = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         Assert.That(saved!.Turns, Has.Count.EqualTo(1));
         Assert.That(saved.Amendments, Has.Count.EqualTo(1));
         Assert.That(saved.Amendments[0].Text, Is.EqualTo("additional constraint"));
@@ -236,7 +236,11 @@ public sealed class DesktopProjectionTests
                                           });
         // M4：一次调用按当前需求补齐完整轻量时间线，不再手动翻页。
         // M4: one call fills the complete lightweight timeline for the current demand; no manual paging.
+        browse.IsSelected = true;
         await browse.LoadHistoryAsync();
+        browse.UpdateViewport(new TimelineViewport(400, 0, 5000, null, null));
+        await browse.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+        await LoadVisibleReasoningAsync(browse);
 
         Assert.That(browse.Items.OfType<ProcessGroupItemViewModel>().Count(), Is.EqualTo(2));
         Assert.That(browse.Items.OfType<ProcessGroupItemViewModel>().Count(group => group.HasRunModelLabel),
@@ -357,7 +361,11 @@ public sealed class DesktopProjectionTests
                                               action();
                                               return ValueTask.CompletedTask;
                                           });
+        browse.IsSelected = true;
         await browse.LoadHistoryAsync();
+        browse.UpdateViewport(new TimelineViewport(400, 0, 5000, null, null));
+        await browse.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+        await LoadVisibleReasoningAsync(browse);
         var reloaded = browse.Items.OfType<MessageItemViewModel>().Last(message => message.IsAssistantMessage);
         Assert.That(reloaded.HasReasoning, Is.True);
         Assert.That(reloaded.HasVisibleReasoning, Is.False);
@@ -491,7 +499,11 @@ public sealed class DesktopProjectionTests
                                               action();
                                               return ValueTask.CompletedTask;
                                           });
+        browse.IsSelected = true;
         await browse.LoadHistoryAsync();
+        browse.UpdateViewport(new TimelineViewport(400, 0, 5000, null, null));
+        await browse.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
+        await LoadVisibleReasoningAsync(browse);
         Assert.That(browse.Items.OfType<MessageItemViewModel>().Where(item => item.IsAssistantMessage)
                           .Select(item => item.Content), Is.EqualTo(expected));
         if (!cancel)
@@ -619,7 +631,7 @@ public sealed class DesktopProjectionTests
         Assert.Throws<InvalidOperationException>(() => page.WorkspaceRoot = fixture.Second);
         finish.SetResult();
         await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
-        var saved = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var saved = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         Assert.That(saved!.WorkspaceRoot, Is.EqualTo(fixture.First));
     }
 
@@ -908,7 +920,7 @@ public sealed class DesktopProjectionTests
         {
             clients.Add(config.Model);
             return new Model(Signal(), Signal(), "unused", observed : _ => requests++);
-        }, new Credentials(), fixture.Config);
+        }, new Credentials(), fixture.Config) { UseLegacyStoreForTests = true };
         await using (var manager = new DesktopSessionManager())
         {
             var page = new SessionViewModel(manager, factory, fixture.First, id, fixture.Store,
@@ -916,7 +928,7 @@ public sealed class DesktopProjectionTests
                                             {
                                                 action();
                                                 return ValueTask.CompletedTask;
-                                            });
+                                            }) { UseLegacyCatalogForTests = true };
             await page.SelectModelAsync(new ModelChoice("deepseek", "deepseek-chat"), null);
             Assert.That(page.Id, Is.EqualTo(id));
             Assert.That(page.Draft, Is.Empty);
@@ -970,7 +982,7 @@ public sealed class DesktopProjectionTests
         var requests = new List<ChatCompletionRequest>();
         var factory = new DesktopSessionFactory((_, _) => new Model(Signal(), finish, "continued",
                                                                     observed : requests.Add),
-                                                new Credentials(), fixture.Config);
+                                                new Credentials(), fixture.Config) { UseLegacyStoreForTests = true };
         await using var session = await factory.OpenAsync(new DesktopSessionRequest(fixture.First, SessionId : id),
                                                           _ => ValueTask.CompletedTask,
                                                           _ => ValueTask.CompletedTask, CancellationToken.None);
@@ -1047,7 +1059,7 @@ public sealed class DesktopProjectionTests
         Assert.That(history.Draft, Is.EqualTo("preserved"));
         Assert.That(history.Notice, Is.Empty);
         Assert.That(history.CurrentModelNameText, Is.EqualTo("new"));
-        var stored = await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None);
+        var stored = await DesktopSessionHistory.ReadAsync(fixture.Store, id, CancellationToken.None);
         Assert.That(stored!.Turns, Has.Count.EqualTo(1));
         Assert.That(stored.ModelSelection!.Model.ModelId, Is.EqualTo("new"));
         await history.SendAsync();
@@ -1164,7 +1176,7 @@ public sealed class DesktopProjectionTests
         await page.SendAsync();
         await page.Completion;
         var id     = page.Id!;
-        var before = await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None);
+        var before = await DesktopSessionHistory.ReadAsync(fixture.Store, id, CancellationToken.None);
         var model  = user.Profiles[0].Models[0];
         var updated = change switch
         {
@@ -1219,7 +1231,7 @@ public sealed class DesktopProjectionTests
                     Is.EqualTo(change == "effort" ? ModelReasoningEffort.Low : ModelReasoningEffort.High));
         Assert.That(requests[1].Request.Messages.Select(message => message.Content),
                     Does.Contain("first").And.Contain("answer"));
-        var saved = await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None);
+        var saved = await DesktopSessionHistory.ReadAsync(fixture.Store, id, CancellationToken.None);
         Assert.That(saved!.Turns, Has.Count.EqualTo(2));
         Assert.That(saved.ModelSelection!.Context!.ContextWindowTokens,
                     Is.EqualTo(updated.Models[0].ContextWindowTokens));
@@ -1239,7 +1251,7 @@ public sealed class DesktopProjectionTests
         page.Draft = "third";
         await page.SendAsync();
         await page.Completion;
-        var unchanged = await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None);
+        var unchanged = await DesktopSessionHistory.ReadAsync(fixture.Store, id, CancellationToken.None);
         Assert.That(unchanged!.ModelSelection!.Revision, Is.EqualTo(revision));
         Assert.That(clients, Is.EqualTo(clientCount));
     }
@@ -1294,7 +1306,7 @@ public sealed class DesktopProjectionTests
         Assert.That(page.Draft, Is.EqualTo("must stay"));
         Assert.That(page.Notice, Does.Contain("重新选择"));
         Assert.That(requests, Is.EqualTo(1));
-        var saved = await SessionStoreReader.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
+        var saved = await DesktopSessionHistory.ReadAsync(fixture.Store, page.Id!, CancellationToken.None);
         Assert.That(saved!.Turns, Has.Count.EqualTo(1));
     }
 
@@ -1447,7 +1459,7 @@ public sealed class DesktopProjectionTests
         var requests = new List<ChatCompletionRequest>();
         var factory =
             new DesktopSessionFactory((_, _) => new Model(Signal(), Signal(), "unused", observed : requests.Add),
-                                      new Credentials(), fixture.Config);
+                                      new Credentials(), fixture.Config) { UseLegacyStoreForTests = true };
         for (var attempt = 0; attempt < 2; attempt++)
         {
             await using var session = await factory.OpenAsync(
@@ -1479,7 +1491,7 @@ public sealed class DesktopProjectionTests
         var requests = new List<ChatCompletionRequest>();
         var factory =
             new DesktopSessionFactory((_, _) => new Model(Signal(), finish, "continued", observed : requests.Add),
-                                      new Credentials(), fixture.Config);
+                                      new Credentials(), fixture.Config) { UseLegacyStoreForTests = true };
         await using (var session = await factory.OpenAsync(
                                                            new DesktopSessionRequest(fixture.First, SessionId : id,
                                                                Reselect : reselect),
@@ -1504,13 +1516,25 @@ public sealed class DesktopProjectionTests
         Assert.That(saved.Conversation!.Messages[0].Content, Is.EqualTo(oldPrompt));
     }
 
+    private static async Task LoadVisibleReasoningAsync(SessionViewModel page)
+    {
+        var messages = page.Items.OfType<ProcessGroupItemViewModel>().SelectMany(group => group.Items)
+                           .OfType<MessageItemViewModel>().Where(item => item.HasReasoning).ToArray();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        foreach (var message in messages)
+        {
+            if (!message.IsReasoningExpanded) message.ToggleReasoningCommand.Execute(null);
+            while (message.Reasoning is null) await Task.Delay(10, limit.Token);
+        }
+    }
+
     private static async Task<string> CreateLegacySessionAsync(Fixture fixture, string? legacyMode = null,
                                                                string? systemPrompt = null)
     {
         var finish = Signal();
         finish.SetResult();
         var factory = new DesktopSessionFactory((_, _) => new Model(Signal(), finish, "legacy answer"),
-                                                new Credentials(), fixture.Config);
+                                                new Credentials(), fixture.Config) { UseLegacyStoreForTests = true };
         string seedId;
         await using (var seed = await factory.OpenAsync(new DesktopSessionRequest(fixture.First),
                                                         _ => ValueTask.CompletedTask,

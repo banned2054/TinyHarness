@@ -104,7 +104,7 @@ public sealed class DesktopSdkCancellationTests
         Assert.That(stream.ReadCancelled, Is.True);
         Assert.That(stream.ResponseDisposed, Is.True);
         Assert.That(handler.Requests, Is.EqualTo(1), "取消和超时均不得悄悄重试。 ");
-        var saved = await SessionStoreReader.ReadAsync(store, page.Id!, CancellationToken.None);
+        var saved = await DesktopSessionHistory.ReadAsync(store, page.Id!, CancellationToken.None);
         Assert.That(saved!.Turns.Single().Runs.Single().Status, Is.EqualTo(expected));
         if (action == "budget")
             Assert.That(saved.Turns.Single().Runs.Single().Budget!.LimitReason, Is.EqualTo("wall-clock"));

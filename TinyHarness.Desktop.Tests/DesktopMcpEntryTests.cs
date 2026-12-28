@@ -190,7 +190,7 @@ public sealed class DesktopMcpEntryTests
         AssertModelSchema(model.Requests[2], McpHostEntryFixture.CurrentTool);
 
         // 读回 Runtime 写入的历史，由正常工具卡投影处理，包含失败和恢复后的来源。
-        var history = await new SessionHistoryReader().ReadPageAsync(fixture.SessionStore, sessionId, 50, null, token);
+        var history = await DesktopSessionHistory.WindowAsync(fixture.SessionStore, sessionId, token);
         await using var manager = new DesktopSessionManager();
         var page = new SessionViewModel(manager, factory, fixture.Workspace, sessionId);
         foreach (var item in history.Items) page.ApplyHistory(item);
@@ -250,7 +250,7 @@ public sealed class DesktopMcpEntryTests
         Assert.That(definition.Parameters["properties"]?["query"]?["type"]?.GetValue<string>(), Is.EqualTo("string"));
         var resultMessage = scripted.Requests[1].Messages.Single(message => message.Role == ChatRole.Tool);
         Assert.That(resultMessage.Content, Does.Contain(preparationError));
-        var page = await new SessionHistoryReader().ReadPageAsync(fixture.SessionStore, sessionId, 50, null, token);
+        var page = await DesktopSessionHistory.WindowAsync(fixture.SessionStore, sessionId, token);
         var restoredItem = page.Items.Single(item => item.Kind == SessionHistoryKind.Tool);
 
         await using var manager = new DesktopSessionManager();

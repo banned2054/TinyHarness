@@ -87,7 +87,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        });
+                                        }) { UseLegacyCatalogForTests = true };
         page.IsSelected = true;
 
         // 模拟当前活动 Run 正在运行：首条含图消息已实时确认，两条同正文补充仍处于待确认占位（正式历史已落盘但尚未实时发布）。
@@ -237,7 +237,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        });
+                                        }) { UseLegacyCatalogForTests = true };
         page.IsSelected = true;
 
         // 模拟 run2 正在运行且 amend1 已挂载在时间线上，再经目录重载（不经 pending，验证已挂载消息也不会误删同正文其他正式 ID）。
@@ -325,7 +325,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(window.Items.All(item => item.IsProjectedInput), Is.True, "三条输入均无正式 history，全部应为未绑定投影。");
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.Factory, fixture.First);
+        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
         SetRunning(page);
         page.ApplyLiveEvent(new DesktopEvent("state", runId, "运行中"));
 
@@ -417,7 +417,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.Factory, fixture.First);
+        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
         page.IsSelected = true;
 
         // 启动活动 Run 并等待 Round 1 阻塞。

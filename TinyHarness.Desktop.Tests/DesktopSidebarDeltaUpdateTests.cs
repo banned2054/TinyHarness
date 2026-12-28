@@ -6,6 +6,7 @@ using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Desktop.ViewModels;
 
 namespace TinyHarness.Desktop.Tests;
@@ -45,7 +46,6 @@ public sealed class DesktopSidebarDeltaUpdateTests
         await WriteHostedSessionAsync(fixture.Store, fixture.Third, fixture.ThirdProjectId, 2,
                                                    CancellationToken.None);
         await CommitLegacySessionAsync(fixture.Store, fixture.Scratch, CancellationToken.None);
-        await fixture.ReconcileAsync();
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -88,13 +88,15 @@ public sealed class DesktopSidebarDeltaUpdateTests
     ///         converges the name and reuses the group instance.
     ///     </para>
     /// </summary>
-    [Test]
-    public async Task IndexLoopLightRefresh_AppliesSessionRowsWithoutCatalogReload()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task IndexLoopLightRefresh_AppliesSessionRowsWithoutCatalogReload(bool legacy)
     {
-        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-delta-");
-        await WriteHostedSessionAsync(fixture.Store, fixture.First, fixture.FirstProjectId, 0,
+        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-delta-", legacy);
+        await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 0,
                                                    CancellationToken.None);
-        await fixture.ReconcileAsync();
+
+        if (legacy) await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -103,15 +105,21 @@ public sealed class DesktopSidebarDeltaUpdateTests
         var oldName = group.Name;
 
         // 索引 bump：新增一份绑定日志并对账，只重建新增条目。
-        var newId = await WriteHostedSessionAsync(fixture.Store, fixture.First, fixture.FirstProjectId, 1,
+        var newId = await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 1,
                                                                CancellationToken.None);
-        var round = await new SessionIndexReconciler(new SessionIndexStore(fixture.Store))
-           .ReconcileAsync(CancellationToken.None);
-        Assert.That(round.Rebuilt, Is.EqualTo(1), "前置：对账只重建新增条目。");
+        if (legacy)
+        {
+            var round = await new SessionIndexReconciler(new SessionIndexStore(fixture.Store))
+               .ReconcileAsync(CancellationToken.None);
+            Assert.That(round.Rebuilt, Is.EqualTo(1), "前置：对账只重建新增条目。");
+        }
+        else
+            Assert.That(await DesktopSessionHistory.SessionIdsAsync(fixture.Store),
+                        Is.EquivalentTo(model.Sessions.Select(row => row.Id).Append(newId)));
 
         // 目录册改名只落文件：不经 monitor 应用，轻路径也不重读目录册。
         var renamed = await RenameProjectAsync(fixture.Store, fixture.FirstProjectId, "差量改名项目",
-                                               CancellationToken.None);
+                                               CancellationToken.None, legacy);
 
         await model.RefreshSessionListAsync(fixture.Store);
 
@@ -156,7 +164,6 @@ public sealed class DesktopSidebarDeltaUpdateTests
                                                    CancellationToken.None);
         await WriteHostedSessionAsync(fixture.Store, fixture.Third, fixture.ThirdProjectId, 2,
                                                    CancellationToken.None);
-        await fixture.ReconcileAsync();
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -172,14 +179,7 @@ public sealed class DesktopSidebarDeltaUpdateTests
         ]);
 
         // 只推进目标行的索引摘要活动时间；来源标记不变，权威日志不动。
-        var index  = new SessionIndexStore(fixture.Store);
-        var source = await index.GetRowAsync(targetId, CancellationToken.None);
-        Assert.That(source!.Summary, Is.Not.Null, "前置：目标行必须携带健康摘要。");
-        await index.WriteSummaryAsync(source.Summary! with
-                                      {
-                                          LastActivityUtc = source.Summary.LastActivityUtc.AddHours(1)
-                                      },
-                                      source.SourceLength, source.SourceModifiedUtc, CancellationToken.None);
+        await SidebarProjectFixture.ShiftActivityAsync(fixture.Store, targetId, 1);
 
         await model.InitializeAsync();
 
@@ -193,12 +193,20 @@ public sealed class DesktopSidebarDeltaUpdateTests
 
     /// <summary>以外部写者身份重读目录册并按当前修订号改名。</summary>
     private static async Task<Project> RenameProjectAsync(
-        string store, string projectId, string newName, CancellationToken cancellationToken)
+        string store, string projectId, string newName, CancellationToken cancellationToken, bool legacy)
     {
-        var path    = ProjectStore.FilePath(store);
-        var catalog = await ProjectStore.LoadAsync(path, cancellationToken);
+        if (legacy)
+        {
+            var legacyPath    = ProjectStore.FilePath(store);
+            var legacyCatalog = await ProjectStore.LoadAsync(legacyPath, cancellationToken);
+            var legacyProject = legacyCatalog.Projects.Single(item => item.Id == projectId);
+            return await ProjectStore.RenameAsync(legacyPath, projectId, newName, legacyProject.Revision, null, cancellationToken);
+        }
+
+        var path = await DesktopSessionHistory.DatabaseAsync(store);
+        var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(path, cancellationToken);
         var project = catalog.Projects.Single(item => item.Id == projectId);
-        return await ProjectStore.RenameAsync(path, projectId, newName, project.Revision, null, cancellationToken);
+        return await SessionStoreRuntimeOrganization.RenameProjectAsync(path, projectId, newName, project.Revision, null, cancellationToken);
     }
 
     /// <summary>
@@ -281,8 +289,8 @@ public sealed class DesktopSidebarDeltaUpdateTests
         string store, string root, CancellationToken cancellationToken)
     {
         var       session = new ChatSession(Guid.NewGuid().ToString("N"), root, SidebarProjectFixture.Identity);
-        using var writer  = new SessionStoreWriter(store, session.Id);
-        await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        await DesktopSessionHistory.CommitAsync(store, session);
         return session.Id;
     }
 }

@@ -9,6 +9,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
 
@@ -49,7 +50,6 @@ public sealed class DesktopSidebarRefreshInvariantsTests
         await WriteHostedSessionAsync(fixture.Store, fixture.Third, fixture.ThirdProjectId, 0, CancellationToken.None);
         await WriteHostedSessionAsync(fixture.Store, fixture.Scratch, null, 0, CancellationToken.None);
         await CommitLegacySessionAsync(fixture.Store, fixture.First, CancellationToken.None);
-        await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -107,7 +107,6 @@ public sealed class DesktopSidebarRefreshInvariantsTests
                                                     CancellationToken.None);
         var secondId = await WriteHostedSessionAsync(fixture.Store, fixture.Second, fixture.SecondProjectId, 1,
                                                      CancellationToken.None);
-        await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -124,14 +123,7 @@ public sealed class DesktopSidebarRefreshInvariantsTests
         ]);
 
         // 只推进另一行的摘要活动时间；来源标记保持不变，权威日志不动。
-        var index  = new SessionIndexStore(fixture.Store);
-        var source = await index.GetRowAsync(firstId, CancellationToken.None);
-        Assert.That(source!.Summary, Is.Not.Null, "前置：被推进行必须携带健康摘要。");
-        await index.WriteSummaryAsync(source.Summary! with
-                                      {
-                                          LastActivityUtc = source.Summary.LastActivityUtc.AddHours(1)
-                                      },
-                                      source.SourceLength, source.SourceModifiedUtc, CancellationToken.None);
+        await SidebarProjectFixture.ShiftActivityAsync(fixture.Store, firstId, 1);
 
         await model.InitializeAsync();
 
@@ -155,7 +147,6 @@ public sealed class DesktopSidebarRefreshInvariantsTests
         var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-invariants-");
         var id = await WriteHostedSessionAsync(fixture.Store, fixture.First, fixture.FirstProjectId, 0,
                                                CancellationToken.None);
-        await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -165,14 +156,7 @@ public sealed class DesktopSidebarRefreshInvariantsTests
         // 本地把行活动时间推到快照之后，再写入更早的摘要快照。
         row.ApplyStoredMetadata(row.ProjectId, row.ProjectAssignmentState, baseline.AddHours(2));
         Assert.That(row.LastActivityUtc, Is.EqualTo(baseline.AddHours(2)), "前置：本地活动时间已推进。");
-        var index  = new SessionIndexStore(fixture.Store);
-        var source = await index.GetRowAsync(id, CancellationToken.None);
-        Assert.That(source!.Summary, Is.Not.Null, "前置：目标行必须携带健康摘要。");
-        await index.WriteSummaryAsync(source.Summary! with
-                                      {
-                                          LastActivityUtc = baseline.AddHours(-1)
-                                      },
-                                      source.SourceLength, source.SourceModifiedUtc, CancellationToken.None);
+        await SidebarProjectFixture.ShiftActivityAsync(fixture.Store, id, -1);
 
         await model.InitializeAsync();
 
@@ -235,15 +219,16 @@ public sealed class DesktopSidebarRefreshInvariantsTests
     ///         view for the archive view, and neither the index column nor summaries can overturn that.
     ///     </para>
     /// </summary>
-    [Test]
-    public async Task Refresh_KeepsArchiveAuthoritativeFromSnapshot()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Refresh_KeepsArchiveAuthoritativeFromSnapshot(bool legacy)
     {
-        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-invariants-");
-        var firstId = await WriteHostedSessionAsync(fixture.Store, fixture.First, fixture.FirstProjectId, 0,
+        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-invariants-", legacy);
+        var firstId = await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 0,
                                                     CancellationToken.None);
-        await WriteHostedSessionAsync(fixture.Store, fixture.Second, fixture.SecondProjectId, 1,
+        await fixture.SeedAsync(fixture.Second, fixture.SecondProjectId, 1,
                                       CancellationToken.None);
-        await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
+        if (legacy) await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -253,7 +238,11 @@ public sealed class DesktopSidebarRefreshInvariantsTests
         Assert.That(group.Sessions, Does.Contain(archivedRow), "前置：归档前会话属于项目分组。");
 
         // 直接写归档状态文件（权威来源），经 InitializeAsync 的归档状态装载进入内存快照。
-        await SessionStoreArchiveStore.SetArchivedAsync(fixture.Store, firstId, true, CancellationToken.None);
+        if (legacy)
+            await SessionStoreArchiveStore.SetArchivedAsync(fixture.Store, firstId, true, CancellationToken.None);
+        else
+            await SessionStoreRuntimeOrganization.SetSessionArchivedAsync(
+                await DesktopSessionHistory.DatabaseAsync(fixture.Store), firstId, true, CancellationToken.None);
         await model.InitializeAsync();
 
         Assert.That(archivedRow.IsArchived, Is.True, "归档状态文件的内存快照必须让行进入归档态。");
@@ -266,13 +255,18 @@ public sealed class DesktopSidebarRefreshInvariantsTests
                     "归档视图必须恰好展示归档行一次。");
         model.ToggleArchiveViewCommand.Execute(null);
 
-        // 把索引归档投影置 0 并重写摘要：SQLite 投影不是归档权威，行必须保持归档态。
-        var index = new SessionIndexStore(fixture.Store);
-        await index.SyncArchiveProjectionAsync(new HashSet<string>(StringComparer.Ordinal), CancellationToken.None);
-        var source = await index.GetRowAsync(firstId, CancellationToken.None);
-        Assert.That(source!.Archived, Is.False, "前置：索引归档投影已置 0。");
-        await index.WriteSummaryAsync(source.Summary!, source.SourceLength, source.SourceModifiedUtc,
-                                      CancellationToken.None);
+        if (legacy)
+        {
+            // 把索引归档投影置 0 并重写摘要：SQLite 投影不是归档权威，行必须保持归档态。
+            var index = new SessionIndexStore(fixture.Store);
+            await index.SyncArchiveProjectionAsync(new HashSet<string>(StringComparer.Ordinal), CancellationToken.None);
+            var source = await index.GetRowAsync(firstId, CancellationToken.None);
+            Assert.That(source!.Archived, Is.False, "前置：索引归档投影已置 0。");
+            await index.WriteSummaryAsync(source.Summary!, source.SourceLength, source.SourceModifiedUtc,
+                                          CancellationToken.None);
+        }
+        else
+            await SidebarProjectFixture.ShiftActivityAsync(fixture.Store, firstId, 1);
 
         await model.InitializeAsync();
 
@@ -299,7 +293,6 @@ public sealed class DesktopSidebarRefreshInvariantsTests
         await WriteHostedSessionAsync(fixture.Store, fixture.Second, fixture.SecondProjectId, 3,
                                       CancellationToken.None);
         await WriteHostedSessionAsync(fixture.Store, fixture.Scratch, null, 4, CancellationToken.None);
-        await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -344,8 +337,8 @@ public sealed class DesktopSidebarRefreshInvariantsTests
                                                                CancellationToken cancellationToken)
     {
         var       session = new ChatSession(Guid.NewGuid().ToString("N"), root, SidebarProjectFixture.Identity);
-        using var writer  = new SessionStoreWriter(store, session.Id);
-        await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        await DesktopSessionHistory.CommitAsync(store, session);
         return session.Id;
     }
 

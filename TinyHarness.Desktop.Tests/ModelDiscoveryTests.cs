@@ -274,19 +274,21 @@ public sealed class ModelDiscoveryTests
         var catalog = new CatalogSettingsViewModel(path, () => Task.CompletedTask, credentials);
         var general = new GeneralSettingsSectionViewModel(path);
         var panel   = new SettingsPanelViewModel(general, catalog);
+        panel.CloseRequested += (_, _) => panel.PrepareClose();
         await panel.OpenAsync();
         panel.SelectSection(catalog);
         catalog.Providers[0].EditCommand.Execute(null);
         var editor = catalog.Editor!;
         var completion =
             new TaskCompletionSource<IReadOnlyList<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        CancellationToken requestToken = default;
+        var request = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         editor.FetchModels = (_, _, token) =>
         {
-            requestToken = token;
+            request.SetResult(token);
             return completion.Task;
         };
         var fetch = editor.FetchModelsCommand.ExecuteAsync();
+        var requestToken = await request.Task.WaitAsync(TimeSpan.FromSeconds(10));
         switch (action)
         {
             case "close" :   panel.CloseCommand.Execute(null); break;

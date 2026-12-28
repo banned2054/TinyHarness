@@ -2383,6 +2383,7 @@ public sealed class DesktopLongRunGroupPagingTests
             return ValueTask.CompletedTask;
         })
         {
+            UseLegacyCatalogForTests = true,
             ModelOptions = [new ModelChoice("offline", "offline")]
         };
 

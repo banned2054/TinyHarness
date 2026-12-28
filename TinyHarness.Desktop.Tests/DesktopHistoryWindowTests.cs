@@ -1,4 +1,8 @@
 using System.Text.Json;
+using TinyHarness.Core.Models.Agent;
+using TinyHarness.Core.Services.Persistence.ContentStore;
+using TinyHarness.Core.Services.Session;
+using TinyHarness.Core.Services.Tools;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
@@ -45,6 +49,41 @@ public sealed class DesktopHistoryWindowTests
 
     private static readonly Lazy<HeadlessUnitTestSession> Session = new(
         () => HeadlessUnitTestSession.StartNew(typeof(HeadlessApp)), LazyThreadSafetyMode.ExecutionAndPublication);
+
+    [Test]
+    public async Task V3SmallBudgetRoundTripsHistory()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), fixture.Root, Identity);
+        var client = new QueuedClient();
+        await using var store = new SessionContentIncrementalStore(await DesktopSessionHistory.DatabaseAsync(fixture.Store));
+        using (var writer = SessionContentIsolatedRuntime.CreateLockedWriter(store, session.Id))
+        using (var host = new ChatSessionHost(session, new ConversationContext(),
+            new AgentOptions { Model = "offline", MaxAgentSteps = 4, DefaultToolTimeoutSeconds = 30 },
+            client, new ToolRegistry([]), "history", sessionWriter : writer))
+        {
+            for (var i = 0; i < 24; i++)
+            {
+                client.EnqueueText($"reply {i}");
+                await host.SubmitTurnAsync($"question {i}", CancellationToken.None);
+                Assert.That(host.PersistenceWarning, Is.Null);
+            }
+        }
+        await using var manager = new DesktopSessionManager();
+        var page = fixture.NewPage(manager, session.Id, legacy: false);
+        page.TestHistoryBudget = HistoryBudget.Default with { FullTimelineRecords = 20, WindowRecords = 12 };
+        await LoadAsync(page);
+        Assert.That(page.IsWindowedHistory, Is.True, page.HistoryNotice);
+        Assert.That(page.HasEarlierHistory, Is.True, page.HistoryNotice);
+        Assert.That(page.ResidentRecordCount, Is.LessThanOrEqualTo(12));
+        for (var step = 0; step < 20 && page.HasEarlierHistory; step++) await ReportTopAsync(page);
+        Assert.That(page.HasEarlierHistory, Is.False);
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Select(item => item.Content), Does.Contain("reply 0"));
+        Assert.That(page.HasLaterHistory, Is.True);
+        for (var step = 0; step < 20 && page.HasLaterHistory; step++) await ReportBottomAsync(page);
+        Assert.That(page.HasLaterHistory, Is.False);
+        Assert.That(page.Items.OfType<MessageItemViewModel>().Last().Content, Is.EqualTo("reply 23"));
+    }
 
     [Test]
     public async Task Synthetic308_FirstScreenShowsLatestWithoutManualPagingButtons()
@@ -519,13 +558,14 @@ public sealed class DesktopHistoryWindowTests
             }
         }
 
-        public SessionViewModel NewPage(DesktopSessionManager manager, string id) => new(
+        public SessionViewModel NewPage(DesktopSessionManager manager, string id, bool legacy = true) => new(
             manager, new DesktopSessionFactory(), Root, id, Store, dispatch : action =>
             {
                 action();
                 return ValueTask.CompletedTask;
             })
         {
+            UseLegacyCatalogForTests = legacy,
             ModelOptions = [new ModelChoice("offline", "offline")]
         };
 

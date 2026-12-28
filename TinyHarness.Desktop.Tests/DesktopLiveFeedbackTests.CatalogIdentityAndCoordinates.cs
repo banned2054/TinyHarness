@@ -424,7 +424,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    });
+                                    }) { UseLegacyCatalogForTests = true };
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
         page.IsSelected = true;
@@ -658,7 +658,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        });
+                                        }) { UseLegacyCatalogForTests = true };
         page.IsSelected = true;
         await page.LoadHistoryAsync();
         Assert.That(page.CatalogForTests!.FullScanCount, Is.EqualTo(3));
@@ -676,7 +676,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                              {
                                                  action();
                                                  return ValueTask.CompletedTask;
-                                             });
+                                             }) { UseLegacyCatalogForTests = true };
         mixedPage.IsSelected = true;
         SetRunning(mixedPage);
         mixedPage.ApplyLiveEvent(new DesktopEvent("state", run2Id, "运行中"));
@@ -692,7 +692,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                          {
                                              action();
                                              return ValueTask.CompletedTask;
-                                         });
+                                         }) { UseLegacyCatalogForTests = true };
         paged.TestHistoryBudget = new HistoryBudget(FullTimelineRecords: 2, WindowRecords: 2, WindowTopLevelItems: 2,
                                                     WindowBodyBytes: 32L * 1024 * 1024, GroupItems: 400,
                                                     GroupBodyBytes: 4L * 1024 * 1024);
@@ -826,7 +826,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                             {
                                                 action();
                                                 return ValueTask.CompletedTask;
-                                            });
+                                            }) { UseLegacyCatalogForTests = true };
         fullPage.IsSelected = true;
         await fullPage.LoadHistoryAsync();
         Assert.That(fullPage.CatalogForTests!.FullScanCount, Is.EqualTo(3));
@@ -845,7 +845,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                              {
                                                  action();
                                                  return ValueTask.CompletedTask;
-                                             });
+                                             }) { UseLegacyCatalogForTests = true };
         smallPage.TestHistoryBudget = new HistoryBudget(FullTimelineRecords: 2, WindowRecords: 2, WindowTopLevelItems: 2,
                                                         WindowBodyBytes: 32L * 1024 * 1024, GroupItems: 400,
                                                         GroupBodyBytes: 4L * 1024 * 1024);
