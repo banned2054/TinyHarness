@@ -295,7 +295,9 @@ public static partial class SessionStoreMigration
         MigrateAsync(options, cancellationToken, null);
 
     internal static async Task<SessionStoreMigrationResult> MigrateAsync(
-        SessionStoreMigrationOptions options, CancellationToken cancellationToken, Func<Task>? verifyPreservation)
+        SessionStoreMigrationOptions options, CancellationToken cancellationToken, Func<Task>? verifyPreservation,
+        Func<SqliteConnection, SqliteTransaction, string, Dictionary<SessionStoreMigrationBatch, int>, Task>? recordPlacement = null,
+        Func<Task>? beforeCompletion = null, Action? afterPlacementCommit = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         var             storeDirectory = NormalizeStoreDirectory(options.StoreDirectory);
@@ -344,8 +346,10 @@ public static partial class SessionStoreMigration
         foreach (var batch in marker.PendingBatches.ToArray())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var outcome = await ImportBatchAsync(storeDirectory, database, batch, options, cancellationToken)
-               .ConfigureAwait(false);
+            var outcome = await ImportBatchAsync(storeDirectory, database, batch, options, cancellationToken,
+                recordPlacement == null ? null : (db, tx, fingerprint, rows) =>
+                    recordPlacement(db, tx, fingerprint, new(expectedRows) { [batch] = rows })).ConfigureAwait(false);
+            if (batch == SessionStoreMigrationBatch.SessionPlacement) afterPlacementCommit?.Invoke();
             diagnostics.AddRange(outcome.Diagnostics);
 
             // 提交后复查旧来源：命中窗口说明旧程序在导入期间写入了新内容，保持该批待切换并要求重试。
@@ -354,7 +358,9 @@ public static partial class SessionStoreMigration
                                                  cancellationToken).ConfigureAwait(false);
 
             marker = marker.WithBatchSwitched(batch, outcome.Fingerprint, DateTimeOffset.UtcNow);
-            await WriteMarkerAsync(storeDirectory, marker, cancellationToken).ConfigureAwait(false);
+            // 最后一批切换即发布权威，维护迁移先持久化组织证据。
+            if (!marker.IsComplete || beforeCompletion == null)
+                await WriteMarkerAsync(storeDirectory, marker, cancellationToken).ConfigureAwait(false);
             switchedThisRun.Add(batch);
             expectedRows[batch] = outcome.ImportedRows;
         }
@@ -367,8 +373,10 @@ public static partial class SessionStoreMigration
             UpdatedUtc = DateTimeOffset.UtcNow,
             LastError = diagnostics.Count == 0 ? null : JoinDiagnostics(diagnostics)
         };
+        if (beforeCompletion != null) await beforeCompletion().ConfigureAwait(false);
         await WriteMarkerAsync(storeDirectory, completed, cancellationToken).ConfigureAwait(false);
         var counts = await ReadBatchRowCountsAsync(database, cancellationToken).ConfigureAwait(false);
+
         return new SessionStoreMigrationResult(false, completed.MigrationId, completed.StoreIdentity!,
                                                BuildReports(completed, switchedThisRun, counts),
                                                binding.UpgradedFrom);
@@ -509,14 +517,15 @@ public static partial class SessionStoreMigration
     private static Task<BatchImportResult> ImportBatchAsync(string storeDirectory, SessionStoreDatabase database,
                                                             SessionStoreMigrationBatch batch,
                                                             SessionStoreMigrationOptions options,
-                                                            CancellationToken cancellationToken) => batch switch
+                                                            CancellationToken cancellationToken,
+                                                            Func<SqliteConnection, SqliteTransaction, string, int, Task>? recordPlacement) => batch switch
     {
         SessionStoreMigrationBatch.OrganizationState => ImportOrganizationStateAsync(storeDirectory, database, options,
                  cancellationToken),
         SessionStoreMigrationBatch.ProjectCatalog => ImportProjectCatalogAsync(storeDirectory, database,
                                                                                cancellationToken),
         SessionStoreMigrationBatch.SessionPlacement => ImportSessionPlacementAsync(storeDirectory, database,
-                 cancellationToken),
+                 cancellationToken, recordPlacement),
         _ => throw new ArgumentOutOfRangeException(nameof(batch), batch, "Unknown migration batch.")
     };
 
@@ -594,7 +603,8 @@ public static partial class SessionStoreMigration
     ///     </para>
     /// </summary>
     private static async Task<BatchImportResult> ImportSessionPlacementAsync(
-        string storeDirectory, SessionStoreDatabase database, CancellationToken cancellationToken)
+        string storeDirectory, SessionStoreDatabase database, CancellationToken cancellationToken,
+        Func<SqliteConnection, SqliteTransaction, string, int, Task>? recordPlacement)
     {
         var snapshot = await ReadPlacementSnapshotAsync(storeDirectory, database, cancellationToken)
            .ConfigureAwait(false);
@@ -611,6 +621,7 @@ public static partial class SessionStoreMigration
                                                      $"while the validated snapshot expected {snapshot.Rows.Count}; " +
                                                      "the business database did not accept the import.",
                                                      SessionStoreFailureKind.Damaged);
+        if (recordPlacement != null) await recordPlacement(connection, transaction, snapshot.Fingerprint, snapshot.Rows.Count).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new BatchImportResult(snapshot.Rows.Count, snapshot.Fingerprint, snapshot.Diagnostics);
     }
@@ -955,7 +966,7 @@ public static partial class SessionStoreMigration
     ///         verified again.
     ///     </para>
     /// </summary>
-    private static async Task VerifyMigratedDatabaseAsync(SessionStoreDatabase        database,
+    internal static async Task VerifyMigratedDatabaseAsync(SessionStoreDatabase        database,
                                                           SessionStoreMigrationMarker marker,
                                                           IReadOnlyDictionary<SessionStoreMigrationBatch, int>
                                                               expectedRows, CancellationToken cancellationToken)

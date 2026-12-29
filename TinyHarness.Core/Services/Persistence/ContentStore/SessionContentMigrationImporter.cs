@@ -20,7 +20,8 @@ internal static class SessionContentMigrationImporter
     private const string OriginEvidenceRelativePath = "content-v2/.origin-source.v1";
 
     internal static async Task ImportAsync(
-        string directory, CancellationToken token, string? preservation = null, Action<string>? cut = null)
+        string directory, CancellationToken token, string? preservation = null, Action<string>? cut = null,
+        MaintenanceEvidence? prepared = null, string? sidebar = null)
     {
         var root = Root(directory);
         var originState = "S2";
@@ -37,18 +38,26 @@ internal static class SessionContentMigrationImporter
             await WriteOrVerifyOriginEvidenceAsync(
                 root, originPath, new MigrationOriginEvidence("S1", manifest.SourceFingerprint), token)
                 .ConfigureAwait(false);
-            await SessionStoreMigration.MigrateAsync(new(root), token, async () =>
+            await SessionStoreMigration.MigrateAsync(new(root) { SidebarPreferencesPath = sidebar }, token, async () =>
             {
                 var names = Names(root);
                 Require(!names.Contains(SessionStoreMigration.MarkerFileName) && !names.Contains(ContentFile) &&
                         !names.Contains(SessionStoreDatabase.DatabaseFileName));
                 await CheckSourceAsync(root, manifest.SourceFingerprint, token).ConfigureAwait(false);
-            }).ConfigureAwait(false);
+            }, prepared == null ? null : (db, tx, fingerprint, rows) =>
+                SessionContentMaintenance.RecordPlacementAsync(db, tx, prepared!, fingerprint, rows, token),
+                prepared == null ? null : async () =>
+                {
+                    prepared = await SessionContentMaintenance.PublishBindingAsync(root, prepared!, token);
+                    cut?.Invoke("before-organization-marker");
+                }, () => cut?.Invoke("organization-committed")).ConfigureAwait(false);
             cut?.Invoke("after-organize");
             report = await SessionContentMigrationProbe.InspectAsync(root, 0, token).ConfigureAwait(false);
             Require(report.Allowed.HasFlag(MigrationOperation.Import));
         }
         Require(report.Allowed.HasFlag(MigrationOperation.Import) || report.Allowed.HasFlag(MigrationOperation.Resume));
+        if (prepared is { Origin: "S1", Identity: null })
+            prepared = await SessionContentMaintenance.BindOrganizationAsync(root, prepared, token);
         using var lease = new Lease(root, token);
         var snapshot = await SessionLegacyRootSnapshot.CaptureAsync(root, token).ConfigureAwait(false);
         Require(snapshot.Fingerprint() == report.SourceFingerprint);
@@ -100,6 +109,13 @@ internal static class SessionContentMigrationImporter
             var epoch = SessionContentStoreEpoch.Read(db, tx);
             source = new(identity, org.MigrationId, marker.ContentMigrationId, epoch, snapshot.Fingerprint(),
                          files, deleted, SessionContentMigrationReconciler.Organization(db, tx, deleted));
+            // 在导入事务内再次比对准备时的来源，防止预检后组织状态变化。
+            if (prepared != null)
+                Require(prepared.Fingerprint == source.Fingerprint && prepared.Origin == originState &&
+                        (prepared.Identity == identity &&
+                         prepared.OrganizationId == org.MigrationId &&
+                         prepared.OrganizationDigest == source.OrganizationDigest),
+                        Error.IdentityOrOwnershipConflict);
             var suffix = SessionStoreWriter.LogFileSuffix;
             ids = files.Keys.Where(k => k.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
                        .Select(k => k[..^suffix.Length]).ToArray();
@@ -221,7 +237,7 @@ internal static class SessionContentMigrationImporter
         }
     }
 
-    private static async Task<MigrationOriginEvidence> ReadOriginEvidenceAsync(string originPath, CancellationToken token)
+    internal static async Task<MigrationOriginEvidence> ReadOriginEvidenceAsync(string originPath, CancellationToken token)
     {
         var parent = Path.GetDirectoryName(originPath)
                   ?? throw new SessionContentStoreException(Error.InconsistentMigrationState, "Invalid origin evidence path.");

@@ -11,7 +11,8 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 ///     <para>显式授权参数：记录回退确认、操作者与原因。</para>
 ///     <para>Explicit rollback authorization carrying confirmation, actor, and reason.</para>
 /// </summary>
-internal sealed record RollbackAuthorization(bool Confirmed, string AuthorizedBy, string Reason);
+internal sealed record RollbackAuthorization(
+    bool Confirmed, string AuthorizedBy, string Reason, MaintenanceDelta? Preview = null, string? PreviewHash = null);
 
 /// <summary>
 ///     <para>记录隔离撤销或授权回退演练的结果及可能丢失的增量范围。</para>
@@ -109,7 +110,7 @@ internal static class SessionContentRollbackDrill
     internal static async Task<RollbackDrillResult> RollbackAsync(
         string storeDirectory, string legacyBackupDirectory, string authoritativeBackupTargetDirectory,
         string restoreTargetDirectory, RollbackAuthorization? authorization, CancellationToken token,
-        string? organizationBackupDirectory = null)
+        string? organizationBackupDirectory = null, Func<Task>? beforePublish = null)
     {
         if (authorization is not { Confirmed: true } ||
             string.IsNullOrWhiteSpace(authorization.AuthorizedBy) ||
@@ -184,6 +185,12 @@ internal static class SessionContentRollbackDrill
                                                org.StoreIdentity, org.MigrationId, dbEvidence.SourceFingerprint)
                                   .ConfigureAwait(false);
 
+        if (beforePublish != null || File.Exists(Resolve(source, "content-v2/.maintenance.v1")))
+            Require(beforePublish != null && authorization.Preview != null && authorization.PreviewHash != null,
+                    Error.AccessDenied);
+        if (authorization.Preview is { } preview)
+            Require(preview.PostCutoverWriteCount == writeCount && preview.Epoch == epoch,
+                    Error.IdentityOrOwnershipConflict);
         var recoveryUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var deltaSummary =
             $"recoveryPointUtcMs={recoveryUtc}; postCutoverWriteCount={writeCount}; " +
@@ -198,6 +205,7 @@ internal static class SessionContentRollbackDrill
                 verifiedAuth.ContentMigrationId == content.ContentMigrationId &&
                 authManifest.StoreIdentity == dbEvidence.StoreIdentity, Error.IdentityOrOwnershipConflict);
 
+        if (beforePublish != null) await beforePublish().ConfigureAwait(false);
         await PublishVerifiedLegacyOrS2Async(
             legacyBackup, orgBackup, target, legacyManifest, orgManifest, evidence.OriginState, token)
             .ConfigureAwait(false);
@@ -276,7 +284,7 @@ internal static class SessionContentRollbackDrill
             .ConfigureAwait(false);
     }
 
-    private static async Task PublishVerifiedLegacyOrS2Async(
+    internal static async Task PublishVerifiedLegacyOrS2Async(
         string legacyBackup, string? orgBackup, string target,
         LegacyManifest legacyManifest, SessionContentBackupManifest? orgManifest,
         string expectedOriginState, CancellationToken token)
