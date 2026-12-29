@@ -9,6 +9,7 @@ using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using static TinyHarness.Tests.MultimodalVisionModelTests;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -24,7 +25,7 @@ public sealed partial class MultimodalMcpSessionTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var token = deadline.Token;
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver();
         await receiver.AddAsync(fixture, mapping, stdio, false, token);
         var input = Input(mapping);
@@ -88,7 +89,7 @@ public sealed partial class MultimodalMcpSessionTests
         var log = await ReadLogAsync(store, host, token);
         foreach (var original in input.Originals.Values)
             Assert.That(log, Does.Not.Contain(Convert.ToBase64String(original.AsSpan())[..32]));
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        var saved = await store.ReadAsync(host.Session.Id, token);
         var restored = SessionResume.Restore(saved, fixture.Workspace.Root, "system");
         Assert.That(restored.NeedsInspection, Is.Null);
         Assert.That(saved.ImageObservations.Last().Status, Is.EqualTo(ImageObservationStatus.Completed));
@@ -105,7 +106,7 @@ public sealed partial class MultimodalMcpSessionTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var token = deadline.Token;
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver();
         var mapping = reason == "too-many" ? "image-v1" : "images-v1";
         var server = await receiver.AddAsync(fixture, mapping, stdio, false, token);
@@ -135,13 +136,15 @@ public sealed partial class MultimodalMcpSessionTests
         });
         using var host = Host(fixture, store, model, approver, mapping, preRead);
         var originalChanged = false;
+        var changedOriginals = new Dictionary<Guid, string>();
         if (reason == "changed-original")
             host.BeforeImageReadForTests = async (image, cancellation) =>
             {
                 Assert.That(approver.Requests.Last().IsExternalCall, Is.True);
-                var path = Path.Combine(store.Root, host.Session.Id + ".images", $"{image.Id:N}.original");
+                var path = new SessionContentAttachmentStore(store.Database).GetAttachmentFullPath(host.Session.Id, image.Id.ToString("N"));
                 Assert.That(File.Exists(path), Is.True);
                 await File.WriteAllBytesAsync(path, new byte[image.ByteLength], cancellation);
+                changedOriginals[image.Id] = path;
                 originalChanged = true;
             };
         await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
@@ -154,6 +157,44 @@ public sealed partial class MultimodalMcpSessionTests
         Assert.That(approver.Requests.Count(prompt => prompt.IsExternalCall), Is.EqualTo(reason == "too-many" ? 0 : 1));
         Assert.That(run.Result!.ToolExecutions, Is.Zero);
         Assert.That(host.InspectionPending, Is.False);
+        if (reason != "changed-original") return;
+
+        var sessionId = host.Session.Id;
+        host.Dispose();
+        await using (var connection = await store.OpenConnectionAsync(token))
+        {
+            using var command = connection.CreateCommand();
+            // IntentCommitted 的暂态 outcome 也是 UnknownResult，按事件类型区分终态结算。
+            command.CommandText = """
+                SELECT c.lifecycle, c.outcome, e.event_kind, e.outcome_after
+                FROM tool_call c LEFT JOIN tool_call_event e
+                  ON e.session_id = c.session_id AND e.run_id = c.run_id AND e.invocation_id = c.invocation_id
+                 AND e.event_kind IN ('KnownNotStarted', 'UnknownResult', 'ConfirmedResult')
+                WHERE c.session_id = $sid AND c.run_id = $rid
+                """;
+            command.Parameters.AddWithValue("$sid", sessionId);
+            command.Parameters.AddWithValue("$rid", run.Id);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            Assert.That(await reader.ReadAsync(token), Is.True);
+            Assert.That(reader.GetString(0), Is.EqualTo("Settled"));
+            Assert.That(reader.GetString(1), Is.EqualTo("KnownNotStarted"));
+            Assert.That(reader.GetString(2), Is.EqualTo("KnownNotStarted"));
+            Assert.That(reader.GetString(3), Is.EqualTo("KnownNotStarted"));
+            Assert.That(await reader.ReadAsync(token), Is.False);
+        }
+
+        // 结算核验后只复原被篡改的原件，正常重开仍须通过附件完整性校验。
+        foreach (var (imageId, path) in changedOriginals)
+            await File.WriteAllBytesAsync(path, input.Originals[imageId].ToArray(), token);
+
+        var snapshot = await store.ReadAsync(sessionId, token);
+        var restored = SessionResume.Restore(snapshot, fixture.Workspace.Root, "system");
+        Assert.That(restored.NeedsInspection, Is.Null);
+        string[] expectedCalls = preRead ? [] : ["read-images"];
+        var messages = restored.Context.Messages;
+        Assert.That(messages.SelectMany(message => message.ToolCalls ?? []).Select(call => call.Id), Is.EqualTo(expectedCalls));
+        Assert.That(messages.Where(message => message.Role == ChatRole.Tool).Select(message => message.ToolCallId),
+                    Is.EqualTo(expectedCalls));
     }
 
     [Test]
@@ -162,7 +203,7 @@ public sealed partial class MultimodalMcpSessionTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var token = deadline.Token;
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver();
         await receiver.AddAsync(fixture, "images-v1", stdio, true, token);
         var input = CreateImages();
@@ -178,7 +219,7 @@ public sealed partial class MultimodalMcpSessionTests
             Assert.That(host.InspectionPending, Is.True);
         }
 
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, id, token))!;
+        var snapshot = await store.ReadAsync(id, token);
         var fact = snapshot.Turns.Single().Runs.Single().ToolCalls!.Single();
         Assert.That(fact.State, Is.EqualTo(nameof(ToolCallExecutionState.UnknownResult)));
         Assert.That(fact.InvocationId, Is.Not.Null.And.Not.Empty);
@@ -299,21 +340,18 @@ public sealed partial class MultimodalMcpSessionTests
         return model;
     }
 
-    internal static async Task<string> ReadLogAsync(TestTempDir store, ChatSessionHost host, CancellationToken token)
+    internal static async Task<string> ReadLogAsync(V3TestSessionStore store, ChatSessionHost host, CancellationToken token)
     {
-        var path = Path.Combine(store.Root, host.Session.Id + SessionStoreWriter.LogFileSuffix);
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
-        using var reader = new StreamReader(stream);
-        return await reader.ReadToEndAsync(token);
+        return string.Join(Environment.NewLine, await store.ReadRowsAsync(host.Session.Id, token));
     }
 
     private static AgentOptions Options() => McpDispatch.Options() with { EnableWorkItems = false };
 
-    private static ChatSessionHost Host(McpProviderFixture fixture, TestTempDir store, FakeChatClient model,
+    private static ChatSessionHost Host(McpProviderFixture fixture, V3TestSessionStore store, FakeChatClient model,
                                         McpApprover approver, string mapping, bool preRead)
     {
         var host = new ChatSessionHost(fixture.Workspace.Root, Identity, Options(), model, new ToolRegistry([]),
-                                       "system", fixture.Engine, approver, sessionWriterFactory: id => new SessionStoreWriter(store.Root, id),
+                                       "system", fixture.Engine, approver, sessionWriterFactory: id => store.CreateWriter(id),
                                        mcpTools: fixture.CreateProvider())
         {
             EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true)

@@ -1,21 +1,19 @@
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
-using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Runtime;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.McpClient;
-using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using TinyHarness.RuntimeTempSlotTestHost;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -83,7 +81,7 @@ public sealed class McpExternalToolSettlementTests
         });
         http.Start();
         fixture.AddServer(http.Endpoint, "reference", "search");
-        var store = fixture.Workspace.CreateDirectory("sessions");
+        using var store = await V3TestSessionStore.CreateAsync(token);
         var model = new FakeChatClient();
         model.Enqueue(FakeChatClient.ToolCall("mcp_reference_search", "{}", "http_call"));
         model.Enqueue(FakeChatClient.Text("the server returned a tool error"));
@@ -91,7 +89,7 @@ public sealed class McpExternalToolSettlementTests
         model.Enqueue(FakeChatClient.Text("the local call finished"));
         using var host = new ChatSessionHost(fixture.Workspace.Root, Identity, McpDispatch.Options(), model,
                                              new ToolRegistry([]), "system", fixture.Engine, new McpApprover(),
-                                             sessionWriterFactory : id => new SessionStoreWriter(store, id),
+                                             sessionWriterFactory : id => store.CreateWriter(id),
                                              mcpTools : fixture.CreateProvider())
         {
             EnsureMcpStdioSandboxReadyAsync = _ => ValueTask.FromResult(true)
@@ -120,16 +118,28 @@ public sealed class McpExternalToolSettlementTests
         var sessionId = host.Session.Id;
         host.Dispose();
 
-        var lines = await File.ReadAllLinesAsync(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix), token);
-        var records = lines.Select(line => JsonSerializer.Deserialize(line, SessionLogJsonContext.Default.SessionLogBatch)!)
-                           .SelectMany(batch => batch.Records).Where(record => record.Kind == "audit")
-                           .Select(record => record.Payload.Deserialize(PersistenceJsonContext.Default.AuditRecord)!).ToArray();
+        store.AssertNoLegacyArtifacts();
+        await using var connection = await store.OpenConnectionAsync(token);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT c.call_id, e.event_kind, json_extract(e.payload_json, '$.executionPolicy'),
+                   json_extract(e.payload_json, '$.succeeded')
+            FROM tool_call_event e JOIN tool_call c USING (session_id, run_id, invocation_id)
+            WHERE e.session_id = $sid AND e.event_kind IN ('Prepared', 'Authorized', 'ConfirmedResult')
+            """;
+        command.Parameters.AddWithValue("$sid", sessionId);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        var records = new List<(string CallId, string Kind, string ExecutionPolicy, string? Succeeded)>();
+        while (await reader.ReadAsync(token))
+            records.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2),
+                         reader.IsDBNull(3) ? null : reader.GetString(3)));
+
         foreach (var (callId, transport, succeeded) in new[] { ("http_call", "streamable-http", false), ("local_call", "stdio", true) })
         {
             var callRecords = records.Where(record => record.CallId == callId).ToArray();
-            Assert.That(callRecords.Select(record => record.Kind), Does.Contain("tool.prepared").And.Contain("tool.permission"));
+            Assert.That(callRecords.Select(record => record.Kind), Is.EquivalentTo(new[] { "Prepared", "Authorized", "ConfirmedResult" }));
             Assert.That(callRecords.Select(record => record.ExecutionPolicy), Has.All.StartsWith($"transport={transport};"));
-            Assert.That(callRecords.Single(record => record.Kind == "tool.result").Succeeded, Is.EqualTo(succeeded));
+            Assert.That(callRecords.Single(record => record.Kind == "ConfirmedResult").Succeeded, Is.EqualTo(succeeded ? "true" : "false"));
         }
     }
 

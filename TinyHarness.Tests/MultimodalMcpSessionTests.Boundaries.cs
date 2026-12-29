@@ -6,6 +6,7 @@ using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using static TinyHarness.Tests.MultimodalVisionModelTests;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -15,7 +16,7 @@ public sealed partial class MultimodalMcpSessionTests
     public async Task DeclaredImageRangeMatchesDispatch([Values(1, 2)] int count)
     {
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver { RequireComparison = true };
         var token = TestContext.CurrentContext.CancellationToken;
         await receiver.AddAsync(fixture, "images-v1", false, false, token);
@@ -48,7 +49,7 @@ public sealed partial class MultimodalMcpSessionTests
     private static async Task CheckFinalDispatchAsync(bool preRead, string change)
     {
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver();
         var token = TestContext.CurrentContext.CancellationToken;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -67,7 +68,7 @@ public sealed partial class MultimodalMcpSessionTests
         });
         using var host = new ChatSessionHost(fixture.Workspace.Root, Identity, Options(), model, new ToolRegistry([]),
                                              "system", fixture.Engine, approver, compositionGuard: guard,
-                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id),
+                                             sessionWriterFactory: id => store.CreateWriter(id),
                                              mcpTools: fixture.CreateProvider());
         host.ConfigureImageAssistance(Config(fixture, "image-v1", preRead), null);
         mutate = change switch
@@ -90,7 +91,7 @@ public sealed partial class MultimodalMcpSessionTests
         if (preRead) Assert.That(model.Requests, Is.Zero);
         Assert.That(run.ToolExecutions, Is.Zero);
         Assert.That(await receiver.MethodsAsync(token), Does.Not.Contain("tools/call"));
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        var saved = await store.ReadAsync(host.Session.Id, token);
         Assert.That(saved.ImageObservations.Last().Status, Is.EqualTo(ImageObservationStatus.NotDispatched));
         Assert.That(SessionResume.Restore(saved, fixture.Workspace.Root, "system").NeedsInspection, Is.Null);
     }

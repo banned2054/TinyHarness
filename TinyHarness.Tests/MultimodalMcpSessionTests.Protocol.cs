@@ -6,6 +6,7 @@ using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using static TinyHarness.Tests.MultimodalVisionModelTests;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -30,7 +31,7 @@ public sealed partial class MultimodalMcpSessionTests
         using var fixture = new McpProviderFixture();
         await using var receiver = new McpImageReceiver();
         await receiver.AddAsync(fixture, "images-v1", false, false, deadline.Token);
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         var input = CreateImages();
         var reference = References(input)[0];
         var arguments = invalid switch
@@ -48,12 +49,12 @@ public sealed partial class MultimodalMcpSessionTests
         var approver = new McpApprover();
         using var host = new ChatSessionHost(fixture.Workspace.Root, Identity with { ChatApi = api }, Options(), model,
                                              new ToolRegistry([sibling]), "system", fixture.Engine, approver,
-                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id),
+                                             sessionWriterFactory: id => store.CreateWriter(id),
                                              mcpTools: fixture.CreateProvider());
         host.ConfigureImageAssistance(Config(fixture, "images-v1", false), null);
         await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, deadline.Token);
         var run = (await host.SubmitTurnAsync(input, deadline.Token)).Result!;
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, deadline.Token))!;
+        var snapshot = await store.ReadAsync(host.Session.Id, deadline.Token);
         var restored = SessionResume.Restore(snapshot, fixture.Workspace.Root, "system");
         var log = await ReadLogAsync(store, host, deadline.Token);
         var methods = await receiver.MethodsAsync(deadline.Token);

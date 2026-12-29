@@ -1051,7 +1051,6 @@ public sealed class R3CImageAttachmentAndNegativeTests
         }
 
         var turn1Id     = QueryScalar("SELECT turn_id FROM session_turn WHERE session_id = $sid AND turn_order = 0;");
-        var turn1Cid    = QueryScalar("SELECT user_input_content_id FROM session_turn WHERE session_id = $sid AND turn_order = 0;");
         var turn2Id     = QueryScalar("SELECT turn_id FROM session_turn WHERE session_id = $sid AND turn_order = 1;");
         var turn2Cid    = QueryScalar("SELECT user_input_content_id FROM session_turn WHERE session_id = $sid AND turn_order = 1;");
         var opaqueCid   = QueryScalar("SELECT content_id FROM content_blob WHERE session_id = $sid AND source_scope = 'protocol_opaque' LIMIT 1;");
@@ -1088,17 +1087,35 @@ public sealed class R3CImageAttachmentAndNegativeTests
             ExecSql("PRAGMA foreign_keys = ON;");
         }
 
-        // 4. protocol_message_part (User/text) 错链同 scope 合法 imgmeta:{inputId} JSON -> 拒绝（source_owner_id 不匹配）。
-        ExecSql("UPDATE protocol_message_part SET content_id = $cid WHERE session_id = $sid AND message_id = $mid AND part_index = 0;",
-                ("$cid", imgMetaCid), ("$mid", userMsg1Id));
-        await AssertRejectedWithReasonAsync("invalid source_owner_id", "User/text part linked to imgmeta blob");
+        string originalPartCid;
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT content_id FROM protocol_message_part
+                WHERE session_id = $sid AND message_id = $mid AND part_index = 0;
+                """;
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            cmd.Parameters.AddWithValue("$mid", userMsg1Id);
+            originalPartCid = (string)cmd.ExecuteScalar()!;
+        }
 
-        // 5. protocol_message_part (User/text) 跨 turn 错链 turn2 的合法 user_input blob -> 拒绝（created_commit_pos / owner 不匹配）。
-        ExecSql("UPDATE protocol_message_part SET content_id = $cid WHERE session_id = $sid AND message_id = $mid AND part_index = 0;",
-                ("$cid", turn2Cid), ("$mid", userMsg1Id));
-        await AssertRejectedWithReasonAsync("invalid source_owner_id", "User/text part linked to another turn's user_input");
-        ExecSql("UPDATE protocol_message_part SET content_id = $cid WHERE session_id = $sid AND message_id = $mid AND part_index = 0;",
-                ("$cid", turn1Cid), ("$mid", userMsg1Id));
+        try
+        {
+            // 4. protocol_message_part (User/text) 错链同 scope 合法 imgmeta:{inputId} JSON -> 拒绝（source_owner_id 不匹配）。
+            ExecSql("UPDATE protocol_message_part SET content_id = $cid WHERE session_id = $sid AND message_id = $mid AND part_index = 0;",
+                    ("$cid", imgMetaCid), ("$mid", userMsg1Id));
+            await AssertRejectedWithReasonAsync("invalid source_owner_id", "User/text part linked to imgmeta blob");
+
+            // 5. protocol_message_part (User/text) 跨 turn 错链 turn2 的合法 user_input blob -> 拒绝（created_commit_pos / owner 不匹配）。
+            ExecSql("UPDATE protocol_message_part SET content_id = $cid WHERE session_id = $sid AND message_id = $mid AND part_index = 0;",
+                    ("$cid", turn2Cid), ("$mid", userMsg1Id));
+            await AssertRejectedWithReasonAsync("invalid source_owner_id", "User/text part linked to another turn's user_input");
+        }
+        finally
+        {
+            ExecSql("UPDATE protocol_message_part SET content_id = $cid WHERE session_id = $sid AND message_id = $mid AND part_index = 0;",
+                    ("$cid", originalPartCid), ("$mid", userMsg1Id));
+        }
 
         // 6. active context_checkpoint (cp-2) 错链旧 cp-1 的合法 compaction_summary blob -> 拒绝（source_owner_id 应为 cp:cp-2）。
         ExecSql("PRAGMA foreign_keys = OFF;");

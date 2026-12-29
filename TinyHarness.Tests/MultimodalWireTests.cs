@@ -11,8 +11,10 @@ using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -139,7 +141,7 @@ public sealed class MultimodalWireTests
     [TestCase(ChatApiKind.Responses)]
     public async Task NativeImageTurn_RestoresOriginalsAndResendsInRecordedOrder(ChatApiKind api)
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         using var workspace = new TestTempDir();
         var cancellation = TestContext.CurrentContext.CancellationToken;
         const string modelName = "offline-vision";
@@ -166,7 +168,7 @@ public sealed class MultimodalWireTests
 
         using (var client = ModelHttpReplay.CreateClient(http, api, modelName, endpoint, "test-key"))
         using (var host = new ChatSessionHost(workspace.Root, identity, options, client, new ToolRegistry([]), "sys",
-                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id)))
+                                             sessionWriterFactory: id => store.CreateWriter(id)))
         {
             sessionId = host.Session.Id;
             await host.ChangeModelAsync(new SessionModelBinding(identity, client, null, null, ownsClient: false)
@@ -178,20 +180,21 @@ public sealed class MultimodalWireTests
             Assert.That(host.PersistenceWarning, Is.Null);
         }
 
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, sessionId, cancellation))!;
+        var snapshot = await store.ReadAsync(sessionId, cancellation);
         var restored = SessionResume.Restore(snapshot, workspace.Root, identity, "sys");
         Assert.That(restored.Session.Turns.Single().ImageInput!.Input.Matches(content), Is.True);
-        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, sessionId, 20, null, cancellation);
-        Assert.That(history.Items.Single(item => item.Kind == "user").ImageInput!.Matches(content), Is.True);
-        var journal = await File.ReadAllTextAsync(Path.Combine(store.Root, sessionId + SessionStoreWriter.LogFileSuffix),
-                                                   cancellation);
-        Assert.That(journal, Does.Contain("\"kind\":\"user-input\"").And.Not.Contain("data:image/"));
+        var history = await store.ReadHistoryItemsAsync(sessionId, cancellation);
+        Assert.That(history.Single(item => item.Kind == "user").ImageInput!.Matches(content), Is.True);
+        var rows = await store.ReadRowsAsync(sessionId, cancellation);
+        Assert.That(rows, Has.Some.StartsWith("session_image_input|"));
+        var journal = string.Join(Environment.NewLine, rows);
+        Assert.That(journal, Does.Not.Contain("data:image/"));
         Assert.That(journal, Does.Not.Contain(FirstPng).And.Not.Contain(SecondJpeg).And.Not.Contain(ThirdPng));
 
         using (var client = ModelHttpReplay.CreateClient(http, api, modelName, endpoint, "test-key"))
         using (var host = new ChatSessionHost(restored.Session, restored.Context, options, client, new ToolRegistry([]),
                                              "sys", sessionWriter:
-                                             await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null, cancellation)))
+                                             await store.ResumeAsync(sessionId, null, cancellation)))
         {
             await host.ChangeModelAsync(new SessionModelBinding(identity, client, null, null, ownsClient: false)
             {
@@ -217,9 +220,9 @@ public sealed class MultimodalWireTests
             Assert.That(images, Is.EqualTo(new[] { ThirdPng, FirstPng, SecondJpeg, ThirdPng }));
         }
 
-        var originals = Path.Combine(store.Root, sessionId + ".images");
+        var originals = Path.Combine(new SessionContentAttachmentStore(store.Database).ContentV2ImagesRoot, sessionId);
         Assert.That(Directory.EnumerateFiles(originals).Count(), Is.EqualTo(3));
-        await SessionStoreDeletion.DeleteAsync(store.Root, workspace.Root, sessionId, cancellation);
+        await SessionContentDeletion.DeleteProductionAsync(store.Database, sessionId, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), cancellation);
         Assert.That(Directory.Exists(originals), Is.False);
     }
 
@@ -419,7 +422,7 @@ public sealed class MultimodalWireTests
     [TestCase(true)]
     public async Task HostImageBudget_SeparatesRejectedOrFailedInputAcrossReopen(bool summaryFails)
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         using var workspace = new TestTempDir();
         var token = TestContext.CurrentContext.CancellationToken;
         var identity = new SessionModelIdentity("offline-vision", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
@@ -439,7 +442,7 @@ public sealed class MultimodalWireTests
 
         string id;
         using (var host = new ChatSessionHost(workspace.Root, identity, options, model, new ToolRegistry([]), "sys",
-                                             sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId)))
+                                             sessionWriterFactory: sessionId => store.CreateWriter(sessionId)))
         {
             id = host.Session.Id;
             await host.ChangeModelAsync(new SessionModelBinding(identity, model, options.Context, null, ownsClient: false)
@@ -470,16 +473,16 @@ public sealed class MultimodalWireTests
             Assert.That(model.Requests, Is.EqualTo(summaryFails ? 5 : 2));
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, token);
-        var snapshot = reopened.LoadedSnapshot!;
+        using var reopened = await store.ResumeAsync(id, null, token);
+        var snapshot = await store.ReadAsync(id, token);
         Guid[] expectedIds = summaryFails ? [first.Input.Id, overBudget.Input.Id] : [first.Input.Id];
         var canonicalIds = snapshot.Conversation!.Messages.Where(message => message.ImageInputId.HasValue)
                                    .Select(message => message.ImageInputId!.Value);
         Assert.That(canonicalIds, Is.EqualTo(expectedIds));
-        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, id, 100, null, token);
-        Assert.That(history.Items.Where(item => item.ImageInput is not null).Select(item => item.ImageInput!.Id),
+        var history = await store.ReadHistoryItemsAsync(id, token);
+        Assert.That(history.Where(item => item.ImageInput is not null).Select(item => item.ImageInput!.Id),
                     Is.EqualTo(expectedIds));
-        var imageDirectory = Path.Combine(store.Root, id + ".images");
+        var imageDirectory = Path.Combine(new SessionContentAttachmentStore(store.Database).ContentV2ImagesRoot, id);
         Assert.That(Directory.EnumerateFiles(imageDirectory).Count(), Is.EqualTo(summaryFails ? 4 : 2));
 
         var restored = SessionResume.Restore(snapshot, workspace.Root, identity, "sys");

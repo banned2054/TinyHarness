@@ -7,6 +7,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -17,7 +18,7 @@ public sealed partial class MultimodalMcpSessionTests
     public async Task PreReadRequiresEvidenceWithinObservationBudget(string response)
     {
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver { Response = response };
         var token = TestContext.CurrentContext.CancellationToken;
         await receiver.AddAsync(fixture, "image-v1", false, false, token);
@@ -26,7 +27,7 @@ public sealed partial class MultimodalMcpSessionTests
         using var host = Host(fixture, store, model, new McpApprover(), "image-v1", true);
         await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
         var run = (await host.SubmitTurnAsync(input, token)).Result!;
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        var saved = await store.ReadAsync(host.Session.Id, token);
         var observation = saved.ImageObservations.Last();
         var restored = SessionResume.Restore(saved, fixture.Workspace.Root, "system");
         var methods = await receiver.MethodsAsync(token);
@@ -43,7 +44,7 @@ public sealed partial class MultimodalMcpSessionTests
         [Values("split", "structured", "empty", "oversized")] string response, [Values] bool preRead)
     {
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver { Response = response };
         var token = TestContext.CurrentContext.CancellationToken;
         await receiver.AddAsync(fixture, "image-v1", false, false, token);
@@ -65,7 +66,7 @@ public sealed partial class MultimodalMcpSessionTests
         if (preRead) Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
         else Assert.That(McpDispatch.ToolMessage(model.RequestLog.Last().Messages), Does.Contain(reason));
 
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        var snapshot = await store.ReadAsync(host.Session.Id, token);
         Assert.That(snapshot.ImageObservations.Last().Status, Is.EqualTo(ImageObservationStatus.Failed));
         Assert.That(snapshot.ImageObservations.Last().Output, Does.Contain(reason));
         var restored = SessionResume.Restore(snapshot, fixture.Workspace.Root, "system");
@@ -110,7 +111,7 @@ public sealed partial class MultimodalMcpSessionTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var token = deadline.Token;
         using var fixture = new McpProviderFixture { Limits = new McpClientLimits { MaxImageRequestBytes = limit } };
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         await using var receiver = new McpImageReceiver();
         await receiver.AddAsync(fixture, "images-v1", stdio, false, token);
         var model = Model(input, false);

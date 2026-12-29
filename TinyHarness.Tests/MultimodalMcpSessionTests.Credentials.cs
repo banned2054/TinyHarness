@@ -6,6 +6,7 @@ using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -29,7 +30,7 @@ public sealed partial class MultimodalMcpSessionTests
         const string variable = "MCP_IMAGE_SYNTHETIC_TOKEN";
         const string secret = "synthetic-echo-only-729";
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         var token = TestContext.CurrentContext.CancellationToken;
         fixture.Environment[variable] = secret;
         var server = fixture.AddServer("https://images.invalid/mcp", "reference", "observe");
@@ -45,12 +46,12 @@ public sealed partial class MultimodalMcpSessionTests
         var model = Model(input, preRead);
         using var host = new ChatSessionHost(fixture.Workspace.Root, Identity, Options(), model, new ToolRegistry([]),
                                              "system", fixture.Engine, new McpApprover(), mcpTools: provider,
-                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id));
+                                             sessionWriterFactory: id => store.CreateWriter(id));
         host.ConfigureImageAssistance(Config(fixture, "image-v1", preRead), null);
         await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
         var run = (await host.SubmitTurnAsync(input, token)).Result!;
         Assert.That(wire.Calls, Is.EqualTo(1), run.Error);
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, token))!;
+        var saved = await store.ReadAsync(host.Session.Id, token);
         var restored = SessionResume.Restore(saved, fixture.Workspace.Root, "system");
         var observation = saved.ImageObservations.Last();
         var log = await ReadLogAsync(store, host, token);

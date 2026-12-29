@@ -5,6 +5,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -18,7 +19,7 @@ public sealed class MultimodalMcpTransportTests
         await using var receiver = new McpImageReceiver();
         var token = TestContext.CurrentContext.CancellationToken;
         await receiver.AddAsync(fixture, "ordinary", false, false, token);
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         var model = new FakeChatClient();
         var approver = new McpApprover();
         const string prefix = "{\"query\":\"";
@@ -29,7 +30,7 @@ public sealed class MultimodalMcpTransportTests
         var identity = new SessionModelIdentity("test-model", "http://127.0.0.1/v1", ChatApiKind.ChatCompletions);
         using var host = new ChatSessionHost(fixture.Workspace.Root, identity, McpDispatch.Options(), model,
                                              new ToolRegistry([]), "system", fixture.Engine, approver,
-                                             sessionWriterFactory: id => new SessionStoreWriter(store.Root, id),
+                                             sessionWriterFactory: id => store.CreateWriter(id),
                                              mcpTools: fixture.CreateProvider());
         await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
         var run = await host.SubmitTurnAsync("ordinary request", token);
