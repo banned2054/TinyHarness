@@ -1,3 +1,5 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
@@ -23,16 +25,16 @@ namespace TinyHarness.Tests;
 ///     <para>
 ///         授权事件审计接线（B6-1）：AgentLoop 轮边界 drain（granted/consumed 落盘）、宿主运行终态
 ///         （ExpireTurnGrants → expired 落盘、drain 失败转 DisplayWarning 不阻断收尾）、空闲边界
-///         （模式切换 → revoked 落盘、迁移确认 → authorization-changed+拒绝记忆整段解除）。全部断言
-///         读真实会话日志 JSONL 的 permission-grant-event/1 控制记录。
+///         （模式切换 → revoked 落盘、迁移确认 → authorization-changed+拒绝记忆整段解除）。持久化用例
+///         检查 v3 授权事件，旧权限迁移另查原始 JSONL。
 ///     </para>
 ///     <para>
 ///         Grant-event audit wiring (B6-1): the AgentLoop's turn-boundary drain (granted/consumed persisted),
 ///         the host run terminal (ExpireTurnGrants → expired persisted, drain failures becoming a
 ///         DisplayWarning without blocking finalization), and idle boundaries (mode switch → revoked
 ///         persisted, migration confirmation → authorization-changed plus the wholesale denial-memory
-///         release). Every assertion reads permission-grant-event/1 control records from the real session
-///         log JSONL.
+///         release). Persistence cases inspect v3 grant events and the migration case reads the legacy
+///         JSONL log.
 ///     </para>
 /// </summary>
 public class GrantEventWiringTests
@@ -52,7 +54,7 @@ public class GrantEventWiringTests
     [Test]
     public async Task TurnGrantLifecycle_PersistsGrantedAndExpiredEvents_AtTheRunTerminal()
     {
-        using var dir      = new TestTempDir();
+        using var dir      = await V3TestSessionStore.CreateAsync();
         var       writeProbe = new WriteProbeTool(dir.Root);
         var       engine   = new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root));
         var       client   = new FakeChatClient();
@@ -60,7 +62,7 @@ public class GrantEventWiringTests
         client.Enqueue(FakeChatClient.Text("write done"));
         var approver = new FixedApprover(ApprovalResolution.Granted(GrantScope.Turn));
         using var host = NewHost(dir.Root, client, writeProbe, engine, approver,
-                                 id => new SessionStoreWriter(dir.Root, id));
+                                 id => dir.CreateWriter(id));
 
         var run = await host.SubmitTurnAsync("write outside", CancellationToken.None);
 
@@ -70,7 +72,7 @@ public class GrantEventWiringTests
         Assert.That(writeProbe.ExecuteCount, Is.EqualTo(1));
         host.Dispose();
 
-        var records = await ReadGrantEventsAsync(dir.Root, host.Session.Id);
+        var records = await ReadGrantEventsAsync(dir, host.Session.Id);
         Assert.Multiple(() =>
         {
             Assert.That(records.Any(record => record.Event == "granted" && record.Scope == "turn" &&
@@ -148,7 +150,7 @@ public class GrantEventWiringTests
     [Test]
     public async Task ApprovalModeSwitch_PersistsRevokedEvents_AtTheIdleBoundary()
     {
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       engine = new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root));
         // 预置活动授权：模式切换撤销全部授权，撤销事件经空闲边界 drain 直写日志。
         engine.Grants.Add(GrantScope.Session, new ToolPreparation
@@ -160,12 +162,12 @@ public class GrantEventWiringTests
         var client = new FakeChatClient();
         client.Enqueue(FakeChatClient.Text("idle"));
         using var host = NewHost(dir.Root, client, null, engine, new FixedApprover(null),
-                                 id => new SessionStoreWriter(dir.Root, id));
+                                 id => dir.CreateWriter(id));
 
         await host.ChangeApprovalModeAsync(SessionApprovalMode.AIAutoReview);
         host.Dispose();
 
-        var records = await ReadGrantEventsAsync(dir.Root, host.Session.Id);
+        var records = await ReadGrantEventsAsync(dir, host.Session.Id);
         Assert.That(records.Any(record => record.Event == "revoked" && record.Scope == "session"),
                     Is.True, "模式切换撤销活动授权必须落盘 revoked 事件。");
     }
@@ -175,6 +177,7 @@ public class GrantEventWiringTests
     [Test]
     public async Task MigrationConfirmation_ReleasesDenials_AndPersistsAuthorizationChanged()
     {
+        // 旧权限选择记录迁移确认及其授权变更审计。
         using var workspace = new TestTempDir();
         using var store     = new TestTempDir();
         var engine = new PermissionEngine(workspace.Root);
@@ -232,19 +235,33 @@ public class GrantEventWiringTests
     [Test]
     public async Task DrainFailure_BecomesADisplayWarning_WithoutBlockingFinalization()
     {
-        using var dir        = new TestTempDir();
+        using var dir        = await V3TestSessionStore.CreateAsync();
         var       writeProbe = new WriteProbeTool(dir.Root);
         var       engine     = new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root));
         var       client     = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("write_probe", "{}"));
         client.Enqueue(FakeChatClient.Text("done despite audit failure"));
         var approver = new FixedApprover(ApprovalResolution.Granted(GrantScope.Turn));
-        // recorder 在第二次 grant 事件落盘点（宿主运行终态）注入故障：轮边界 drain 正常落盘 granted，
-        // 终态 expired 的 drain 失败转 DisplayWarning，运行收尾不被阻断。
-        var recorder = new ThrowingGrantRecorder(throwOnCall : 2);
-        using var host = NewHost(dir.Root, client, writeProbe, engine, approver,
-                                 id => new SessionStoreWriter(dir.Root, id),
-                                 recorder : recorder);
+        var calls = 0;
+        SessionContentStoreWriter CreateWriter(string id)
+        {
+            var writer = dir.CreateRawWriter(id);
+            writer.BeforeCommitFaultHook = (connection, transaction) =>
+            {
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = """
+                    SELECT count(*) FROM session_control_event WHERE session_id = $id AND commit_position = $pos
+                    AND event_kind = 'permission-grant-event'
+                    """;
+                command.Parameters.AddWithValue("$id", id);
+                command.Parameters.AddWithValue("$pos", writer.CommitSequence + 1);
+                if ((long)command.ExecuteScalar()! > 0 && ++calls == 2)
+                    throw new IOException("injected grant-event audit failure");
+            };
+            return writer;
+        }
+        using var host = NewHost(dir.Root, client, writeProbe, engine, approver, CreateWriter);
 
         var run = await host.SubmitTurnAsync("write outside", CancellationToken.None);
 
@@ -252,7 +269,7 @@ public class GrantEventWiringTests
         {
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed),
                         "审计失败不阻断运行收尾。");
-            Assert.That(recorder.Calls, Is.GreaterThanOrEqualTo(1), "轮边界 drain 已正常落盘 granted。");
+            Assert.That(calls, Is.EqualTo(2), "轮边界 drain 已正常落盘 granted。");
             Assert.That(host.DisplayWarning, Does.Contain("Grant-event audit is incomplete"),
                         "审计失败必须以警告如实呈现，不静默。");
         });
@@ -299,12 +316,22 @@ public class GrantEventWiringTests
         }
     }
 
-    private static async Task<PermissionGrantEventRecord[]> ReadGrantEventsAsync(string storeRoot,
-        string sessionId)
+    private static async Task<PermissionGrantEventRecord[]> ReadGrantEventsAsync(V3TestSessionStore store, string sessionId)
     {
-        var log = await File.ReadAllTextAsync(Path.Combine(storeRoot,
-                                                           sessionId + SessionStoreWriter.LogFileSuffix));
-        return ParseGrantEvents(log);
+        await using var connection = await store.OpenConnectionAsync();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT payload_json FROM session_control_event
+            WHERE session_id = $id AND event_kind = 'permission-grant-event'
+            ORDER BY commit_position, event_index
+            """;
+        command.Parameters.AddWithValue("$id", sessionId);
+        var records = new List<PermissionGrantEventRecord>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            records.Add(JsonSerializer.Deserialize(reader.GetString(0),
+                                                    PermissionPersistenceJsonContext.Default.PermissionGrantEventRecord)!);
+        return records.ToArray();
     }
 
     private static PermissionGrantEventRecord[] ReadGrantEvents(string storeRoot, string sessionId)
@@ -362,44 +389,6 @@ public class GrantEventWiringTests
                                            CancellationToken                         cancellationToken)
         {
             Events.AddRange(events);
-            return Task.CompletedTask;
-        }
-    }
-
-    /// <summary>在第 N 次 grant 事件落盘点抛出故障的 recorder（其余成员走空实现）。</summary>
-    private sealed class ThrowingGrantRecorder(int throwOnCall) : IRunRecorder
-    {
-        private int _calls;
-
-        public int Calls => _calls;
-
-        public Task StartAsync(string systemPrompt, string userInput, CancellationToken cancellationToken) =>
-            Task.CompletedTask;
-
-        public Task RecordPreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken) =>
-            Task.CompletedTask;
-
-        public Task RecordPermissionAsync(ToolPreparation preparation, PermissionDecision decision,
-                                          string outcome, CancellationToken cancellationToken) =>
-            Task.CompletedTask;
-
-        public Task RecordResultAsync(ToolPreparation preparation, ToolResult result,
-                                      CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public Task RecordCompactionAsync(ContextChange change, CancellationToken cancellationToken) =>
-            Task.CompletedTask;
-
-        public Task RecordModelUsageAsync(int? inputTokens, int? outputTokens, string? finishReason,
-                                          CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public Task CompleteAsync(AgentResult result, IReadOnlyList<ChatMessage> messages,
-                                  CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public Task RecordGrantEventsAsync(IReadOnlyList<PermissionGrantEventRecord> events,
-                                           CancellationToken                         cancellationToken)
-        {
-            _calls++;
-            if (_calls == throwOnCall) throw new IOException("injected grant-event audit failure");
             return Task.CompletedTask;
         }
     }

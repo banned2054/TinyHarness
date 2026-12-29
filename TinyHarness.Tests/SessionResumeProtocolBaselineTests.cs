@@ -1,3 +1,6 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Services.Persistence.ContentStore;
+using TinyHarness.Core.Services.Permissions;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
@@ -45,7 +48,7 @@ public class SessionResumeProtocolBaselineTests
     };
 
     internal static Task CommitPermissionSelectionAsync(
-        SessionStoreWriter writer, ChatSession session, ConversationContext context,
+        ISessionStoreWriter writer, ChatSession session, ConversationContext context,
         SessionPermissionSelectionV2 permission)
     {
         var record = new SessionLogRecord(
@@ -54,6 +57,59 @@ public class SessionResumeProtocolBaselineTests
             JsonSerializer.SerializeToElement(permission,
                                              PermissionPersistenceJsonContext.Default.SessionPermissionSelectionV2));
         return writer.CommitControlAsync(session, context, [record], CancellationToken.None);
+    }
+
+    /// <summary>
+    ///     <para>按会话的真实增量顺序记录已构造的协议历史，再提交压缩检查点。</para>
+    ///     <para>Records prepared protocol history in runtime order before committing its checkpoint.</para>
+    /// </summary>
+    internal static async Task RecordProtocolAsync(
+        SessionContentStoreWriter writer, ChatSession session, ConversationContext context, string? finalError = null)
+    {
+        session.RecordModelSelection(new SessionModelSelection
+        {
+            Revision = 1, PreviousRevision = 0, SelectedUtc = DateTimeOffset.UtcNow, Model = session.Model,
+            ReasoningMappingVersion = ReasoningEffortMappings.CurrentVersion,
+            ProjectionVersion = SessionModelSelection.CurrentProjectionVersion, MessageBoundary = 0
+        });
+        var prefix = new ConversationContext();
+        prefix.Append(context.Messages[0]);
+        if (session.PermissionSelectionV2 is { } permission)
+            await CommitPermissionSelectionAsync(writer, session, prefix, permission);
+
+        var cursor = 1;
+        foreach (var turn in session.Turns)
+        {
+            var run = turn.Runs.Single();
+            Assert.That(context.Messages[cursor].Content, Is.EqualTo(turn.UserInput));
+            prefix.Append(context.Messages[cursor++]);
+            await writer.CommitAsync(session, prefix, default);
+            var recorder = writer.CreateRunRecorder(session.Id, turn.Id, run.Id, _ => Task.CompletedTask, null);
+            while (cursor < context.Messages.Count && context.Messages[cursor].Role != ChatRole.User)
+            {
+                var message = context.Messages[cursor++];
+                prefix.Append(message);
+                if (message.Role == ChatRole.Assistant)
+                    await recorder.RecordAssistantAsync(message, default);
+                else
+                {
+                    var preparation = new ToolPreparation
+                    {
+                        CallId = message.ToolCallId!, ToolName = message.Name!, Arguments = new JsonObject(),
+                        Capability = "filesystem.read", Summary = "read"
+                    };
+                    await recorder.RecordPreparedAsync(preparation, default);
+                    await recorder.RecordPermissionAsync(preparation, PermissionDecision.Allow, "allowed", default);
+                    await recorder.RecordResultAsync(preparation, new ToolResult { Succeeded = true, Content = message.Content }, default);
+                }
+            }
+            var result = new AgentResult { Status = AgentStatus.Completed, FinalMessage = prefix.Messages[^1].Content,
+                                           Error = turn == session.Turns[^1] ? finalError : null };
+            run.Finish(result);
+            await recorder.CompleteAsync(result, prefix.Messages, default);
+        }
+        Assert.That(cursor, Is.EqualTo(context.Messages.Count));
+        await writer.CommitCompactionCheckpointAsync(context, null, default);
     }
 
     internal static AgentOptions CreateOptions() => new()
@@ -173,7 +229,7 @@ public class SessionResumeProtocolBaselineTests
     public async Task NextRequest_ContinuousAndStrictlyResumed_MatchAcrossProtocols(ChatApiKind apiKind, bool compacted)
     {
         using var ws = new TestTempDir();
-        using var dir = new TestTempDir();
+        using var dir = await V3TestSessionStore.CreateAsync();
         using var server = new MockSseServer();
         server.Start();
 
@@ -204,14 +260,21 @@ public class SessionResumeProtocolBaselineTests
         var (sessionB, contextB) = BuildSessionAndContext(ws.Root, identity, messagesB, stateB, compacted,
                                                           foldStartB, foldEndB, permission);
         var sessionIdB = sessionB.Id;
-        using (var writer = new SessionStoreWriter(dir.Root, sessionIdB))
+        using (var writer = dir.CreateRawWriter(sessionIdB))
         {
-            await CommitPermissionSelectionAsync(writer, sessionB, contextB, permission);
+            var recording = new ChatSession(sessionIdB, ws.Root, identity) { PermissionSelectionV2 = permission };
+            foreach (var existing in sessionB.Turns)
+            {
+                var turn = new SessionTurn(existing.Id, existing.UserInput);
+                turn.AddRun(new SessionRun(existing.Runs.Single().Id, recording.Id, turn.Id));
+                recording.AddTurn(turn);
+            }
+            await RecordProtocolAsync(writer, recording, contextB);
         }
 
         using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionIdB, null, CancellationToken.None);
-        var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity, SystemPrompt,
+            await dir.ResumeAsync(sessionIdB, null, CancellationToken.None);
+        var restored = SessionResume.Restore((await dir.ReadAsync(sessionIdB)), ws.Root, identity, SystemPrompt,
                                              CreateContextOptions());
         Assert.That(restored.NeedsInspection, Is.Null);
         Assert.That(restored.RewoundTail, Is.False);
@@ -386,6 +449,7 @@ public class SessionResumeProtocolBaselineTests
     [Test]
     public async Task LegacySessionWithoutPermissionSelection_TriggersMigrationPendingAndInjectsPermissionNotice()
     {
+        // 旧会话缺失权限选择，验证迁移提示。
         using var ws = new TestTempDir();
         using var dir = new TestTempDir();
         var identity = new SessionModelIdentity(Model, "https://example.invalid/v1", ChatApiKind.Responses);
@@ -430,7 +494,7 @@ public class SessionResumeProtocolBaselineTests
     public async Task Compaction_MultipleCheckpoints_RestoreUsesLatestAndPreservesRawHistory()
     {
         using var ws = new TestTempDir();
-        using var dir = new TestTempDir();
+        using var dir = await V3TestSessionStore.CreateAsync();
         var identity = new SessionModelIdentity(Model, "https://example.invalid/v1", ChatApiKind.Responses);
         ChatMessage[] initial =
         [
@@ -452,13 +516,16 @@ public class SessionResumeProtocolBaselineTests
         {
             PermissionSelectionV2 = DefaultPermissionSelection()
         };
-        var turn = new SessionTurn(Guid.NewGuid().ToString("N"), initial[1].Content);
-        session.AddTurn(turn);
-
-        // 第一次提交：通过控制记录同时写入首个检查点与合法 V2 权限选择。
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        foreach (var index in new[] { 1, 3 })
         {
-            await CommitPermissionSelectionAsync(writer, session, context, DefaultPermissionSelection());
+            var turn = new SessionTurn(Guid.NewGuid().ToString("N"), initial[index].Content);
+            turn.AddRun(new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id));
+            session.AddTurn(turn);
+        }
+
+        using (var writer = dir.CreateRawWriter(session.Id))
+        {
+            await RecordProtocolAsync(writer, session, context);
 
             // 追加新消息并提交第二个覆盖更宽区间的检查点。
             ChatMessage[] expanded = [.. initial, ChatMessage.User("u3 latest")];
@@ -468,24 +535,25 @@ public class SessionResumeProtocolBaselineTests
                 RetainedUserMessages = [new RetainedUserMessage(3, "u2\r\n中文")]
             };
             context.Restore(expanded, state2, true, 1, 5);
+            var third = new SessionTurn(Guid.NewGuid().ToString("N"), expanded[^1].Content);
+            session.AddTurn(third);
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var journalPath = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
         var checkpoints = new List<(string Summary, int FoldStart, int FoldEnd)>();
-        foreach (var line in await File.ReadAllLinesAsync(journalPath))
+        await using (var connection = await dir.OpenConnectionAsync())
+        using (var command = connection.CreateCommand())
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            var batch = JsonNode.Parse(line)!.AsObject();
-            foreach (var record in batch["records"]!.AsArray())
-            {
-                if (record!["kind"]!.GetValue<string>() != "compaction-checkpoint") continue;
-                var payload = record["payload"]!.AsObject();
-                var summary = payload["state"]!["summary"]!.GetValue<string>();
-                var start   = payload["foldStartMessageIndex"]!.GetValue<int>();
-                var end     = payload["foldEndMessageIndex"]!.GetValue<int>();
-                checkpoints.Add((summary, start, end));
-            }
+            command.CommandText = """
+                SELECT b.body_text, c.fold_start_message_index, c.fold_end_message_index
+                FROM context_checkpoint c JOIN content_blob b
+                  ON b.session_id = c.session_id AND b.content_id = c.summary_content_id
+                WHERE c.session_id = $id ORDER BY c.checkpoint_ordinal
+                """;
+            command.Parameters.AddWithValue("$id", session.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                checkpoints.Add((reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2)));
         }
 
         Assert.That(checkpoints.Count, Is.EqualTo(2));
@@ -493,8 +561,8 @@ public class SessionResumeProtocolBaselineTests
         Assert.That(checkpoints[1], Is.EqualTo(("Second checkpoint covers u1..a2.", 1, 5)));
 
         using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null, CancellationToken.None);
-        var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity, SystemPrompt,
+            await dir.ResumeAsync(session.Id, null, CancellationToken.None);
+        var restored = SessionResume.Restore((await dir.ReadAsync(session.Id)), ws.Root, identity, SystemPrompt,
                                              CreateContextOptions());
         Assert.That(restored.PermissionMigrationPending, Is.False);
         ChatMessage[] expectedAll = [.. initial, ChatMessage.User("u3 latest")];
@@ -597,6 +665,7 @@ public class SessionResumeProtocolBaselineTests
     [TestCase("custom.unknown.capability")]
     public async Task ApplyHistory_UnknownOrNullCapability_WithoutIntent_IsRejected(string? capability)
     {
+        // 旧日志通过独立 history 记录重建调用，覆盖缺失意图拒绝与已确认失败。
         using var dir = new TestTempDir();
         var identity = new SessionModelIdentity(Model, "https://example.invalid/v1", ChatApiKind.Responses);
         var session = new ChatSession(Guid.NewGuid().ToString("N"), dir.Root, identity);
@@ -715,7 +784,7 @@ public class SessionResumeProtocolBaselineTests
     public async Task CancelAfterIntentCommitted_BeforeDispatch_RecordsKnownNotStartedWithoutInspection()
     {
         using var ws  = new TestTempDir();
-        using var dir = new TestTempDir();
+        using var dir = await V3TestSessionStore.CreateAsync();
         var identity  = new SessionModelIdentity(Model, "https://example.invalid/v1", ChatApiKind.ChatCompletions);
         var client    = new FakeChatClient();
         client.Enqueue([
@@ -742,46 +811,24 @@ public class SessionResumeProtocolBaselineTests
         {
             if (evt.Kind != HostEventKind.ToolStarted) return;
             toolStartedCount++;
-            var logPath = Path.Combine(dir.Root, capturedSessionId + SessionStoreWriter.LogFileSuffix);
-            using var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var reader = new StreamReader(stream);
-            while (reader.ReadLine() is { } line)
+            using var connection = dir.OpenConnectionAsync().GetAwaiter().GetResult();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT t.run_id, t.invocation_id, t.has_durable_intent, e.event_kind
+                FROM tool_call t JOIN tool_call_event e USING(session_id, run_id, invocation_id)
+                WHERE t.session_id = $id AND t.call_id = 'call_d2' AND t.tool_name = 'apply_patch'
+                  AND t.capability = 'test.apply_patch' AND t.side_effects = 1 AND t.outcome = 'UnknownResult'
+                  AND t.last_outcome_commit_position = e.commit_position AND e.event_kind = 'IntentCommitted'
+                  AND e.outcome_after = 'UnknownResult'
+                """;
+            command.Parameters.AddWithValue("$id", capturedSessionId);
+            using var reader = command.ExecuteReader();
+            if (reader.Read())
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                var batch = JsonSerializer.Deserialize(line, SessionLogJsonContext.Default.SessionLogBatch);
-                if (batch is null) continue;
-
-                var batchHasIntentState = false;
-                foreach (var rec in batch.Records)
-                {
-                    if (rec.Kind == "session-state")
-                    {
-                        var st = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogSessionState);
-                        if (st is { ExecutionIntent: true }) batchHasIntentState = true;
-                    }
-                }
-
-                foreach (var rec in batch.Records)
-                {
-                    if (rec.Kind != "run") continue;
-                    var logRun = rec.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogRun);
-                    if (logRun?.Run.ToolCalls is null) continue;
-                    foreach (var tc in logRun.Run.ToolCalls)
-                    {
-                        // 在同一个 PersistedToolCallRecord 对象上联合核对记录类型、Run、CallId、InvocationId、工具名与状态。
-                        if (tc.CallId == "call_d2" &&
-                            tc.ToolName == "apply_patch" &&
-                            tc.Capability == "test.apply_patch" &&
-                            tc.SideEffects &&
-                            tc.State == nameof(ToolCallExecutionState.UnknownResult))
-                        {
-                            intentSawUnknown = true;
-                            intentBatchHadExecutionIntentFlag = batchHasIntentState;
-                            intentRunId = logRun.Run.Id;
-                            intentInvocationId = tc.InvocationId;
-                        }
-                    }
-                }
+                intentSawUnknown = true;
+                intentBatchHadExecutionIntentFlag = reader.GetBoolean(2) && reader.GetString(3) == "IntentCommitted";
+                intentRunId = reader.GetString(0);
+                intentInvocationId = reader.GetString(1);
             }
             cts.Cancel();
         });
@@ -790,10 +837,11 @@ public class SessionResumeProtocolBaselineTests
         string actualRunId;
         using (var host = new ChatSessionHost(
                    ws.Root, identity, CreateOptions(), client, new ToolRegistry([tool]), SystemPrompt,
+            new PermissionEngine(ws.Root, resourcePolicy : new TestResourcePolicy(ws.Root)), V3TestSessionStore.AllowAllApprover,
                    sessionWriterFactory : id =>
                    {
                        capturedSessionId = id;
-                       return new SessionStoreWriter(dir.Root, id);
+                       return dir.CreateWriter(id);
                    },
                    events : sink))
         {
@@ -803,13 +851,13 @@ public class SessionResumeProtocolBaselineTests
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Cancelled));
             Assert.That(toolStartedCount, Is.EqualTo(1));
             Assert.That(intentSawUnknown, Is.True, "Expected durable UnknownResult intent on the exact tool call record before ToolStarted cancel.");
-            Assert.That(intentBatchHadExecutionIntentFlag, Is.True, "Expected executionIntent=true on session-state in the same durable batch.");
+            Assert.That(intentBatchHadExecutionIntentFlag, Is.True, "Expected a durable intent flag and IntentCommitted event at the same commit position.");
             Assert.That(intentRunId, Is.EqualTo(actualRunId));
             Assert.That(intentInvocationId, Is.Not.Null.And.Not.Empty);
             Assert.That(tool.ExecuteCount, Is.Zero);
         }
 
-        var read = await SessionStoreReader.ReadAsync(dir.Root, sessionId, CancellationToken.None);
+        var read = await dir.ReadAsync(sessionId, CancellationToken.None);
         TestAssert.NotNull(read);
         var call = TestAssert.Single(read!.Turns.Single().Runs.Single().ToolCalls!);
         Assert.That(call.CallId, Is.EqualTo("call_d2"));
@@ -831,6 +879,7 @@ public class SessionResumeProtocolBaselineTests
     public async Task LegacyMissingInvocationId_RestorationBehavior(
         string scenario, string firstCallId, string secondCallId, bool keepRunInvocationId)
     {
+        // 旧日志缺少 InvocationId，验证历史调用匹配和拒绝规则。
         using var dir = new TestTempDir();
         var identity  = new SessionModelIdentity(Model, "https://example.invalid/v1", ChatApiKind.ChatCompletions);
         var sessionId = Guid.NewGuid().ToString("N");

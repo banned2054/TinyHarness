@@ -1,3 +1,5 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
@@ -41,25 +43,25 @@ public class SessionResumeTests
         DefaultToolTimeoutSeconds = 30
     };
 
-    private static ChatSessionHost NewHost(IChatCompletionClient client, string workspaceRoot, string storeDirectory) =>
+    private static ChatSessionHost NewHost(IChatCompletionClient client, string workspaceRoot, V3TestSessionStore storeDirectory) =>
         new(workspaceRoot,
             Identity,
             Options(),
             client,
             new ToolRegistry([]),
             SystemPrompt,
-            sessionWriterFactory : id => new SessionStoreWriter(storeDirectory, id));
+            sessionWriterFactory : id => storeDirectory.CreateWriter(id));
 
     [Test]
     public async Task Resume_RoundTripsConversationAndReasoningAcrossProcesses()
     {
         using var ws     = new TestTempDir();
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ReasonedText("thinking it over", "item_1", "opaque-payload-1", "first answer"));
 
         string sessionId;
-        using (var host = NewHost(client, ws.Root, dir.Root))
+        using (var host = NewHost(client, ws.Root, dir))
         {
             sessionId = host.Session.Id;
             var run = await host.SubmitTurnAsync("what is this repo?", CancellationToken.None);
@@ -68,9 +70,9 @@ public class SessionResumeTests
 
         // 用新宿主模拟重启：排他打开存储、续种提交序号、恢复上下文后继续。
         using var writer =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None);
+            await dir.ResumeAsync(sessionId, null, CancellationToken.None);
         var initialSequence = writer.CommitSequence;
-        var restored        = SessionResume.Restore(writer.LoadedSnapshot!, ws.Root, Identity, SystemPrompt);
+        var restored        = SessionResume.Restore((await dir.ReadAsync(sessionId)), ws.Root, Identity, SystemPrompt);
         Assert.That(initialSequence, Is.GreaterThan(1));
         Assert.That(restored.Session.Id, Is.EqualTo(sessionId));
         TestAssert.Single(restored.Session.Turns);
@@ -96,7 +98,7 @@ public class SessionResumeTests
 
         // 续聊提交递增序号并保留旧回合，不能覆盖既有历史。
         Assert.That(writer.CommitSequence, Is.GreaterThan(initialSequence));
-        var read = await SessionStoreReader.ReadAsync(dir.Root, sessionId, CancellationToken.None);
+        var read = await dir.ReadAsync(sessionId, CancellationToken.None);
         TestAssert.NotNull(read);
         Assert.That(read!.CommitSequence, Is.EqualTo(writer.CommitSequence));
         Assert.That(read.Turns.Count, Is.EqualTo(2));
@@ -105,15 +107,40 @@ public class SessionResumeTests
     }
 
     [Test]
+    public async Task EmbeddedNull_RoundTripsTurnProtocolHistoryAndResume()
+    {
+        using var workspace = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
+        var input = "前缀\0" + new string('中', 2048) + "\0尾";
+        var model = new FakeChatClient();
+        model.Enqueue(FakeChatClient.Text("ok"));
+        string id;
+        using (var host = NewHost(model, workspace.Root, store))
+        {
+            id = host.Session.Id;
+            await host.SubmitTurnAsync(input, default);
+        }
+        await using var connection = await store.OpenConnectionAsync();
+        var replay = SessionContentQueryStore.ReadStrictResumeSnapshot(connection, null, id);
+        Assert.That(replay.EffectiveMessages.Single(m => m.Role == "User").Parts.Single().BodyText, Is.EqualTo(input));
+        var snapshot = await store.ReadAsync(id);
+        Assert.That(snapshot.Turns.Single().UserInput, Is.EqualTo(input));
+        var restored = SessionResume.Restore(snapshot, workspace.Root, Identity, SystemPrompt);
+        Assert.That(restored.Context.Messages.Single(m => m.Role == ChatRole.User).Content, Is.EqualTo(input));
+        var history = await store.ReadHistoryItemsAsync(id);
+        Assert.That(history.Single(m => m.Kind == "user").Text, Is.EqualTo(input));
+    }
+
+    [Test]
     public async Task Resume_SecondExclusiveOpenFailsAndMissingSessionsAreRefused()
     {
         using var ws     = new TestTempDir();
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.Text("answer"));
 
         string sessionId;
-        using (var host = NewHost(client, ws.Root, dir.Root))
+        using (var host = NewHost(client, ws.Root, dir))
         {
             sessionId = host.Session.Id;
             await host.SubmitTurnAsync("one turn", CancellationToken.None);
@@ -121,44 +148,52 @@ public class SessionResumeTests
 
         long committedSequence;
         using (var writer =
-               await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+               await dir.ResumeAsync(sessionId, null, CancellationToken.None))
         {
-            TestAssert.NotNull(writer.LoadedSnapshot);
+            var persisted = await dir.ReadAsync(sessionId);
+            Assert.That(writer.CommitSequence, Is.EqualTo(persisted.CommitSequence).And.Positive);
             committedSequence = writer.CommitSequence;
 
             var second =
                 await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                        SessionStoreWriter.OpenExistingAsync(dir.Root,
-                                                                                 sessionId, null,
-                                                                                 CancellationToken.None));
+                dir.ResumeAsync(sessionId));
             TestAssert.Contains("already open", second.Message, StringComparison.Ordinal);
         }
 
         // 释放排他句柄后允许再次打开会话。
         using (var reopened =
-               await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+               await dir.ResumeAsync(sessionId, null, CancellationToken.None))
         {
             Assert.That(reopened.CommitSequence, Is.EqualTo(committedSequence));
+            var restored = SessionResume.Restore(await dir.ReadAsync(sessionId), ws.Root, Identity, SystemPrompt);
+            client.Enqueue(FakeChatClient.Text("continued"));
+            using var next = new ChatSessionHost(restored.Session, restored.Context, Options(), client,
+                                                 new ToolRegistry([]), SystemPrompt, sessionWriter : reopened);
+            var run = await next.SubmitTurnAsync("second turn", default);
+            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+            var saved = await dir.ReadAsync(sessionId);
+            Assert.That(reopened.CommitSequence, Is.GreaterThan(committedSequence).And.EqualTo(saved.CommitSequence));
+            Assert.That(saved.Turns.Select(t => t.UserInput), Is.EqualTo(new[] { "one turn", "second turn" }));
         }
 
         var missing =
-            await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                    SessionStoreWriter.OpenExistingAsync(dir.Root,
-                                                                             new string('a', 32), null,
-                                                                             CancellationToken.None));
-        TestAssert.Contains("No JSONL session log", missing.Message, StringComparison.Ordinal);
+            await TestAssert.ThrowsAsync<SessionContentStoreException>(() =>
+                dir.ResumeAsync(new string('a', 32)));
+        TestAssert.Contains("does not exist", missing.Message, StringComparison.Ordinal);
     }
 
     [Test]
     public async Task Resume_TamperedOpaquePayloadIsRejectedAfterJournalRead()
     {
+        // 篡改旧日志中的 opaque 载荷，验证旧读者与恢复校验的分界。
         using var ws     = new TestTempDir();
         using var dir    = new TestTempDir();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ReasonedText("hmm", "item_1", "opaque-payload-1", "answer"));
 
         string sessionId;
-        using (var host = NewHost(client, ws.Root, dir.Root))
+        using (var host = new ChatSessionHost(ws.Root, Identity, Options(), client, new ToolRegistry([]), SystemPrompt,
+                                              sessionWriterFactory : id => new SessionStoreWriter(dir.Root, id)))
         {
             sessionId = host.Session.Id;
             await host.SubmitTurnAsync("turn", CancellationToken.None);
@@ -479,7 +514,7 @@ public class SessionResumeTests
     public async Task Commit_PreservesKnownSecretTextForLocalHistoryAndRedactsAuditOnly()
     {
         using var ws     = new TestTempDir();
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ReasonedText("hmm", "item_1", "opaque-payload-1",
                                                    "done with sk-test-secret-value"));
@@ -489,19 +524,23 @@ public class SessionResumeTests
         string sessionId;
         using (var host = new ChatSessionHost(ws.Root, Identity, Options(), client, new ToolRegistry([]), SystemPrompt,
                                               sessionWriterFactory : id =>
-                                                  new SessionStoreWriter(dir.Root, id, secrets)))
+                                                  dir.CreateWriter(id, secrets)))
         {
             sessionId = host.Session.Id;
             await host.SubmitTurnAsync("use key sk-test-secret-value", CancellationToken.None);
         }
 
-        var json = await File.ReadAllTextAsync(Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix));
+        await using var connection = await dir.OpenConnectionAsync();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT group_concat(body_text) FROM content_blob WHERE session_id = $id";
+        command.Parameters.AddWithValue("$id", sessionId);
+        var json = (string)(await command.ExecuteScalarAsync())!;
         TestAssert.Contains("sk-test-secret-value", json, StringComparison.Ordinal);
         TestAssert.Contains("opaque-payload-1", json, StringComparison.Ordinal);
 
         using var writer =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, secrets, CancellationToken.None);
-        var snapshot = writer.LoadedSnapshot!;
+            await dir.ResumeAsync(sessionId, secrets, CancellationToken.None);
+        var snapshot = (await dir.ReadAsync(sessionId));
         Assert.That(snapshot.Turns.Single().UserInput, Is.EqualTo("use key sk-test-secret-value"));
         Assert.That(snapshot.Turns.Single().Runs.Single().FinalMessage, Is.EqualTo("done with sk-test-secret-value"));
         var restored = SessionResume.Restore(snapshot, ws.Root, Identity, SystemPrompt);
@@ -518,13 +557,11 @@ public class SessionResumeTests
         TestAssert.ContainsAll(message =>
                                    message is { Role: ChatRole.Assistant, Content: "done with sk-test-secret-value" },
                                sent);
-        var retainedAudit =
-            string.Join('\n', (await ReadLinesSharedAsync(
-                                                          Path.Combine(dir.Root,
-                                                                       sessionId + SessionStoreWriter.LogFileSuffix)))
-                       .SelectMany(line => JsonNode.Parse(line)!["records"]!.AsArray()
-                                                   .Where(record => record!["kind"]!.GetValue<string>() == "audit")
-                                                   .Select(record => record!["payload"]!.ToJsonString())));
+        command.CommandText = """
+            SELECT group_concat(payload_json) FROM session_control_event
+            WHERE session_id = $id AND event_kind = 'audit'
+            """;
+        var retainedAudit = (string)(await command.ExecuteScalarAsync())!;
         TestAssert.DoesNotContain("sk-test-secret-value", retainedAudit, StringComparison.Ordinal);
         TestAssert.DoesNotContain("opaque-payload-1", retainedAudit, StringComparison.Ordinal);
     }
@@ -536,7 +573,7 @@ public class SessionResumeTests
     public async Task Commit_PreservesOpaquePayloadFormattingWithoutMarkingItRedacted(string protectedData)
     {
         using var    ws     = new TestTempDir();
-        using var    dir    = new TestTempDir();
+        using var    dir    = await V3TestSessionStore.CreateAsync();
         var          client = new FakeChatClient();
         const string itemId = "item_sk-test-secret-value";
         client.Enqueue(FakeChatClient.ReasonedText("hmm sk-test-secret-value", itemId, protectedData, "answer"));
@@ -546,22 +583,22 @@ public class SessionResumeTests
         string sessionId;
         using (var host = new ChatSessionHost(ws.Root, Identity, Options(), client, new ToolRegistry([]), SystemPrompt,
                                               sessionWriterFactory : id =>
-                                                  new SessionStoreWriter(dir.Root, id, secrets)))
+                                                  dir.CreateWriter(id, secrets)))
         {
             sessionId = host.Session.Id;
             await host.SubmitTurnAsync("turn", CancellationToken.None);
         }
 
         using var writer =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, secrets, CancellationToken.None);
-        var conversation = writer.LoadedSnapshot!.Conversation!;
+            await dir.ResumeAsync(sessionId, secrets, CancellationToken.None);
+        var conversation = (await dir.ReadAsync(sessionId)).Conversation!;
         var stored       = TestAssert.Single(conversation.Messages.Single(m => m.Role == "Assistant").Reasoning!);
         Assert.That(stored.ProtectedData, Is.EqualTo(protectedData));
         Assert.That(stored.ItemId, Is.EqualTo(itemId));
         Assert.That(stored.Text, Is.EqualTo("hmm sk-test-secret-value"));
         Assert.That(stored.OpaqueHash, Is.EqualTo(PersistedReasoning.ComputeOpaqueHash(protectedData, itemId)));
 
-        var restored   = SessionResume.Restore(writer.LoadedSnapshot!, ws.Root, Identity, SystemPrompt);
+        var restored   = SessionResume.Restore((await dir.ReadAsync(sessionId)), ws.Root, Identity, SystemPrompt);
         var nextClient = new FakeChatClient();
         nextClient.Enqueue(FakeChatClient.Text("continued"));
         using var nextHost = new ChatSessionHost(restored.Session, restored.Context, Options(), nextClient,
@@ -580,7 +617,7 @@ public class SessionResumeTests
     public async Task CommitAndResume_PreserveProtocolFieldsAndCompactionStateForTheNextRequest(bool compacted)
     {
         using var    ws = new TestTempDir();
-        using var    dir = new TestTempDir();
+        using var    dir = await V3TestSessionStore.CreateAsync();
         const string secret = "sk-test-secret-value";
         const string numericSecret = "424242";
         const string callId = "call_sk-test-secret-value_424242";
@@ -628,29 +665,25 @@ public class SessionResumeTests
         context.Restore(messages, compacted ? state : CompactionState.Empty, compacted,
                         compacted ? 1 : -1, compacted ? 3 : 0);
         var session = new ChatSession(Guid.NewGuid().ToString("N"), ws.Root, Identity);
-        var turn    = new SessionTurn(Guid.NewGuid().ToString("N"), messages[3].Content);
-        var run     = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
-        session.AddTurn(turn);
-        turn.AddRun(run);
-        run.Finish(new AgentResult
+        foreach (var index in new[] { 1, 3 })
         {
-            Status       = AgentStatus.Completed,
-            FinalMessage = messages[^1].Content,
-            Error        = "error " + secret
-        });
+            var turn = new SessionTurn(Guid.NewGuid().ToString("N"), messages[index].Content);
+            turn.AddRun(new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id));
+            session.AddTurn(turn);
+        }
         var secrets = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["MY_API_KEY"]     = secret,
             ["NUMERIC_SECRET"] = numericSecret
         };
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id, secrets))
+        using (var writer = dir.CreateRawWriter(session.Id, secrets))
         {
-            await writer.CommitAsync(session, context, CancellationToken.None);
+            await SessionResumeProtocolBaselineTests.RecordProtocolAsync(writer, session, context, "error " + secret);
         }
 
         using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, secrets, CancellationToken.None);
-        var snapshot     = reopened.LoadedSnapshot!;
+            await dir.ResumeAsync(session.Id, secrets, CancellationToken.None);
+        var snapshot     = (await dir.ReadAsync(session.Id));
         var conversation = snapshot.Conversation!;
         Assert.That(conversation.State?.ToJson(), Is.EqualTo(compacted ? state.ToJson() : null));
         Assert.That(conversation.HasState, Is.EqualTo(compacted));
@@ -675,8 +708,10 @@ public class SessionResumeTests
                             Is.EqualTo(PersistedReasoning.ComputeOpaqueHash(entry.ProtectedData, entry.ItemId)));
         }
 
-        Assert.That(snapshot.Turns.Single().UserInput, Is.EqualTo("current " + secret + " " + numericSecret));
-        var storedRun = snapshot.Turns.Single().Runs.Single();
+        Assert.That(snapshot.Turns.Select(t => t.UserInput), Is.EqualTo(new[] { messages[1].Content, messages[3].Content }));
+        var current = snapshot.Turns.Single(t => t.Id == session.Turns[^1].Id);
+        Assert.That(current.UserInput, Is.EqualTo("current " + secret + " " + numericSecret));
+        var storedRun = current.Runs.Single();
         Assert.That(storedRun.FinalMessage, Is.EqualTo("done " + secret));
         Assert.That(storedRun.Error, Is.EqualTo("error [REDACTED]"));
         var restored = SessionResume.Restore(snapshot, ws.Root, Identity, systemPrompt, contextOptions);
@@ -724,7 +759,7 @@ public class SessionResumeTests
         bool longSummary)
     {
         using var    ws = new TestTempDir();
-        using var    dir = new TestTempDir();
+        using var    dir = await V3TestSessionStore.CreateAsync();
         const string secret = "sk-test-secret-value";
         const string numericSecret = "424242";
         var          systemPrompt = SystemPrompt + " " + secret + " " + numericSecret;
@@ -750,28 +785,25 @@ public class SessionResumeTests
         context.Restore(messages, state, true, 1, 3);
 
         var session = new ChatSession(Guid.NewGuid().ToString("N"), ws.Root, Identity);
-        var turn    = new SessionTurn(Guid.NewGuid().ToString("N"), messages[3].Content);
-        var run     = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
-        session.AddTurn(turn);
-        turn.AddRun(run);
-        run.Finish(new AgentResult
+        foreach (var index in new[] { 1, 3 })
         {
-            Status       = AgentStatus.Completed,
-            FinalMessage = messages[^1].Content
-        });
+            var turn = new SessionTurn(Guid.NewGuid().ToString("N"), messages[index].Content);
+            turn.AddRun(new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id));
+            session.AddTurn(turn);
+        }
         var secrets = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["MY_API_KEY"]     = secret,
             ["NUMERIC_SECRET"] = numericSecret
         };
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id, secrets))
+        using (var writer = dir.CreateRawWriter(session.Id, secrets))
         {
-            await writer.CommitAsync(session, context, CancellationToken.None);
+            await SessionResumeProtocolBaselineTests.RecordProtocolAsync(writer, session, context);
         }
 
         using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, secrets, CancellationToken.None);
-        var snapshot     = reopened.LoadedSnapshot!;
+            await dir.ResumeAsync(session.Id, secrets, CancellationToken.None);
+        var snapshot     = (await dir.ReadAsync(session.Id));
         var conversation = snapshot.Conversation!;
         Assert.That(conversation.HasState, Is.True);
         Assert.That(conversation.State, Is.Not.Null);
@@ -807,15 +839,6 @@ public class SessionResumeTests
         TestAssert.ContainsAll(m => m.Role == ChatRole.User      && m.Content == messages[3].Content, sent);
         TestAssert.ContainsAll(m => m.Role == ChatRole.Assistant && m.Content == messages[4].Content, sent);
         TestAssert.ContainsAll(m => m.Role == ChatRole.User      && m.Content == "continue", sent);
-    }
-
-    private static async Task<string[]> ReadLinesSharedAsync(string path)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var       reader = new StreamReader(stream);
-        var             lines  = new List<string>();
-        while (await reader.ReadLineAsync() is { } line) lines.Add(line);
-        return lines.ToArray();
     }
 
     [Test]

@@ -1,3 +1,5 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Security.Cryptography;
@@ -27,7 +29,7 @@ public class ProjectInstructionPersistenceTests
     public async Task BudgetedRulesRoundTripPreservesSourcesProjectionAndVisibleNotices(string budget)
     {
         using var workspace = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", budget switch
         {
             "source" => new string('x', ProjectInstructionLimits.MaxDocumentBytes + 1),
@@ -51,9 +53,15 @@ public class ProjectInstructionPersistenceTests
                                                                             : "1:.\n6:unused\n")))
         };
         var session = NewSession(workspace.Root);
+        session.RecordModelSelection(new SessionModelSelection
+        {
+            Revision = 1, PreviousRevision = 0, SelectedUtc = DateTimeOffset.UtcNow, Model = Model,
+            ReasoningMappingVersion = ReasoningEffortMappings.CurrentVersion,
+            ProjectionVersion = SessionModelSelection.CurrentProjectionVersion, MessageBoundary = 0
+        });
         AddTurn(session, "turn-1", "run-1", "task");
         var context = ContextWithRules(initial, "turn-1", "run-1");
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = store.CreateWriter(session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             context.ConfirmProjectInstructions();
@@ -64,7 +72,7 @@ public class ProjectInstructionPersistenceTests
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var stored = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+        var stored = await store.ReadAsync(session.Id, CancellationToken.None);
         var resumed = SessionResume.Restore(stored!, workspace.Root, Model, "system");
         var restored = resumed.Context.ProjectInstructions!;
         Assert.That(restored.Documents, Is.EqualTo(initial.Documents));
@@ -73,14 +81,15 @@ public class ProjectInstructionPersistenceTests
         Assert.That(ProjectInstructionRenderer.Render(restored),
                     Is.EqualTo(ProjectInstructionRenderer.Render(initial)));
         var history =
-            await new SessionHistoryReader().ReadPageAsync(store.Root, session.Id, 200, null, CancellationToken.None);
-        Assert.That(history.Items.Single(item => item.Kind == SessionHistoryKind.ProjectInstructions).Text,
+            await store.ReadHistoryItemsAsync(session.Id, CancellationToken.None);
+        Assert.That(history.Single(item => item.Kind == SessionHistoryKind.ProjectInstructions).Text,
                     Does.Contain("Instruction budget notice:").And.Contain("AGENTS.md").And.Not.Contain("SOURCE_TAIL"));
     }
 
     [Test]
     public async Task VersionOneSnapshotRestoresExactlyAndRefreshesToTheNewRenderer()
     {
+        // 旧版渲染快照升级与续写。
         using var workspace = new TestTempDir();
         using var store = new TestTempDir();
         workspace.WriteFile("AGENTS.md", "legacy rule");
@@ -159,6 +168,7 @@ public class ProjectInstructionPersistenceTests
     [TestCase("time")]
     public async Task ReaderRejectsTamperedOmissionMetadata(string field)
     {
+        // 旧日志省略元数据篡改与缺失规则记录兼容。
         using var workspace = new TestTempDir();
         using var store = new TestTempDir();
         workspace.WriteFile("AGENTS.md", new string('x', ProjectInstructionLimits.MaxDocumentBytes + 1));
@@ -216,6 +226,7 @@ public class ProjectInstructionPersistenceTests
     [Test]
     public async Task AppendRecords_RejectsProjectInstructionHistoryOutsideStructuredCommit()
     {
+        // 旧通用日志追加接口须拒绝结构化规则与未知记录。
         using var directory = new TestTempDir();
         var sessionId = Guid.NewGuid().ToString("N");
         var session = new ChatSession(sessionId, Path.GetTempPath(),
@@ -267,11 +278,17 @@ public class ProjectInstructionPersistenceTests
     public async Task RootRulesRoundTrip_ScopesTrackingOmitsBodiesAndRestoresCurrentSnapshot()
     {
         using var workspace = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var initial = CreateSnapshot("ROOT_RULE_BODY");
         var context = new ConversationContext();
         context.Append(ChatMessage.System("system"));
         var session = NewSession(workspace.Root);
+        session.RecordModelSelection(new SessionModelSelection
+        {
+            Revision = 1, PreviousRevision = 0, SelectedUtc = DateTimeOffset.UtcNow, Model = Model,
+            ReasoningMappingVersion = ReasoningEffortMappings.CurrentVersion,
+            ProjectionVersion = SessionModelSelection.CurrentProjectionVersion, MessageBoundary = 0
+        });
         AddTurn(session, "turn-1", "run-1", "first task");
         context.StageProjectInstructions(initial, "initial", "turn-1", "run-1");
         context.Append(ChatMessage.User("first task"));
@@ -279,8 +296,7 @@ public class ProjectInstructionPersistenceTests
 
         var tracked = CreateSnapshot("ROOT_RULE_BODY", probedDirectories: [".", "nested"]);
         Assert.That(tracked.Revision, Is.EqualTo(initial.Revision));
-        string snapshotPath;
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = store.CreateWriter(session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             context.ConfirmProjectInstructions();
@@ -290,20 +306,20 @@ public class ProjectInstructionPersistenceTests
             context.Append(ChatMessage.Assistant("second answer"));
             await writer.CommitAsync(session, context, CancellationToken.None);
             context.ConfirmProjectInstructions();
-            snapshotPath = writer.SnapshotPath;
         }
 
-        var lines = await File.ReadAllLinesAsync(snapshotPath);
-        using var secondBatch = JsonDocument.Parse(lines[1]);
-        var scopesRecord = secondBatch.RootElement.GetProperty("records").EnumerateArray()
-                                      .Single(record => record.GetProperty("kind").GetString() ==
-                                                        "project-instructions");
-        Assert.That(scopesRecord.GetProperty("payload").GetProperty("action").GetString(),
-                    Is.EqualTo("scopes-tracked"));
-        Assert.That(scopesRecord.GetProperty("payload").GetProperty("snapshot").GetProperty("documents")
-                                .GetArrayLength(), Is.Zero);
+        await using var connection = await store.OpenConnectionAsync();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT payload_json FROM session_control_event
+            WHERE session_id = $id AND commit_position = 2 AND event_kind = 'project-instructions'
+            """;
+        command.Parameters.AddWithValue("$id", session.Id);
+        var scopesRecord = JsonNode.Parse((string)(await command.ExecuteScalarAsync())!)!;
+        Assert.That(scopesRecord["action"]!.GetValue<string>(), Is.EqualTo("scopes-tracked"));
+        Assert.That(scopesRecord["snapshot"]!["documents"]!.AsArray(), Is.Empty);
 
-        var restored = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+        var restored = await store.ReadAsync(session.Id, CancellationToken.None);
         TestAssert.NotNull(restored);
         var records = restored!.Conversation!.ProjectInstructionRecords;
         Assert.That(records.Count, Is.EqualTo(2));
@@ -320,7 +336,7 @@ public class ProjectInstructionPersistenceTests
     public async Task EmptyInitialRules_AreStillBoundAndPersistedBeforeTheTaskMessage()
     {
         using var workspace = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var snapshot = CreateSnapshot();
         var session = NewSession(workspace.Root);
         AddTurn(session, "turn-1", "run-1", "task");
@@ -330,12 +346,12 @@ public class ProjectInstructionPersistenceTests
         context.Append(ChatMessage.User("task"));
         context.Append(ChatMessage.Assistant("answer"));
 
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = store.CreateWriter(session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var restored = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+        var restored = await store.ReadAsync(session.Id, CancellationToken.None);
         TestAssert.NotNull(restored);
         Assert.That(restored!.Conversation!.ProjectInstructionRecords.Single().Revision, Is.EqualTo(record.Revision));
         Assert.That(restored.Conversation.ProjectInstructionRecords.Single().Snapshot.Documents, Is.Empty);
@@ -345,6 +361,7 @@ public class ProjectInstructionPersistenceTests
     [Test]
     public async Task ReaderRejectsNullDocumentsInScopesTrackedRecordWithLogPathContext()
     {
+        // 篡改旧日志的 scopes-tracked 文档，核对错误路径。
         using var workspace = new TestTempDir();
         using var store = new TestTempDir();
         Directory.CreateDirectory(Path.Combine(workspace.Root, "nested"));
@@ -394,7 +411,7 @@ public class ProjectInstructionPersistenceTests
     public async Task CommittedRuleHistory_LiveCallbackAndPageShareIdSequenceAndRedactedMetadata()
     {
         using var workspace = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         const string syntheticSecret = "synthetic-secret-71";
         var snapshot = CreateSnapshot("RULE_BODY_MUST_STAY_CANONICAL", $"{syntheticSecret}/AGENTS.md",
                                       syntheticSecret, [".", syntheticSecret]);
@@ -409,7 +426,7 @@ public class ProjectInstructionPersistenceTests
 
         var liveItems = new List<SessionHistoryItem>();
         var secrets = new Dictionary<string, string> { ["test"] = syntheticSecret };
-        using var writer = new SessionStoreWriter(store.Root, session.Id, secrets);
+        using var writer = store.CreateWriter(session.Id, secrets);
         writer.CreateRunRecorder(session.Id, "turn-1", "run-1", _ => Task.CompletedTask,
                                  (item, _) =>
                                  {
@@ -419,16 +436,15 @@ public class ProjectInstructionPersistenceTests
         await writer.CommitAsync(session, context, CancellationToken.None);
         context.ConfirmProjectInstructions();
 
-        var page = await new SessionHistoryReader().ReadPageAsync(store.Root, session.Id, 20, null,
-                                                                  CancellationToken.None);
+        var page = await store.ReadHistoryItemsAsync(session.Id);
         var live = liveItems.Single(item => item.Kind == SessionHistoryKind.ProjectInstructions);
-        var historical = page.Items.Single(item => item.Kind == SessionHistoryKind.ProjectInstructions);
+        var historical = page.Single(item => item.Kind == SessionHistoryKind.ProjectInstructions);
         Assert.That((live.Id, live.Sequence), Is.EqualTo((historical.Id, historical.Sequence)));
         Assert.That(historical.Text, Does.Contain("source:").And.Contain("scope:"));
         Assert.That(historical.Text, Does.Contain("[REDACTED]").And.Not.Contain(syntheticSecret));
         Assert.That(historical.Text, Does.Not.Contain("RULE_BODY_MUST_STAY_CANONICAL"));
         Assert.That(canonicalRuleMessage, Does.Contain("RULE_BODY_MUST_STAY_CANONICAL").And.Contain(syntheticSecret));
-        var restored = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+        var restored = await store.ReadAsync(session.Id, CancellationToken.None);
         Assert.That(restored!.Conversation!.Messages.Single(message => message.Content == canonicalRuleMessage).Content,
                     Is.EqualTo(canonicalRuleMessage));
     }
@@ -437,13 +453,13 @@ public class ProjectInstructionPersistenceTests
     public async Task LiveHistoryCallbackFailureBecomesRecorderDisplayWarning()
     {
         using var workspace = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var snapshot = CreateSnapshot("rule");
         var session = NewSession(workspace.Root);
         AddTurn(session, "turn-1", "run-1", "task");
         var context = ContextWithRules(snapshot, "turn-1", "run-1");
-        var writer = new SessionStoreWriter(store.Root, session.Id);
-        var recorder = (SessionLogRunRecorder)writer.CreateRunRecorder(session.Id, "turn-1", "run-1",
+        var writer = store.CreateWriter(session.Id);
+        var recorder = (SessionContentRunRecorder)writer.CreateRunRecorder(session.Id, "turn-1", "run-1",
                                                                        _ => Task.CompletedTask,
                                                                        (_, _) =>
                                                                            ValueTask
@@ -486,6 +502,7 @@ public class ProjectInstructionPersistenceTests
     [TestCase("renderer-version-null")]
     public async Task ReaderRejectsTamperedProjectInstructionSource(string field)
     {
+        // 旧读者须拒绝篡改规则来源并报告会话路径。
         using var workspace = new TestTempDir();
         using var store = new TestTempDir();
         var snapshot = CreateSnapshot("RULE_FOR_TAMPER_TEST");
@@ -556,28 +573,24 @@ public class ProjectInstructionPersistenceTests
     public async Task ProjectInstructionWriteFailureDoesNotAdvanceOrPublishCandidate(bool failInitial)
     {
         using var workspace = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var first = CreateSnapshot("FIRST_RULE");
         var context = new ConversationContext();
         context.Append(ChatMessage.System("system"));
         var session = NewSession(workspace.Root);
         AddTurn(session, "turn-1", "run-1", "task");
         var shouldFail = failInitial;
-        using var writer = new SessionStoreWriter(store.Root, session.Id)
+        using var writer = store.CreateRawWriter(session.Id);
+        writer.BeforeCommitFaultHook = (_, _) =>
         {
-            InjectWriteFault = (batch, phase) =>
-            {
-                if (shouldFail && phase == "before-write" &&
-                    batch.Records.Any(record => record.Kind == "project-instructions"))
-                    throw new IOException("injected project-instructions write fault");
-            }
+            if (shouldFail) throw new IOException("injected project-instructions write fault");
         };
         context.StageProjectInstructions(first, "initial", "turn-1", "run-1");
         context.Append(ChatMessage.User("task"));
         context.Append(ChatMessage.Assistant("answer"));
         if (failInitial)
         {
-            await TestAssert.ThrowsAsync<SessionStoreException>(() => writer.CommitAsync(session, context,
+            await TestAssert.ThrowsAsync<SessionContentStoreException>(() => writer.CommitAsync(session, context,
                                                                     CancellationToken.None));
             Assert.That(writer.CommitSequence, Is.Zero);
             Assert.That(context.ProjectInstructions, Is.Null);
@@ -594,12 +607,12 @@ public class ProjectInstructionPersistenceTests
         context.StageProjectInstructions(second, "changed", "turn-2", "run-2");
         context.Append(ChatMessage.User("next task"));
         context.Append(ChatMessage.Assistant("next answer"));
-        await TestAssert.ThrowsAsync<SessionStoreException>(() => writer.CommitAsync(session, context,
+        await TestAssert.ThrowsAsync<SessionContentStoreException>(() => writer.CommitAsync(session, context,
                                                                 CancellationToken.None));
         Assert.That(writer.CommitSequence, Is.EqualTo(1));
         Assert.That(context.ProjectInstructions!.Revision, Is.EqualTo(first.Revision));
         context.RejectProjectInstructions();
-        var persisted = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+        var persisted = await store.ReadAsync(session.Id, CancellationToken.None);
         Assert.That(persisted!.Conversation!.ProjectInstructionRecords.Count, Is.EqualTo(1));
         Assert.That(persisted.Conversation.ProjectInstructionRecords.Single().Revision, Is.EqualTo(first.Revision));
     }
