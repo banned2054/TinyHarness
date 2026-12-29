@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -14,8 +15,10 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -44,23 +47,24 @@ public class PermissionSelectionPersistenceTests
         Model = Identity.ModelId, MaxAgentSteps = 10, DefaultToolTimeoutSeconds = 30
     };
 
-    private static ChatSessionHost NewHost(TestTempDir workspace,    TestTempDir        store, FakeChatClient client,
+    private static ChatSessionHost NewHost(TestTempDir workspace, V3TestSessionStore store, FakeChatClient client,
                                            ITool[]?    tools = null, IApprovalProvider? approver = null) =>
         new(workspace.Root, Identity, Options(), client, new ToolRegistry(tools ?? []), SystemPrompt,
+            permissions : new PermissionEngine(workspace.Root),
             approver : approver,
-            sessionWriterFactory : id => new SessionStoreWriter(store.Root, id));
+            sessionWriterFactory : id => store.CreateWriter(id));
 
     [Test]
     public async Task ChangeApprovalModeAsync_WritesSelectionV2AndSurvivesReopen()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         using var host      = NewHost(workspace, store, new FakeChatClient());
 
         await host.ChangeApprovalModeAsync(SessionApprovalMode.AIAutoReview);
 
-        var snapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
-        Assert.That(snapshot!.PermissionSelectionV2, Is.Not.Null);
+        var snapshot = await store.ReadAsync(host.Session.Id);
+        Assert.That(snapshot.PermissionSelectionV2, Is.Not.Null);
         Assert.That(snapshot.PermissionSelectionV2!.Revision, Is.EqualTo(1));
         Assert.That(snapshot.PermissionSelectionV2.ApprovalMode, Is.EqualTo(SessionApprovalMode.AIAutoReview));
         Assert.That(snapshot.PermissionSelection, Is.Null);
@@ -69,20 +73,21 @@ public class PermissionSelectionPersistenceTests
         var restored = SessionResume.Restore(snapshot, workspace.Root, SystemPrompt);
         Assert.That(restored.PermissionMigrationPending, Is.False);
         Assert.That(restored.Session.PermissionSelectionV2!.ApprovalMode, Is.EqualTo(SessionApprovalMode.AIAutoReview));
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task LegacySelectionThenApprovalSwitch_RequiresMigration_AndSharesOneContiguousChain()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         using var host      = await LegacyHostAsync(workspace, store, "ReadOnly");
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
                                                                 host.ChangeApprovalModeAsync(SessionApprovalMode
                                                                             .AIAutoReview));
 
-        var snapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
-        Assert.That(snapshot!.PermissionSelection!.Revision, Is.EqualTo(1));
+        var snapshot = await store.ReadAsync(host.Session.Id);
+        Assert.That(snapshot.PermissionSelection!.Revision, Is.EqualTo(1));
         Assert.That(snapshot.PermissionSelection!.Mode, Is.EqualTo("ReadOnly"));
         Assert.That(snapshot.PermissionSelectionV2, Is.Null);
         Assert.That(snapshot.PermissionMigration, Is.Null);
@@ -99,27 +104,28 @@ public class PermissionSelectionPersistenceTests
         Assert.That(host.Session.PermissionSelectionV2!.Revision, Is.EqualTo(2));
         await host.ChangeApprovalModeAsync(SessionApprovalMode.AIAutoReview);
 
-        var switchedSnapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
-        Assert.That(switchedSnapshot!.PermissionSelection!.Revision, Is.EqualTo(1));
+        var switchedSnapshot = await store.ReadAsync(host.Session.Id);
+        Assert.That(switchedSnapshot.PermissionSelection!.Revision, Is.EqualTo(1));
         Assert.That(switchedSnapshot.PermissionMigration!.Revision, Is.EqualTo(2));
         Assert.That(switchedSnapshot.PermissionSelectionV2!.Revision, Is.EqualTo(3));
         var switchedResume = SessionResume.Restore(switchedSnapshot, workspace.Root, SystemPrompt);
         Assert.That(switchedResume.PermissionMigrationPending, Is.False);
         Assert.That(switchedResume.Session.PermissionSelectionV2!.ApprovalMode,
                     Is.EqualTo(SessionApprovalMode.AIAutoReview));
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task ConfirmMigration_WritesSharedRevision_RejectsRepeat_AndClearsPending()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         using var host      = await LegacyHostAsync(workspace, store, "FullAccess");
         var       mode      = await host.ConfirmPermissionMigrationAsync(SessionApprovalMode.HumanApproval);
 
         Assert.That(mode, Is.EqualTo(SessionApprovalMode.HumanApproval));
-        var snapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
-        Assert.That(snapshot!.PermissionMigration, Is.Not.Null);
+        var snapshot = await store.ReadAsync(host.Session.Id);
+        Assert.That(snapshot.PermissionMigration, Is.Not.Null);
         Assert.That(snapshot.PermissionMigration!.Revision, Is.EqualTo(2));
         Assert.That(snapshot.PermissionMigration.PreviousMode, Is.EqualTo("FullAccess"));
         Assert.That(snapshot.PermissionSelectionV2!.Revision, Is.EqualTo(2));
@@ -132,13 +138,14 @@ public class PermissionSelectionPersistenceTests
 
         var restored = SessionResume.Restore(snapshot, workspace.Root, SystemPrompt);
         Assert.That(restored.PermissionMigrationPending, Is.False);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task ConfirmMigration_RejectsNewSessionWithoutChangingState()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         using var host      = NewHost(workspace, store, new FakeChatClient());
         var       revision  = host.Session.PermissionSelectionV2?.Revision;
 
@@ -152,46 +159,49 @@ public class PermissionSelectionPersistenceTests
             Assert.That(host.Session.PermissionMigration, Is.Null);
             Assert.That(host.Session.PermissionSelectionV2?.Revision, Is.EqualTo(revision));
         });
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task ConfirmMigration_FailedCommitLeavesPendingSessionAndEngineUnchanged()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       failWrite = false;
         var       engine    = new PermissionEngine(workspace.Root);
         using var host = await LegacyHostAsync(workspace, store, "ReadOnly", engine,
-                                               (_, phase) =>
+                                               (_, _) =>
                                                {
-                                                   if (failWrite && phase == "before-write")
+                                                   if (failWrite)
                                                        throw new IOException("injected migration save failure");
                                                });
-        var before = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var before = await store.ReadAsync(host.Session.Id);
 
         failWrite = true;
-        await Assert.ThrowsAsync<SessionStoreException>(() =>
-                                                            host.ConfirmPermissionMigrationAsync(SessionApprovalMode
-                                                                        .AIAutoReview));
+        var failure = Assert.ThrowsAsync<SessionContentStoreException>(() =>
+                                                                           host.ConfirmPermissionMigrationAsync(
+                                                                               SessionApprovalMode.AIAutoReview));
+        Assert.That(failure, Is.Not.Null);
 
-        var after = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var after = await store.ReadAsync(host.Session.Id);
         Assert.Multiple(() =>
         {
             Assert.That(host.Session.PermissionMigrationPending, Is.True);
             Assert.That(host.Session.PermissionMigration, Is.Null);
             Assert.That(host.Session.PermissionSelectionV2, Is.Null);
             Assert.That(engine.SelectedApprovalMode, Is.Null);
-            Assert.That(after!.CommitSequence, Is.EqualTo(before!.CommitSequence));
+            Assert.That(after.CommitSequence, Is.EqualTo(before.CommitSequence));
             Assert.That(after.PermissionMigration, Is.Null);
             Assert.That(after.PermissionSelectionV2, Is.Null);
         });
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task ConfirmMigration_PreCancelledRequestLeavesPendingSessionAndEngineUnchanged()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       engine    = new PermissionEngine(workspace.Root);
         using var host      = await LegacyHostAsync(workspace, store, "ReadOnly", engine);
         using var source    = new CancellationTokenSource();
@@ -209,13 +219,14 @@ public class PermissionSelectionPersistenceTests
             Assert.That(host.Session.PermissionSelectionV2, Is.Null);
             Assert.That(engine.SelectedApprovalMode, Is.Null);
         });
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task ConfirmMigration_RejectsWhileRunIsActiveAndKeepsPendingGate()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       client    = new GatedChatClient();
         var       engine    = new PermissionEngine(workspace.Root);
         using var host      = await LegacyHostAsync(workspace, store, "ReadOnly", engine, client : client);
@@ -244,13 +255,14 @@ public class PermissionSelectionPersistenceTests
         var completed = await run;
         Assert.That(completed.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(host.Session.PermissionMigrationPending, Is.True);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task ConfirmMigration_ConcurrentConfirmationsAllowExactlyOneCommit()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         using var host      = await LegacyHostAsync(workspace, store, "FullAccess");
         var       first     = CaptureConfirmationAsync(host, SessionApprovalMode.HumanApproval);
         var       second    = CaptureConfirmationAsync(host, SessionApprovalMode.AIAutoReview);
@@ -263,15 +275,16 @@ public class PermissionSelectionPersistenceTests
             Assert.That(host.Session.PermissionMigrationPending, Is.False);
             Assert.That(host.Session.PermissionMigration, Is.Not.Null);
         });
-        var snapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
-        Assert.That(snapshot!.PermissionMigration, Is.Not.Null);
+        var snapshot = await store.ReadAsync(host.Session.Id);
+        Assert.That(snapshot.PermissionMigration, Is.Not.Null);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task MigrationPendingGate_BlocksAllToolsUntilConfirmed()
     {
         using var workspace  = new TestTempDir();
-        using var store      = new TestTempDir();
+        using var store      = await V3TestSessionStore.CreateAsync();
         var       readProbe  = new ProbeTool("read_probe", "filesystem.read");
         var       writeProbe = new ProbeTool("write_probe", "filesystem.write");
         var       client     = new FakeChatClient();
@@ -287,11 +300,10 @@ public class PermissionSelectionPersistenceTests
 
         // 恢复"无审批模式选择但有历史运行"的会话：迁移待确认——所有模型工具能力一律拒绝
         // （含只读，D9 严格口径），拒绝理由固定；工具保持注册，文本轮正常。
-        var snapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var snapshot = await store.ReadAsync(host.Session.Id);
         host.Dispose();
-        using var resumedWriter = await SessionStoreWriter.OpenExistingAsync(store.Root, host.Session.Id, null,
-                                                                             CancellationToken.None);
-        var restored = SessionResume.Restore(snapshot!, workspace.Root, SystemPrompt);
+        using var resumedWriter = await store.ResumeAsync(host.Session.Id);
+        var restored = SessionResume.Restore(snapshot, workspace.Root, SystemPrompt);
         Assert.That(restored.PermissionMigrationPending, Is.True);
 
         var resumedClient = new FakeChatClient();
@@ -300,7 +312,8 @@ public class PermissionSelectionPersistenceTests
         resumedClient.Enqueue(FakeChatClient.Text("blocked turn done"));
         using var resumed = new ChatSessionHost(restored.Session, restored.Context, Options(),
                                                 resumedClient, new ToolRegistry([readProbe, writeProbe]),
-                                                SystemPrompt, approver : new FixedApprover(),
+                                                SystemPrompt, permissions : new PermissionEngine(workspace.Root),
+                                                approver : new FixedApprover(),
                                                 sessionWriter : resumedWriter);
         var blocked = await resumed.SubmitTurnAsync("try probes while pending", CancellationToken.None);
         Assert.That(blocked.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -323,10 +336,10 @@ public class PermissionSelectionPersistenceTests
         var stillBlocked = await resumed.SubmitTurnAsync("try probe after mode switch", CancellationToken.None);
         Assert.That(stillBlocked.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(writeProbe.ExecuteCount, Is.EqualTo(1), "被拒绝的审批模式切换不得解除迁移门禁。");
-        var switchedSnapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
-        Assert.That(switchedSnapshot!.PermissionSelectionV2, Is.Null);
+        var switchedSnapshot = await store.ReadAsync(host.Session.Id);
+        Assert.That(switchedSnapshot.PermissionSelectionV2, Is.Null);
         Assert.That(switchedSnapshot.PermissionMigration, Is.Null);
-        var switchedResume = SessionResume.Restore(switchedSnapshot!, workspace.Root, SystemPrompt);
+        var switchedResume = SessionResume.Restore(switchedSnapshot, workspace.Root, SystemPrompt);
         Assert.That(switchedResume.PermissionMigrationPending, Is.True);
         Assert.That(switchedResume.Session.PermissionSelectionV2, Is.Null);
 
@@ -343,22 +356,24 @@ public class PermissionSelectionPersistenceTests
         var writeTurn = await resumed.SubmitTurnAsync("use write probe after confirm", CancellationToken.None);
         Assert.That(writeTurn.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(writeProbe.ExecuteCount, Is.EqualTo(2));
+        store.AssertNoLegacyArtifacts();
     }
 
     /// <summary>
-    ///     <para>先写入旧会话夹具，再恢复宿主并移交唯一写入端。</para>
-    ///     <para>Writes a legacy session fixture, then restores its host and transfers the sole writer.</para>
+    ///     <para>先在 SQLite v3 写入含旧 /1 权限选择的会话夹具，再恢复宿主并移交唯一写入端。</para>
+    ///     <para>Writes a legacy /1 permission-selection fixture into SQLite v3, then restores its host and transfers the sole writer.</para>
     /// </summary>
     private static async Task<ChatSessionHost> LegacyHostAsync(
-        TestTempDir            workspace,     TestTempDir                      store, string legacyModeName,
-        PermissionEngine?      engine = null, Action<SessionLogBatch, string>? injectWriteFault = null,
+        TestTempDir workspace, V3TestSessionStore store, string legacyModeName,
+        PermissionEngine? engine = null, Action<SqliteConnection, SqliteTransaction>? beforeCommitFault = null,
         IChatCompletionClient? client = null)
     {
         var session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Identity);
         var context = new ConversationContext();
         context.Append(ChatMessage.System(SystemPrompt));
         var selection = new LegacyPermissionSelection { Revision = 1, Mode = legacyModeName };
-        var writer    = new SessionStoreWriter(store.Root, session.Id) { InjectWriteFault = injectWriteFault };
+        var writer    = store.CreateRawWriter(session.Id);
+        writer.BeforeCommitFaultHook = beforeCommitFault;
         try
         {
             await writer.CommitControlAsync(session, context,
@@ -368,8 +383,8 @@ public class PermissionSelectionPersistenceTests
                                                                        PermissionPersistenceJsonContext.Default
                                                                           .LegacyPermissionSelection))
             ], CancellationToken.None);
-            var snapshot = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
-            var restored = SessionResume.Restore(snapshot!, workspace.Root, SystemPrompt);
+            var snapshot = await store.ReadAsync(session.Id);
+            var restored = SessionResume.Restore(snapshot, workspace.Root, SystemPrompt);
             return new ChatSessionHost(restored.Session, restored.Context, Options(), client ?? new FakeChatClient(),
                                        new ToolRegistry([]), SystemPrompt, engine, sessionWriter : writer);
         }

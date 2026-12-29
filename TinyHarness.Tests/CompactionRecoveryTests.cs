@@ -7,9 +7,11 @@ using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
+using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -43,7 +45,7 @@ public sealed class CompactionRecoveryTests
     public async Task HostWritesOneCheckpointPath_AndResumeDoesNotReplayTools()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       client    = new FakeChatClient();
         var       tool      = new FakeTool("t") { ResultContent = new string('x', 1600) };
         for (var i = 0; i < 3; i++) client.Enqueue(FakeChatClient.ToolCall("t", "{}", "read" + i));
@@ -53,8 +55,10 @@ public sealed class CompactionRecoveryTests
         var    sink = new TestHostEventSink();
         using (var host =
                new ChatSessionHost(workspace.Root, Identity, Options(), client, new ToolRegistry([tool]), "sys",
+                                   permissions : new PermissionEngine(workspace.Root),
+                                   approver : V3TestSessionStore.AllowAllApprover,
                                    events : sink,
-                                   sessionWriterFactory : value => new SessionStoreWriter(store.Root, value)))
+                                   sessionWriterFactory : value => store.CreateWriter(value)))
         {
             var run = await host.SubmitTurnAsync("Discuss only; do not modify.", CancellationToken.None);
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -64,12 +68,20 @@ public sealed class CompactionRecoveryTests
         }
 
         Assert.That(sink.Compactions().Count, Is.EqualTo(1));
-        var log = await File.ReadAllTextAsync(Path.Combine(store.Root, id + SessionStoreWriter.LogFileSuffix));
-        Assert.That(log, Does.Contain("\"kind\":\"compaction-checkpoint\""));
-        Assert.That(log, Does.Not.Contain("\"kind\":\"checkpoint\""));
-        Assert.That(log, Does.Not.Contain("stateJson"));
-        using var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, CancellationToken.None);
-        var restored = SessionResume.Restore(writer.LoadedSnapshot!, workspace.Root, Identity, "sys",
+        await using (var conn = await store.OpenConnectionAsync())
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM context_checkpoint WHERE session_id = $sid AND status = 'active'";
+            cmd.Parameters.AddWithValue("$sid", id);
+            Assert.That(Convert.ToInt32(await cmd.ExecuteScalarAsync()), Is.EqualTo(1));
+
+            cmd.CommandText = "SELECT COUNT(*) FROM session_control_event WHERE session_id = $sid AND event_kind = 'checkpoint'";
+            Assert.That(Convert.ToInt32(await cmd.ExecuteScalarAsync()), Is.Zero);
+        }
+
+        var snapshot = await store.ReadAsync(id);
+        using var writer = await store.ResumeAsync(id);
+        var restored = SessionResume.Restore(snapshot, workspace.Root, Identity, "sys",
                                              Options().Context);
         var savedView = restored.Context.BuildModelView().ToArray();
         var continued = new FakeChatClient();
@@ -96,6 +108,7 @@ public sealed class CompactionRecoveryTests
                         Is.EqualTo(savedView.Skip(1).ToArray()));
         });
         Assert.That(restored.Context.State.Summary, Does.Contain("No modification"));
+        store.AssertNoLegacyArtifacts();
     }
 
     /// <summary>
@@ -193,7 +206,7 @@ public sealed class CompactionRecoveryTests
         string mode, CompactionFailureReason expected)
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       options   = Options(5000, 600);
         var       context   = new ConversationContext(options.Context);
         context.Append(ChatMessage.System("sys"));
@@ -228,10 +241,10 @@ public sealed class CompactionRecoveryTests
         var       tool    = new FakeTool("t");
         var       sink    = new TestHostEventSink();
         var       session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Identity);
-        using var writer  = new SessionStoreWriter(store.Root, session.Id);
+        var       secrets = new Dictionary<string, string> { ["test"] = "generated-summary-credential" };
+        using var writer  = store.CreateWriter(session.Id, secrets);
         using var host = new ChatSessionHost(session, context, options, client, new ToolRegistry([tool]), "sys",
-                                             events : sink, sessionWriter : writer,
-                                             knownSecrets: new Dictionary<string, string> { ["test"] = "generated-summary-credential" });
+                                             events : sink, sessionWriter : writer, knownSecrets : secrets);
         var run = await host.SubmitTurnAsync("Keep discussing.", CancellationToken.None);
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(run.Result.Compactions, Is.Zero);
@@ -240,12 +253,23 @@ public sealed class CompactionRecoveryTests
         Assert.That(tool.ExecuteCount, Is.Zero);
         Assert.That(sink.Events.Single(item => item.Kind == HostEventKind.CompactionFailed).Payload,
                     Is.EqualTo(expected));
-        await using var stream =
-            new FileStream(writer.SnapshotPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-                           4096, FileOptions.Asynchronous);
-        using var reader = new StreamReader(stream);
-        Assert.That(await reader.ReadToEndAsync(), Does.Contain("context.compaction-failed").And.Contain(expected.ToString())
-                                                   .And.Not.Contain("generated-summary-credential"));
+        await using (var conn = await store.OpenConnectionAsync())
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM context_checkpoint WHERE session_id = $sid";
+            cmd.Parameters.AddWithValue("$sid", session.Id);
+            Assert.That(Convert.ToInt32(await cmd.ExecuteScalarAsync()), Is.Zero);
+
+            cmd.CommandText = "SELECT payload_json FROM session_control_event WHERE session_id = $sid AND event_kind = 'audit'";
+            var payloads = new List<string>();
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) payloads.Add(reader.GetString(0));
+            var allAudit = string.Join('\n', payloads);
+            Assert.That(allAudit, Does.Contain("context.compaction-failed").And.Contain(expected.ToString())
+                                      .And.Not.Contain("generated-summary-credential"));
+        }
+
         if (mode == "truncated") Assert.That(run.Result.InputTokens, Is.EqualTo(100));
+        store.AssertNoLegacyArtifacts();
     }
 }

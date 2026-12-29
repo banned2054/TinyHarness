@@ -4,6 +4,7 @@ using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
@@ -13,8 +14,10 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -61,155 +64,193 @@ public class ChatSessionPersistenceTests
     [Test]
     public async Task SubmitTurn_HistoryEventsMatchPagedJournalItemsFieldForField()
     {
-        using var dir    = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.Text("stored answer"));
         var       events = new TestHostEventSink();
-        using var host   = NewHost(client, id => new SessionStoreWriter(dir.Root, id), events : events);
+        using var host   = NewHost(client, id => store.CreateWriter(id), events : events);
 
-        var run = await host.SubmitTurnAsync("question", CancellationToken.None);
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, host.Session.Id,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
+        var run       = await host.SubmitTurnAsync("question", CancellationToken.None);
+        var items     = await store.ReadHistoryItemsAsync(host.Session.Id);
         var liveItems = events.Events.Where(@event => @event.Kind == HostEventKind.HistoryItemCompleted)
                               .Select(@event => TestAssert.TypeOf<SessionHistoryItem>(@event.Payload)).ToArray();
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
-        Assert.That(page.Items.Select(item => item.Kind), Is.EqualTo(new[] { "user", "final" }));
-        Assert.That(liveItems, Is.EqualTo(page.Items));
-        Assert.That(page.Items.All(item => item.Sequence > 0 && item.Id.Length > 0), Is.True);
+        Assert.That(items.Select(item => item.Kind), Is.EqualTo(new[] { "user", "final" }));
+        // v3 时间线中 user 条目归属回合（RunId 为空）且空 summary 归一为 ""，其余持久化字段与实时事件逐字段一致。
+        var normalizedLive = liveItems
+                            .Select(item => JsonSerializer.Serialize(
+                                item with
+                                {
+                                    RunId   = item.Kind == SessionHistoryKind.User ? null : item.RunId,
+                                    Summary = string.IsNullOrEmpty(item.Summary) ? null : item.Summary
+                                },
+                                SessionHistoryJsonContext.Default.SessionHistoryItem))
+                            .ToArray();
+        var serializedStored = items
+                              .Select(item => JsonSerializer.Serialize(
+                                  item with { Summary = string.IsNullOrEmpty(item.Summary) ? null : item.Summary },
+                                  SessionHistoryJsonContext.Default.SessionHistoryItem))
+                              .ToArray();
+        Assert.That(normalizedLive, Is.EqualTo(serializedStored));
+        Assert.That(items.All(item => item.Sequence > 0 && item.Id.Length > 0), Is.True);
         Assert.That(host.PersistenceWarning, Is.Null);
         Assert.That(host.DisplayWarning, Is.Null);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_HistoryDisplayFailureIsRedactedAndSeparateFromPersistence()
     {
-        using var    dir    = new TestTempDir();
+        using var    store  = await V3TestSessionStore.CreateAsync();
         const string secret = "display-only-secret";
         var          client = new FakeChatClient();
         client.Enqueue(FakeChatClient.Text("stored answer"));
         var secrets = new Dictionary<string, string> { ["KEY"] = secret };
-        using var host = NewHost(client, id => new SessionStoreWriter(dir.Root, id, secrets),
+        using var host = NewHost(client, id => store.CreateWriter(id, secrets),
                                  events : new ThrowOnHistoryItemSink(secret));
 
-        var run = await host.SubmitTurnAsync("question", CancellationToken.None);
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, host.Session.Id,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
+        var run   = await host.SubmitTurnAsync("question", CancellationToken.None);
+        var items = await store.ReadHistoryItemsAsync(host.Session.Id);
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(host.PersistenceWarning, Is.Null);
         Assert.That(host.DisplayWarning, Does.Contain("[REDACTED]"));
         TestAssert.DoesNotContain(secret, host.DisplayWarning!, StringComparison.Ordinal);
-        Assert.That(page.Items.Select(item => item.Kind), Is.EqualTo(new[] { "user", "final" }));
-        Assert.That(page.Items[^1].Text, Is.EqualTo("stored answer"));
+        Assert.That(items.Select(item => item.Kind), Is.EqualTo(new[] { "user", "final" }));
+        Assert.That(items[^1].Text, Is.EqualTo("stored answer"));
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_PreparationFailureIsSavedAsKnownNotStartedHistoryAfterRestart()
     {
-        using var dir    = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("missing", "{\"token\":\"hidden\"}"));
         client.Enqueue(FakeChatClient.Text("tool unavailable"));
-        var host      = NewHost(client, id => new SessionStoreWriter(dir.Root, id));
+        var host      = NewHost(client, id => store.CreateWriter(id));
         var run       = await host.SubmitTurnAsync("try missing tool", CancellationToken.None);
         var callId    = run.Result!.ToolCalls!.Single().CallId;
         var sessionId = host.Session.Id;
         host.Dispose();
 
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
-        var toolItem = page.Items.Single(item => item.Kind == SessionHistoryKind.Tool);
+        var items    = await store.ReadHistoryItemsAsync(sessionId);
+        var toolItem = items.Single(item => item.Kind == SessionHistoryKind.Tool);
+        var snapshot = await store.ReadAsync(sessionId);
+        var callFact = snapshot.Turns.Single().Runs.Single().ToolCalls!.Single();
 
         Assert.That(run.Result.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(run.Result.ToolExecutions, Is.Zero);
         Assert.That(toolItem.CallId, Is.EqualTo(callId));
-        Assert.That(toolItem.State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
+        Assert.That(callFact.State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
         Assert.That(toolItem.PreparationError, Does.Contain("Unknown tool"));
         Assert.That(toolItem.Succeeded, Is.Null);
         Assert.That(toolItem.ExitCode, Is.Null);
         Assert.That(toolItem.ArgumentsJson, Is.EqualTo("{\"token\":\"hidden\"}"));
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_DenialIsSavedImmediatelyAndToolNeverStarts()
     {
-        using var dir    = new TestTempDir();
+        using var ws     = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("write_test", "{\"path\":\"../outside.txt\"}"));
         client.Enqueue(FakeChatClient.Text("permission denied"));
-        var tool = new AuditTestTool(dir.Root, "filesystem.write", outside : true);
-        var host = NewHost(client, id => new SessionStoreWriter(dir.Root, id),
-                           tools : new ToolRegistry([tool]), permissions : new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root)),
+        var tool = new AuditTestTool(ws.Root, "filesystem.write", outside : true);
+        var host = NewHost(client, id => store.CreateWriter(id),
+                           tools : new ToolRegistry([tool]), permissions : new PermissionEngine(ws.Root, resourcePolicy : new TestResourcePolicy(ws.Root)),
                            approver : new DenyApprover());
 
         var run       = await host.SubmitTurnAsync("try write", CancellationToken.None);
         var sessionId = host.Session.Id;
         host.Dispose();
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
-        var denied = page.Items.Single(item => item.Kind == SessionHistoryKind.Tool);
+        var items    = await store.ReadHistoryItemsAsync(sessionId);
+        var denied   = items.Single(item => item.Kind == SessionHistoryKind.Tool);
+        var snapshot = await store.ReadAsync(sessionId);
+        var callFact = snapshot.Turns.Single().Runs.Single().ToolCalls!.Single();
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(tool.ExecuteCount, Is.Zero);
-        Assert.That(denied.State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
-        Assert.That(denied.Approval, Does.Contain("Permission denied by the approver"));
+        Assert.That(callFact.State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
+        Assert.That(denied.Approval, Is.EqualTo("Denied"));
         Assert.That(denied.Succeeded, Is.Null);
         Assert.That(denied.ExitCode, Is.Null);
+        await using (var conn = await store.OpenConnectionAsync())
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT event_kind, payload_json FROM tool_call_event WHERE session_id = $sid";
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            var events = new List<string>();
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) events.Add(reader.GetString(0) + ":" + reader.GetString(1));
+            Assert.That(string.Join('\n', events), Does.Contain("Permission denied by the approver"));
+        }
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_PersistsHostToolPolicyPermissionAndResultAuditInSharedLog()
     {
-        using var dir    = new TestTempDir();
+        using var ws     = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("audit_test", "{}"));
         client.Enqueue(FakeChatClient.Text("done"));
-        var tool = new AuditTestTool(dir.Root, "filesystem.read");
-        var host = NewHost(client, id => new SessionStoreWriter(dir.Root, id),
-                           tools : new ToolRegistry([tool]), permissions : new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root)),
+        var tool = new AuditTestTool(ws.Root, "filesystem.read");
+        var host = NewHost(client, id => store.CreateWriter(id),
+                           tools : new ToolRegistry([tool]), permissions : new PermissionEngine(ws.Root, resourcePolicy : new TestResourcePolicy(ws.Root)),
                            approver : new DenyApprover());
 
         var run       = await host.SubmitTurnAsync("run read", CancellationToken.None);
         var sessionId = host.Session.Id;
         host.Dispose();
-        var log = await File.ReadAllTextAsync(Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix));
-        var auditRecords = log.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                              .Select(line =>
-                                          JsonSerializer.Deserialize(line,
-                                                                     SessionLogJsonContext.Default.SessionLogBatch)!)
-                              .SelectMany(batch => batch.Records)
-                              .Where(record => record.Kind == "audit")
-                              .Select(record => record.Payload.Deserialize(PersistenceJsonContext.Default.AuditRecord)!)
-                              .ToArray();
+
+        var items      = await store.ReadHistoryItemsAsync(sessionId);
+        var toolItem   = items.Single(item => item.Kind == SessionHistoryKind.Tool);
+        var toolEvents = new List<(string Kind, string Payload)>();
+        await using (var conn = await store.OpenConnectionAsync())
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT event_kind, payload_json FROM tool_call_event WHERE session_id = $sid";
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) toolEvents.Add((reader.GetString(0), reader.GetString(1)));
+        }
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(tool.ExecuteCount, Is.EqualTo(1));
-        Assert.That(auditRecords.Any(record => record.Kind == "tool.prepared" &&
-                                               record.Capability == "filesystem.read" &&
-                                               record.ExecutionPolicy == "backend=test"), Is.True);
-        Assert.That(auditRecords.Any(record => record.Kind     == "tool.permission" &&
-                                               record.Decision == "Allow" && record.ExecutionPolicy == "backend=test"),
-                    Is.True);
-        Assert.That(auditRecords.Any(record => record.Kind      == "tool.result" &&
-                                               record.Succeeded == true && record.ExecutionPolicy == "backend=test"),
-                    Is.True);
+        Assert.That(toolItem.Capability, Is.EqualTo("filesystem.read"));
+        Assert.That(toolItem.Succeeded, Is.True);
+        foreach (var kind in new[] { "Prepared", "Authorized", "ConfirmedResult" })
+        {
+            using var document = JsonDocument.Parse(toolEvents.Single(e => e.Kind == kind).Payload);
+            var payload = document.RootElement;
+            Assert.That(payload.GetProperty("executionPolicy").GetString(), Is.EqualTo("backend=test"), kind);
+            if (kind == "Prepared")
+            {
+                Assert.That(payload.GetProperty("capability").GetString(), Is.EqualTo("filesystem.read"));
+                Assert.That(payload.GetProperty("summary").GetString(), Is.EqualTo("test operation"));
+            }
+            else if (kind == "Authorized")
+                Assert.That(payload.GetProperty("authorizationStatus").GetString(), Is.EqualTo("NotRequired"));
+            else
+                Assert.That(payload.GetProperty("succeeded").GetString(), Is.EqualTo("true"));
+        }
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_CommitsASnapshotAfterEachFinishedTurn()
     {
-        using var dir    = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.Text("first answer"));
         client.Enqueue(FakeChatClient.Text("second answer"));
 
-        using var host = NewHost(client,
-                                 id => new SessionStoreWriter(dir.Root, id));
+        using var host = NewHost(client, id => store.CreateWriter(id));
         var run1 = await host.SubmitTurnAsync("what is this repo?", CancellationToken.None);
         var run2 = await host.SubmitTurnAsync("and why?", CancellationToken.None);
 
@@ -217,20 +258,20 @@ public class ChatSessionPersistenceTests
         Assert.That(run2.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(host.PersistenceWarning, Is.Null);
 
-        var read = await SessionStoreReader.ReadAsync(dir.Root, host.Session.Id, CancellationToken.None);
-        TestAssert.NotNull(read);
-        Assert.That(read!.CommitSequence, Is.GreaterThan(2));
+        var read = await store.ReadAsync(host.Session.Id);
+        Assert.That(read.CommitSequence, Is.GreaterThan(2));
         Assert.That(read.Turns.Count, Is.EqualTo(2));
         Assert.That(read.Turns[0].UserInput, Is.EqualTo("what is this repo?"));
         Assert.That(read.Turns[0].Runs.Single().FinalMessage, Is.EqualTo("first answer"));
         Assert.That(read.Turns[0].Runs.Single().Status, Is.EqualTo("Completed"));
         Assert.That(read.Turns[1].UserInput, Is.EqualTo("and why?"));
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_PreservesLocalHistoryAndProtocolWhileAuditStaysRedacted()
     {
-        using var    dir           = new TestTempDir();
+        using var    store         = await V3TestSessionStore.CreateAsync();
         const string secret        = "sk-test-secret-value";
         const string numericSecret = "424242";
         const string opaque        = " \n{ \"encrypted_content\" : \"sk-test-secret-value\", \"number\" : 424242 }\n ";
@@ -243,18 +284,16 @@ public class ChatSessionPersistenceTests
         client.Enqueue(FakeChatClient.ReasonedText("reason " + secret, itemId, opaque,
                                                    "answer " + secret + " " + numericSecret));
         client.Enqueue(FakeChatClient.Text("next answer"));
-        using var host = NewHost(client, id => new SessionStoreWriter(dir.Root, id, secrets));
+        using var host = NewHost(client, id => store.CreateWriter(id, secrets));
         await host.SubmitTurnAsync("question " + secret + " " + numericSecret, CancellationToken.None);
         await host.SubmitTurnAsync("follow up", CancellationToken.None);
         Assert.That(host.PersistenceWarning, Is.Null);
 
-        var read = await SessionStoreReader.ReadAsync(dir.Root, host.Session.Id, CancellationToken.None);
-        TestAssert.NotNull(read);
+        var read = await store.ReadAsync(host.Session.Id);
         Assert.That(read.Turns[0].UserInput, Is.EqualTo("question " + secret + " " + numericSecret));
         Assert.That(read.Turns[0].Runs.Single().FinalMessage, Is.EqualTo("answer " + secret + " " + numericSecret));
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, host.Session.Id, 200, null,
-                                                                  CancellationToken.None);
-        var answer = page.Items.First(item => item.Kind == SessionHistoryKind.Final);
+        var items  = await store.ReadHistoryItemsAsync(host.Session.Id);
+        var answer = items.First(item => item.Kind == SessionHistoryKind.Final);
         Assert.That(answer.Text, Is.EqualTo("answer " + secret + " " + numericSecret));
         Assert.That(answer.Reasoning, Is.EqualTo("reason " + secret));
         var conversation = read.Conversation!;
@@ -270,54 +309,48 @@ public class ChatSessionPersistenceTests
         var sentReasoning = TestAssert.Single(sent.Reasoning!);
         Assert.That(sentReasoning.ProtectedData, Is.EqualTo(opaque));
         Assert.That(sentReasoning.ItemId, Is.EqualTo(itemId));
-        Assert.That(sentReasoning.Text, Is.EqualTo("reason "     + secret));
-        var journalPath = Path.Combine(dir.Root, host.Session.Id + SessionStoreWriter.LogFileSuffix);
-        Assert.That(File.Exists(journalPath), Is.True);
-        var journal = await ReadSharedTextAsync(journalPath);
-        var lines   = journal.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        foreach (var line in lines)
+        Assert.That(sentReasoning.Text, Is.EqualTo("reason " + secret));
+        await using (var conn = await store.OpenConnectionAsync())
         {
-            var batch = JsonNode.Parse(line)!;
-            foreach (var record in batch["records"]!.AsArray())
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT payload_json FROM session_control_event WHERE session_id = $sid AND event_kind = 'audit'";
+            cmd.Parameters.AddWithValue("$sid", host.Session.Id);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var auditCount = 0;
+            while (await reader.ReadAsync())
             {
-                if (record!["kind"]!.GetValue<string>() != "audit") continue;
-                var payload = record["payload"]!.ToJsonString();
+                auditCount++;
+                var payload = reader.GetString(0);
                 TestAssert.DoesNotContain(secret, payload, StringComparison.Ordinal);
                 TestAssert.DoesNotContain(numericSecret, payload, StringComparison.Ordinal);
                 TestAssert.DoesNotContain("encrypted_content", payload, StringComparison.Ordinal);
             }
+            Assert.That(auditCount, Is.Positive);
         }
 
-        foreach (var item in page.Items)
+        foreach (var item in items)
             TestAssert.DoesNotContain("encrypted_content",
                                       JsonSerializer.Serialize(item,
                                                                SessionHistoryJsonContext.Default.SessionHistoryItem),
                                       StringComparison.Ordinal);
-    }
-
-    private static async Task<string> ReadSharedTextAsync(string path)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var       reader = new StreamReader(stream);
-        return await reader.ReadToEndAsync();
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_FailedTurnIsStillCommittedAtItsBoundary()
     {
-        using var dir    = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient { ThrownError = new InvalidOperationException("model exploded") };
 
-        using var host = NewHost(client,
-                                 id => new SessionStoreWriter(dir.Root, id));
+        using var host = NewHost(client, id => store.CreateWriter(id));
         var run = await host.SubmitTurnAsync("please fail", CancellationToken.None);
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
-        var read = await SessionStoreReader.ReadAsync(dir.Root, host.Session.Id, CancellationToken.None);
-        TestAssert.NotNull(read);
+        var read = await store.ReadAsync(host.Session.Id);
         TestAssert.Single(read.Turns);
         Assert.That(read.Turns[0].Runs.Single().Status, Is.EqualTo("Failed"));
         TestAssert.NotNull(read.Turns[0].Runs.Single().Error);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
@@ -344,8 +377,8 @@ public class ChatSessionPersistenceTests
     public async Task SubmitTurn_SideEffectExecuteSeesDurableInflightIntentAtACompleteBoundary(
         bool previouslyAcknowledged)
     {
-        using var ws  = new TestTempDir();
-        using var dir = new TestTempDir();
+        using var ws    = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var identity =
             new SessionModelIdentity("test-model", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
         var client = new FakeChatClient();
@@ -354,15 +387,16 @@ public class ChatSessionPersistenceTests
         client.Enqueue(FakeChatClient.ToolCall("slow", "{}", "call_inflight"));
         var     write     = new FakeTool("write");
         string? sessionId = null;
-        var     gate      = new SnapshotGateTool(token => SessionStoreReader.ReadAsync(dir.Root, sessionId!, token));
+        var     gate      = new SnapshotGateTool(token => store.ReadAsync(sessionId!, token));
         using var host = new ChatSessionHost(ws.Root, identity, Options(), client,
                                              new ToolRegistry([write, gate]), SystemPrompt,
-                                             sessionWriterFactory : id => new SessionStoreWriter(dir.Root, id));
+                                             permissions : new PermissionEngine(ws.Root),
+                                             approver : V3TestSessionStore.AllowAllApprover,
+                                             sessionWriterFactory : id => store.CreateWriter(id));
         sessionId = host.Session.Id;
         if (previouslyAcknowledged) host.Session.InspectionAcknowledgedUtc = DateTimeOffset.UtcNow;
         await host.SubmitTurnAsync("previous turn", CancellationToken.None);
-        var previous = await SessionStoreReader.ReadAsync(dir.Root, sessionId, CancellationToken.None);
-        TestAssert.NotNull(previous);
+        var previous = await store.ReadAsync(sessionId);
 
         using var        cts    = new CancellationTokenSource();
         using var        wait   = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -384,6 +418,7 @@ public class ChatSessionPersistenceTests
             Assert.That(inflight.FinalMessage, Is.Null);
             Assert.That(inflight.Error, Is.Null);
             Assert.That(inflight.NeedsInspection, Is.True);
+            Assert.That(captured.Turns[0].Runs.Single().NeedsInspection, Is.False);
             Assert.That(inflight.ToolCalls!.Count, Is.EqualTo(2));
             Assert.That(inflight.ToolCalls[0].State, Is.EqualTo(nameof(ToolCallExecutionState.ConfirmedResult)));
             var intent = inflight.ToolCalls[1];
@@ -437,29 +472,51 @@ public class ChatSessionPersistenceTests
             await active;
         }
 
-        var terminal = await SessionStoreReader.ReadAsync(dir.Root, sessionId, CancellationToken.None);
-        TestAssert.NotNull(terminal);
+        var terminal = await store.ReadAsync(sessionId);
         Assert.That(terminal.CommitSequence > captured.CommitSequence, Is.True);
         Assert.That(terminal.Turns[^1].Runs.Single().Status, Is.EqualTo(nameof(AgentStatus.Cancelled)));
         // 结算不得修改已捕获的中断快照或补造终态。
         Assert.That(captured.Turns[^1].Runs.Single().Status, Is.Null);
         Assert.That(captured.Turns[^1].Runs.Single().ToolCalls![1].State,
                     Is.EqualTo(nameof(ToolCallExecutionState.UnknownResult)));
+        store.AssertNoLegacyArtifacts();
     }
 
-    [Test]
-    public async Task SubmitTurn_CheckpointFailureNeverExecutesTheSideEffectAndRecordsKnownNotStarted()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task SubmitTurn_CheckpointFailureNeverExecutesTheSideEffectAndRecordsKnownNotStarted(bool persistent)
     {
         using var ws    = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var identity =
             new SessionModelIdentity("test-model", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
         var client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("write", "{}"));
         var tool = new FakeTool("write");
+        var intentFaults = 0;
+        SessionContentStoreWriter CreateWriter(string id)
+        {
+            var writer = store.CreateRawWriter(id);
+            writer.BeforeCommitFaultHook = (connection, transaction) =>
+            {
+                if (persistent && intentFaults > 0) throw new IOException("disk on fire");
+
+                using var cmd = connection.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = "SELECT 1 FROM tool_call WHERE session_id = $sid AND lifecycle = 'IntentCommitted'";
+                cmd.Parameters.AddWithValue("$sid", id);
+                if (cmd.ExecuteScalar() is null) return;
+                intentFaults++;
+                throw new IOException("disk on fire");
+            };
+            return writer;
+        }
+
         using var host = new ChatSessionHost(ws.Root, identity, Options(), client,
                                              new ToolRegistry([tool]), SystemPrompt,
-                                             sessionWriterFactory : _ => new IntentFailingSessionWriter(store.Root));
+                                             permissions : new PermissionEngine(ws.Root),
+                                             approver : V3TestSessionStore.AllowAllApprover,
+                                             sessionWriterFactory : CreateWriter);
 
         var run = await host.SubmitTurnAsync("write only after durable intent", CancellationToken.None);
 
@@ -469,24 +526,35 @@ public class ChatSessionPersistenceTests
         Assert.That(tool.ExecuteCount, Is.EqualTo(0));
         Assert.That(client.Requests, Is.EqualTo(1));
         TestAssert.Contains("not reliably saved", run.Result.Error, StringComparison.Ordinal);
-        TestAssert.Contains("disk on fire", run.Result.Error, StringComparison.Ordinal);
+        Assert.That(intentFaults, Is.EqualTo(1), run.Result.Error);
+        Assert.That(run.Result.Error, Does.Contain("disk on fire"));
         var record = TestAssert.Single(run.Result.ToolCalls!);
         Assert.That(record.SideEffects, Is.True);
         Assert.That(record.State, Is.EqualTo(ToolCallExecutionState.KnownNotStarted));
         Assert.That(host.InspectionPending, Is.False);
         Assert.That(host.Session.PendingInspectionReason, Is.Null);
-        TestAssert.NotNull(host.PersistenceWarning);
+        if (persistent)
+            TestAssert.NotNull(host.PersistenceWarning);
+        else
+        {
+            Assert.That(host.PersistenceWarning, Is.Null);
+            var saved = await store.ReadAsync(host.Session.Id);
+            var persisted = saved.Turns.Single().Runs.Single();
+            Assert.That(persisted.ToolCalls!.Single().State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
+            Assert.That(persisted.NeedsInspection, Is.False);
+        }
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task SubmitTurn_PersistenceWarningIsClearedByTheNextSuccessfulCommit()
     {
-        using var dir    = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.Text("first answer"));
         client.Enqueue(FakeChatClient.Text("second answer"));
 
-        using var host = NewHost(client, _ => new FlakySessionWriter(dir.Root));
+        using var host = NewHost(client, _ => new FlakySessionWriter(store));
         await host.SubmitTurnAsync("first", CancellationToken.None);
         TestAssert.NotNull(host.PersistenceWarning);
         TestAssert.Contains("flaky storage", host.PersistenceWarning, StringComparison.Ordinal);
@@ -494,10 +562,10 @@ public class ChatSessionPersistenceTests
         await host.SubmitTurnAsync("second", CancellationToken.None);
         Assert.That(host.PersistenceWarning, Is.Null);
 
-        var read = await SessionStoreReader.ReadAsync(dir.Root, host.Session.Id, CancellationToken.None);
-        TestAssert.NotNull(read);
-        Assert.That(read!.CommitSequence, Is.EqualTo(3));
+        var read = await store.ReadAsync(host.Session.Id);
+        Assert.That(read.CommitSequence, Is.EqualTo(8));
         Assert.That(read.Turns.Count, Is.EqualTo(2));
+        store.AssertNoLegacyArtifacts();
     }
 
     private sealed class ThrowOnHistoryItemSink(string secret) : IHostEventSink
@@ -547,7 +615,7 @@ public class ChatSessionPersistenceTests
         }
     }
 
-    private sealed class SnapshotGateTool(Func<CancellationToken, Task<PersistedSession?>> readSnapshot) : ITool
+    private sealed class SnapshotGateTool(Func<CancellationToken, Task<PersistedSession>> readSnapshot) : ITool
     {
         private readonly TaskCompletionSource<PersistedSession> _captured =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -568,8 +636,7 @@ public class ChatSessionPersistenceTests
         public async Task<ToolResult> ExecuteAsync(ToolPreparation preparation, CancellationToken cancellationToken)
         {
             ExecuteCount++;
-            _captured.TrySetResult(await readSnapshot(cancellationToken) ??
-                                   throw new InvalidOperationException("No snapshot"));
+            _captured.TrySetResult(await readSnapshot(cancellationToken));
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return new ToolResult { Succeeded = true, Content = "unreachable" };
         }
@@ -593,62 +660,36 @@ public class ChatSessionPersistenceTests
     }
 
     /// <summary>
-    ///     <para>第二次提交（首个回合的终态保存）失败的写入端；验证保存失败转为警告并由下一次成功提交清除。</para>
-    ///     <para>Fails the second commit (the first turn's terminal save); the failure becomes a warning cleared by the next successful commit.</para>
+    ///     <para>第三次提交（首个回合的终态保存）失败的写入端；验证保存失败转为警告并由下一次成功提交清除。</para>
+    ///     <para>Fails the third CommitAsync call (the first turn's terminal save); the failure becomes a warning cleared by the next successful commit.</para>
     /// </summary>
-    private sealed class FlakySessionWriter(string directory) : ISessionStoreWriter
+    private sealed class FlakySessionWriter(V3TestSessionStore store) : ISessionStoreWriter
     {
-        private int                 _commits;
-        private SessionStoreWriter? _writer;
+        private int                         _commits;
+        private SessionContentLockedWriter? _writer;
 
         public string SnapshotPath => _writer?.SnapshotPath ?? throw new NotSupportedException();
 
         public long CommitSequence => _writer?.CommitSequence ?? 0;
 
+        public IRunRecorder? CreateRunRecorder(
+            string sessionId, string turnId, string runId,
+            Func<CancellationToken, Task> commitInitialContext,
+            Func<SessionHistoryItem, CancellationToken, ValueTask>? historyItemCommitted)
+        {
+            _writer ??= store.CreateWriter(sessionId);
+            return _writer.CreateRunRecorder(sessionId, turnId, runId, commitInitialContext, historyItemCommitted);
+        }
+
         public async Task CommitAsync(
             ChatSession session, ConversationContext context, CancellationToken cancellationToken)
         {
-            // 回合启动提交成功，首个终态保存失败，模拟执行完成后的落盘故障。
-            if (++_commits == 2)
+            // v3 增量路径下首回合含启动提交与 recorder 初始上下文提交，第 3 次 CommitAsync 为首个终态收尾，注入一次落盘故障。
+            if (++_commits == 3)
                 throw new SessionStoreException("flaky storage");
 
-            _writer ??= new SessionStoreWriter(directory, session.Id);
+            _writer ??= store.CreateWriter(session.Id);
             await _writer.CommitAsync(session, context, cancellationToken);
-        }
-
-        public void Dispose() => _writer?.Dispose();
-    }
-
-    /// <summary>
-    ///     <para>启动提交成功、执行意图提交起永久失败的写入端；验证副作用前的可靠意图门仍会放行模型请求。</para>
-    ///     <para>Commits startup facts, then fails the execution-intent commit permanently; the durable-intent gate before side effects still allows the model request.</para>
-    /// </summary>
-    private sealed class IntentFailingSessionWriter(string directory) : ISessionStoreWriter
-    {
-        private SessionStoreWriter? _writer;
-
-        private bool _poisoned;
-
-        public string SnapshotPath => _writer?.SnapshotPath ?? throw new NotSupportedException();
-
-        public long CommitSequence => _writer?.CommitSequence ?? 0;
-
-        public async Task CommitAsync(
-            ChatSession session, ConversationContext context, CancellationToken cancellationToken)
-        {
-            // 意图保存失败后停止追加，与真实 writer 的失败语义一致。
-            if (_poisoned)
-                throw new SessionStoreException("disk on fire");
-
-            _writer ??= new SessionStoreWriter(directory, session.Id);
-            await _writer.CommitAsync(session, context, cancellationToken);
-        }
-
-        public Task CommitExecutionIntentAsync(
-            ChatSession session, ConversationContext context, CancellationToken cancellationToken)
-        {
-            _poisoned = true;
-            throw new SessionStoreException("disk on fire");
         }
 
         public void Dispose() => _writer?.Dispose();

@@ -7,10 +7,12 @@ using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -25,7 +27,7 @@ public class SessionWorkItemTests
     [Test]
     public async Task WorkItems_ListProvidesUsableCanonicalEvidenceReferences()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       model = new FakeChatClient();
         var       tool  = new FakeTool("probe");
         model.Enqueue(FakeChatClient.ToolCall("probe", "{}"));
@@ -35,21 +37,24 @@ public class SessionWorkItemTests
         model.Enqueue(FakeChatClient.Text("claim and reference saved"));
         using var host = new ChatSessionHost(Path.GetTempPath(), Identity, Options, model, new ToolRegistry([tool]),
                                              "sys",
-                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id));
+                                             permissions : new PermissionEngine(Path.GetTempPath()),
+                                             approver : V3TestSessionStore.AllowAllApprover,
+                                             sessionWriterFactory : id => store.CreateWriter(id));
         var result = (await host.SubmitTurnAsync("inspect", default)).Result!;
         Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed), result.Error);
         Assert.That(model.RequestLog[2].Messages.Last(message => message.Role == ChatRole.Tool).Content,
                     Does.Contain("3: tool probe").And.Contain("not verified outcomes"));
         Assert.That(host.Session.WorkItems.Single().EvidenceMessageIndexes, Is.EqualTo(new[] { 3 }));
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, default))!;
+        var snapshot = await store.ReadAsync(host.Session.Id);
         Assert.That(snapshot.WorkItems.Single().EvidenceMessageIndexes, Is.EqualTo(new[] { 3 }));
         Assert.That(host.PersistenceWarning, Is.Null);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task WorkItems_AreIndependentOfCompactedSummariesAndRestoreUnchanged()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       model = new CompactingModel();
         var options = Options with
         {
@@ -57,7 +62,7 @@ public class SessionWorkItemTests
                 { ContextWindowTokens = 3000, ReservedOutputTokens = 100, CompactionThresholdTokens = 2200 }
         };
         using var host = new ChatSessionHost(Path.GetTempPath(), Identity, options, model, new ToolRegistry([]), "sys",
-                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id));
+                                             sessionWriterFactory : id => store.CreateWriter(id));
         await host.SubmitTurnAsync("track the original goal and keep the API stable", default);
         var original = host.Session.WorkItems.Single();
         for (var turn = 0; turn < 15; turn++)
@@ -68,19 +73,20 @@ public class SessionWorkItemTests
 
         Assert.That(model.Summaries, Is.GreaterThan(0));
         Assert.That(host.Session.WorkItems.Single(), Is.EqualTo(original));
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, default))!;
+        var snapshot = await store.ReadAsync(host.Session.Id);
         Assert.That(snapshot.Conversation!.HasState, Is.True);
         var restored = SessionResume.Restore(snapshot, Path.GetTempPath(), Identity, "sys", options.Context);
         Assert.That(restored.Session.WorkItems.Single().Id, Is.EqualTo(original.Id));
         Assert.That(restored.Session.WorkItems.Single().Title, Is.EqualTo(original.Title));
         Assert.That(restored.Session.WorkItems.Single().Status, Is.EqualTo(original.Status));
         Assert.That(host.PersistenceWarning, Is.Null);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
     public async Task WorkItems_PreserveStableIdentitySourceAndClaimsAcrossRestart()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       model = new FakeChatClient();
         model.Enqueue(FakeChatClient.ToolCall("work_items",
                                               """{"action":"update","title":"keep the public API stable","status":"in_progress"}"""));
@@ -88,8 +94,7 @@ public class SessionWorkItemTests
         string          id;
         SessionWorkItem created;
         using (var host = new ChatSessionHost(Path.GetTempPath(), Identity, Options, model, new ToolRegistry([]), "sys",
-                                              sessionWriterFactory : sessionId =>
-                                                  new SessionStoreWriter(store.Root, sessionId)))
+                                              sessionWriterFactory : sessionId => store.CreateWriter(sessionId)))
         {
             var first = await host.SubmitTurnAsync("implement the change", default);
             Assert.That(first.Result!.Status, Is.EqualTo(AgentStatus.Completed), first.Result.Error);
@@ -111,8 +116,9 @@ public class SessionWorkItemTests
             id = host.Session.Id;
         }
 
-        using var writer        = await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, default);
-        var       restored      = SessionResume.Restore(writer.LoadedSnapshot!, Path.GetTempPath(), Identity, "sys");
+        var       snapshot      = await store.ReadAsync(id);
+        using var writer        = await store.ResumeAsync(id);
+        var       restored      = SessionResume.Restore(snapshot, Path.GetTempPath(), Identity, "sys");
         var       restoredModel = new FakeChatClient();
         restoredModel.Enqueue(FakeChatClient.ToolCall("work_items", """{"action":"list"}"""));
         restoredModel.Enqueue(FakeChatClient.Text("historical claim"));
@@ -126,6 +132,7 @@ public class SessionWorkItemTests
         Assert.That(output, Does.Contain(created.Id).And.Contain("claims, not verified"));
         Assert.That(resumed.Session.WorkItems.Single().Status, Is.EqualTo("completed"));
         Assert.That(model.Requests, Is.EqualTo(4));
+        store.AssertNoLegacyArtifacts();
     }
 
     [TestCase("{\"action\":\"update\",\"title\":\"claim\",\"status\":\"completed\",\"evidenceMessageIndexes\":[0]}")]
@@ -149,7 +156,7 @@ public class SessionWorkItemTests
     [Test]
     public async Task WorkItems_PreserveOriginalTitleInLocalHistory()
     {
-        using var    store   = new TestTempDir();
+        using var    store   = await V3TestSessionStore.CreateAsync();
         const string secret  = "synthetic-work-secret";
         var          secrets = new Dictionary<string, string> { ["KEY"] = secret };
         var          model   = new FakeChatClient();
@@ -157,15 +164,15 @@ public class SessionWorkItemTests
                                               $$"""{"action":"update","title":"inspect {{secret}}","status":"pending"}"""));
         model.Enqueue(FakeChatClient.Text("tracked"));
         using var host = new ChatSessionHost(Path.GetTempPath(), Identity, Options, model, new ToolRegistry([]), "sys",
-                                             sessionWriterFactory : id =>
-                                                 new SessionStoreWriter(store.Root, id, secrets),
+                                             sessionWriterFactory : id => store.CreateWriter(id, secrets),
                                              knownSecrets : secrets);
         await host.SubmitTurnAsync("inspect", default);
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, default))!;
+        var snapshot = await store.ReadAsync(host.Session.Id);
         Assert.That(snapshot.WorkItems.Single().Title, Does.Contain(secret));
         Assert.That(snapshot.WorkItems.Single().DisplayTitle, Is.EqualTo("inspect " + secret));
-        var history = await new SessionHistoryReader().ReadPageAsync(store.Root, host.Session.Id, 200, null, default);
-        Assert.That(history.Items.Any(item => item.Text?.Contains(secret) == true), Is.True);
+        var history = await store.ReadHistoryItemsAsync(host.Session.Id);
+        Assert.That(history.Any(item => item.Text?.Contains(secret) == true), Is.True);
+        store.AssertNoLegacyArtifacts();
     }
 
     [Test]
