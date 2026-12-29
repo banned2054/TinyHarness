@@ -182,6 +182,7 @@ internal static class SessionContentResumeReader
 
         // 2. 控制事件与恢复窗口。
         var modelSelections     = new List<SessionModelSelection>();
+        string? inheritedInspection = null;
         LegacyPermissionSelection?    permV1  = null;
         SessionPermissionSelectionV2? permV2  = null;
         PermissionMigrationRecord?    permMig = null;
@@ -262,6 +263,13 @@ internal static class SessionContentResumeReader
                         break;
                     }
                     case "audit" :
+                        if (cPos == 1 && cPos > authAckPos && json.Contains("inspection.pending", StringComparison.Ordinal))
+                        {
+                            using var marker = JsonDocument.Parse(json);
+                            if (TryGetString(marker.RootElement, "event") == "inspection.pending")
+                                inheritedInspection = marker.RootElement.GetProperty("reason").GetString()
+                                    ?? throw new InvalidDataException("Missing inherited inspection reason.");
+                        }
                         if (json.Contains("assistant.collections", StringComparison.Ordinal))
                         {
                             using var document = JsonDocument.Parse(json);
@@ -465,6 +473,10 @@ internal static class SessionContentResumeReader
         else if (unackedHostObs.Length > 0)
         {
             pendingInspectionReason = RunImageObservation.UnknownPreReadReason;
+        }
+        else if (inheritedInspection is not null)
+        {
+            pendingInspectionReason = inheritedInspection;
         }
         else if (authAckPos > 0 && authAckUtcMs is { } ms)
         {

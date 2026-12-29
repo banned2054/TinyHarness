@@ -76,6 +76,10 @@ internal sealed class SessionContentLockedWriter : IIncrementalSessionStoreWrite
     public Task CommitAsync(ChatSession session, ConversationContext context, CancellationToken cancellationToken) =>
         _inner.CommitAsync(session, context, cancellationToken);
 
+    public Task CommitBeforeMcpApprovalAsync(
+        ChatSession session, ConversationContext context, CancellationToken cancellationToken) =>
+        _inner.CommitBeforeMcpApprovalAsync(session, context, cancellationToken);
+
     public Task CommitControlAsync(
         ChatSession session, ConversationContext context,
         IReadOnlyList<SessionLogRecord> records, CancellationToken cancellationToken) =>

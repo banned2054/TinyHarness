@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace TinyHarness.Core.Services.Persistence.ContentStore;
 
@@ -217,7 +218,7 @@ internal static class SessionContentQueryStore
         return $"""
             SELECT t.display_entry_id, t.first_commit_position, t.first_event_index,
                    t.last_settled_commit_position, t.row_version, t.turn_id,
-                   CASE WHEN t.entry_kind='user' AND t.image_input_id IS NOT NULL THEN
+                   CASE WHEN t.entry_kind='user' AND (t.image_input_id IS NOT NULL OR t.display_entry_id=t.session_id || ':turn:' || t.turn_id || ':user') THEN
                        (SELECT r.run_id FROM session_run r WHERE r.session_id=t.session_id AND r.turn_id=t.turn_id
                         ORDER BY r.run_order LIMIT 1)
                    ELSE t.run_id END,
@@ -226,14 +227,15 @@ internal static class SessionContentQueryStore
                    tc.business_succeeded, tc.call_id, tc.tool_name, tc.capability,
                    tc.authorization_status, tc.approval_outcome, tc.not_started_reason, tc.preparation_error,
                    CASE WHEN tc.arguments_content_id IS NULL THEN 0 ELSE 1 END,
-                   CASE WHEN tc.capability = 'mcp.call' THEN (
-                       SELECT json_extract(e.payload_json, '$.summary') FROM tool_call_event e
+                   CASE WHEN tc.invocation_id IS NOT NULL THEN (
+                       SELECT e.payload_json FROM tool_call_event e
                        WHERE e.session_id=t.session_id AND e.commit_position BETWEEN t.first_commit_position AND t.last_settled_commit_position
                              AND e.run_id=t.run_id AND e.invocation_id=t.invocation_id AND e.event_kind='Prepared'
                        LIMIT 1
                    ) ELSE NULL END, CASE WHEN t.entry_kind='user' THEN t.image_input_id END,
                    json_extract(failed.payload_json, '$.mcpServerId'),
-                   json_extract(failed.payload_json, '$.mcpOriginalToolName')
+                   json_extract(failed.payload_json, '$.mcpOriginalToolName'),
+                   tc.exit_code, tc.timed_out, tc.output_truncated, tc.output_incomplete, tc.output_warning
             FROM timeline_entry t
             LEFT JOIN content_blob b ON b.session_id = t.session_id AND b.content_id = t.primary_content_id
             LEFT JOIN tool_call tc ON tc.session_id = t.session_id AND tc.run_id = t.run_id AND tc.invocation_id = t.invocation_id
@@ -1591,11 +1593,8 @@ internal static class SessionContentQueryStore
 
         public void Consume(SqliteCommand cmd)
         {
-            if (HasMore || RemainingItemSlots == 0)
-            {
-                HasMore = true;
-                return;
-            }
+            // 同批查询正好填满窗口时仍须探测跨批查询是否真的还有行。
+            if (HasMore) return;
 
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
@@ -1708,8 +1707,13 @@ internal static class SessionContentQueryStore
         return cmd.ExecuteScalar() is not null;
     }
 
-    private static SessionContentTimelineEntry CreateWindowEntry(SqliteDataReader reader, string? bodyText, bool omitted) =>
-        new SessionContentTimelineEntry(
+    private static SessionContentTimelineEntry CreateWindowEntry(SqliteDataReader reader, string? bodyText, bool omitted)
+    {
+        using var prepared = reader.IsDBNull(24) ? null : JsonDocument.Parse(reader.GetString(24));
+        string? Field(string key) =>
+            prepared is not null && prepared.RootElement.TryGetProperty(key, out var value) ? value.GetString() : null;
+        using var paths = Field("targetPaths") is { } json ? JsonDocument.Parse(json) : null;
+        return new SessionContentTimelineEntry(
             reader.GetString(0),
             new SessionContentTimelinePosition(reader.GetInt64(1), reader.GetInt32(2)),
             reader.GetInt64(3),
@@ -1729,16 +1733,24 @@ internal static class SessionContentQueryStore
             CallId = reader.IsDBNull(16) ? null : reader.GetString(16),
             ToolName = reader.IsDBNull(17) ? null : reader.GetString(17),
             Capability = reader.IsDBNull(18) ? null : reader.GetString(18),
-            Approval = reader.IsDBNull(19) ? null : reader.GetString(19) == "ExplicitlyDenied"
-                ? "Denied" : reader.IsDBNull(20) ? null : reader.GetString(20),
+            Approval = !reader.IsDBNull(20) ? reader.GetString(20) :
+                !reader.IsDBNull(19) && reader.GetString(19) == "ExplicitlyDenied" ? "Denied" : null,
             NotStartedReason = reader.IsDBNull(21) ? null : reader.GetString(21),
             PreparationError = reader.IsDBNull(22) ? null : reader.GetString(22),
             HasArguments = reader.GetInt32(23) == 1,
             McpServerId = reader.IsDBNull(26) ? null : reader.GetString(26),
             McpOriginalToolName = reader.IsDBNull(27) ? null : reader.GetString(27),
             ImageInputId = reader.IsDBNull(25) ? null : reader.GetString(25),
-            PreparationSummary = reader.IsDBNull(24) ? null : reader.GetString(24)
+            PreparationSummary = Field("summary"),
+            ExecutionPolicy = Field("executionPolicy"),
+            TargetPaths = paths?.RootElement.EnumerateArray().Select(path => path.GetString()!).ToArray(),
+            ExitCode = reader.IsDBNull(28) ? null : reader.GetInt32(28),
+            TimedOut = !reader.IsDBNull(29) && reader.GetBoolean(29),
+            OutputTruncated = !reader.IsDBNull(30) && reader.GetBoolean(30),
+            OutputIncomplete = !reader.IsDBNull(31) && reader.GetBoolean(31),
+            OutputWarning = reader.IsDBNull(32) ? null : reader.GetString(32)
         };
+    }
 
     private static void FillSelectedBodiesInBatches(
         SqliteConnection connection, SqliteTransaction? tx, string sessionId,

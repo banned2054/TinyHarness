@@ -234,7 +234,8 @@ internal sealed record PrepareToolCallFact(
     string Summary,
     bool   RequiresMcpImageObservationIntent,
     string EventId,
-    string? ExecutionPolicy = null) : SessionContentFact;
+    string? ExecutionPolicy = null,
+    string? TargetPathsJson = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>T3：工具准备失败并结算为 <c>KnownNotStarted</c>。</para>

@@ -130,8 +130,9 @@ internal sealed partial class SessionContentIncrementalStore
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
                             "Prepared", "Pending",
-                            BuildToolEventJson(f.ExecutionPolicy, "capability", f.Capability,
-                                               "sideEffects", sideEffects ? "true" : "false", "summary", f.Summary));
+                            BuildToolEventJson(f.ExecutionPolicy, ["capability", f.Capability,
+                                               "sideEffects", sideEffects ? "true" : "false", "summary", f.Summary,
+                                               .. f.TargetPathsJson is null ? Array.Empty<string>() : new[] { "targetPaths", f.TargetPathsJson }]));
 
         txState.SetToolCall(f.RunId, tc with
         {

@@ -60,11 +60,12 @@ internal sealed partial class SessionContentIncrementalStore
         var displayIndex = nextEventIndex;
         if (f.DeferProtocol)
         {
-            if (imageInputId is null || f.InitialRunId is null)
+            if (f.InitialRunId is null)
                 throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
-                                                       "Deferred input requires an image and an initial run.");
+                                                       "Deferred input requires an initial run.");
+            var payload = imageInputId is null ? """{"event":"text.accepted"}""" : """{"event":"image.accepted"}""";
             ApplyControlEvent(connection, tx, sessionId, pos, ref nextEventIndex,
-                              new RecordControlEventFact("audit", """{"event":"image.accepted"}""", f.EventId));
+                              new RecordControlEventFact("audit", payload, f.EventId));
         }
         else
         {
@@ -187,7 +188,7 @@ internal sealed partial class SessionContentIncrementalStore
         SqliteConnection connection, SqliteTransaction tx, string sessionId, long pos, ref int nextEventIndex,
         ref int nextTimelineEventIndex,
         long writtenUtcMs, AppendProtocolMessageFact f, ref SessionRowState sessionState, int? activeRunUnsettledCount,
-        SessionGateCache gateCache, InTransactionWriteState txState)
+        SessionGateCache gateCache, InTransactionWriteState txState, bool reserveAssistant)
     {
         if (f.Role is "Assistant" or "Tool")
         {
@@ -468,7 +469,7 @@ internal sealed partial class SessionContentIncrementalStore
         if (f.DisplayEntryId is not null && f.TurnIdForTimeline is not null && f.TimelineEntryKind is not null)
         {
             // timeline_entry 的 first_event_index 使用独立单调游标，严禁递增 batch_event_slot 的 nextEventIndex。
-            var primaryTlEvIdx = Math.Max(nextTimelineEventIndex, evIdx);
+            var primaryTlEvIdx = reserveAssistant ? 0 : Math.Max(nextTimelineEventIndex, evIdx);
             nextTimelineEventIndex = primaryTlEvIdx + 1;
 
             using var tlCmd = connection.CreateCommand();

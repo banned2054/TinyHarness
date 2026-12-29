@@ -3,6 +3,7 @@ using System.Text;
 using System.Security.Cryptography;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Persistence;
+using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Services.Persistence.ContentStore;
 using Query = TinyHarness.Core.Services.Persistence.ContentStore.SessionContentQueryStore;
@@ -324,6 +325,74 @@ internal sealed partial class SessionHistoryCatalog
         }
     }
 
+    /// <summary>
+    ///     <para>按窗口行版本在同一快照内读取工具参数、输出与补丁，共用正文预算。</para>
+    ///     <para>Reads tool arguments, output and patches for a window row version in one snapshot under a shared body budget.</para>
+    /// </summary>
+    internal Task<SessionHistoryItem> ReadContentToolDetailsAsync(SessionHistoryItem item, int maxBytes, CancellationToken token) =>
+        ReadBoundContentAsync((connection, tx) =>
+        {
+            if (maxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+                throw new ArgumentOutOfRangeException(nameof(maxBytes));
+            if (item.SessionId != _sessionId || item.Kind != SessionHistoryKind.Tool ||
+                item.ContentRow is not { } row || item.RunId is null || item.InvocationId is null)
+                throw new SessionStoreException("无效的工具展示记录。");
+
+            using var command = connection.CreateCommand();
+            command.Transaction = tx;
+            command.CommandText = """
+                SELECT c.arguments_content_id, c.stdout_content_id, c.stderr_content_id,
+                       p.file_index, p.target_path, p.operation, p.patch_state, p.diff_content_id
+                FROM timeline_entry t JOIN tool_call c USING(session_id, run_id, invocation_id, display_entry_id)
+                LEFT JOIN tool_patch_file p USING(session_id, run_id, invocation_id)
+                WHERE t.session_id=$sid AND t.display_entry_id=$id AND t.row_version=$version
+                      AND t.run_id=$run AND t.invocation_id=$inv
+                ORDER BY p.file_index
+                """;
+            command.Parameters.AddWithValue("$sid", _sessionId);
+            command.Parameters.AddWithValue("$id", item.Id);
+            command.Parameters.AddWithValue("$version", row.RowVersion);
+            command.Parameters.AddWithValue("$run", item.RunId);
+            command.Parameters.AddWithValue("$inv", item.InvocationId);
+            using var reader = command.ExecuteReader();
+            if (!reader.Read()) throw new SessionStoreException("工具详情已失效。");
+
+            var remaining = maxBytes;
+            var owner = SessionContentBlobStore.FormatToolInvocationOwner(item.RunId, item.InvocationId);
+            using var size = connection.CreateCommand();
+            size.Transaction = tx;
+            size.CommandText = "SELECT octet_length(body_text) FROM content_blob WHERE session_id=$sid AND content_id=$cid";
+            size.Parameters.AddWithValue("$sid", _sessionId);
+            var contentId = size.Parameters.Add("$cid", SqliteType.Text);
+            string? Body(int column, SessionContentSourceScope scope, string expectedOwner)
+            {
+                token.ThrowIfCancellationRequested();
+                if (reader.IsDBNull(column)) return null;
+                var id = reader.GetString(column);
+                contentId.Value = id;
+                if (size.ExecuteScalar() is not long length || length > remaining)
+                    throw new SessionStoreException("工具详情正文缺失或超过读取预算。");
+                var blob = SessionContentBlobStore.Read(connection, tx, _sessionId, new SessionContentBlobRef(_sessionId, id));
+                if (blob is null || blob.Scope != scope || blob.SourceOwnerId != expectedOwner)
+                    throw new SessionStoreException("工具详情正文归属校验失败。");
+                remaining -= blob.ByteLength;
+                return blob.BodyText;
+            }
+
+            var arguments = Body(0, SessionContentSourceScope.ToolArguments, owner);
+            var stdout = Body(1, SessionContentSourceScope.ToolStdout, owner);
+            var stderr = Body(2, SessionContentSourceScope.ToolStderr, owner);
+            List<PatchChange>? patches = null;
+            do
+            {
+                if (reader.IsDBNull(3)) break;
+                var diff = Body(7, SessionContentSourceScope.ToolPatchDiff, $"{owner}:file:{reader.GetInt32(3)}");
+                (patches ??= []).Add(new PatchChange(reader.GetString(4), reader.GetString(5), diff ?? string.Empty,
+                                                     reader.GetString(6)));
+            } while (reader.Read());
+            return item with { ArgumentsJson = arguments, Stdout = stdout, Stderr = stderr, PatchChanges = patches };
+        }, token);
+
     internal async Task<string?> ReadContentToolArgumentsAsync(string displayId, int maxBytes, CancellationToken token)
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
@@ -494,6 +563,12 @@ internal sealed partial class SessionHistoryCatalog
     {
         if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(request));
+        if (request.MaxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+            throw new ArgumentOutOfRangeException(nameof(request));
+        if (!sequential && (request.Direction == HistoryWindowDirection.Tail
+                ? request.Anchor is not null
+                : request.Anchor is not { Sequence: >= 1, RecordIndex: >= 0 }))
+            throw new ArgumentException("Only earlier/later windows take a valid anchor.", nameof(request));
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -603,8 +678,11 @@ internal sealed partial class SessionHistoryCatalog
                     ToolName = row.ToolName, McpServerId = row.McpServerId, McpOriginalToolName = row.McpOriginalToolName,
                     Text = row.Kind == SessionHistoryKind.Tool && row.ToolOutcome is
                         (SessionContentToolOutcome.Pending or SessionContentToolOutcome.KnownNotStarted) ? null : row.BodyText,
-                    Summary = row.PreparationSummary ?? row.Summary,
+                    Summary = row.PreparationSummary ?? (row.Kind == SessionHistoryKind.Tool ? row.Summary : null),
                     Capability = row.Capability, Approval = row.Approval, NotStartedReason = row.NotStartedReason,
+                    TargetPaths = row.TargetPaths, ExecutionPolicy = row.ExecutionPolicy,
+                    ExitCode = row.ExitCode, TimedOut = row.TimedOut, OutputTruncated = row.OutputTruncated,
+                    OutputIncomplete = row.OutputIncomplete, OutputWarning = row.OutputWarning,
                     PreparationError = row.PreparationError,
                     ImageInput = imageInput.Input, ImageMetadataBytes = imageInput.Bytes,
                     State = row.InvocationId is null ? null : row.ToolOutcome.ToString(),

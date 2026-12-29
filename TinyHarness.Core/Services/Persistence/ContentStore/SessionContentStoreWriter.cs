@@ -31,6 +31,12 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 /// </summary>
 internal interface IIncrementalSessionStoreWriter : ISessionStoreWriter
 {
+    /// <summary>
+    ///     <para>在 MCP 启动审批允许追加消息前建立回合和运行记录。</para>
+    ///     <para>Persists the turn and run before MCP startup approval can accept amendments.</para>
+    /// </summary>
+    Task CommitBeforeMcpApprovalAsync(ChatSession session, ConversationContext context, CancellationToken cancellationToken);
+
     Task CommitExecutionIntentDeltaAsync(
         ChatSession        session,
         SessionRun         run,
@@ -112,7 +118,8 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
     private bool    _disposed;
 
     private SessionContentRunRecorder? _activeRecorder;
-    private Guid? _pendingImageInput;
+    private SessionTurn? _pendingUserTurn;
+    private long _pendingUserPosition;
 
     internal SessionContentStoreWriter(
         SessionContentIncrementalStore       incrementalStore,
@@ -656,8 +663,15 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         return recorder;
     }
 
-    public async Task CommitAsync(
-        ChatSession session, ConversationContext context, CancellationToken cancellationToken)
+    public Task CommitAsync(ChatSession session, ConversationContext context, CancellationToken cancellationToken) =>
+        CommitCoreAsync(session, context, false, cancellationToken);
+
+    public Task CommitBeforeMcpApprovalAsync(
+        ChatSession session, ConversationContext context, CancellationToken cancellationToken) =>
+        CommitCoreAsync(session, context, true, cancellationToken);
+
+    private async Task CommitCoreAsync(
+        ChatSession session, ConversationContext context, bool beforeMcpApproval, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(context);
@@ -736,9 +750,23 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             string? finishedRunId            = null;
             string? committedUserDisplayId   = null;
 
+            // 从旧会话恢复的保守阻断可能没有对应的 v3 工具事件，首次落库时单独保留。
+            if (_lastCommittedPosition == 0 && session.InspectionAcknowledgedUtc is null &&
+                session.PendingInspectionReason is { Length: > 0 } reason)
+            {
+                var marker = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["event"] = "inspection.pending",
+                    ["reason"] = _redactor.Redact(reason)
+                };
+                facts.Add(new RecordControlEventFact("audit", marker.ToJsonString(), NextEventIdLocked()));
+            }
+
             // 0. 当本批将落盘首条上下文或已有协议历史时，同批补齐尚未落盘的模型选择（避免空上下文预提交多出独立批次）。
-            var canFlushModelSelections = nextProtocolIndex > 0 || context.Messages.Count > 0 ||
-                                          (nextTurnCount < session.Turns.Count && session.Turns[nextTurnCount].ImageInput is not null);
+            var precommitTurn = nextTurnCount < session.Turns.Count &&
+                                (session.Turns[nextTurnCount].ImageInput is not null ||
+                                 (beforeMcpApproval && session.Turns[nextTurnCount].Runs is [{ IsFinished: false }, ..]));
+            var canFlushModelSelections = nextProtocolIndex > 0 || context.Messages.Count > 0 || precommitTurn;
             while (canFlushModelSelections && nextModelSelectionCount < session.ModelSelections.Count)
             {
                 var sel = session.ModelSelections[nextModelSelectionCount];
@@ -812,25 +840,29 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 nextInstructionRecordCount++;
             }
 
-            // 发现工具前先持久化图片及展示行。仅在实际进入上下文时提交协议消息。
-            var pendingImage = _pendingImageInput;
+            // 工具发现期间即可追加消息，须先建立回合和展示行，进入上下文后再提交协议消息。
+            var pendingTurn = _pendingUserTurn;
             var hasUser = context.Messages.Count > nextLogicalCompleteBoundary &&
                           context.Messages[nextLogicalCompleteBoundary].Role == ChatRole.User;
-            if (pendingImage is { } accepted && hasUser &&
-                context.Messages[nextLogicalCompleteBoundary].ImageInput?.Input.Id == accepted)
+            if (pendingTurn is { } accepted && hasUser)
             {
-                committedUserDisplayId = SessionHistoryItem.ImageInputDisplayId(SessionId, accepted);
+                var message = context.Messages[nextLogicalCompleteBoundary];
+                if (message.ImageInput?.Input.Id != accepted.ImageInput?.Input.Id ||
+                    (accepted.ImageInput is null && message.Content != accepted.UserInput))
+                    throw new SessionStoreException("The user message does not match the pending turn.");
+                committedUserDisplayId = accepted.ImageInput is { } input
+                    ? SessionHistoryItem.ImageInputDisplayId(SessionId, input.Input.Id)
+                    : FormatUserDisplayEntryId(accepted.Id);
                 facts.Add(new AppendProtocolMessageFact(null, FormatMessageId(nextProtocolIndex), nextProtocolIndex,
                                                        "User", context.Messages[nextLogicalCompleteBoundary].Content,
                                                        AdvanceCompleteBoundary : true, EventId : NextEventIdLocked(),
-                                                       ImageInputId : accepted.ToString("N")));
+                                                       ImageInputId : accepted.ImageInput?.Input.Id.ToString("N")));
                 nextProtocolIndex++;
                 nextCompleteProtocolBoundary = nextProtocolIndex;
                 nextLogicalCompleteBoundary++;
-                pendingImage = null;
+                pendingTurn = null;
             }
-            else if (nextTurnCount < session.Turns.Count &&
-                     (hasUser || session.Turns[nextTurnCount].ImageInput is not null))
+            else if (nextTurnCount < session.Turns.Count && (hasUser || precommitTurn))
             {
                 var turn = session.Turns[nextTurnCount];
 
@@ -858,7 +890,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                     nextLogicalCompleteBoundary++;
                     nextUnrecoveredTailCount = 0;
                 }
-                else pendingImage = turn.ImageInput!.Input.Id;
+                else pendingTurn = turn;
                 nextTurnCount++;
                 if (initialRun is not null)
                 {
@@ -927,7 +959,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                     CommittedReceipt : { } committedReceipt
                 })
             {
-                _pendingImageInput = finishedRunId is null ? pendingImage : null;
+                _pendingUserTurn = finishedRunId is null ? pendingTurn : null;
                 ApplyConfirmedCommitAsyncState(nextProtocolIndex, nextCompleteProtocolBoundary,
                                                nextLogicalCompleteBoundary, nextUnrecoveredTailCount,
                                                nextHiddenProtocolCount, nextTurnCount,
@@ -938,7 +970,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             }
 
             // 仅在 SQLite 确认后推进全部内存游标与已确认投影。
-            _pendingImageInput = finishedRunId is null ? pendingImage : null;
+            _pendingUserTurn = finishedRunId is null ? pendingTurn : null;
             ApplyConfirmedCommitAsyncState(nextProtocolIndex, nextCompleteProtocolBoundary,
                                            nextLogicalCompleteBoundary, nextUnrecoveredTailCount,
                                            nextHiddenProtocolCount, nextTurnCount,
@@ -1000,7 +1032,9 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         _activeTurnId                      = pendingActiveTurnId;
         if (finishedRunId is not null) _finishedRunIds.Add(finishedRunId);
         if (committedUserDisplayId is not null && _activeRecorder is { } recorder)
-            recorder.NotifyInitialUserCommitted(committedUserDisplayId, commitPosition);
+            recorder.NotifyInitialUserCommitted(committedUserDisplayId, _pendingUserPosition > 0 ? _pendingUserPosition : commitPosition);
+        if (_pendingUserTurn is null) _pendingUserPosition = 0;
+        else if (_pendingUserPosition == 0) _pendingUserPosition = commitPosition;
     }
 
     public async Task CommitExecutionIntentDeltaAsync(

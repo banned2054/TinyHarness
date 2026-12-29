@@ -742,6 +742,13 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
         var nextTimelineEventIndex = 0;
         var txState                = initialTxState ?? new InTransactionWriteState();
 
+        // 同批声明必须先于协议写入，但时间线先展示助手正文，再按声明顺序展示工具。
+        if (facts.Count > 1 && facts[0] is DeclareToolCallFact &&
+            facts[^1] is AppendProtocolMessageFact { Role: "Assistant", DisplayEntryId: not null, DeclaredTools.Count: > 0 } assistant &&
+            facts.Take(facts.Count - 1).All(fact => fact is DeclareToolCallFact or RecordControlEventFact))
+            nextTimelineEventIndex = 1 + (assistant.AdditionalDisplayEntries?.Count ?? 0);
+        var reserveAssistant = nextTimelineEventIndex > 0;
+
         foreach (var fact in facts)
         {
             switch (fact)
@@ -786,7 +793,9 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     if (activeRunUnsettledCount is not null) activeRunUnsettledCount = Math.Max(0, activeRunUnsettledCount.Value - 1);
                     break;
                 case AppendProtocolMessageFact f :
-                    ApplyAppendProtocolMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex, ref nextTimelineEventIndex, writtenUtcMs, f, ref sessionState, activeRunUnsettledCount, gateCache, txState);
+                    ApplyAppendProtocolMessage(connection, tx, sessionId, commitPosition, ref nextEventIndex,
+                                               ref nextTimelineEventIndex, writtenUtcMs, f, ref sessionState,
+                                               activeRunUnsettledCount, gateCache, txState, reserveAssistant);
                     break;
                 case FinishRunFact f :
                     ApplyFinishRun(connection, tx, sessionId, commitPosition, ref nextEventIndex, writtenUtcMs, f, ref sessionState, txState);

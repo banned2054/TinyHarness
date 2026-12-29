@@ -660,6 +660,11 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.RequiresMcpImageObservationIntent ? "1" : "0");
                     AppendField(buffer, f.EventId);
                     if (f.ExecutionPolicy is not null) AppendField(buffer, f.ExecutionPolicy);
+                    if (f.TargetPathsJson is not null)
+                    {
+                        AppendField(buffer, "targetPaths");
+                        AppendField(buffer, f.TargetPathsJson);
+                    }
                     break;
                 case FailToolPreparationFact f :
                     AppendField(buffer, f.TurnId);

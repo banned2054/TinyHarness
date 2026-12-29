@@ -91,6 +91,13 @@ internal sealed record SessionContentTimelineEntry(
     internal string? PreparationError { get; init; }
     internal bool HasArguments { get; init; }
     internal string? PreparationSummary { get; init; }
+    internal string? ExecutionPolicy { get; init; }
+    internal IReadOnlyList<string>? TargetPaths { get; init; }
+    internal int? ExitCode { get; init; }
+    internal bool TimedOut { get; init; }
+    internal bool OutputTruncated { get; init; }
+    internal bool OutputIncomplete { get; init; }
+    internal string? OutputWarning { get; init; }
 }
 
 /// <summary>

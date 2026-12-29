@@ -268,25 +268,33 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         }
     }
 
-    public async Task RecordPreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken)
+    private PrepareToolCallFact PrepareFact(ToolPreparation preparation, string invocationId)
     {
-        ArgumentNullException.ThrowIfNull(preparation);
-        var invocationId = GetCurrentInvocationId(preparation.CallId);
-        EnsureNotCompleted(invocationId);
-
         var requiresMcpIntent = preparation.McpImageApproval is not null &&
                                 string.Equals(preparation.Capability, ToolCapabilities.McpCall, StringComparison.Ordinal);
-        var fact = new PrepareToolCallFact(
+        return new PrepareToolCallFact(
             TurnId : TurnId,
             RunId : RunId,
             InvocationId : invocationId,
             CallId : preparation.CallId,
             ToolName : preparation.ToolName,
             Capability : preparation.Capability,
-            Summary : preparation.Summary,
+            Summary : _redactor.Redact(preparation.Summary),
             RequiresMcpImageObservationIntent : requiresMcpIntent,
             ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
+            TargetPathsJson : preparation.TargetPaths is null ? null :
+                new System.Text.Json.Nodes.JsonArray(preparation.TargetPaths.Select(path =>
+                    System.Text.Json.Nodes.JsonValue.Create(_redactor.Redact(path))).ToArray()).ToJsonString(),
             EventId : _writer.NextEventId());
+    }
+
+    public async Task RecordPreparedAsync(ToolPreparation preparation, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(preparation);
+        var invocationId = GetCurrentInvocationId(preparation.CallId);
+        EnsureNotCompleted(invocationId);
+
+        var fact = PrepareFact(preparation, invocationId);
 
         await _writer.CommitRecorderBatchAsync([fact], protocolMessagesAppended : 0, finishedRunId : null,
                                                cancellationToken).ConfigureAwait(false);
@@ -323,17 +331,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 DisplayEntryId : displayId,
                 ArgumentsJson : preparation.Arguments.ToJsonString(),
                 EventId : _writer.NextEventId()),
-            new PrepareToolCallFact(
-                TurnId : TurnId,
-                RunId : RunId,
-                InvocationId : invocationId,
-                CallId : preparation.CallId,
-                ToolName : preparation.ToolName,
-                Capability : preparation.Capability,
-                Summary : preparation.Summary,
-                RequiresMcpImageObservationIntent : true,
-                ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
-                EventId : _writer.NextEventId())
+            PrepareFact(preparation, invocationId)
         };
 
         try
@@ -435,7 +433,9 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
             return;
         }
 
-        var isDenied    = status.Value == SessionContentAuthorizationStatus.ExplicitlyDenied;
+        var isDenied = status.Value == SessionContentAuthorizationStatus.ExplicitlyDenied;
+        var explanation = isDenied ? deniedReason ?? outcome : null;
+        var diagnosticOutcome = _redactor.Redact(outcome);
         var isHostImage = _hostImageInvocations.Contains(invocationId);
         var facts = new List<SessionContentFact>(2)
         {
@@ -444,9 +444,9 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 RunId : RunId,
                 InvocationId : invocationId,
                 Status : status.Value,
-                Outcome : outcome,
-                DeniedReason : isDenied ? (deniedReason ?? outcome) : null,
-                ProtocolExplanationText : isDenied ? (deniedReason ?? outcome) : null,
+                Outcome : diagnosticOutcome,
+                DeniedReason : _redactor.RedactNullable(explanation),
+                ProtocolExplanationText : explanation,
                 ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
                 EventId : _writer.NextEventId())
         };
@@ -462,7 +462,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 MessageId : _writer.FormatMessageId(protocolIndex),
                 ProtocolIndex : protocolIndex,
                 Role : "Tool",
-                TextContent : deniedReason ?? outcome,
+                TextContent : explanation,
                 ToolCallId : preparation.CallId,
                 ToolName : preparation.ToolName,
                 AdvanceCompleteBoundary : isLastInRound,
@@ -477,7 +477,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         PendingTool? pending = null;
         if (_pendingTools.TryGetValue(invocationId, out var existingPending))
         {
-            pending = existingPending with { Decision = decision, Outcome = outcome };
+            pending = existingPending with { Decision = decision, Outcome = diagnosticOutcome };
             _pendingTools[invocationId] = pending;
         }
 
@@ -488,7 +488,10 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         {
             var item = CreateToolHistoryItem(pending, invocationId, result : null,
                                              nameof(ToolCallExecutionState.KnownNotStarted),
-                                             outputIncomplete : false, receipt.CommitPosition);
+                                             outputIncomplete : false, receipt.CommitPosition) with
+            {
+                NotStartedReason = _redactor.RedactNullable(explanation)
+            };
             await PublishHistoryItemAsync(item, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -674,7 +677,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 TurnId : TurnId,
                 RunId : RunId,
                 InvocationId : invocationId,
-                PreparationError : record.PreparationError,
+                PreparationError : _redactor.Redact(record.PreparationError),
                 ProtocolExplanationText : reason,
                 EventId : _writer.NextEventId(),
                 McpServerId : _redactor.RedactNullable(record.ExternalCallTarget?.ServerId),
@@ -686,7 +689,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 TurnId : TurnId,
                 RunId : RunId,
                 InvocationId : invocationId,
-                NotStartedReason : reason,
+                NotStartedReason : _redactor.Redact(reason),
                 ProtocolExplanationText : reason,
                 EventId : _writer.NextEventId(),
                 McpObservationTerminal : mcpNotDispatched,
@@ -967,7 +970,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                     CallId = item.CallId,
                     ToolName = item.ToolName
                 };
-                item = item with { ContentRow = row };
+                item = item with { ContentRow = row, Sequence = row.FirstPosition.CommitPosition };
             }
             await _historyItemCommitted(item, cancellationToken).ConfigureAwait(false);
         }
@@ -1016,13 +1019,13 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                               toolName : preparation?.ToolName ?? pending.Call?.FunctionName ?? string.Empty,
                               argumentsJson : pending.Call?.ArgumentsJson,
                               capability : preparation?.Capability ?? execution?.Capability,
-                              summary : preparation?.Summary       ?? execution?.Summary ?? string.Empty,
-                              targetPaths : preparation?.TargetPaths,
-                              executionPolicy : preparation?.ExecutionPolicy,
-                              approval : pending.Outcome ?? execution?.Approval,
+                              summary : _redactor.Redact(preparation?.Summary ?? execution?.PreparationError ?? execution?.Summary ?? string.Empty),
+                              targetPaths : preparation?.TargetPaths?.Select(_redactor.Redact).ToArray(),
+                              executionPolicy : _redactor.RedactNullable(preparation?.ExecutionPolicy),
+                              approval : _redactor.RedactNullable(pending.Outcome ?? execution?.Approval),
                               state : state,
                               preparationError : _redactor.RedactNullable(execution?.PreparationError),
-                              notStartedReason : _redactor.RedactNullable(execution?.NotStartedReason),
+                              notStartedReason : _redactor.RedactNullable(execution?.NotStartedReason ?? execution?.PreparationError),
                               succeeded : result?.Succeeded,
                               exitCode : result?.ExitCode,
                               timedOut : result?.TimedOut               ?? false,

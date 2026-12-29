@@ -633,7 +633,9 @@ public sealed partial class ChatSessionHost : IDisposable
         try
         {
             budget = new RunBudget(_options.Budget, control.Token);
-            if (_sessionWriter is not null)
+            if (_sessionWriter is IIncrementalSessionStoreWriter writer && _approver is not null && CanDiscoverExternalTools())
+                await writer.CommitBeforeMcpApprovalAsync(Session, _context, cancellationToken).ConfigureAwait(false);
+            else if (_sessionWriter is not null)
                 await _sessionWriter.CommitAsync(Session, _context, cancellationToken).ConfigureAwait(false);
             initialCommitConfirmed = true;
             control.Ready();
@@ -1324,13 +1326,12 @@ public sealed partial class ChatSessionHost : IDisposable
         bool exposeInspect)
     {
         // 外部调用一律非只读且必须经权限引擎派发：引擎缺失或硬拒绝非只读能力时不注册任何外部工具。
-        if (_mcpTools is null || _permissions is null || _permissions.DeniesNonReadOnlyCapabilities) return null;
-        if (InspectionPending || Session.PermissionMigrationPending) return null;
+        if (!CanDiscoverExternalTools()) return null;
 
         var reserved = new List<string>(_tools.Keys);
         if (exposeInspect) reserved.Add(InspectMediaTool.Name);
         if (_options.EnableWorkItems) reserved.Add(SessionWorkItemTool.ToolName);
-        return await _mcpTools.CreateAsync(new SessionMcpToolRequest
+        return await _mcpTools!.CreateAsync(new SessionMcpToolRequest
         {
             SessionId               = Session.Id,
             RunId                   = run.Id,
@@ -1346,6 +1347,10 @@ public sealed partial class ChatSessionHost : IDisposable
             StdioStartControl = (() => control.PauseRevision, control.CommitStdioStart)
         }, cancellationToken).ConfigureAwait(false);
     }
+
+    private bool CanDiscoverExternalTools() =>
+        _mcpTools is not null && _permissions is { DeniesNonReadOnlyCapabilities: false } &&
+        !InspectionPending && !Session.PermissionMigrationPending;
 
     private SessionApprovalMode? RecordedApprovalMode()
     {
