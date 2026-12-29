@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.Configuration;
@@ -45,7 +46,7 @@ public class InstructionScopeFilterTests
     {
         using var dir     = new TestTempDir();
         using var outside = new TestTempDir();
-        using var store   = new TestTempDir();
+        using var store   = await V3TestSessionStore.CreateAsync();
         dir.WriteFile("AGENTS.md", "ROOT_RULE_SENTINEL");
         dir.WriteFile(Path.Combine("sub", "file.txt"), "SUBDIR_CONTENT_SENTINEL");
         outside.WriteFile("outside-entry.txt", "EXTERNAL_LIST_SENTINEL");
@@ -78,7 +79,7 @@ public class InstructionScopeFilterTests
     {
         using var dir     = new TestTempDir();
         using var outside = new TestTempDir();
-        using var store   = new TestTempDir();
+        using var store   = await V3TestSessionStore.CreateAsync();
         dir.WriteFile("AGENTS.md", "ROOT_RULE_SENTINEL");
         dir.WriteFile(Path.Combine("sub", "file.txt"), "SUBDIR_CONTENT_SENTINEL");
         outside.WriteFile("outside-entry.txt", "EXTERNAL_LIST_SENTINEL");
@@ -132,7 +133,7 @@ public class InstructionScopeFilterTests
     ///     <para>读取子目录文件并断言前置：该回合结束后已探测集合包含子目录。</para>
     ///     <para>Reads the subdirectory file and asserts the precondition that the probed set now contains it.</para>
     /// </summary>
-    private static async Task RunSubdirectoryReadAsync(ChatSessionHost host, TestTempDir store)
+    private static async Task RunSubdirectoryReadAsync(ChatSessionHost host, V3TestSessionStore store)
     {
         var inside = await host.SubmitTurnAsync("read sub file", CancellationToken.None);
         Assert.Multiple(() =>
@@ -145,7 +146,7 @@ public class InstructionScopeFilterTests
                     "前置不成立：子目录读取未进入探测集合。");
     }
 
-    private static ChatSessionHost Host(TestTempDir dir, TestTempDir store, FakeChatClient client,
+    private static ChatSessionHost Host(TestTempDir dir, V3TestSessionStore store, FakeChatClient client,
                                         PermissionEngine? engine) =>
         new(dir.Root, Identity, Options(), client,
             new ToolRegistry([
@@ -153,15 +154,15 @@ public class InstructionScopeFilterTests
                 new ListFilesTool(new Workspace(dir.Root, true))
             ]), SystemPrompt, engine,
             instructionLoader : new ProjectInstructionLoader(dir.Workspace),
-            sessionWriterFactory : id => new SessionStoreWriter(store.Root, id));
+            sessionWriterFactory : id => store.CreateWriter(id));
 
     /// <summary>
     ///     <para>读取持久化日志中最后一条规则记录的探测目录；不依赖宿主私有上下文。</para>
     ///     <para>Reads the probed directories of the last persisted instruction record; no host internals.</para>
     /// </summary>
-    private static async Task<IReadOnlyList<string>> ProbedDirectoriesAsync(TestTempDir store, string sessionId)
+    private static async Task<IReadOnlyList<string>> ProbedDirectoriesAsync(V3TestSessionStore store, string sessionId)
     {
-        var persisted = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var persisted = await store.ReadAsync(sessionId, CancellationToken.None);
         var records   = persisted?.Conversation?.ProjectInstructionRecords;
         Assert.That(records, Is.Not.Null.And.Not.Empty);
         return records![^1].Snapshot.ProbedDirectories;

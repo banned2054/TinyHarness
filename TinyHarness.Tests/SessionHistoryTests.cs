@@ -1,3 +1,6 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Services.Persistence.ContentStore;
+using TinyHarness.Core.Exceptions;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Agent;
@@ -63,6 +66,7 @@ public sealed class SessionHistoryTests
                     Is.EqualTo("src/example.cs"));
     }
 
+    // 旧记录器的 JSONL 批次同时包含 history 与 audit，须独立验证两种载荷的原文和脱敏边界。
     [Test]
     public async Task Recorder_PreservesLocalHistoryAndArtifactsWhileRedactingAudit()
     {
@@ -256,19 +260,17 @@ public sealed class SessionHistoryTests
     [Test]
     public async Task HostPersistsPrepareFailureHistoryAsKnownNotStartedAfterRestart()
     {
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("missing", "{\"token\":\"hidden\"}"));
         client.Enqueue(FakeChatClient.Text("tool unavailable"));
-        using var host = NewHost(dir.Root, client, new ToolRegistry([]));
+        using var host = NewHost(dir, client, new ToolRegistry([]));
 
         var run       = await host.SubmitTurnAsync("try missing tool", CancellationToken.None);
         var sessionId = host.Session.Id;
         host.Dispose();
-        var restored = await RestoreStoredSessionAsync(dir.Root, sessionId);
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
+        var restored = await RestoreStoredSessionAsync(dir, sessionId);
+        var page = await ReadPageAsync(dir, sessionId);
         var item = page.Items.Single(entry => entry.Kind == SessionHistoryKind.Tool);
 
         Assert.That(run.Result!.ToolExecutions, Is.Zero);
@@ -280,26 +282,26 @@ public sealed class SessionHistoryTests
         Assert.That(item.PreparationError, Does.Contain("Unknown tool"));
         Assert.That(item.Succeeded, Is.Null);
         Assert.That(item.ExitCode, Is.Null);
-        Assert.That(item.ArgumentsJson, Is.EqualTo("{\"token\":\"hidden\"}"));
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(dir.Database, sessionId, default);
+        Assert.That(await catalog.ReadContentToolArgumentsAsync(item.Id, SessionHistoryReader.MaxPageBytes, default),
+                    Is.EqualTo("{\"token\":\"hidden\"}"));
     }
 
     [Test]
     public async Task HostPersistsPermissionDenialImmediatelyWithoutStartingTool()
     {
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("write_test", "{\"path\":\"file.txt\"}"));
         client.Enqueue(FakeChatClient.Text("permission denied"));
         var       tool = new HistoryTestTool(dir.Root);
-        using var host = NewHost(dir.Root, client, new ToolRegistry([tool]), new DenyHistoryApprover());
+        using var host = NewHost(dir, client, new ToolRegistry([tool]), new DenyHistoryApprover());
 
         var run       = await host.SubmitTurnAsync("try write", CancellationToken.None);
         var sessionId = host.Session.Id;
         host.Dispose();
-        var restored = await RestoreStoredSessionAsync(dir.Root, sessionId);
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
+        var restored = await RestoreStoredSessionAsync(dir, sessionId);
+        var page = await ReadPageAsync(dir, sessionId);
         var item = page.Items.Single(entry => entry.Kind == SessionHistoryKind.Tool);
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -318,7 +320,7 @@ public sealed class SessionHistoryTests
     [TestCase(true)]
     public async Task HostPersistsReusedRawCallIdAcrossRoundsAndRestores(bool firstPreparationFails)
     {
-        using var    dir       = new TestTempDir();
+        using var    dir       = await V3TestSessionStore.CreateAsync();
         const string rawCallId = "provider-reused-call";
         var          client    = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall(firstPreparationFails ? "missing" : "write_test", "{}", rawCallId));
@@ -326,16 +328,13 @@ public sealed class SessionHistoryTests
         client.Enqueue(FakeChatClient.Text("finished"));
         var       tool   = new HistoryTestTool(dir.Root);
         var       events = new HistoryCollectingSink();
-        using var host   = NewHost(dir.Root, client, new ToolRegistry([tool]), new AllowHistoryApprover(), events);
+        using var host   = NewHost(dir, client, new ToolRegistry([tool]), new AllowHistoryApprover(), events);
 
         var run         = await host.SubmitTurnAsync("repeat provider call id", CancellationToken.None);
         var sessionId   = host.Session.Id;
-        var journalPath = host.PersistencePath!;
         host.Dispose();
-        var restored = await RestoreStoredSessionAsync(dir.Root, sessionId);
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
+        var restored = await RestoreStoredSessionAsync(dir, sessionId);
+        var page = await ReadPageAsync(dir, sessionId);
         var tools      = page.Items.Where(item => item.Kind == SessionHistoryKind.Tool).ToArray();
         var executions = restored.Session.Turns.Single().Runs.Single().Result!.ToolCalls!;
 
@@ -343,7 +342,8 @@ public sealed class SessionHistoryTests
         Assert.That(run.Result.PersistenceWarning, Is.Null);
         Assert.That(tool.ExecuteCount, Is.EqualTo(firstPreparationFails ? 1 : 2));
         Assert.That(page.Warning, Is.Null);
-        Assert.That(page.NextCursor, Is.Null);
+        Assert.That(page.HasEarlier, Is.False);
+        Assert.That(page.HasLater, Is.False);
         Assert.That(page.Items.Select(item => item.Kind),
                     Is.EqualTo(["user", "process", "tool", "process", "tool", "final"]));
         Assert.That(events.Items.Select(item => item.Id), Is.EqualTo(page.Items.Select(item => item.Id)));
@@ -364,48 +364,77 @@ public sealed class SessionHistoryTests
         Assert.That(tools[1].Succeeded, Is.True);
         Assert.That(restored.Context.Messages.SelectMany(message => message.ToolCalls ?? [])
                             .Select(call => call.Id), Is.EqualTo([rawCallId, rawCallId]));
-        foreach (var saved in page.Items)
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(dir.Database, sessionId, default);
+        foreach (var projected in page.Items)
         {
-            var live = events.Items.Single(item => item.Id == saved.Id);
-            Assert.That(JsonElement.DeepEquals(
-                                               JsonSerializer.SerializeToElement(live,
-                                                   SessionHistoryJsonContext.Default.SessionHistoryItem),
-                                               JsonSerializer.SerializeToElement(saved,
-                                                   SessionHistoryJsonContext.Default.SessionHistoryItem)),
-                        Is.True);
+            var live = events.Items.Single(item => item.Id == projected.Id);
+            Assert.That(projected.Summary, Is.EqualTo(live.Summary));
+            Assert.That(projected.ExecutionPolicy, Is.EqualTo(live.ExecutionPolicy));
+            Assert.That(projected.TargetPaths, Is.EqualTo(live.TargetPaths));
+            Assert.That(projected.ExitCode, Is.EqualTo(live.ExitCode));
+            var saved = projected.Kind == SessionHistoryKind.Tool
+                ? await catalog.ReadContentToolDetailsAsync(projected, SessionHistoryReader.MaxPageBytes, default)
+                : projected;
+            var liveJson = JsonSerializer.SerializeToElement(live, SessionHistoryJsonContext.Default.SessionHistoryItem);
+            var savedJson = JsonSerializer.SerializeToElement(saved, SessionHistoryJsonContext.Default.SessionHistoryItem);
+            Assert.That(JsonElement.DeepEquals(liveJson, savedJson), Is.True, saved.Id);
         }
 
-        var savedRecords = (await File.ReadAllLinesAsync(journalPath))
-                          .Select(line =>
-                                      JsonSerializer.Deserialize(line, SessionLogJsonContext.Default.SessionLogBatch)!)
-                          .SelectMany(batch => batch.Records).ToArray();
-        Assert.That(savedRecords.Where(record => record.Kind == "history").Select(record => record.Id),
-                    Is.EqualTo(page.Items.Select(item => item.Id)));
-        var audit = savedRecords.Where(record => record.Kind == "audit")
-                                .Select(record =>
-                                            record.Payload.Deserialize(PersistenceJsonContext.Default.AuditRecord)!)
-                                .Where(record => record.Kind.StartsWith("tool.", StringComparison.Ordinal)).ToArray();
+        await using var db = await dir.OpenConnectionAsync();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            SELECT display_entry_id FROM timeline_entry WHERE session_id = $id
+            ORDER BY first_commit_position, first_event_index
+            """;
+        command.Parameters.AddWithValue("$id", sessionId);
+        var ids = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) ids.Add(reader.GetString(0));
+        Assert.That(ids, Is.EqualTo(page.Items.Select(item => item.Id)));
+        await reader.DisposeAsync();
+        command.CommandText = """
+            SELECT c.invocation_id, c.exit_code, o.body_text, err.body_text
+            FROM tool_call c
+            LEFT JOIN content_blob o ON o.session_id=c.session_id AND o.content_id=c.stdout_content_id
+            LEFT JOIN content_blob err ON err.session_id=c.session_id AND err.content_id=c.stderr_content_id
+            WHERE c.session_id=$id AND c.outcome='ConfirmedResult' ORDER BY c.declaration_ordinal
+            """;
+        await using (var results = await command.ExecuteReaderAsync())
+        {
+            foreach (var invocation in firstPreparationFails
+                         ? new[] { "call-00000002" }
+                         : new[] { "call-00000001", "call-00000002" })
+            {
+                Assert.That(await results.ReadAsync(), Is.True);
+                Assert.That(results.GetString(0), Is.EqualTo(invocation));
+                Assert.That(results.GetInt32(1), Is.Zero);
+                Assert.That(results.GetString(2), Is.EqualTo("test stdout"));
+                Assert.That(results.GetString(3), Is.EqualTo("test stderr"));
+            }
+            Assert.That(await results.ReadAsync(), Is.False);
+        }
+        var audit = await ReadToolEventsAsync(dir, sessionId);
         foreach (var item in tools.Where(item => item.Succeeded is not null))
         {
             var invocationAudit = audit.Where(record => record.InvocationId == item.InvocationId).ToArray();
             Assert.That(invocationAudit.Select(record => record.Kind),
-                        Is.EqualTo(["tool.prepared", "tool.permission", "tool.result"]));
+                        Is.EqualTo(["Prepared", "Authorized", "IntentCommitted", "ConfirmedResult"]));
             Assert.That(invocationAudit.All(record => record.CallId == rawCallId), Is.True);
         }
 
         if (firstPreparationFails)
         {
-            var notStarted = audit.Single(record => record.Kind == "tool.not-started");
+            var notStarted = audit.Single(record => record.Kind == "KnownNotStarted");
             Assert.That(notStarted.InvocationId, Is.EqualTo("call-00000001"));
             Assert.That(notStarted.Status, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
         }
     }
 
-    private static async Task<SessionRestoration> RestoreStoredSessionAsync(string directory, string sessionId)
+    private static async Task<SessionRestoration> RestoreStoredSessionAsync(V3TestSessionStore directory, string sessionId)
     {
-        var snapshot = await SessionStoreReader.ReadAsync(directory, sessionId, CancellationToken.None);
+        var snapshot = await directory.ReadAsync(sessionId, CancellationToken.None);
         Assert.That(snapshot, Is.Not.Null);
-        return SessionResume.Restore(snapshot!, directory,
+        return SessionResume.Restore(snapshot!, directory.Root,
                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                               ChatApiKind.ChatCompletions),
                                      "history test system prompt");
@@ -415,7 +444,7 @@ public sealed class SessionHistoryTests
     [TestCase(true)]
     public async Task HostPersistsEveryNotStartedCallInRoundOrderBeforeRetry(bool invalidFirst)
     {
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(
         [
@@ -439,15 +468,13 @@ public sealed class SessionHistoryTests
         client.Enqueue(FakeChatClient.Text("finished"));
         var       tool   = new HistoryTestTool(dir.Root);
         var       events = new HistoryCollectingSink();
-        using var host   = NewHost(dir.Root, client, new ToolRegistry([tool]), new AllowHistoryApprover(), events);
+        using var host   = NewHost(dir, client, new ToolRegistry([tool]), new AllowHistoryApprover(), events);
 
         var run       = await host.SubmitTurnAsync("retry the invalid round", CancellationToken.None);
         var sessionId = host.Session.Id;
         host.Dispose();
-        var restored = await RestoreStoredSessionAsync(dir.Root, sessionId);
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
+        var restored = await RestoreStoredSessionAsync(dir, sessionId);
+        var page = await ReadPageAsync(dir, sessionId);
         var tools = page.Items.Where(item => item.Kind == SessionHistoryKind.Tool).ToArray();
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -477,20 +504,17 @@ public sealed class SessionHistoryTests
     [Test]
     public async Task HostRetainsConfirmedFileFactsButRestoresIncompleteInvocationAsUnknown()
     {
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCalls("write_test", 2, "partial"));
         var       tool = new HistoryTestTool(dir.Root, true);
-        using var host = NewHost(dir.Root, client, new ToolRegistry([tool]), new AllowHistoryApprover());
+        using var host = NewHost(dir, client, new ToolRegistry([tool]), new AllowHistoryApprover());
 
         var run         = await host.SubmitTurnAsync("cancel between files", CancellationToken.None);
         var sessionId   = host.Session.Id;
-        var journalPath = host.PersistencePath!;
         host.Dispose();
-        var restored = await RestoreStoredSessionAsync(dir.Root, sessionId);
-        var page = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-                                                                  SessionHistoryReader.MaxPageItems, null,
-                                                                  CancellationToken.None);
+        var restored = await RestoreStoredSessionAsync(dir, sessionId);
+        var page = await ReadPageAsync(dir, sessionId);
         var tools = page.Items.Where(item => item.Kind == SessionHistoryKind.Tool).ToArray();
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Cancelled));
@@ -505,30 +529,179 @@ public sealed class SessionHistoryTests
         Assert.That(tools[0].OutputIncomplete, Is.True);
         Assert.That(tools[0].OutputWarning,
                     Is.EqualTo("tool execution is incomplete; retained output does not confirm overall completion"));
-        Assert.That(tools[0].PatchChanges, Has.Count.EqualTo(1));
-        Assert.That(tools[0].PatchChanges![0].State, Is.EqualTo(PatchChange.ConfirmedState));
-        Assert.That(tools[0].PatchChanges![0].Diff, Is.EqualTo("confirmed first-file diff"));
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(dir.Database, sessionId, default);
+        var detail = await catalog.ReadContentToolDetailsAsync(tools[0], SessionHistoryReader.MaxPageBytes, default);
+        Assert.That(detail.PatchChanges, Has.Count.EqualTo(1));
+        Assert.That(detail.PatchChanges![0].State, Is.EqualTo(PatchChange.ConfirmedState));
+        Assert.That(detail.PatchChanges![0].Diff, Is.EqualTo("confirmed first-file diff"));
+        Assert.That(async () => await catalog.ReadContentToolDetailsAsync(tools[0], 1, default),
+                    Throws.TypeOf<SessionStoreException>());
         Assert.That(tools[1].State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
         Assert.That(restored.NeedsInspection, Is.Not.Null);
         Assert.That(restored.Session.Turns.Single().Runs.Single().Result!.ToolCalls!.Select(item => item.State),
                     Is.EqualTo([ToolCallExecutionState.UnknownResult, ToolCallExecutionState.KnownNotStarted]));
-        var audit = (await File.ReadAllLinesAsync(journalPath))
-                   .Select(line => JsonSerializer.Deserialize(line, SessionLogJsonContext.Default.SessionLogBatch)!)
-                   .SelectMany(batch => batch.Records).Where(record => record.Kind == "audit")
-                   .Select(record => record.Payload.Deserialize(PersistenceJsonContext.Default.AuditRecord)!)
-                   .Single(record => record.Kind == "tool.result");
+        var audit = (await ReadToolEventsAsync(dir, sessionId)).Single(record => record.Kind == "UnknownResult");
         Assert.That(audit.InvocationId, Is.EqualTo(tools[0].InvocationId));
         Assert.That(audit.Status, Is.EqualTo(tools[0].State));
     }
 
+    private static async Task<List<(string InvocationId, string CallId, string Kind, string Status)>> ReadToolEventsAsync(
+        V3TestSessionStore store, string sessionId)
+    {
+        await using var db = await store.OpenConnectionAsync();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            SELECT e.invocation_id, c.call_id, e.event_kind, e.outcome_after
+            FROM tool_call_event e JOIN tool_call c USING(session_id, run_id, invocation_id)
+            WHERE e.session_id = $id AND e.event_kind <> 'Declared'
+            ORDER BY e.commit_position, e.event_index
+            """;
+        command.Parameters.AddWithValue("$id", sessionId);
+        var events = new List<(string, string, string, string)>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            events.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+        return events;
+    }
+
+    [TestCase("denied")]
+    [TestCase("unavailable")]
+    [TestCase("not-started")]
+    [TestCase("host-image")]
+    public async Task ToolDiagnosticsRedactSecretsWithoutChangingProtocol(string scenario)
+    {
+        const string secret = "synthetic-diagnostic-secret";
+        var token = TestContext.CurrentContext.CancellationToken;
+        using var store = await V3TestSessionStore.CreateAsync(token);
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), store.Root,
+                                      new SessionModelIdentity("test", "https://example.invalid/v1", ChatApiKind.ChatCompletions));
+        var turn = new SessionTurn(Guid.NewGuid().ToString("N"), "test");
+        var run = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("sys"));
+        context.Append(ChatMessage.User("test"));
+        using var writer = store.CreateRawWriter(session.Id, new Dictionary<string, string> { ["KEY"] = secret });
+        var published = new List<SessionHistoryItem>();
+        var recorder = (SessionContentRunRecorder)writer.CreateRunRecorder(session.Id, turn.Id, run.Id,
+            ct => writer.CommitAsync(session, context, ct), (item, _) =>
+            {
+                published.Add(item);
+                return ValueTask.CompletedTask;
+            });
+        await recorder.StartAsync("sys", "test", token);
+        var image = scenario == "host-image";
+        var denied = image || scenario == "denied";
+        var args = new JsonObject { ["question"] = secret };
+        var prep = new ToolPreparation
+        {
+            CallId = image ? $"host-image-{Guid.NewGuid():N}" : "provider-call",
+            ToolName = image ? "inspect_media" : "write_test",
+            Capability = image ? ToolCapabilities.McpCall : "filesystem.write",
+            Arguments = args, Summary = $"endpoint/{secret} {args.ToJsonString()}",
+            TargetPaths = ["target/" + secret], ExecutionPolicy = "policy/" + secret,
+            McpImageApproval = image ? new McpImageApproval("image-v1", secret, []) : null
+        };
+        if (image)
+            await recorder.RecordHostImagePreparedAsync(prep, token);
+        else
+        {
+            var call = new ChatToolCall(prep.CallId, prep.ToolName, args.ToJsonString());
+            await recorder.RecordAssistantAsync(ChatMessage.Assistant("", [call]), token);
+            await recorder.RecordPreparedAsync(prep, token);
+        }
+
+        var reason = scenario + "/" + secret;
+        var diagnostic = scenario + "/[REDACTED]";
+        if (denied)
+            await recorder.RecordStructuredPermissionAsync(prep, PermissionDecision.Deny,
+                SessionContentAuthorizationStatus.ExplicitlyDenied, "approval/" + secret, reason, token);
+        else
+        {
+            if (scenario == "unavailable")
+                await recorder.RecordStructuredPermissionAsync(prep, PermissionDecision.Ask, null, reason, null, token);
+            await recorder.RecordNotStartedAsync(new ToolCallRecord
+            {
+                CallId = prep.CallId, ToolName = prep.ToolName, State = ToolCallExecutionState.KnownNotStarted,
+                NotStartedReason = reason, Approval = scenario == "unavailable" ? reason : null
+            }, token);
+        }
+
+        var snapshot = await store.ReadAsync(session.Id, token);
+        var saved = snapshot.Turns.Single().Runs.Single().ToolCalls!.Single();
+        Assert.That(saved.CallId, Is.EqualTo(prep.CallId));
+        Assert.That(saved.ToolName, Is.EqualTo(prep.ToolName));
+        Assert.That(saved.Summary, Is.EqualTo(prep.Summary.Replace(secret, "[REDACTED]")));
+        Assert.That(saved.NotStartedReason, Is.EqualTo(diagnostic));
+        Assert.That(saved.Approval, Is.EqualTo(denied ? "approval/[REDACTED]" : null));
+        if (!image) Assert.That(snapshot.Conversation!.Messages.Last().Content, Is.EqualTo(reason));
+
+        var historical = (await ReadPageAsync(store, session.Id)).Items.Single(item => item.Kind == SessionHistoryKind.Tool);
+        var live = published.Single(item => item.Kind == SessionHistoryKind.Tool);
+        foreach (var item in new[] { live, historical })
+        {
+            Assert.That(item.CallId, Is.EqualTo(prep.CallId));
+            Assert.That(item.Summary, Is.EqualTo(saved.Summary));
+            Assert.That(item.ExecutionPolicy, Is.EqualTo("policy/[REDACTED]"));
+            Assert.That(item.TargetPaths, Is.EqualTo(new[] { "target/[REDACTED]" }));
+            Assert.That(item.NotStartedReason, Is.EqualTo(diagnostic));
+            Assert.That(item.Approval ?? "", Does.Not.Contain(secret));
+        }
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(store.Database, session.Id, token);
+        Assert.That(await catalog.ReadContentToolArgumentsAsync(historical.Id, 1024, token), Is.EqualTo(args.ToJsonString()));
+
+        await using var db = await store.OpenConnectionAsync(token);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT c.approval_outcome, c.not_started_reason, t.summary_text, b.body_text,
+                   e.event_kind, e.payload_json
+            FROM tool_call c JOIN timeline_entry t USING(session_id, run_id, invocation_id)
+            JOIN tool_call_event e USING(session_id, run_id, invocation_id)
+            JOIN content_blob b ON b.session_id=c.session_id AND b.content_id=c.protocol_result_content_id
+            WHERE c.session_id=$id AND e.event_kind IN ('Prepared','KnownNotStarted')
+            ORDER BY e.commit_position, e.event_index
+            """;
+        cmd.Parameters.AddWithValue("$id", session.Id);
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+        {
+            foreach (var kind in new[] { "Prepared", "KnownNotStarted" })
+            {
+                Assert.That(await reader.ReadAsync(token), Is.True);
+                Assert.That(reader[0].ToString(), Does.Not.Contain(secret));
+                Assert.That(reader.GetString(1), Is.EqualTo(diagnostic));
+                Assert.That(reader.GetString(2), Is.EqualTo(diagnostic));
+                Assert.That(reader.GetString(3), Is.EqualTo(reason));
+                Assert.That(reader.GetString(4), Is.EqualTo(kind));
+                Assert.That(reader.GetString(5), Does.Contain("[REDACTED]").And.Not.Contain(secret));
+            }
+            Assert.That(await reader.ReadAsync(token), Is.False);
+        }
+        if (scenario == "unavailable")
+        {
+            cmd.CommandText = "SELECT payload_json FROM session_control_event WHERE session_id=$id AND event_kind='audit' AND payload_json LIKE '%tool.permission%'";
+            Assert.That((string?)await cmd.ExecuteScalarAsync(token), Does.Contain(diagnostic).And.Not.Contain(secret));
+        }
+    }
+
+    private static async Task<HistoryWindow> ReadPageAsync(V3TestSessionStore store, string sessionId)
+    {
+        store.AssertNoLegacyArtifacts();
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(store.Database, sessionId, default);
+        var window = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                                    SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes), default);
+        Assert.That(window.Overflow, Is.Empty);
+        return window;
+    }
+
     private static ChatSessionHost NewHost(
-        string directory, FakeChatClient client, ToolRegistry tools,
+        V3TestSessionStore directory, FakeChatClient client, ToolRegistry tools,
         IApprovalProvider? approver = null, IHostEventSink? events = null) =>
-        new(directory,
+        new(directory.Root,
             new SessionModelIdentity("test-model", "https://example.invalid/v1", ChatApiKind.ChatCompletions),
             new AgentOptions { Model = "test-model", MaxAgentSteps = 10, DefaultToolTimeoutSeconds = 30 },
-            client, tools, "history test system prompt", new PermissionEngine(directory), approver, events,
-            sessionWriterFactory : id => new SessionStoreWriter(directory, id));
+            client, tools, "history test system prompt", new PermissionEngine(directory.Root), approver, events,
+            sessionWriterFactory : id => directory.CreateWriter(id));
 
     private sealed class DenyHistoryApprover : IApprovalProvider
     {
@@ -588,7 +761,10 @@ public sealed class SessionHistoryTests
                         new PatchChange("first.txt", "modify", "confirmed first-file diff", PatchChange.ConfirmedState)
                     ]
                 }, cancellationToken);
-            return Task.FromResult(new ToolResult { Succeeded = true, Content = "executed", ExitCode = 0 });
+            return Task.FromResult(new ToolResult
+            {
+                Succeeded = true, Content = "executed", ExitCode = 0, Stdout = "test stdout", Stderr = "test stderr"
+            });
         }
     }
 }

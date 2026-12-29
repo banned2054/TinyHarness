@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Runtime.CompilerServices;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -42,15 +43,15 @@ public class SessionModelBindingTests
     };
 
     private static ChatSessionHost NewHost(TrackingClient client, string? credentialRoute = null,
-                                           TestTempDir?   store = null) =>
+                                           V3TestSessionStore?   store = null) =>
         new(Path.GetTempPath(), Identity, Options(), client, new ToolRegistry([]), SystemPrompt,
-            sessionWriterFactory : store is null ? null : id => new SessionStoreWriter(store.Root, id),
+            sessionWriterFactory : store is null ? null : id => store.CreateWriter(id),
             credentialRoute : credentialRoute);
 
     [Test]
     public async Task ChangeModel_CommittedSwitchReleasesOldClientOnceAndCloseReleasesCurrentClientOnce()
     {
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       oldClient = new TrackingClient();
         var       newClient = new TrackingClient();
         using var host      = NewHost(oldClient, "work|env:WORK_KEY", store);

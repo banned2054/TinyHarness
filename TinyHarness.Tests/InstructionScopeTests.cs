@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -66,7 +67,7 @@ public class InstructionScopeTests
     public async Task BroadSearchDoesNotActivateOversizeSkillRulesOrBlockOtherCalls()
     {
         using var dir = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         dir.WriteFile("AGENTS.md", "ROOT_RULE");
         for (var index = 0; index < 3; index++)
             dir.WriteFile($"artifacts/copy{index}/AGENTS.md", new string('x', 80_000));
@@ -105,10 +106,12 @@ public class InstructionScopeTests
                                 new ToolRegistry([
                                     new ApplyPatchTool(dir.Workspace), new SearchTextTool(dir.Workspace)
                                 ]), "system",
-                                sessionWriterFactory: id => new SessionStoreWriter(store.Root, id),
+                                new PermissionEngine(dir.Root, resourcePolicy : new TestResourcePolicy(dir.Root)),
+                                V3TestSessionStore.AllowAllApprover,
+                                sessionWriterFactory: id => store.CreateWriter(id),
                                 instructionLoader: loader);
         var run = await host.SubmitTurnAsync("search", CancellationToken.None);
-        Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), run.Result.Error ?? run.Result.PersistenceWarning);
         Assert.That(run.Result.ToolExecutions, Is.EqualTo(2));
         Assert.That(run.Result.ToolCalls!.All(call => call.State == ToolCallExecutionState.ConfirmedResult),
                     Is.True);
@@ -117,7 +120,7 @@ public class InstructionScopeTests
         Assert.That(client.RequestLog[1].Messages.Last(message => message.Role == ChatRole.Tool).Content,
                     Does.Contain("artifacts/copy0/data.txt:1: needle"));
         Assert.That(client.RequestLog[1].Messages[1].Content, Does.Not.Contain("Source: artifacts/"));
-        var restored = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var restored = await store.ReadAsync(host.Session.Id, CancellationToken.None);
         Assert.That(restored!.Conversation!.ProjectInstructionRecords.Last().Snapshot.ProbedDirectories,
                     Is.EqualTo(["."]));
     }
@@ -126,7 +129,7 @@ public class InstructionScopeTests
     public async Task SiblingFileReadsRetainDiscoveredScopedRulesWithoutRedundantDeferral()
     {
         using var dir = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         dir.WriteFile("AGENTS.md", "ROOT_RULE");
         dir.WriteFile("a/AGENTS.md", "A_LOCAL_RULE");
         dir.WriteFile("b/AGENTS.md", "B_LOCAL_RULE");
@@ -147,7 +150,7 @@ public class InstructionScopeTests
                                 { Model = "test-model", MaxAgentSteps = 10, DefaultToolTimeoutSeconds = 30 },
                                 client,
                                 new ToolRegistry([new ReadFileTool(dir.Workspace)]), "system",
-                                sessionWriterFactory: id => new SessionStoreWriter(store.Root, id),
+                                sessionWriterFactory: id => store.CreateWriter(id),
                                 instructionLoader: new ProjectInstructionLoader(dir.Workspace));
         var run = await host.SubmitTurnAsync("read both files", CancellationToken.None);
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -157,7 +160,7 @@ public class InstructionScopeTests
         Assert.That(client.RequestLog[3].Messages[1].Content,
                     Does.Contain("Scope: a").And.Contain("A_LOCAL_RULE")
                         .And.Contain("Scope: b").And.Contain("B_LOCAL_RULE"));
-        var stored = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var stored = await store.ReadAsync(host.Session.Id, CancellationToken.None);
         var restored = SessionResume.Restore(stored!, dir.Root, "system");
         Assert.That(restored.Context.ProjectInstructions!.Documents.Select(document => document.ScopeDirectory),
                     Is.EqualTo([".", "a", "b"]));

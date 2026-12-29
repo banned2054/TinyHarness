@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
@@ -214,6 +215,7 @@ public class ChatInputRouterTests
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var token = limit.Token;
         using var fixture = new McpStdioHostFixture();
+        using var store = await V3TestSessionStore.CreateAsync();
         await fixture.SaveAsync(token);
         using var source = new QueuedReader();
         using var router = new ChatInputRouter(new ExclusiveInputReader(source));
@@ -223,7 +225,7 @@ public class ChatInputRouterTests
         var model = new McpStdioHostFixture.Model();
         var events = new ApprovalSink();
         var ready = true;
-        using var host = CreateStdioHost(fixture, model, new ConsoleApprovalProvider(router, writer, interactive : true),
+        using var host = CreateStdioHost(fixture, store, model, new ConsoleApprovalProvider(router, writer, interactive : true),
                                          events, _ => ValueTask.FromResult(Volatile.Read(ref ready)));
         using var console = new ChatSessionConsole(host, router, writer, cancellation);
         var running = console.RunAsync(token);
@@ -264,10 +266,10 @@ public class ChatInputRouterTests
                 var accepted = host.Session.Amendments.Single();
                 Assert.That(accepted.Text, Is.EqualTo("a"));
                 Assert.That(accepted.CanonicalMessageIndex.HasValue, Is.EqualTo(!cancel));
-                var saved = await SessionStoreReader.ReadAsync(fixture.SessionStore, host.Session.Id, token);
+                var saved = await store.ReadAsync(host.Session.Id, token);
                 Assert.That(saved!.Amendments.Single().CanonicalMessageIndex, Is.EqualTo(accepted.CanonicalMessageIndex));
-                var displayed = await new SessionHistoryReader().ReadPageAsync(fixture.SessionStore, host.Session.Id, 20, null, token);
-                Assert.That(displayed.Items.Where(item => item.Kind == SessionHistoryKind.User).Select(item => item.Text),
+                var displayed = await store.ReadHistoryItemsAsync(host.Session.Id, token);
+                Assert.That(displayed.Where(item => item.Kind == SessionHistoryKind.User).Select(item => item.Text),
                             Is.EqualTo(new[] { "initial request", "a" }));
                 if (!cancel)
                     Assert.That(model.Requests[0].Messages.Where(message => message.Role == ChatRole.User)
@@ -293,10 +295,11 @@ public class ChatInputRouterTests
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = limit.Token;
         using var fixture = new McpStdioHostFixture();
+        using var store = await V3TestSessionStore.CreateAsync();
         await fixture.SaveAsync(token);
         var model = new WaitingModel();
         var approval = new StartupApproval();
-        using var host = CreateStdioHost(fixture, model, approval, null, _ => ValueTask.FromResult(true), 4);
+        using var host = CreateStdioHost(fixture, store, model, approval, null, _ => ValueTask.FromResult(true), 4);
         var elapsed = Stopwatch.StartNew();
         var run = host.SubmitTurnAsync("initial request", token);
         try
@@ -318,7 +321,7 @@ public class ChatInputRouterTests
             Assert.That(result.Budget.ElapsedMilliseconds, Is.InRange(3_900, 5_500));
             Assert.That(elapsed.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5.5)));
             Assert.That(File.Exists(fixture.StartupMarker), Is.EqualTo(approveLaunch));
-            var saved = await SessionStoreReader.ReadAsync(fixture.SessionStore, host.Session.Id, token);
+            var saved = await store.ReadAsync(host.Session.Id, token);
             Assert.That(saved!.Turns.Single().Runs.Single().Budget, Is.EqualTo(result.Budget));
         }
         finally
@@ -332,7 +335,7 @@ public class ChatInputRouterTests
     }
 
     private static ChatSessionHost CreateStdioHost(
-        McpStdioHostFixture fixture, IChatCompletionClient model, IApprovalProvider approval, IHostEventSink? events,
+        McpStdioHostFixture fixture, V3TestSessionStore store, IChatCompletionClient model, IApprovalProvider approval, IHostEventSink? events,
         Func<CancellationToken, ValueTask<bool>> readiness, int budgetSeconds = 0)
     {
         Assert.That(File.Exists(fixture.ProbePath), Is.True);
@@ -350,7 +353,7 @@ public class ChatInputRouterTests
         return new ChatSessionHost(fixture.Workspace,
                                    new SessionModelIdentity(options.Model, McpStdioHostFixture.Endpoint, ChatApiKind.ChatCompletions),
                                    options, model, new ToolRegistry([]), "sys", permissions, approval, events,
-                                   sessionWriterFactory : id => new SessionStoreWriter(fixture.SessionStore, id), mcpTools : provider)
+                                   sessionWriterFactory : id => store.CreateWriter(id), mcpTools : provider)
         {
             EnsureMcpStdioSandboxReadyAsync = readiness
         };

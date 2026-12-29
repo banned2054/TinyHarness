@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Models.Agent;
@@ -197,7 +198,7 @@ public class PermissionAuthorityInstructionCoverageTests
     {
         using var dir     = new TestTempDir();
         using var outside = new TestTempDir();
-        using var store   = new TestTempDir();
+        using var store   = await V3TestSessionStore.CreateAsync();
         var       externalFile = outside.WriteFile("legacy.txt", "LEGACY_EXTERNAL_CONTENT");
         var       client       = new FakeChatClient();
         client.Enqueue(ToolRound(("read_file", JsonPath(externalFile), "legacy_read")));
@@ -368,7 +369,7 @@ public class PermissionAuthorityInstructionCoverageTests
     {
         using var dir     = new TestTempDir();
         using var outside = new TestTempDir();
-        using var store   = new TestTempDir();
+        using var store   = await V3TestSessionStore.CreateAsync();
         var       externalFile = outside.WriteFile("pending.txt", "PENDING_CONTENT");
         var       client       = new FakeChatClient();
         client.Enqueue(ToolRound(("read_file", JsonPath(externalFile), "pending_read")));
@@ -473,14 +474,14 @@ public class PermissionAuthorityInstructionCoverageTests
     ///     <para>Writes a /1 selection, restores the session and transfers the sole writer.</para>
     /// </summary>
     private static async Task<ChatSessionHost> LegacyHostAsync(
-        TestTempDir workspace, TestTempDir store, FakeChatClient client, IReadOnlyList<ITool> tools,
+        TestTempDir workspace, V3TestSessionStore store, FakeChatClient client, IReadOnlyList<ITool> tools,
         IApprovalProvider approver, ProjectInstructionLoader? loader = null)
     {
         var session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Identity);
         var context = new ConversationContext();
         context.Append(ChatMessage.System(SystemPrompt));
         var selection = new LegacyPermissionSelection { Revision = 1, Mode = "ProjectWrite" };
-        var writer    = new SessionStoreWriter(store.Root, session.Id);
+        var writer    = store.CreateWriter(session.Id);
         try
         {
             await writer.CommitControlAsync(session, context,
@@ -490,7 +491,7 @@ public class PermissionAuthorityInstructionCoverageTests
                                                                        PermissionPersistenceJsonContext.Default
                                                                           .LegacyPermissionSelection))
             ], CancellationToken.None);
-            var snapshot = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+            var snapshot = await store.ReadAsync(session.Id, CancellationToken.None);
             var restored = SessionResume.Restore(snapshot!, workspace.Root, SystemPrompt);
             return new ChatSessionHost(restored.Session, restored.Context, Options(), client,
                                        new ToolRegistry(tools), SystemPrompt, approver : approver,

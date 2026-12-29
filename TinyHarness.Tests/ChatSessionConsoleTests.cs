@@ -322,7 +322,7 @@ public class ChatSessionConsoleTests
                                        new AgentOptions
                                            { Model = "test-model", MaxAgentSteps = 8, DefaultToolTimeoutSeconds = 30 },
                                        client, new ToolRegistry([]), SystemPrompt,
-                                       sessionWriterFactory : id => new SessionStoreWriter(store, id),
+                                       sessionWriterFactory : _ => throw new AssertionException("Unexpected session writer creation"),
                                        instructionLoader : loader, initialInstructions : initial);
         }, new StringReader("first input\n"), new StringWriter(), cancellation);
         Assert.That(await console.RunAsync(), Is.Zero);

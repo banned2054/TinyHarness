@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Threading.Channels;
 using TinyHarness.Cli.Commands;
 using TinyHarness.Cli.Models;
@@ -36,7 +37,7 @@ public class SessionNavigationTests
     [TestCase("/sessions\n/new extra\n/sessions extra\n/switch\n/switch ../escape\n/switch a b\n")]
     public async Task StartupAndInvalidCommands_DoNotCreateSessionsOrCallTheModel(string input)
     {
-        using var fixture      = new NavigationFixture();
+        using var fixture      = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         using var cancellation = new ChatCancellation(false);
         var       output       = new StringWriter();
         using var console      = fixture.Console(new StringReader(input), output, cancellation);
@@ -50,7 +51,7 @@ public class SessionNavigationTests
     [Test]
     public async Task New_EntersBlankWithoutCreatingAndFirstMessageCreatesExactlyOneSession()
     {
-        using var fixture      = new NavigationFixture();
+        using var fixture      = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         using var cancellation = new ChatCancellation(false);
         var       output       = new StringWriter();
         using (var console = fixture.Console(new StringReader("/new\n/new\n/sessions\n\n   \n"), output, cancellation))
@@ -63,7 +64,7 @@ public class SessionNavigationTests
             Assert.That(output.ToString(), Does.Contain("(no stored sessions; type a request to create one)"));
         }
 
-        Assert.That(Directory.GetFiles(fixture.Store.Root, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty);
+        Assert.That(await fixture.SessionIdsAsync(), Is.Empty);
 
         fixture.Client.Enqueue(FakeChatClient.Text("first answer"));
         fixture.Client.Enqueue(FakeChatClient.Text("second answer"));
@@ -75,29 +76,26 @@ public class SessionNavigationTests
         Assert.That(established.Session.Turns.Select(turn => turn.UserInput),
                     Is.EqualTo(["first question", "second question"]));
         Assert.That(fixture.Client.Requests, Is.EqualTo(2));
-        Assert.That(Directory.GetFiles(fixture.Store.Root, "*" + SessionStoreWriter.LogFileSuffix),
-                    Is.EqualTo([Path.Combine(fixture.Store.Root, FirstId + SessionStoreWriter.LogFileSuffix)]));
+        Assert.That(await fixture.SessionIdsAsync(), Is.EqualTo([FirstId]));
     }
 
     [Test]
     public async Task New_AfterEstablishedSession_ReleasesHostAndAddsNoStoredSessionOnExit()
     {
-        using var fixture = new NavigationFixture();
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         fixture.Client.Enqueue(FakeChatClient.Text("answer"));
         using var cancellation = new ChatCancellation(false);
         using var console = fixture.Console(new StringReader("question\n/new\n"), new StringWriter(), cancellation);
         Assert.That(await console.RunAsync(), Is.Zero);
         Assert.That(console.Host, Is.Null);
         Assert.That(fixture.Created.Count, Is.EqualTo(1));
-        Assert.That(Directory.GetFiles(fixture.Store.Root, "*" + SessionStoreWriter.LogFileSuffix)
-                             .Select(Path.GetFileName),
-                    Is.EqualTo([FirstId + SessionStoreWriter.LogFileSuffix]));
+        Assert.That(await fixture.SessionIdsAsync(), Is.EqualTo([FirstId]));
     }
 
     [Test]
     public async Task Switch_RestoresHistoryAndReleasesPreviousWriterWithoutMixingContexts()
     {
-        using var fixture = new NavigationFixture();
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         fixture.Client.Enqueue(FakeChatClient.ReasonedText("thought", "item", "opaque", "first answer"));
         fixture.Client.Enqueue(FakeChatClient.Text("second answer"));
         fixture.Client.Enqueue(FakeChatClient.Text("followup answer"));
@@ -124,7 +122,7 @@ public class SessionNavigationTests
     [Test]
     public async Task IdleSwitch_RoundTripsBothConversationsWithoutConfirmationOrManualSave()
     {
-        using var fixture = new NavigationFixture();
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         foreach (var answer in new[] { "A answer 1", "A answer 2", "B answer 1", "A answer 3", "B answer 2" })
             fixture.Client.Enqueue(FakeChatClient.Text(answer));
 
@@ -140,8 +138,8 @@ public class SessionNavigationTests
         Assert.That(console.Session.Id, Is.EqualTo(FirstId));
         Assert.That(console.Session.Turns.Select(turn => turn.UserInput),
                     Is.EqualTo(["A question 1", "A question 2", "A question 3"]));
-        var first  = (await SessionStoreReader.ReadAsync(fixture.Store.Root, FirstId, default))!;
-        var second = (await SessionStoreReader.ReadAsync(fixture.Store.Root, SecondId, default))!;
+        var first  = (await fixture.Store.ReadAsync(FirstId, default))!;
+        var second = (await fixture.Store.ReadAsync(SecondId, default))!;
         Assert.That(first.Turns.Select(turn => turn.UserInput),
                     Is.EqualTo(["A question 1", "A question 2", "A question 3"]));
         Assert.That(second.Turns.Select(turn => turn.UserInput),
@@ -169,7 +167,7 @@ public class SessionNavigationTests
     [TestCase("nokey")]
     public async Task FailedSwitch_KeepsCurrentSessionUsable(string reason)
     {
-        using var        fixture  = new NavigationFixture();
+        using var        fixture  = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         var              targetId = new string('c', 32);
         ChatSessionHost? locked   = null;
         try
@@ -177,8 +175,14 @@ public class SessionNavigationTests
             switch (reason)
             {
                 case "damaged" :
-                    await File.WriteAllTextAsync(Path.Combine(fixture.Store.Root,
-                                                              targetId + SessionStoreWriter.LogFileSuffix), "broken\n");
+                {
+                    (await fixture.CreateStoredAsync(targetId, fixture.Identity, default)).Dispose();
+                    await using var db = await fixture.Store.OpenConnectionAsync();
+                    using var command = db.CreateCommand();
+                    command.CommandText = "UPDATE session SET last_commit_position = last_commit_position + 1 WHERE session_id = $id";
+                    command.Parameters.AddWithValue("$id", targetId);
+                    Assert.That(await command.ExecuteNonQueryAsync(), Is.EqualTo(1));
+                }
                     break;
                 case "nokey" :
                     // 恢复按最后选择解析目标 profile 密钥：解析失败按 ConfigException 报告，不得中断输入循环。
@@ -227,7 +231,7 @@ public class SessionNavigationTests
     [TestCase("/switch")]
     public async Task DuringRun_SessionChangeWaitsForTerminalPersistence(string command)
     {
-        using var fixture = new NavigationFixture();
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         var       gate    = new GateChatClient();
         fixture.Model = gate;
         if (command == "/switch")
@@ -249,7 +253,7 @@ public class SessionNavigationTests
         if (command == "/switch") await fixture.SecondSelected.Task.WaitAsync(Timeout);
         input.Lines.Writer.Complete();
         Assert.That(await running.WaitAsync(Timeout), Is.Zero);
-        var saved = (await SessionStoreReader.ReadAsync(fixture.Store.Root, FirstId, default))!;
+        var saved = (await fixture.Store.ReadAsync(FirstId, default))!;
         Assert.That(saved.Turns.Single().Runs.Single().Status, Is.EqualTo(nameof(AgentStatus.Cancelled)));
         Assert.That(saved.Amendments, Is.Empty);
         Assert.That(gate.Requests, Is.EqualTo(1));
@@ -259,9 +263,7 @@ public class SessionNavigationTests
             // 排队的 /new 在回合终态保存后进入空白态：不创建第二个会话或日志。
             Assert.That(console.Host, Is.Null);
             Assert.That(fixture.Created.Count, Is.EqualTo(1));
-            Assert.That(Directory.GetFiles(fixture.Store.Root, "*" + SessionStoreWriter.LogFileSuffix)
-                                 .Select(Path.GetFileName),
-                        Is.EqualTo([FirstId + SessionStoreWriter.LogFileSuffix]));
+            Assert.That(await fixture.SessionIdsAsync(), Is.EqualTo([FirstId]));
         }
         else
         {
@@ -273,7 +275,7 @@ public class SessionNavigationTests
     [Test]
     public async Task New_DuringApprovalCancelsThePromptAndNeverExecutesTheTool()
     {
-        using var fixture = new NavigationFixture();
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         var       tool    = new FakeTool("change");
         fixture.Tools = new ToolRegistry([tool]);
         fixture.Client.Enqueue(FakeChatClient.ToolCall("change", "{}"));
@@ -295,7 +297,7 @@ public class SessionNavigationTests
         Assert.That(console.Host, Is.Null);
         Assert.That(fixture.Created.Count, Is.EqualTo(1));
         Assert.That(output.ToString(), Does.Contain("new session: blank"));
-        var saved = (await SessionStoreReader.ReadAsync(fixture.Store.Root, FirstId, default))!;
+        var saved = (await fixture.Store.ReadAsync(FirstId, default))!;
         Assert.That(saved.Turns.Single().Runs.Single().Status, Is.EqualTo(nameof(AgentStatus.Cancelled)));
         Assert.That(saved.Amendments, Is.Empty);
     }
@@ -303,7 +305,7 @@ public class SessionNavigationTests
     [Test]
     public async Task New_RefusesToDiscardChangesAfterPersistenceFailure()
     {
-        using var fixture = new NavigationFixture { FailAfterRequest = true };
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync()) { FailAfterRequest = true };
         fixture.Client.Enqueue(FakeChatClient.Text("answer"));
         using var cancellation = new ChatCancellation(false);
         var       output       = new StringWriter();
@@ -318,16 +320,16 @@ public class SessionNavigationTests
     [Test]
     public async Task New_FromBlankState_SwitchResumesStoredHistoryAndContinues()
     {
-        using var fixture  = new NavigationFixture();
+        using var fixture  = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         var       targetId = new string('c', 32);
         var       stored   = await fixture.CreateStoredAsync(targetId, fixture.Identity, default);
         stored.Dispose();
         fixture.Client.Enqueue(FakeChatClient.Text("followup answer"));
         using var cancellation = new ChatCancellation(false);
-        using var console = fixture.Console(new StringReader($"/new\n/switch {targetId}\nfollowup\n"),
-                                            new StringWriter(), cancellation);
+        var output = new StringWriter();
+        using var console = fixture.Console(new StringReader($"/new\n/switch {targetId}\nfollowup\n"), output, cancellation);
         Assert.That(await console.RunAsync(), Is.Zero);
-        Assert.That(fixture.Created, Is.Empty);
+        Assert.That(fixture.Created, Is.Empty, output.ToString());
         Assert.That(console.Session.Id, Is.EqualTo(targetId));
         Assert.That(console.Session.Turns.Select(turn => turn.UserInput), Is.EqualTo(["followup"]));
     }
@@ -335,7 +337,7 @@ public class SessionNavigationTests
     [Test]
     public async Task New_ThenPreflightFailure_StaysBlankWithoutStoreUntilSuccessfulSend()
     {
-        using var fixture = new NavigationFixture { FailNextCreate = true };
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync()) { FailNextCreate = true };
         fixture.Client.Enqueue(FakeChatClient.Text("accepted"));
         using var cancellation = new ChatCancellation(false);
         var       output       = new StringWriter();
@@ -345,15 +347,13 @@ public class SessionNavigationTests
         Assert.That(fixture.Created.Count, Is.EqualTo(1));
         Assert.That(console.Session.Id, Is.EqualTo(FirstId));
         Assert.That(console.Session.Turns.Select(turn => turn.UserInput), Is.EqualTo(["accepted"]));
-        Assert.That(Directory.GetFiles(fixture.Store.Root, "*" + SessionStoreWriter.LogFileSuffix)
-                             .Select(Path.GetFileName),
-                    Is.EqualTo([FirstId + SessionStoreWriter.LogFileSuffix]));
+        Assert.That(await fixture.SessionIdsAsync(), Is.EqualTo([FirstId]));
     }
 
     [Test]
     public async Task New_ThenFirstSendConfigError_KeepsBlankStateForSessionsAndRetry()
     {
-        using var fixture = new NavigationFixture { FailNextCreateWithConfigError = true };
+        using var fixture = new NavigationFixture(await V3TestSessionStore.CreateAsync()) { FailNextCreateWithConfigError = true };
         fixture.Client.Enqueue(FakeChatClient.Text("accepted"));
         using var cancellation = new ChatCancellation(false);
         var       output = new StringWriter();
@@ -367,15 +367,13 @@ public class SessionNavigationTests
         Assert.That(console.Session.Id, Is.EqualTo(FirstId));
         Assert.That(console.Session.Turns.Select(turn => turn.UserInput), Is.EqualTo(["retry"]));
         Assert.That(fixture.Client.Requests, Is.EqualTo(1));
-        Assert.That(Directory.GetFiles(fixture.Store.Root, "*" + SessionStoreWriter.LogFileSuffix)
-                             .Select(Path.GetFileName),
-                    Is.EqualTo([FirstId + SessionStoreWriter.LogFileSuffix]));
+        Assert.That(await fixture.SessionIdsAsync(), Is.EqualTo([FirstId]));
     }
 
     [Test]
     public async Task New_ThenIdleCancellation_CreatesNoSessionOrLog()
     {
-        using var fixture      = new NavigationFixture();
+        using var fixture      = new NavigationFixture(await V3TestSessionStore.CreateAsync());
         using var cancellation = new ChatCancellation(false);
         using var input        = new NavigationInput();
         using var router       = new ChatInputRouter(input);
@@ -392,7 +390,7 @@ public class SessionNavigationTests
         input.Lines.Writer.Complete();
         Assert.That(await running.WaitAsync(Timeout), Is.EqualTo(130));
         Assert.That(fixture.Created, Is.Empty);
-        Assert.That(Directory.GetFiles(fixture.Store.Root, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty);
+        Assert.That(await fixture.SessionIdsAsync(), Is.Empty);
     }
 
     [Test]
@@ -439,9 +437,22 @@ public class SessionNavigationTests
                 : null;
     }
 
-    private sealed class NavigationFixture : IDisposable
+    private sealed class NavigationFixture(V3TestSessionStore store) : IDisposable
     {
-        internal TestTempDir            Store            { get; } = new();
+        internal V3TestSessionStore Store { get; } = store;
+
+        internal async Task<List<string>> SessionIdsAsync()
+        {
+            Store.AssertNoLegacyArtifacts();
+            await using var connection = await Store.OpenConnectionAsync();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT session_id FROM session ORDER BY session_id";
+            await using var reader = await command.ExecuteReaderAsync();
+            var ids = new List<string>();
+            while (await reader.ReadAsync()) ids.Add(reader.GetString(0));
+            return ids;
+        }
+
         private  TestTempDir            Workspace        { get; } = new();
         internal FakeChatClient         Client           { get; } = new();
         internal IChatCompletionClient? Model            { get; set; }
@@ -506,21 +517,28 @@ public class SessionNavigationTests
             var session = new ChatSession(id, Workspace.Root, identity);
             var context = new ConversationContext();
             context.Append(ChatMessage.System("sys"));
-            var writer = new SessionStoreWriter(Store.Root, id)
+            ISessionStoreWriter writer;
+            if (FailAfterRequest)
             {
-                InjectWriteFault = (_, _) =>
+                var raw = Store.CreateRawWriter(id);
+                raw.BeforeCommitFaultHook = (_, _) =>
                 {
-                    if (FailAfterRequest && Client.Requests > 0) throw new IOException("injected save failure");
-                }
-            };
+                    if (Client.Requests > 0) throw new IOException("injected save failure");
+                };
+                writer = raw;
+            }
+            else writer = Store.CreateWriter(id);
+            ChatSessionHost? host = null;
             try
             {
+                host = Host(session, context, writer);
                 await writer.CommitAsync(session, context, token);
-                return Host(session, context, writer);
+                return host;
             }
             catch
             {
-                writer.Dispose();
+                if (host is null) writer.Dispose();
+                else host.Dispose();
                 throw;
             }
         }
@@ -531,10 +549,10 @@ public class SessionNavigationTests
                 throw new
                     ConfigException("No API key found for provider 'work'. Run 'tinyharness auth set work' or set the environment variable 'WORK_KEY' before switching.");
 
-            var writer = await SessionStoreWriter.OpenExistingAsync(Store.Root, id, null, token);
+            var writer = await Store.ResumeAsync(id, null, token);
             try
             {
-                var restored = SessionResume.Restore(writer.LoadedSnapshot!, Workspace.Root, Identity, "sys");
+                var restored = SessionResume.Restore(await Store.ReadAsync(id, token), Workspace.Root, Identity, "sys");
                 var host     = Host(restored.Session, restored.Context, writer);
                 if (id == SecondId) SecondSelected.TrySetResult();
                 return host;

@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
@@ -149,7 +150,8 @@ public class B6RFileToolGrantAuditTests
         var session = new ChatSession(Guid.NewGuid().ToString("N"), dir.Root, Identity);
         var context = new ConversationContext();
         context.Append(ChatMessage.System(SystemPrompt));
-        var writer = new SessionStoreWriter(dir.Root, session.Id);
+        using var store = await V3TestSessionStore.CreateAsync();
+        var writer = store.CreateWriter(session.Id);
         // 生产接线：宿主经 sessionWriter 自建运行 recorder（轮边界与终态 grant-event drain 通道）。
         using var host = new ChatSessionHost(session, context, Options(), client, new ToolRegistry([tool]),
                                              SystemPrompt, engine, approver, sessionWriter : writer);
@@ -163,16 +165,20 @@ public class B6RFileToolGrantAuditTests
                     "授权执行必须成功（B6R 断路修复的执行面）。");
         host.Dispose();
 
-        var log = await File.ReadAllTextAsync(Path.Combine(dir.Root,
-                                                           host.Session.Id + SessionStoreWriter.LogFileSuffix));
-        var events = log.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                        .Select(line => JsonSerializer.Deserialize(line,
-                                             SessionLogJsonContext.Default.SessionLogBatch)!)
-                        .SelectMany(batch => batch.Records)
-                        .Where(record => record.Kind == "permission-grant-event")
-                        .Select(record => record.Payload.Deserialize(PermissionPersistenceJsonContext.Default
-                                                                        .PermissionGrantEventRecord)!)
-                        .ToArray();
+        await using var connection = await store.OpenConnectionAsync();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT payload_json FROM session_control_event
+            WHERE session_id = $id AND event_kind = 'permission-grant-event'
+            ORDER BY commit_position, event_index
+            """;
+        command.Parameters.AddWithValue("$id", session.Id);
+        var events = new List<PermissionGrantEventRecord>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            events.Add(JsonSerializer.Deserialize(reader.GetString(0),
+                                                  PermissionPersistenceJsonContext.Default.PermissionGrantEventRecord)!);
+        store.AssertNoLegacyArtifacts();
 
         Assert.Multiple(() =>
         {

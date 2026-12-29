@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Text;
 using System.Text.Json;
 using NUnit.Framework;
@@ -843,12 +844,19 @@ public sealed class SessionHistoryCatalogTests
     [Test]
     public async Task Catalog_WindowRequestValidatesBudgetsAndAnchors()
     {
-        using var dir       = new TestTempDir();
-        var       sessionId = Guid.NewGuid().ToString("N");
-        using var writer    = await CreateWriterAsync(dir.Root, sessionId);
-        await AppendHistoryAsync(writer, sessionId, [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, "note")]);
-        var token   = TestContext.CurrentContext.CancellationToken;
-        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
+        var token = TestContext.CurrentContext.CancellationToken;
+        using var store = await V3TestSessionStore.CreateAsync(token);
+        var sessionId = Guid.NewGuid().ToString("N");
+        using var writer = store.CreateWriter(sessionId);
+        var session = new ChatSession(sessionId, store.Root,
+                                      new SessionModelIdentity("test", "https://example.invalid/v1", ChatApiKind.ChatCompletions));
+        session.AddTurn(new SessionTurn("turn", "note"));
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("sys"));
+        context.Append(ChatMessage.User("note"));
+        await writer.CommitAsync(session, context, token);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(store.Database, sessionId, token);
+        store.AssertNoLegacyArtifacts();
         TestAssert.NotNull(catalog);
         var maxBytes = SessionHistoryReader.MaxPageBytes;
 

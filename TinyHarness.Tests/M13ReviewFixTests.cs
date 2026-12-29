@@ -1,3 +1,6 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Models.Permissions;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
@@ -91,7 +94,67 @@ public class M13ReviewFixTests
         Assert.That(host.InspectionPending, Is.False);
     }
 
+    [TestCase(ToolCallExecutionState.UnknownResult)]
+    [TestCase(ToolCallExecutionState.ConfirmedResult)]
+    public async Task V3ExecutionFactsPreserveIdentityAndRedactDiagnostics(ToolCallExecutionState state)
+    {
+        using var ws = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
+        const string secret = "synthetic-tool-secret";
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), ws.Root, Identity)
+        {
+            PendingInspectionReason = "inspect " + secret
+        };
+        var turn = new SessionTurn(Guid.NewGuid().ToString("N"), "input");
+        var run = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
+        turn.AddRun(run);
+        session.AddTurn(turn);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("sys"));
+        context.Append(ChatMessage.User("input"));
+        using var writer = store.CreateRawWriter(session.Id, new Dictionary<string, string> { ["TEST_KEY"] = secret });
+        await writer.CommitAsync(session, context, default);
+        var recorder = (SessionContentRunRecorder)writer.CreateRunRecorder(session.Id, turn.Id, run.Id,
+                                                                          _ => Task.CompletedTask, null);
+        await recorder.RecordAssistantAsync(ChatMessage.Assistant("", [new ChatToolCall(secret, secret, "{}")]), default);
+        var prep = new ToolPreparation
+        {
+            CallId = secret, ToolName = secret, Capability = "filesystem.write", Summary = secret,
+            Arguments = new JsonObject(), TargetPaths = [secret]
+        };
+        await recorder.RecordPreparedAsync(prep, default);
+        await recorder.RecordStructuredPermissionAsync(prep, PermissionDecision.Allow,
+                                                       SessionContentAuthorizationStatus.ExplicitlyAllowed, "allow", null, default);
+        var record = new ToolCallRecord
+        {
+            CallId = secret, InvocationId = "call-00000001", ToolName = secret, Capability = prep.Capability,
+            SideEffects = true, State = ToolCallExecutionState.UnknownResult
+        };
+        var delta = new ToolExecutionDelta(record, 0, [record], 0, IsExecutionIntent : true);
+        await writer.CommitExecutionIntentDeltaAsync(session, run, delta, 2, "check", default);
+        if (state == ToolCallExecutionState.ConfirmedResult)
+            await recorder.RecordResultAsync(prep, new ToolResult { Succeeded = true, Content = "ok" }, default);
 
+        var snapshot = await store.ReadAsync(session.Id);
+        var call = TestAssert.Single(snapshot.Turns[0].Runs[0].ToolCalls!);
+        Assert.That(call.CallId, Is.EqualTo(secret));
+        Assert.That(call.ToolName, Is.EqualTo(secret));
+        Assert.That(call.Capability, Is.EqualTo(prep.Capability));
+        Assert.That(call.Summary, Is.EqualTo("[REDACTED]"));
+        Assert.That(call.State, Is.EqualTo(state.ToString()));
+        if (state == ToolCallExecutionState.ConfirmedResult)
+            Assert.That(snapshot.PendingInspectionReason, Is.EqualTo("inspect [REDACTED]"));
+        else
+            TestAssert.NotNull(snapshot.PendingInspectionReason);
+        await using var db = await store.OpenConnectionAsync();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT payload_json FROM tool_call_event WHERE session_id = $id AND event_kind = 'Prepared'";
+        command.Parameters.AddWithValue("$id", session.Id);
+        Assert.That((string?)await command.ExecuteScalarAsync(), Does.Contain("[REDACTED]").And.Not.Contain(secret));
+        store.AssertNoLegacyArtifacts();
+    }
+
+    // 旧快照直接序列化已终结 Run，验证原始身份与诊断脱敏边界。
     [TestCase(ToolCallExecutionState.UnknownResult)]
     [TestCase(ToolCallExecutionState.ConfirmedResult)]
     public async Task LocalExecutionFactsPreserveIdentityAndRedactDiagnostics(ToolCallExecutionState state)
@@ -143,7 +206,7 @@ public class M13ReviewFixTests
     public async Task LegacyConservativeBlockSurvivesReadOnlyCommitAndClearsOnlyAfterAcknowledgement()
     {
         using var ws  = new TestTempDir();
-        using var dir = new TestTempDir();
+        using var dir = await V3TestSessionStore.CreateAsync();
         var snapshot = new PersistedSession
         {
             Id = Guid.NewGuid().ToString("N"), WorkspaceRoot = ws.Root, Model = Identity,
@@ -163,7 +226,7 @@ public class M13ReviewFixTests
         client.Enqueue(FakeChatClient.Text("read-only answer"));
         using (var host = new ChatSessionHost(restored.Session, restored.Context, Options(), client,
                                               new ToolRegistry([]), "sys",
-                                              sessionWriter : new SessionStoreWriter(dir.Root, snapshot.Id),
+                                              sessionWriter : dir.CreateWriter(snapshot.Id),
                                               needsInspection : restored.NeedsInspection))
         {
             await host.SubmitTurnAsync("discuss only", CancellationToken.None);
@@ -171,8 +234,8 @@ public class M13ReviewFixTests
         }
 
         using var writer =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, snapshot.Id, null, CancellationToken.None);
-        var resumed = SessionResume.Restore(writer.LoadedSnapshot!, ws.Root, Identity, "sys");
+            await dir.ResumeAsync(snapshot.Id, null, CancellationToken.None);
+        var resumed = SessionResume.Restore(await dir.ReadAsync(snapshot.Id), ws.Root, Identity, "sys");
         Assert.That(resumed.RewoundTail, Is.False);
         TestAssert.NotNull(resumed.NeedsInspection);
         using var next = new ChatSessionHost(resumed.Session, resumed.Context, Options(), new FakeChatClient(),
@@ -180,7 +243,7 @@ public class M13ReviewFixTests
                                              needsInspection : resumed.NeedsInspection);
         await next.AcknowledgeInspectionAsync(CancellationToken.None);
         writer.Dispose();
-        var acknowledged = await SessionStoreReader.ReadAsync(dir.Root, snapshot.Id, CancellationToken.None);
+        var acknowledged = await dir.ReadAsync(snapshot.Id, CancellationToken.None);
         Assert.That(acknowledged!.PendingInspectionReason, Is.Null);
         TestAssert.NotNull(acknowledged.InspectionAcknowledgedUtc);
         Assert.That(SessionResume.Restore(acknowledged, ws.Root, Identity, "sys").NeedsInspection, Is.Null);

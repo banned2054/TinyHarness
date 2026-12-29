@@ -1,3 +1,5 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
@@ -23,6 +25,57 @@ public sealed class SessionHistoryPagingTests
     ///         original ceiling.
     ///     </para>
     /// </summary>
+    [Test]
+    public async Task V3_PreservesFixedUpperBoundAcrossAppendAndSameBatchBoundaries()
+    {
+        var token = TestContext.CurrentContext.CancellationToken;
+        using var store = await V3TestSessionStore.CreateAsync(token);
+        var sessionId = Guid.NewGuid().ToString("N");
+        using var writer = store.CreateRawWriter(sessionId);
+        var session = new ChatSession(sessionId, store.Root,
+                                      new SessionModelIdentity("test", "https://example.invalid/v1", ChatApiKind.ChatCompletions));
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("sys"));
+        await writer.CommitAsync(session, context, token);
+        var facts = new List<SessionContentFact>
+        {
+            new StartTurnWithUserMessageFact("turn", 0, "item-0000", "message", 1, "entry-0", "user", "run", 0)
+        };
+        for (var i = 1; i < 1000; i++)
+            facts.Add(new RecordImportedTimelineEntryFact("turn", "run", $"entry-{i}", "process", $"item-{i:D4}"));
+        await writer.CommitRecorderBatchAsync(facts, 1, null, token);
+
+        await using var db = await store.OpenConnectionAsync(token);
+        const int bytes = SessionHistoryReader.MaxPageBytes;
+        var page = SessionContentQueryStore.SelectTail(db, null, sessionId, SessionContentWindowScope.Main, 100, bytes);
+        Assert.That(page.Items, Has.Count.EqualTo(100));
+        Assert.That(page.SnapshotUpperCommitPosition, Is.EqualTo(2));
+        TestAssert.NotNull(page.EarlierCursor);
+        await writer.CommitRecorderBatchAsync(
+            [new AppendProtocolMessageFact("run", "late-message", 2, "Assistant", "appended-after-first-page",
+                                           TurnIdForTimeline : "turn", DisplayEntryId : "late", TimelineEntryKind : "final",
+                                           AdvanceCompleteBoundary : true, EventId : "late-event")],
+            1, null, token);
+
+        var allOriginal = page.Items.ToList();
+        while (page.HasEarlier)
+        {
+            page = SessionContentQueryStore.ReadEarlier(db, null, page.EarlierCursor!, 100, bytes);
+            Assert.That(page.SnapshotUpperCommitPosition, Is.EqualTo(2));
+            Assert.That(page.Items, Has.Count.EqualTo(100));
+            allOriginal.InsertRange(0, page.Items);
+        }
+        Assert.That(allOriginal, Has.Count.EqualTo(1000));
+        Assert.That(allOriginal.Select(item => item.BodyText),
+                    Is.EqualTo(Enumerable.Range(0, 1000).Select(i => $"item-{i:D4}")));
+        Assert.That(allOriginal.Select(item => item.DisplayEntryId).Distinct(StringComparer.Ordinal).Count(), Is.EqualTo(1000));
+        Assert.That(allOriginal.Any(item => item.BodyText == "appended-after-first-page"), Is.False);
+        var fresh = SessionContentQueryStore.SelectTail(db, null, sessionId, SessionContentWindowScope.Main, 1, bytes);
+        Assert.That(fresh.Items.Single().BodyText, Is.EqualTo("appended-after-first-page"));
+        store.AssertNoLegacyArtifacts();
+    }
+
+    // 旧日志的正向游标还需验证同批记录偏移。
     [Test]
     public async Task ReadPage_PreservesFixedUpperBoundAcrossAppendAndSameBatchBoundaries()
     {
