@@ -8,6 +8,7 @@ using ModelContextProtocol.Protocol;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.Permissions;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Tools;
 
 namespace TinyHarness.Core.Services.McpClient;
@@ -290,7 +291,8 @@ internal sealed class McpExternalTool : ITool
             {
                 imageArguments = await images.EncodeAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
+                                       InvalidOperationException or SessionContentStoreException)
             {
                 return NotExecuted("an approved image could not be verified and encoded.");
             }
