@@ -1,3 +1,5 @@
+using System.Text.Json;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Cli.Models;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Services.Persistence;
@@ -16,15 +18,8 @@ namespace TinyHarness.Cli.Commands;
 ///     </para>
 /// </summary>
 /// <remarks>
-///     <para>
-///         迁移与恢复要求显式 <c>--yes</c>；缺少确认时只打印计划并返回 1。恢复会替换业务库文件并把旧库复制为
-///         <c>session-store.db.pre-restore-&lt;unixms&gt;</c>，因此命令会如实打印结果路径供用户留存。
-///     </para>
-///     <para>
-///         Migration and restore require an explicit <c>--yes</c>; without confirmation the command only prints the plan
-///         and returns 1. A restore replaces the business-database file and copies the old one to
-///         <c>session-store.db.pre-restore-&lt;unixms&gt;</c>, so the command prints the resulting paths for the user.
-///     </para>
+///     <para>回退默认仅保全和预览，确认后只发布到独立目录。</para>
+///     <para>Rollback preserves and previews by default, publishing only to a separate directory after confirmation.</para>
 /// </remarks>
 internal static class SessionStoreCommand
 {
@@ -35,8 +30,8 @@ internal static class SessionStoreCommand
     public static async Task<int> ExecuteAsync(
         CommandContext context, CliOptions options, CancellationToken cancellationToken) => options.StoreOperation switch
     {
-        "status"  => await StatusAsync(context, options, cancellationToken).ConfigureAwait(false),
-        "migrate" => await MigrateAsync(context, options, cancellationToken).ConfigureAwait(false),
+        "status" or "preserve" or "prepare" or "migrate" or "resume" or "abort" or "rollback" =>
+            await MaintainAsync(context, options, cancellationToken),
         "backup"  => await BackupAsync(context, options, cancellationToken).ConfigureAwait(false),
         "verify"  => await VerifyAsync(context, options, cancellationToken).ConfigureAwait(false),
         "restore" => await RestoreAsync(context, options, cancellationToken).ConfigureAwait(false),
@@ -44,93 +39,34 @@ internal static class SessionStoreCommand
     };
 
     /// <summary>
-    ///     <para>
-    ///         打印迁移状态、批次状态与诊断警告；迁移完成返回 0，未开始、进行中或异常状态返回 2。
-    ///     </para>
-    ///     <para>
-    ///         Prints the migration status, batch states, and diagnostic warnings; a completed migration returns 0 while
-    ///         not-started, in-progress, or abnormal states return 2.
-    ///     </para>
+    ///     <para>共享离线维护状态和退出码。</para>
+    ///     <para>Shares offline maintenance status and exit codes.</para>
     /// </summary>
-    private static async Task<int> StatusAsync(
-        CommandContext context, CliOptions options, CancellationToken cancellationToken)
+    private static async Task<int> MaintainAsync(CommandContext context, CliOptions options, CancellationToken token)
     {
-        var io          = context.Io;
-        var storePath   = options.StoreDirectoryPath!;
-        var inspection  = await SessionStoreMigration.InspectAsync(storePath, cancellationToken).ConfigureAwait(false);
-        await io.WriteLineAsync($"Session store : {Path.GetFullPath(storePath)}", cancellationToken).ConfigureAwait(false);
-        await io.WriteLineAsync($"Migration     : {inspection.Status}", cancellationToken).ConfigureAwait(false);
-        if (inspection.MigrationId is { Length: > 0 } migrationId)
-            await io.WriteLineAsync($"Migration id  : {migrationId}", cancellationToken).ConfigureAwait(false);
-        if (inspection.StoreIdentity is { Length: > 0 } storeIdentity)
-            await io.WriteLineAsync($"Store identity: {storeIdentity}", cancellationToken).ConfigureAwait(false);
-        foreach (var batch in SessionStoreMigrationMarker.BatchOrder)
+        var service = new SessionContentMaintenance(options.StoreDirectoryPath!, sidebar: options.StoreSidebarPreferencesPath);
+        var backup = options.StoreBackupPath!;
+        var target = options.StoreOutputPath!;
+        var result = options.StoreOperation switch
         {
-            var state = inspection.Batches.GetValueOrDefault(batch);
-            await io.WriteLineAsync($"  {batch,-17} {state}", cancellationToken).ConfigureAwait(false);
-        }
-
-        if (inspection.Detail is { Length: > 0 } detail)
-            await io.WriteLineAsync($"Detail        : {detail}", cancellationToken).ConfigureAwait(false);
-        foreach (var warning in inspection.Warnings)
-            await io.WriteLineAsync($"Warning       : {warning}", cancellationToken).ConfigureAwait(false);
-        return inspection.Status == SessionStoreMigrationStatus.Completed ? 0 : 2;
+            "status" => await service.InspectAsync(token),
+            "preserve" => await service.PreserveAsync(backup, token),
+            "prepare" => await service.PrepareAsync(backup, token),
+            "migrate" => await service.MigrateAsync(backup, token),
+            "resume" => await service.ResumeAsync(backup, token),
+            "abort" => await service.AbortAsync(backup, target, token),
+            "rollback" when options.ConfirmRollback =>
+                await service.RollbackAsync(backup, target, new(true, "CLI", "Confirmed isolated recovery", PreviewHash: options.PreviewHash), token),
+            "rollback" => await service.PrepareRollbackAsync(backup, token),
+            _ => throw new InvalidOperationException()
+        };
+        var output = options.StoreJson
+            ? JsonSerializer.Serialize(result, MaintenanceJson.Default.MaintenanceResult)
+            : $"{result} backup={result.Evidence?.Backup} trial={result.Evidence?.Trial} " +
+              $"snapshot={result.Snapshot} restored={result.Restored}";
+        await context.Io.WriteLineAsync(output, token);
+        return result.ExitCode;
     }
-
-    /// <summary>
-    ///     <para>需要 <c>--yes</c> 才执行迁移；缺失时打印计划并返回 1。成功后打印每批的行数与来源指纹。</para>
-    ///     <para>Runs the migration only with <c>--yes</c>; otherwise prints the plan and returns 1. On success it prints each batch's rows and source fingerprint.</para>
-    /// </summary>
-    private static async Task<int> MigrateAsync(
-        CommandContext context, CliOptions options, CancellationToken cancellationToken)
-    {
-        var io = context.Io;
-        var storePath = options.StoreDirectoryPath!;
-        if (!options.AssumeYes)
-        {
-            await io.WriteLineAsync("This migrates the legacy session files of the store into session-store.db:", cancellationToken)
-                    .ConfigureAwait(false);
-            await io.WriteLineAsync($"  store            : {Path.GetFullPath(storePath)}", cancellationToken)
-                    .ConfigureAwait(false);
-            await io.WriteLineAsync("  batches          : organizationState, projectCatalog, sessionPlacement",
-                                    cancellationToken).ConfigureAwait(false);
-            if (options.StoreSidebarPreferencesPath is { Length: > 0 } sidebarPath)
-                await io.WriteLineAsync($"  sidebar          : {Path.GetFullPath(sidebarPath)}", cancellationToken)
-                        .ConfigureAwait(false);
-            await io.WriteLineAsync("Legacy files stay untouched and are never deleted. Re-run with --yes to migrate.",
-                                    cancellationToken).ConfigureAwait(false);
-            return 1;
-        }
-
-        try
-        {
-            var migrationOptions = new SessionStoreMigrationOptions(storePath)
-            {
-                SidebarPreferencesPath = options.StoreSidebarPreferencesPath
-            };
-            var result = await SessionStoreMigration.MigrateAsync(migrationOptions, cancellationToken)
-                                                   .ConfigureAwait(false);
-            await io.WriteLineAsync(result.AlreadyCompleted
-                                        ? "Migration     : already completed; nothing was imported"
-                                        : "Migration     : completed",
-                                    cancellationToken).ConfigureAwait(false);
-            await io.WriteLineAsync($"Migration id  : {result.MigrationId}", cancellationToken).ConfigureAwait(false);
-            await io.WriteLineAsync($"Store identity: {result.StoreIdentity}", cancellationToken).ConfigureAwait(false);
-            foreach (var batch in result.Batches)
-                await io.WriteLineAsync($"  {batch.Batch,-17} rows {batch.ImportedRows}  " +
-                                        $"{(batch.SwitchedThisRun ? "switched this run" : "already switched")}  " +
-                                        $"source {batch.SourceFingerprint}",
-                                        cancellationToken).ConfigureAwait(false);
-            return 0;
-        }
-        catch (SessionStoreMigrationException ex)
-        {
-            await io.WriteErrorLineAsync($"Migration failed ({ex.Kind}): {ex.Message}", cancellationToken)
-                    .ConfigureAwait(false);
-            return 1;
-        }
-    }
-
     /// <summary>
     ///     <para>把业务库备份到 <c>--output</c> 目录并打印备份元数据；不覆盖已存在的备份文件。</para>
     ///     <para>Backs the business database up into the <c>--output</c> directory and prints its metadata without overwriting an existing backup file.</para>

@@ -265,88 +265,95 @@ internal static class CommandLine
     }
 
     /// <summary>
-    ///     <para>
-    ///         解析 session store 子命令：status／migrate／backup／verify／restore 的路径与确认选项；
-    ///         路径必须是绝对路径，缺失或重复的选项按使用错误处理。
-    ///     </para>
-    ///     <para>
-    ///         Parses the session store subcommands: paths and confirmation options of status, migrate, backup, verify,
-    ///         and restore. Paths must be absolute, and missing or repeated options are usage errors.
-    ///     </para>
+    ///     <para>按维护动作校验绝对路径、重复选项与确认范围。</para>
+    ///     <para>Validates absolute paths, duplicate options and action-specific confirmation.</para>
     /// </summary>
     private static CliOptions ParseSessionStoreArgs(string[] args)
     {
         var usage = HelpText.SessionStore;
         if (args.Length == 0)
-            throw new CliUsageException("session store requires a subcommand: status, migrate, backup, verify, or restore.",
+            throw new CliUsageException("session store requires a subcommand: status, prepare, migrate, resume, abort, rollback, backup, verify, or restore.",
                                         usage);
         if (IsHelpFlag(args[0])) return new CliOptions { Kind = CliCommandKind.Help, HelpTopic = "session-store" };
 
         var operation = args[0].ToLowerInvariant();
-        if (operation is not ("status" or "migrate" or "backup" or "verify" or "restore"))
+        if (operation is not ("status" or "preserve" or "prepare" or "migrate" or "resume" or "abort" or "rollback" or "backup" or "verify" or "restore"))
             throw new CliUsageException($"Unknown session store subcommand '{args[0]}'.", usage);
 
-        string? directory = null, output = null, backup = null, sidebarPreferences = null;
-        var     assumeYes = false;
+        string? directory = null, output = null, backup = null, sidebar = null;
+        var assumeYes = false;
+        var json = false;
+        string? previewHash = null;
+        var confirm = false;
+        var maintenance = operation is "preserve" or "prepare" or "migrate" or "resume" or "abort" or "rollback" or "status";
         for (var i = 1; i < args.Length; i++)
         {
-            switch (args[i])
+            var option = args[i];
+            string PathArgument()
             {
-                case "--directory" :
-                    if (directory is not null)
-                        throw new CliUsageException("The --directory option may be given at most once.", usage);
-                    if (i + 1 >= args.Length)
-                        throw new CliUsageException("The --directory option requires an absolute store directory.", usage);
-                    directory = RequireAbsolutePath(args[++i], "--directory", usage);
-                    continue;
-                case "--output" :
-                    if (output is not null)
-                        throw new CliUsageException("The --output option may be given at most once.", usage);
-                    if (i + 1 >= args.Length)
-                        throw new CliUsageException("The --output option requires an absolute backup directory.", usage);
-                    output = RequireAbsolutePath(args[++i], "--output", usage);
-                    continue;
-                case "--backup" :
-                    if (backup is not null)
-                        throw new CliUsageException("The --backup option may be given at most once.", usage);
-                    if (i + 1 >= args.Length)
-                        throw new CliUsageException("The --backup option requires an absolute backup directory.", usage);
-                    backup = RequireAbsolutePath(args[++i], "--backup", usage);
-                    continue;
-                case "--sidebar-preferences" :
-                    if (sidebarPreferences is not null)
-                        throw new
-                            CliUsageException("The --sidebar-preferences option may be given at most once.", usage);
-                    if (i + 1 >= args.Length)
-                        throw new
-                            CliUsageException("The --sidebar-preferences option requires an absolute file path.", usage);
-                    sidebarPreferences = RequireAbsolutePath(args[++i], "--sidebar-preferences", usage);
-                    continue;
-                case "--yes" :
+                if (++i >= args.Length) throw new CliUsageException($"{option} requires an absolute path.", usage);
+                return RequireAbsolutePath(args[i], option, usage);
+            }
+
+            switch (option)
+            {
+                case "--sidebar-preferences" when operation == "migrate" && sidebar == null:
+                    sidebar = PathArgument();
+                    break;
+                case "--store-dir" when maintenance && directory == null:
+                case "--directory" when directory == null:
+                    directory = PathArgument();
+                    break;
+                case "--backup-dir" when maintenance && operation != "status" && backup == null:
+                case "--backup" when !maintenance && backup == null:
+                    backup = PathArgument();
+                    break;
+                case "--restore-dir" when operation is "abort" or "rollback" && output == null:
+                case "--output" when !maintenance && output == null:
+                    output = PathArgument();
+                    break;
+                case "--preview-hash" when operation == "rollback" && previewHash == null:
+                    if (++i >= args.Length || args[i].Length != 64 || !args[i].All(char.IsAsciiHexDigitLower))
+                        throw new CliUsageException("Expected --preview-hash <64 lowercase hex characters>.", usage);
+                    previewHash = args[i];
+                    break;
+                case "--confirm-rollback" when operation == "rollback" && !confirm:
+                    confirm = true;
+                    break;
+                case "--json" when maintenance && !json:
+                    json = true;
+                    break;
+                case "--yes" when operation is "migrate" or "restore" && !assumeYes:
                     assumeYes = true;
-                    continue;
-                default :
-                    throw new CliUsageException($"Unknown argument '{args[i]}' for session store {operation}.", usage);
+                    break;
+                default:
+                    throw new CliUsageException($"Invalid or repeated option '{option}' for session store {operation}.", usage);
             }
         }
 
         switch (operation)
         {
-            case "status" :
-                if (output is not null || backup is not null || sidebarPreferences is not null || assumeYes)
-                    throw new
-                        CliUsageException("session store status accepts only --directory.", usage);
+            case "status":
+            case "preserve":
+            case "prepare":
+            case "migrate":
+            case "resume":
+            case "abort":
+            case "rollback":
                 RequireDirectory(operation, usage, directory);
-                break;
-            case "migrate" :
-                if (output is not null || backup is not null)
-                    throw new
-                        CliUsageException("session store migrate accepts --directory, --sidebar-preferences, and --yes only.",
-                                          usage);
-                RequireDirectory(operation, usage, directory);
+                if (operation != "status" && backup == null)
+                    throw new CliUsageException($"{operation} requires --backup-dir.", usage);
+                if (operation == "migrate" && !assumeYes)
+                    throw new CliUsageException("migrate requires --yes.", usage);
+                if (confirm != (previewHash != null))
+                    throw new CliUsageException("--confirm-rollback requires --preview-hash from rollback preview.", usage);
+                if ((operation == "abort" || confirm) && output == null)
+                    throw new CliUsageException($"{operation} requires --restore-dir.", usage);
+                if (operation == "rollback" && output != null && !confirm)
+                    throw new CliUsageException("Publishing requires --confirm-rollback.", usage);
                 break;
             case "backup" :
-                if (backup is not null || sidebarPreferences is not null || assumeYes)
+                if (backup is not null || assumeYes)
                     throw new
                         CliUsageException("session store backup accepts --directory and --output only.", usage);
                 RequireDirectory(operation, usage, directory);
@@ -355,7 +362,7 @@ internal static class CommandLine
                                                 usage);
                 break;
             case "verify" :
-                if (directory is not null || output is not null || sidebarPreferences is not null || assumeYes)
+                if (directory is not null || output is not null || assumeYes)
                     throw new
                         CliUsageException("session store verify accepts only --backup.", usage);
                 if (backup is null)
@@ -363,7 +370,7 @@ internal static class CommandLine
                                                 usage);
                 break;
             default :
-                if (output is not null || sidebarPreferences is not null)
+                if (output is not null)
                     throw new
                         CliUsageException("session store restore accepts --directory, --backup, and --yes only.", usage);
                 RequireDirectory(operation, usage, directory);
@@ -382,10 +389,13 @@ internal static class CommandLine
             Subcommand                  = "store",
             AssumeYes                   = assumeYes,
             StoreOperation              = operation,
+            StoreJson                   = json,
+            PreviewHash                 = previewHash,
+            ConfirmRollback             = confirm,
             StoreDirectoryPath          = directory,
             StoreOutputPath             = output,
             StoreBackupPath             = backup,
-            StoreSidebarPreferencesPath = sidebarPreferences
+            StoreSidebarPreferencesPath = sidebar
         };
     }
 

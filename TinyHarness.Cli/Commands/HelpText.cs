@@ -34,7 +34,11 @@ internal static class HelpText
           tinyharness sandbox status | sandbox provision [--yes] | sandbox verify [--yes]
           tinyharness session list | session show <session-id>
           tinyharness session store status --directory <abs store dir>
-          tinyharness session store migrate --directory <abs> [--sidebar-preferences <abs file>] --yes
+          tinyharness session store prepare|resume|preserve --directory <abs> --backup-dir <abs>
+          tinyharness session store migrate --directory <abs> --backup-dir <abs> --yes [--sidebar-preferences <abs file>]
+          tinyharness session store abort --directory <abs> --backup-dir <abs> --restore-dir <abs>
+          tinyharness session store rollback --directory <abs> --backup-dir <abs>
+            [--confirm-rollback --preview-hash <hash> --restore-dir <abs>]
           tinyharness session store backup --directory <abs> --output <abs backup dir>
           tinyharness session store verify --backup <abs backup dir>
           tinyharness session store restore --directory <abs> --backup <abs> --yes
@@ -375,8 +379,11 @@ internal static class HelpText
     public const string SessionStore = """
         Usage:
           tinyharness session store status --directory <abs store dir>
-          tinyharness session store migrate --directory <abs store dir>
-            [--sidebar-preferences <abs desktop-sidebar.json>] [--yes]
+          tinyharness session store prepare|resume|preserve --directory <abs> --backup-dir <abs>
+          tinyharness session store migrate --directory <abs> --backup-dir <abs> --yes [--sidebar-preferences <abs file>]
+          tinyharness session store abort --directory <abs> --backup-dir <abs> --restore-dir <abs>
+          tinyharness session store rollback --directory <abs> --backup-dir <abs>
+            [--confirm-rollback --preview-hash <hash> --restore-dir <abs>]
           tinyharness session store backup --directory <abs store dir> --output <abs backup dir>
           tinyharness session store verify --backup <abs backup dir>
           tinyharness session store restore --directory <abs store dir> --backup <abs backup dir> --yes
@@ -385,19 +392,10 @@ internal static class HelpText
         No API key is read, no model is called, no tool runs, and legacy JSON/JSONL files are
         never deleted.
 
-        status prints the migration state (not started, in progress, completed, database
-        missing/replaced/damaged, marker damaged), each batch state, and warnings such as
-        legacy files rewritten after the batch switched. Exit 0 only for completed; any other
-        state exits 2.
-
-        migrate imports organization state, the project catalog, and session placement in that
-        fixed order, one transaction per batch, and records each switch in
-        session-store-migration.json. It is idempotent: a missing marker starts the first
-        import, an interrupted marker resumes at the first pending batch, and a completed
-        marker only verifies. Without --yes it prints the plan and exits 1. When
-        --sidebar-preferences is given, that file's per-store manual order and collapsed
-        groups are imported and a missing or damaged file fails the migration instead of
-        dropping them. Legacy files stay untouched and are never deleted.
+        Use --json for maintenance results. Exit 0 success, 2 blocked, 8 read-only, 9 rejected.
+        Prepare into a new backup directory before migrating. Reuse that directory to resume,
+        abort or preview rollback. Abort and confirmed rollback publish only to a separate
+        empty directory. Rollback preserves SQLite even when no new writes are reported.
 
         backup writes session-store.db into the output directory through SQLite's online
         backup API and refuses to overwrite an existing backup. verify checks structure,
