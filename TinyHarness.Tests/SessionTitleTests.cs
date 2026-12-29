@@ -1,3 +1,5 @@
+using TinyHarness.Tests.SessionStorage.R6;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using System.Text.Json;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -138,6 +140,59 @@ public sealed class SessionTitleTests
                     Is.EqualTo("Fix titles"));
     }
 
+    [Test]
+    public async Task PendingAndGeneratedNamesSurviveRestoreAndListReopenWithoutChangingActivity()
+    {
+        using var directory = await V3TestSessionStore.CreateAsync();
+        var       client    = new FakeChatClient();
+        client.Enqueue(FakeChatClient.Text("answer"));
+        client.Enqueue(FakeChatClient.Text("next answer"));
+        using var host = new ChatSessionHost(Path.GetTempPath(),
+                                             new SessionModelIdentity("offline", "https://offline.invalid/v1",
+                                                                      ChatApiKind.ChatCompletions),
+                                             new AgentOptions
+                                             {
+                                                 Model = "offline", MaxAgentSteps = 2, DefaultToolTimeoutSeconds = 10
+                                             },
+                                             client, new ToolRegistry([]), "title test",
+                                             sessionWriterFactory : id => directory.CreateWriter(id));
+        await host.SubmitTurnAsync("第一条输入\n其他内容", default);
+        var before = (await directory.ReadAsync(host.Session.Id, default))!;
+        Assert.That(before.Title.Pending, Is.True);
+        Assert.That(await host.PrepareTitleGenerationAsync(default), Is.True);
+        var pending = (await directory.ReadAsync(host.Session.Id, default))!;
+        Assert.That(pending.Title.Pending, Is.True);
+        Assert.That(pending.LastActivityUtc, Is.EqualTo(before.LastActivityUtc));
+        var entry = (await SessionContentIsolatedRuntime.ListSessionsAsync(directory.Database, 1, default)).Single();
+        var items = await directory.ReadHistoryItemsAsync(entry.SessionId);
+        var preview = SessionTitlePreview.FirstLine(items.First(item => item.Kind == SessionHistoryKind.User).Text!);
+        Assert.That(entry.Title ?? preview, Is.EqualTo("第一条输入"));
+        Assert.That(SessionResume.Restore(pending, Path.GetTempPath(), "title test").Session.Title.Pending, Is.True);
+
+        Assert.That(await host.TrySetGeneratedTitleAsync("生成的名称", default), Is.True);
+        Assert.That(await host.TrySetGeneratedTitleAsync("迟到的名称", default), Is.False);
+        var named = (await directory.ReadAsync(host.Session.Id, default))!;
+        Assert.That(named.Title.Name, Is.EqualTo("生成的名称"));
+        Assert.That(named.Title.Pending, Is.False);
+        Assert.That(named.LastActivityUtc, Is.EqualTo(before.LastActivityUtc));
+        Assert.That(SessionResume.Restore(named, Path.GetTempPath(), "title test").Session.Title.Name,
+                    Is.EqualTo("生成的名称"));
+        Assert.That((await SessionContentIsolatedRuntime.ReadSessionDetailAsync(directory.Database, host.Session.Id, default))!.Title,
+                    Is.EqualTo("生成的名称"));
+        await host.SubmitTurnAsync("后续话题", default);
+        Assert.That(await host.PrepareTitleGenerationAsync(default), Is.False);
+        Assert.That((await SessionContentIsolatedRuntime.ReadSessionDetailAsync(directory.Database, host.Session.Id, default))!.Title,
+                    Is.EqualTo("生成的名称"));
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(directory.Root, default, host.Session.Id);
+        var rebuilt = (await SessionContentIsolatedRuntime.ListSessionsAsync(runtime.Database, 1, default)).Single();
+        Assert.That(rebuilt.Title, Is.EqualTo("生成的名称"));
+        Assert.That(host.PersistenceWarning, Is.Null);
+        var history =
+            await directory.ReadHistoryItemsAsync(host.Session.Id, default);
+        Assert.That(history.Count(item => item.Kind == SessionHistoryKind.User), Is.EqualTo(2));
+    }
+
+    // 旧独立索引重建与更新失败状态只能在旧日志上验证。
     [Test]
     public async Task PendingAndGeneratedNamesSurviveRestoreAndIndexRebuildWithoutChangingActivity()
     {

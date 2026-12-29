@@ -213,19 +213,38 @@ public sealed class R3BImageAndCrashRecoveryTests
             var model    = new FakeChatClient();
             model.Enqueue(FakeChatClient.Text("unreachable"));
             var approver = new McpApprover();
-            var batchNum = 0;
-            // ChangeApprovalModeAsync 已在挂钩前落盘 System；挂钩后：1=Turn+Run+ImageInput, 2=Unread(HostMcpObs), 3=HostImagePrepared(Decl+Prep), 4=Authorized, 5=TxA, 6=TxB
-            var targetBatch = failPhase switch { "prep" => 3, "auth" => 4, "txa" => 5, "txb" => 6, _ => -1 };
+            // 图片接收和协议写入分批提交，故障点按本次事务的工具事件定位。
+            var targetEvent = failPhase switch
+            {
+                "prep" => "Prepared",
+                "auth" => "Authorized",
+                "txa"  => "IntentCommitted",
+                "txb"  => "ConfirmedResult",
+                _      => throw new InvalidOperationException(failPhase)
+            };
+            var injected = false;
 
             using var host = CreateMcpPreReadHost(fixture, store, model, approver, "images-v1", [], out var getWriter);
             await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, token);
-            getWriter()!.BeforeCommitFaultHook = (_, _) =>
+            var writer = getWriter()!;
+            writer.BeforeCommitFaultHook = (connection, transaction) =>
             {
-                if (++batchNum == targetBatch)
-                    throw new IOException($"Simulated MCP pre-read {failPhase} failure.");
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = """
+                    SELECT 1 FROM tool_call_event
+                    WHERE session_id = $id AND commit_position = $pos AND event_kind = $kind LIMIT 1
+                    """;
+                command.Parameters.AddWithValue("$id", host.Session.Id);
+                command.Parameters.AddWithValue("$pos", writer.CommitSequence + 1);
+                command.Parameters.AddWithValue("$kind", targetEvent);
+                if (injected || command.ExecuteScalar() is null) return;
+                injected = true;
+                throw new IOException($"Simulated MCP pre-read {failPhase} failure.");
             };
 
             var run = await host.SubmitTurnAsync(input, token);
+            Assert.That(injected, Is.True, $"Expected fault at {targetEvent}.");
             var methods = await receiver.MethodsAsync(token);
             var callCount = methods.Count(m => m == "tools/call");
 
@@ -236,7 +255,7 @@ public sealed class R3BImageAndCrashRecoveryTests
             else
             {
                 Assert.That(callCount, Is.EqualTo(1),
-                            $"MCP pre-read TxB failure happens after 1 execution. batchNum={batchNum}, status={run.Result?.Status}, error={run.Result?.Error}, methods=[{string.Join(",", methods)}]");
+                            $"MCP pre-read TxB failure happens after 1 execution. event={targetEvent}, status={run.Result?.Status}, error={run.Result?.Error}, methods=[{string.Join(",", methods)}]");
                 var snap = await store.ReadSessionSnapshotAsync(host.Session.Id, token);
                 Assert.That(snap.RequiresInspection, Is.True, "MCP pre-read TxB failure must retain UnknownResult block.");
                 Assert.That(snap.CanDispatchSideEffects, Is.False);

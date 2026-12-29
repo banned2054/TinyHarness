@@ -1,3 +1,4 @@
+using TinyHarness.Tests.SessionStorage.R6;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinyHarness.Core.Exceptions;
@@ -54,10 +55,14 @@ public sealed class SessionTextItemPersistenceTests
     [TestCaseSource(nameof(InvalidMessages))]
     public async Task Commit_RejectsInvalidTextItemsWithoutAdvancingOrPoisoningWriter(PersistedMessage invalid)
     {
-        using var dir     = new TestTempDir();
+        using var dir     = await V3TestSessionStore.CreateAsync();
         var       session = NewSession(dir.Root);
         var       context = NewContext(ChatMessage.Assistant("answer"));
-        using var writer  = new SessionStoreWriter(dir.Root, session.Id);
+        var turn = new SessionTurn("turn", "question");
+        turn.AddRun(new SessionRun("run", session.Id, turn.Id));
+        session.AddTurn(turn);
+        using var writer  = dir.CreateWriter(session.Id);
+        var recorder = writer.CreateRunRecorder(session.Id, turn.Id, "run", _ => Task.CompletedTask, null)!;
         await writer.CommitAsync(session, context, CancellationToken.None);
         var bytesBefore = new FileInfo(writer.SnapshotPath).Length;
         context.Append(new ChatMessage
@@ -76,15 +81,16 @@ public sealed class SessionTextItemPersistenceTests
 
         context.TruncateToMessageCount(3);
         context.Append(ChatMessage.Assistant("valid") with { TextItems = [new AssistantTextItem("valid")] });
-        await writer.CommitAsync(session, context, CancellationToken.None);
+        await recorder.RecordAssistantAsync(context.Messages[^1], default);
         Assert.That(writer.CommitSequence, Is.EqualTo(2));
-        var snapshot = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
+        var snapshot = await dir.ReadAsync(session.Id, CancellationToken.None);
         Assert.That(snapshot!.Conversation!.Messages[^1].TextItems, Is.EqualTo(context.Messages[^1].TextItems));
     }
 
     [TestCaseSource(nameof(InvalidMessages))]
     public async Task ReadAndRestore_RejectInvalidTextItems(PersistedMessage invalid)
     {
+        // 手工篡改旧消息或省略 textItems，验证读取、恢复、续写兼容性。
         using var dir     = new TestTempDir();
         var       session = NewSession(dir.Root);
         var       context = NewContext(ChatMessage.Assistant("answer"));
@@ -157,7 +163,7 @@ public sealed class SessionTextItemPersistenceTests
     [Test]
     public async Task ModelSwitchAndReopen_PreserveTextItemsAndIsolateOnlyOldReasoning()
     {
-        using var dir     = new TestTempDir();
+        using var dir     = await V3TestSessionStore.CreateAsync();
         var       session = NewSession(dir.Root);
         AssistantTextItem[] textItems =
         [
@@ -171,9 +177,14 @@ public sealed class SessionTextItemPersistenceTests
             TextItems = textItems
         };
         var context = NewContext(assistant);
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        var turn = new SessionTurn("turn", "question");
+        turn.AddRun(new SessionRun("run", session.Id, turn.Id));
+        session.AddTurn(turn);
+        using (var writer = dir.CreateWriter(session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
+            var recorder = writer.CreateRunRecorder(session.Id, turn.Id, "run", _ => Task.CompletedTask, null)!;
+            await recorder.RecordAssistantAsync(assistant, default);
             var selection = new SessionModelSelection
             {
                 Revision                   = 1,
@@ -192,8 +203,8 @@ public sealed class SessionTextItemPersistenceTests
         }
 
         using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null, CancellationToken.None);
-        var snapshot = reopened.LoadedSnapshot!;
+            await dir.ResumeAsync(session.Id, null, CancellationToken.None);
+        var snapshot = (await dir.ReadAsync(session.Id));
         Assert.That(snapshot.Conversation!.Messages[^1].TextItems, Is.EqualTo(textItems));
         var restored  = SessionResume.Restore(snapshot, dir.Root, "system");
         var canonical = restored.Context.Messages[^1];
