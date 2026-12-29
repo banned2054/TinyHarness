@@ -108,10 +108,11 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
     private long    _nextEventOrdinal;
     private string? _lastSubmittedCommitId;
     private string? _writeFailure;
-    private bool    _poisoned;
+    private volatile bool _poisoned;
     private bool    _disposed;
 
     private SessionContentRunRecorder? _activeRecorder;
+    private Guid? _pendingImageInput;
 
     internal SessionContentStoreWriter(
         SessionContentIncrementalStore       incrementalStore,
@@ -163,7 +164,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
     internal int PersistedProtocolIndex => _persistedProtocolIndex;
 
     public bool    IsHealthy                    => !_poisoned && !_incrementalStore.IsWritePoisoned;
-    public string? WriteFailure                 => _writeFailure;
+    public string? WriteFailure                 => _poisoned ? _writeFailure : _incrementalStore.PoisonReason ?? _writeFailure;
     public string  SnapshotPath                 => _incrementalStore.Database.DatabasePath;
     internal SessionContentDatabase Database     => _incrementalStore.Database;
     public string  StoreDirectory               => _incrementalStore.Database.StoreDirectory;
@@ -662,10 +663,29 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         ArgumentNullException.ThrowIfNull(context);
         EnsureMatchingSession(session);
 
+        List<SessionHistoryItem>? ruleItems = null;
+        SessionContentRunRecorder? publisher = null;
+        long publishedPosition = 0;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             EnsureHealthy();
+            for (var i = _persistedLogicalCompleteBoundary; i < context.Messages.Count; i++)
+            {
+                var message = context.Messages[i];
+                if (message.TextItems is null) continue;
+                try
+                {
+                    new PersistedMessage
+                    {
+                        Role = message.Role.ToString(), Content = message.Content, TextItems = message.TextItems
+                    }.ValidateTextItems();
+                }
+                catch (InvalidDataException ex)
+                {
+                    throw new SessionStoreException($"Invalid text items at message {i}: {ex.Message}", ex);
+                }
+            }
             await EnsureSessionCreatedLockedAsync(session, cancellationToken).ConfigureAwait(false);
 
             // 若重开时存在悬空 active_run_id，或正在推进新回合/项目指令且存在未配对尾部，
@@ -717,7 +737,8 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             string? committedUserDisplayId   = null;
 
             // 0. 当本批将落盘首条上下文或已有协议历史时，同批补齐尚未落盘的模型选择（避免空上下文预提交多出独立批次）。
-            var canFlushModelSelections = nextProtocolIndex > 0 || context.Messages.Count > 0;
+            var canFlushModelSelections = nextProtocolIndex > 0 || context.Messages.Count > 0 ||
+                                          (nextTurnCount < session.Turns.Count && session.Turns[nextTurnCount].ImageInput is not null);
             while (canFlushModelSelections && nextModelSelectionCount < session.ModelSelections.Count)
             {
                 var sel = session.ModelSelections[nextModelSelectionCount];
@@ -746,11 +767,11 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 nextUnrecoveredTailCount     = 0;
             }
 
-            // 1.5 补齐尚未落盘的项目指令记录（rules-applied 同步追加规范 User 消息；若所属 Turn 已存在则同批写 timeline_entry）。
             while (nextInstructionRecordCount < context.ProjectInstructionRecords.Count)
             {
                 var inst = context.ProjectInstructionRecords[nextInstructionRecordCount];
-                var instJson = JsonSerializer.Serialize(inst, SessionLogJsonContext.Default.ProjectInstructionRecord);
+                var stored = inst.Action == "scopes-tracked" ? inst with { Snapshot = inst.Snapshot with { Documents = [] } } : inst;
+                var instJson = JsonSerializer.Serialize(stored, SessionLogJsonContext.Default.ProjectInstructionRecord);
                 facts.Add(new RecordControlEventFact("project-instructions", instJson, NextEventIdLocked()));
                 if (inst.Action == "rules-applied" &&
                     inst.CanonicalMessageIndex is { } instMsgIdx &&
@@ -773,13 +794,15 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                         ProtocolIndex : nextProtocolIndex,
                         Role : "User",
                         TextContent : context.Messages[instMsgIdx].Content,
-                        TurnIdForTimeline : turnAlreadyPersisted ? inst.TurnId : null,
-                        DisplayEntryId : turnAlreadyPersisted
-                            ? FormatProjectInstructionsDisplayEntryId(inst.Revision, nextProtocolIndex)
-                            : null,
-                        TimelineEntryKind : turnAlreadyPersisted ? "project-instructions" : null,
                         AdvanceCompleteBoundary : true,
                         EventId : NextEventIdLocked()));
+                    (ruleItems ??= []).Add(new SessionHistoryItem
+                    {
+                        SessionId = SessionId, TurnId = inst.TurnId, RunId = inst.RunId,
+                        Id = FormatProjectInstructionsDisplayEntryId(inst.Revision, nextProtocolIndex),
+                        Kind = SessionHistoryKind.ProjectInstructions, Sequence = 0,
+                        Text = ProjectInstructionHistorySummary(inst)
+                    });
                     nextProtocolIndex++;
                     nextCompleteProtocolBoundary = nextProtocolIndex;
                     nextLogicalCompleteBoundary++;
@@ -789,15 +812,32 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 nextInstructionRecordCount++;
             }
 
-            // 2. 新回合与首条用户消息：仅按逻辑完整边界检查新 User 是否已真正写入上下文，绝不以末尾角色猜测。
-            if (nextTurnCount < session.Turns.Count &&
-                context.Messages.Count > nextLogicalCompleteBoundary &&
-                context.Messages[nextLogicalCompleteBoundary].Role == ChatRole.User)
+            // 发现工具前先持久化图片及展示行。仅在实际进入上下文时提交协议消息。
+            var pendingImage = _pendingImageInput;
+            var hasUser = context.Messages.Count > nextLogicalCompleteBoundary &&
+                          context.Messages[nextLogicalCompleteBoundary].Role == ChatRole.User;
+            if (pendingImage is { } accepted && hasUser &&
+                context.Messages[nextLogicalCompleteBoundary].ImageInput?.Input.Id == accepted)
+            {
+                committedUserDisplayId = SessionHistoryItem.ImageInputDisplayId(SessionId, accepted);
+                facts.Add(new AppendProtocolMessageFact(null, FormatMessageId(nextProtocolIndex), nextProtocolIndex,
+                                                       "User", context.Messages[nextLogicalCompleteBoundary].Content,
+                                                       AdvanceCompleteBoundary : true, EventId : NextEventIdLocked(),
+                                                       ImageInputId : accepted.ToString("N")));
+                nextProtocolIndex++;
+                nextCompleteProtocolBoundary = nextProtocolIndex;
+                nextLogicalCompleteBoundary++;
+                pendingImage = null;
+            }
+            else if (nextTurnCount < session.Turns.Count &&
+                     (hasUser || session.Turns[nextTurnCount].ImageInput is not null))
             {
                 var turn = session.Turns[nextTurnCount];
 
                 var initialRun = turn.Runs.Count > 0 ? turn.Runs[0] : null;
-                committedUserDisplayId = FormatUserDisplayEntryId(turn.Id);
+                committedUserDisplayId = turn.ImageInput is { } image
+                    ? SessionHistoryItem.ImageInputDisplayId(SessionId, image.Input.Id)
+                    : FormatUserDisplayEntryId(turn.Id);
                 facts.Add(new StartTurnWithUserMessageFact(
                     TurnId : turn.Id,
                     TurnOrder : nextTurnCount,
@@ -809,11 +849,16 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                     InitialRunId : initialRun?.Id,
                     InitialRunOrder : initialRun is null ? null : 0,
                     InitialModelSelectionRevision : initialRun?.ModelSelection?.Revision,
-                    ImageInput : BuildContentImageInputFact(turn.ImageInput)));
-                nextProtocolIndex++;
-                nextCompleteProtocolBoundary = nextProtocolIndex;
-                nextLogicalCompleteBoundary++;
-                nextUnrecoveredTailCount     = 0;
+                    ImageInput : BuildContentImageInputFact(turn.ImageInput),
+                    DeferProtocol : !hasUser));
+                if (hasUser)
+                {
+                    nextProtocolIndex++;
+                    nextCompleteProtocolBoundary = nextProtocolIndex;
+                    nextLogicalCompleteBoundary++;
+                    nextUnrecoveredTailCount = 0;
+                }
+                else pendingImage = turn.ImageInput!.Input.Id;
                 nextTurnCount++;
                 if (initialRun is not null)
                 {
@@ -821,6 +866,10 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                     pendingActiveTurnId = turn.Id;
                 }
             }
+
+            if (ruleItems is not null)
+                foreach (var item in ruleItems)
+                    facts.Add(new RecordImportedTimelineEntryFact(item.TurnId!, item.RunId, item.Id, item.Kind, item.Text));
 
             // 2.5 若上下文存在尚未落盘的新压缩检查点（例如直接调用 CommitAsync），同批持久化。
             if (context.Position.HasState)
@@ -878,6 +927,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                     CommittedReceipt : { } committedReceipt
                 })
             {
+                _pendingImageInput = finishedRunId is null ? pendingImage : null;
                 ApplyConfirmedCommitAsyncState(nextProtocolIndex, nextCompleteProtocolBoundary,
                                                nextLogicalCompleteBoundary, nextUnrecoveredTailCount,
                                                nextHiddenProtocolCount, nextTurnCount,
@@ -888,17 +938,37 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             }
 
             // 仅在 SQLite 确认后推进全部内存游标与已确认投影。
+            _pendingImageInput = finishedRunId is null ? pendingImage : null;
             ApplyConfirmedCommitAsyncState(nextProtocolIndex, nextCompleteProtocolBoundary,
                                            nextLogicalCompleteBoundary, nextUnrecoveredTailCount,
                                            nextHiddenProtocolCount, nextTurnCount,
                                            nextModelSelectionCount, nextInstructionRecordCount, nextCompactionKey,
                                            pendingActiveRunId, pendingActiveTurnId, finishedRunId,
                                            committedUserDisplayId, receipt.CommitPosition);
+            publisher = _activeRecorder;
+            publishedPosition = receipt.CommitPosition;
         }
         finally
         {
             _gate.Release();
         }
+
+        if (ruleItems is not null && publisher is not null)
+            foreach (var item in ruleItems)
+                await publisher.PublishHistoryItemAsync(item with { Sequence = publishedPosition }, cancellationToken)
+                               .ConfigureAwait(false);
+    }
+
+    private string ProjectInstructionHistorySummary(ProjectInstructionRecord record)
+    {
+        var snapshot = record.Snapshot;
+        var sources = snapshot.Documents.Count == 0
+            ? snapshot.Omissions.Count == 0 ? "no source documents (empty rules)" : "no source bodies loaded"
+            : string.Join("; ", snapshot.Documents.Select(d => $"source: {d.SourcePath} (scope: {d.ScopeDirectory})"));
+        var notices = ProjectInstructionRenderer.BudgetNotices(snapshot);
+        var budget = notices.Count == 0 ? string.Empty : "\n" + string.Join('\n', notices);
+        return _redactor.Redact($"Project instructions {record.Action}: revision {record.Revision}; " +
+                                $"{snapshot.Documents.Count} document(s); {sources}; reason {record.Reason}.{budget}");
     }
 
     private void ApplyConfirmedCommitAsyncState(
@@ -1667,7 +1737,10 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         catch (Exception ex)
         {
             _writeFailure = ex.Message;
+            // 补充输入提交失败后不能继续派发旧轮次，其他确定回滚仍允许按各自契约恢复。
             if (_incrementalStore.IsWritePoisoned ||
+                (ex is SessionContentStoreException { Category: SessionContentErrorCategory.IoFailure or SessionContentErrorCategory.DiskFull } &&
+                 facts.Any(f => f is RecordControlEventFact { EventKind: "run-amendment" })) ||
                 ex is SessionContentStoreException
                 {
                     Category: SessionContentErrorCategory.UncertainCommitOutcome or

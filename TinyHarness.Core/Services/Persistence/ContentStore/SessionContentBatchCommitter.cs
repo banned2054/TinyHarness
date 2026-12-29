@@ -151,7 +151,7 @@ internal static class SessionContentBatchCommitter
         string                                            payloadSha256,
         long                                              writtenUtcMs,
         long                                              verifiedHeadPosition,
-        Action<SqliteConnection, SqliteTransaction, long> writeFacts)
+        Action<SqliteConnection, SqliteTransaction, long> writeFacts, bool preserveActivity)
     {
         ArgumentNullException.ThrowIfNull(writeFacts);
         ValidateSessionId(sessionId);
@@ -162,7 +162,7 @@ internal static class SessionContentBatchCommitter
                 $"does not match commit_batch tail={ledgerTail}.");
 
         return WriteNewBatchCore(connection, tx, sessionId, commitId, eventCount, payloadSha256, writtenUtcMs,
-                                 checked(verifiedHeadPosition + 1), writeFacts);
+                                 checked(verifiedHeadPosition + 1), writeFacts, preserveActivity : preserveActivity);
     }
 
     /// <summary>
@@ -176,7 +176,7 @@ internal static class SessionContentBatchCommitter
 
     private const string AdvanceSessionHeadSql = """
         UPDATE session
-        SET last_commit_position = $pos, updated_utc = $utc, last_activity_utc = $utc
+        SET last_commit_position = $pos, updated_utc = $utc, last_activity_utc = CASE WHEN $preserve THEN last_activity_utc ELSE $utc END
         WHERE session_id = $sid;
         """;
 
@@ -191,7 +191,7 @@ internal static class SessionContentBatchCommitter
     private static SessionContentCommitReceipt WriteNewBatchCore(
         SqliteConnection connection, SqliteTransaction tx, string sessionId, string commitId,
         int eventCount, string payloadSha, long writtenUtcMs, long nextPosition,
-        Action<SqliteConnection, SqliteTransaction, long> writeFacts, string? legacyBatchId = null)
+        Action<SqliteConnection, SqliteTransaction, long> writeFacts, string? legacyBatchId = null, bool preserveActivity = false)
     {
         var insert = SessionContentCommandCache.Rent(connection, tx, InsertCommitBatchSql,
                                                      "$sid", "$pos", "$cid", "$cnt", "$sha", "$utc", "$legacy");
@@ -205,10 +205,11 @@ internal static class SessionContentBatchCommitter
         insert.ExecuteNonQuery();
 
         var advance = SessionContentCommandCache.Rent(connection, tx, AdvanceSessionHeadSql,
-                                                      "$pos", "$utc", "$sid");
+                                                      "$pos", "$utc", "$sid", "$preserve");
         advance[0] = nextPosition;
         advance[1] = writtenUtcMs;
         advance[2] = sessionId;
+        advance[3] = preserveActivity ? 1 : 0;
         advance.ExecuteNonQuery();
 
         writeFacts(connection, tx, nextPosition);

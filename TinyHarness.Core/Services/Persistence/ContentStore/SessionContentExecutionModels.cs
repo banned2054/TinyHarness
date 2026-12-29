@@ -190,7 +190,8 @@ internal sealed record StartTurnWithUserMessageFact(
     string?                       InitialRunId                  = null,
     int?                          InitialRunOrder               = null,
     long?                         InitialModelSelectionRevision = null,
-    SessionContentImageInputFact? ImageInput                    = null) : SessionContentFact;
+    SessionContentImageInputFact? ImageInput                    = null,
+    bool                          DeferProtocol                 = false) : SessionContentFact;
 
 /// <summary>
 ///     <para>在同一批次内为已有 Turn 开启新 Run（须与同批真实业务事实共提，不制造占位槽）。</para>

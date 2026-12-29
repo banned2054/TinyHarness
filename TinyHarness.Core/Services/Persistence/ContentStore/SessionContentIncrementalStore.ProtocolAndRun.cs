@@ -57,38 +57,50 @@ internal sealed partial class SessionContentIncrementalStore
             turnCmd.ExecuteNonQuery();
         }
 
-        var evIdx = nextEventIndex++;
-        SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "protocol_message");
-
+        var displayIndex = nextEventIndex;
+        if (f.DeferProtocol)
         {
-            var msgCmd = SessionContentCommandCache.Rent(connection, tx, """
-                    INSERT INTO protocol_message (
-                        session_id, message_id, protocol_index, run_id, role, image_input_id, created_commit_pos, created_event_index, event_id
-                    ) VALUES ($sid, $mid, $pidx, NULL, 'User', $iid, $pos, $eidx, $eid);
-                    """, "$sid", "$mid", "$pidx", "$iid", "$pos", "$eidx", "$eid");
-            msgCmd[0] = sessionId;
-            msgCmd[1] = f.MessageId;
-            msgCmd[2] = f.ProtocolIndex;
-            msgCmd[3] = (object?)imageInputId ?? DBNull.Value;
-            msgCmd[4] = pos;
-            msgCmd[5] = evIdx;
-            msgCmd[6] = f.EventId;
-            msgCmd.ExecuteNonQuery();
+            if (imageInputId is null || f.InitialRunId is null)
+                throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                                                       "Deferred input requires an image and an initial run.");
+            ApplyControlEvent(connection, tx, sessionId, pos, ref nextEventIndex,
+                              new RecordControlEventFact("audit", """{"event":"image.accepted"}""", f.EventId));
+        }
+        else
+        {
+            var evIdx = nextEventIndex++;
+            SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "protocol_message");
+
+            {
+                var msgCmd = SessionContentCommandCache.Rent(connection, tx, """
+                        INSERT INTO protocol_message (
+                            session_id, message_id, protocol_index, run_id, role, image_input_id, created_commit_pos, created_event_index, event_id
+                        ) VALUES ($sid, $mid, $pidx, NULL, 'User', $iid, $pos, $eidx, $eid);
+                        """, "$sid", "$mid", "$pidx", "$iid", "$pos", "$eidx", "$eid");
+                msgCmd[0] = sessionId;
+                msgCmd[1] = f.MessageId;
+                msgCmd[2] = f.ProtocolIndex;
+                msgCmd[3] = (object?)imageInputId ?? DBNull.Value;
+                msgCmd[4] = pos;
+                msgCmd[5] = evIdx;
+                msgCmd[6] = f.EventId;
+                msgCmd.ExecuteNonQuery();
+            }
+
+            {
+                var partCmd = SessionContentCommandCache.Rent(connection, tx, """
+                        INSERT INTO protocol_message_part (session_id, message_id, part_index, part_kind, content_id)
+                        VALUES ($sid, $mid, 0, 'text', $cid);
+                        """, "$sid", "$mid", "$cid");
+                partCmd[0] = sessionId;
+                partCmd[1] = f.MessageId;
+                partCmd[2] = userBlob.ContentId;
+                partCmd.ExecuteNonQuery();
+            }
         }
 
         {
-            var partCmd = SessionContentCommandCache.Rent(connection, tx, """
-                    INSERT INTO protocol_message_part (session_id, message_id, part_index, part_kind, content_id)
-                    VALUES ($sid, $mid, 0, 'text', $cid);
-                    """, "$sid", "$mid", "$cid");
-            partCmd[0] = sessionId;
-            partCmd[1] = f.MessageId;
-            partCmd[2] = userBlob.ContentId;
-            partCmd.ExecuteNonQuery();
-        }
-
-        {
-            var tlEvIdx = Math.Max(nextTimelineEventIndex, evIdx);
+            var tlEvIdx = Math.Max(nextTimelineEventIndex, displayIndex);
             nextTimelineEventIndex = tlEvIdx + 1;
 
             var tlCmd = SessionContentCommandCache.Rent(connection, tx, """
@@ -107,10 +119,12 @@ internal sealed partial class SessionContentIncrementalStore
             tlCmd.ExecuteNonQuery();
         }
 
-        txState.NextProtocolIndex = f.ProtocolIndex + 1;
+        if (!f.DeferProtocol)
+        {
+            txState.NextProtocolIndex = f.ProtocolIndex + 1;
 
-        // User 消息天然构成完整协议边界。
-        UpdateCompleteProtocolBoundary(connection, tx, sessionId, f.ProtocolIndex + 1, ref sessionState, txState);
+            UpdateCompleteProtocolBoundary(connection, tx, sessionId, f.ProtocolIndex + 1, ref sessionState, txState);
+        }
 
         if (f.InitialRunId is not null)
         {
@@ -815,6 +829,28 @@ internal sealed partial class SessionContentIncrementalStore
 
         foreach (var att in img.Attachments)
         {
+            // 一份原件可被同一会话的多个输入引用，物理行仍归首次登记的输入。
+            using var existing = connection.CreateCommand();
+            existing.Transaction = tx;
+            existing.CommandText = """
+                SELECT input_id, relative_path, mime_type, byte_length, sha256, state
+                FROM session_attachment WHERE session_id = $sid AND attachment_id = $aid
+                """;
+            existing.Parameters.AddWithValue("$sid", sessionId);
+            existing.Parameters.AddWithValue("$aid", att.AttachmentId);
+            using (var row = existing.ExecuteReader())
+            {
+                if (row.Read())
+                {
+                    if (row.GetString(0) == img.InputId || row.GetString(1) != att.RelativePath ||
+                        row.GetString(2) != att.MimeType || row.GetInt32(3) != att.ByteLength ||
+                        row.GetString(4) != att.Sha256.ToLowerInvariant() || row.GetString(5) != "active")
+                        throw new SessionContentStoreException(SessionContentErrorCategory.IdentityOrOwnershipConflict,
+                                                               $"Conflicting attachment '{att.AttachmentId}'.");
+                    continue;
+                }
+            }
+
             using var attCmd = connection.CreateCommand();
             attCmd.Transaction = tx;
             attCmd.CommandText = """

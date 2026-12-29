@@ -18,6 +18,7 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 /// </summary>
 internal static class SessionContentQueryStore
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     internal static readonly AsyncLocal<Action<int>?> BodyMaterialized = new();
 
     private static string? ObserveBody(string? body)
@@ -124,7 +125,7 @@ internal static class SessionContentQueryStore
     // 声明分段正文只从所属 tool_call 的 arguments_content_id 读取（绝不用 p.content_id 覆盖事实参数引用）；
     // 15..18 列附加原始引用与事实标识供 C# 核对一致性，前 0..14 列保持原有索引顺序。
     internal const string StrictResumePartsSql = """
-        SELECT p.message_id, p.part_index, p.part_kind, b.body_text, p.protocol_item_id,
+        SELECT p.message_id, p.part_index, p.part_kind, CAST(b.body_text AS BLOB), p.protocol_item_id,
                p.phase, p.opaque_sha256, p.run_id, p.invocation_id, p.tool_call_id, p.tool_name,
                CASE WHEN p.part_kind = 'tool_call_declaration' THEN tc.arguments_content_id ELSE p.content_id END,
                b.byte_length, b.sha256, b.source_scope,
@@ -140,7 +141,7 @@ internal static class SessionContentQueryStore
         """;
 
     internal const string ReadTurnCopyForRunSql = """
-        SELECT t.display_entry_id, t.first_commit_position, t.first_event_index, t.entry_kind, b.body_text, b.byte_length, b.source_scope
+        SELECT t.display_entry_id, t.first_commit_position, t.first_event_index, t.entry_kind, CAST(b.body_text AS BLOB), b.byte_length, b.source_scope
         FROM timeline_entry t
         LEFT JOIN content_blob b ON b.session_id = t.session_id AND b.content_id = t.primary_content_id
         WHERE t.session_id = $sid AND t.turn_id = $tid AND t.run_id = $rid
@@ -150,7 +151,7 @@ internal static class SessionContentQueryStore
         """;
 
     internal const string ReadTurnCopyForTurnSql = """
-        SELECT t.display_entry_id, t.first_commit_position, t.first_event_index, t.entry_kind, b.body_text, b.byte_length, b.source_scope
+        SELECT t.display_entry_id, t.first_commit_position, t.first_event_index, t.entry_kind, CAST(b.body_text AS BLOB), b.byte_length, b.source_scope
         FROM timeline_entry t
         LEFT JOIN content_blob b ON b.session_id = t.session_id AND b.content_id = t.primary_content_id
         WHERE t.session_id = $sid AND t.turn_id = $tid
@@ -193,7 +194,7 @@ internal static class SessionContentQueryStore
         return $"""
             SELECT t.display_entry_id,
                    b.byte_length,
-                   CASE WHEN b.byte_length <= $maxBytes THEN b.body_text ELSE NULL END,
+                   CASE WHEN b.byte_length <= $maxBytes THEN CAST(b.body_text AS BLOB) ELSE NULL END,
                    b.sha256,
                    b.source_scope
             FROM timeline_entry t
@@ -211,11 +212,15 @@ internal static class SessionContentQueryStore
     private static string TimelineWindowSelectFrom(bool includeBodyText)
     {
         var toolHasNoResult = "t.entry_kind = 'tool' AND tc.outcome IN ('Pending','KnownNotStarted')";
-        var bodyExpr = includeBodyText ? $"CASE WHEN {toolHasNoResult} THEN NULL ELSE b.body_text END" : "NULL";
+        var bodyExpr = includeBodyText ? $"CASE WHEN {toolHasNoResult} THEN NULL ELSE CAST(b.body_text AS BLOB) END" : "NULL";
         var lengthExpr = $"CASE WHEN {toolHasNoResult} THEN NULL ELSE b.byte_length END";
         return $"""
             SELECT t.display_entry_id, t.first_commit_position, t.first_event_index,
-                   t.last_settled_commit_position, t.row_version, t.turn_id, t.run_id,
+                   t.last_settled_commit_position, t.row_version, t.turn_id,
+                   CASE WHEN t.entry_kind='user' AND t.image_input_id IS NOT NULL THEN
+                       (SELECT r.run_id FROM session_run r WHERE r.session_id=t.session_id AND r.turn_id=t.turn_id
+                        ORDER BY r.run_order LIMIT 1)
+                   ELSE t.run_id END,
                    t.invocation_id, t.entry_kind, t.summary_text, {bodyExpr}, {lengthExpr},
                    tc.outcome, CASE WHEN t.reasoning_content_id IS NULL THEN 0 ELSE 1 END, b.source_scope,
                    tc.business_succeeded, tc.call_id, tc.tool_name, tc.capability,
@@ -585,7 +590,7 @@ internal static class SessionContentQueryStore
 
             EnsureDisplayBodyScopeOrThrow(tr.IsDBNull(14) ? null : tr.GetString(14), displayEntryId);
             var tOmitted = targetByteLength is { } tb && tb > maxBodyBytes;
-            target = CreateWindowEntry(tr, tOmitted || tr.IsDBNull(10) ? null : ObserveBody(tr.GetString(10)), tOmitted);
+            target = CreateWindowEntry(tr, tOmitted || tr.IsDBNull(10) ? null : ObserveBody(StrictUtf8.GetString(tr.GetFieldValue<byte[]>(10))), tOmitted);
         }
 
         // 邻接候选先只取元数据与 byte_length（SQL 投影为 NULL 正文），按统一总预算算术选出连续范围后再单批回填正文。
@@ -935,15 +940,15 @@ internal static class SessionContentQueryStore
                 continue;
             }
 
-            var body = reader.IsDBNull(2) ? null : ObserveBody(reader.GetString(2));
+            var body = reader.IsDBNull(2) ? null : reader.GetFieldValue<byte[]>(2);
             if (body is not null)
             {
-                var actualSha = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(body)));
-                if (!string.Equals(actualSha, reader.GetString(3), StringComparison.Ordinal))
+                var actualSha = Convert.ToHexStringLower(SHA256.HashData(body));
+                if (body.Length != reader.GetInt64(1) || !string.Equals(actualSha, reader.GetString(3), StringComparison.Ordinal))
                     throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                                                            $"Content body for '{id}' failed SHA-256 integrity verification.");
             }
-            bodies[id] = body;
+            bodies[id] = body is null ? null : ObserveBody(StrictUtf8.GetString(body));
         }
 
         return new SessionContentBatchBodyReadResult(bodies, oversized);
@@ -1130,7 +1135,7 @@ internal static class SessionContentQueryStore
                 {
                     if (byteLen <= effectiveMaxBytes - totalBytes)
                     {
-                        var body = reader.IsDBNull(4) ? null : reader.GetString(4);
+                        var body = reader.IsDBNull(4) ? null : StrictUtf8.GetString(reader.GetFieldValue<byte[]>(4));
                         if (string.IsNullOrWhiteSpace(body)) continue;
                         TryAdd(did, pos, body!);
                     }
@@ -1148,7 +1153,7 @@ internal static class SessionContentQueryStore
                     if (totalBytes + separator + byteLen > effectiveMaxBytes)
                         throw new SessionContentStoreException(SessionContentErrorCategory.BudgetExceeded,
                                                                $"Turn copy text exceeds the {effectiveMaxBytes:N0}-byte budget.");
-                    var body = reader.IsDBNull(4) ? null : reader.GetString(4);
+                    var body = reader.IsDBNull(4) ? null : StrictUtf8.GetString(reader.GetFieldValue<byte[]>(4));
                     if (string.IsNullOrEmpty(body)) continue;
                     TryAdd(did, pos, body);
                 }
@@ -1294,7 +1299,7 @@ internal static class SessionContentQueryStore
 
                 var partKind = reader.GetString(2);
                 var sourceScope = reader.IsDBNull(14) ? null : reader.GetString(14);
-                var bodyText = reader.IsDBNull(3) ? null : reader.GetString(3);
+                var bodyText = reader.IsDBNull(3) ? null : reader.GetFieldValue<byte[]>(3);
                 string? outToolCallId;
                 string? outToolName;
 
@@ -1359,7 +1364,7 @@ internal static class SessionContentQueryStore
                 list.Add(new SessionContentProtocolPartSnapshot(
                     partIndex,
                     partKind,
-                    bodyText,
+                    bodyText is null ? null : StrictUtf8.GetString(bodyText),
                     reader.IsDBNull(4) ? null : reader.GetString(4),
                     reader.IsDBNull(5) ? null : reader.GetString(5),
                     reader.IsDBNull(6) ? null : reader.GetString(6),
@@ -1619,7 +1624,7 @@ internal static class SessionContentQueryStore
                     return;
                 }
 
-                var body = reader.IsDBNull(10) ? null : ObserveBody(reader.GetString(10));
+                var body = reader.IsDBNull(10) ? null : ObserveBody(StrictUtf8.GetString(reader.GetFieldValue<byte[]>(10)));
                 UsedBytes += itemBytes;
                 Selected.Add(CreateWindowEntry(reader, body, omitted: false));
             }
@@ -2035,9 +2040,8 @@ internal static class SessionContentQueryStore
                                                    $"Protocol part '{messageId}' ({partKind}) references restricted source scope '{sourceScope}'.");
     }
 
-    private static void VerifyResumePartBodyIntegrity(string bodyText, long byteLength, string sha256, string contentId)
+    private static void VerifyResumePartBodyIntegrity(byte[] actualBytes, long byteLength, string sha256, string contentId)
     {
-        var actualBytes = Encoding.UTF8.GetBytes(bodyText);
         var actualSha = Convert.ToHexStringLower(SHA256.HashData(actualBytes));
         if (actualBytes.Length != byteLength || !string.Equals(actualSha, sha256, StringComparison.Ordinal))
             throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,

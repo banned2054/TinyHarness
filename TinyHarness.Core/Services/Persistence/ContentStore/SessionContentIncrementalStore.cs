@@ -323,7 +323,8 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                     ApplyIncrementalFacts(c, t, frozenRequest.SessionId, pos, frozenRequest.WrittenUtcMs,
                                           frozenRequest.Facts, ref sessionRow, ref activeUnsettled, gateCache);
                     writeFactsTicks = System.Diagnostics.Stopwatch.GetTimestamp() - wf0;
-                }) with { CanonicalPayloadBytes = canonicalPayload.Length };
+                }, preserveActivity : frozenRequest.Facts.All(f => f is RecordControlEventFact { EventKind: "session-title" }))
+                with { CanonicalPayloadBytes = canonicalPayload.Length };
             var t5 = System.Diagnostics.Stopwatch.GetTimestamp();
 
             if (stageClock is not null)
@@ -366,7 +367,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
             }
             catch (Exception commitEx)
             {
-                MarkPoisoned();
+                MarkPoisoned(commitEx);
                 CloseActiveConnectionUnsafe();
                 if (commitEx is SessionContentStoreException) throw;
                 throw new SessionContentStoreException(
@@ -381,7 +382,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
             if (ex.Category is SessionContentErrorCategory.UncertainCommitOutcome or
                 SessionContentErrorCategory.CancelledDuringExecution)
             {
-                MarkPoisoned();
+                MarkPoisoned(ex);
                 CloseActiveConnectionUnsafe();
             }
             else if (_activeConnection is { State: not System.Data.ConnectionState.Open })
@@ -395,7 +396,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
             _gateCache.Remove(frozenRequest.SessionId);
             if (enteredCommitPhase)
             {
-                MarkPoisoned();
+                MarkPoisoned(ex);
                 CloseActiveConnectionUnsafe();
             }
             else if (ex is SqliteException or IOException or AggregateException ||
@@ -403,7 +404,10 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
             {
                 CloseActiveConnectionUnsafe();
             }
-            throw WrapException(ex, duringCommit : enteredCommitPhase);
+            // 回滚后保留非存储异常的原始类型，不将逻辑错误误判为磁盘故障。
+            var category = SessionContentErrorClassifier.TryClassifyException(ex, enteredCommitPhase);
+            if (category is null) throw;
+            throw new SessionContentStoreException(category.Value, ex.Message, ex);
         }
         finally
         {
@@ -430,7 +434,7 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                 }
                 catch (Exception postEx)
                 {
-                    MarkPoisoned();
+                    MarkPoisoned(postEx);
                     CloseActiveConnectionUnsafe();
                     if (postEx is SessionContentStoreException) throw;
                     throw new SessionContentStoreException(
@@ -832,9 +836,23 @@ internal sealed partial class SessionContentIncrementalStore : IAsyncDisposable,
                 "Incremental store writer is poisoned after an uncertain commit outcome; reopen and reconcile by CommitId.");
     }
 
-    private void MarkPoisoned()
+    private string? _poisonReason;
+    internal string? PoisonReason
     {
-        lock (_poisonLock) _isWritePoisoned = true;
+        get
+        {
+            lock (_poisonLock) return _poisonReason;
+        }
+    }
+
+    private void MarkPoisoned(Exception cause)
+    {
+        // 派发线程可能在写入器捕获异常前观察到停写状态。
+        lock (_poisonLock)
+        {
+            _poisonReason ??= cause.Message;
+            _isWritePoisoned = true;
+        }
     }
 
     private static SessionContentStoreException WrapException(Exception ex, bool duringCommit)

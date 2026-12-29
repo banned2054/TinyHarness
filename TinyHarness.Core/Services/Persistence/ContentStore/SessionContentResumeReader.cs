@@ -190,6 +190,7 @@ internal static class SessionContentResumeReader
         var workItems           = new List<SessionWorkItem>();
         var observationsById    = new Dictionary<string, (SessionImageObservation Obs, long CommitPos, string? InvocationId)>(StringComparer.Ordinal);
         var observationOrder    = new List<string>();
+        var collections = new Dictionary<(long Commit, int Index), (bool NullTools, bool EmptyReasoning)>();
         var recoveryWindows     = new List<(long RecoveryCommitPos, int RewoundBoundary)>();
         var runFinishedMeta     = new Dictionary<string, (long? InputTokens, long? OutputTokens, RunBudgetSnapshot? Budget)>(StringComparer.Ordinal);
 
@@ -226,8 +227,15 @@ internal static class SessionContentResumeReader
                         permMig = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.PermissionMigrationRecord);
                         break;
                     case "project-instructions" :
-                        projectInstructions.Add(JsonSerializer.Deserialize(json, SessionLogJsonContext.Default.ProjectInstructionRecord)
-                                             ?? throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption, "Null project-instructions payload."));
+                        var instruction = JsonSerializer.Deserialize(json, SessionLogJsonContext.Default.ProjectInstructionRecord)
+                                          ?? throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption, "Null project-instructions payload.");
+                        if (instruction.Action == "scopes-tracked" && instruction.Snapshot.Documents.Count == 0 &&
+                            projectInstructions.Count > 0 && projectInstructions[^1].Revision == instruction.Revision)
+                            instruction = instruction with
+                            {
+                                Snapshot = instruction.Snapshot with { Documents = projectInstructions[^1].Snapshot.Documents }
+                            };
+                        projectInstructions.Add(instruction);
                         break;
                     case "run-amendment" :
                     {
@@ -254,6 +262,17 @@ internal static class SessionContentResumeReader
                         break;
                     }
                     case "audit" :
+                        if (json.Contains("assistant.collections", StringComparison.Ordinal))
+                        {
+                            using var document = JsonDocument.Parse(json);
+                            var root = document.RootElement;
+                            if (TryGetString(root, "event") == "assistant.collections")
+                            {
+                                var index = root.GetProperty("protocolIndex").GetInt32();
+                                collections.Add((cPos, index), (root.GetProperty("nullToolCalls").GetBoolean(),
+                                                               root.GetProperty("emptyReasoning").GetBoolean()));
+                            }
+                        }
                         ParseAuditControlPayload(json, cPos, recoveryWindows, runFinishedMeta);
                         break;
                 }
@@ -350,6 +369,12 @@ internal static class SessionContentResumeReader
 
             var persistedMsg = BuildPersistedMessage(msg.MessageId, msg.Role, msg.ToolCallId, msg.ToolName,
                                                      msg.ImageInputId, parts, ResolveImageInput);
+            if (msg.Role == "Assistant" && collections.TryGetValue((msg.CreatedCommitPos, msg.PhysicalIndex), out var shape))
+                persistedMsg = persistedMsg with
+                {
+                    ToolCalls = shape.NullTools && persistedMsg.ToolCalls is { Count: 0 } ? null : persistedMsg.ToolCalls,
+                    Reasoning = shape.EmptyReasoning ? persistedMsg.Reasoning ?? [] : persistedMsg.Reasoning
+                };
             try
             {
                 persistedMsg.ValidateTextItems();
@@ -497,7 +522,7 @@ internal static class SessionContentResumeReader
         string? SourceScope);
 
     private const string StrictResumePartsWithOwnerSql = """
-        SELECT p.message_id, p.part_index, p.part_kind, b.body_text, p.protocol_item_id,
+        SELECT p.message_id, p.part_index, p.part_kind, CAST(b.body_text AS BLOB), p.protocol_item_id,
                p.phase, p.opaque_sha256, p.run_id, p.invocation_id, p.tool_call_id, p.tool_name,
                CASE WHEN p.part_kind = 'tool_call_declaration' THEN tc.arguments_content_id ELSE p.content_id END,
                b.byte_length, b.sha256, b.source_scope,
@@ -530,7 +555,7 @@ internal static class SessionContentResumeReader
         using var tCmd = connection.CreateCommand();
         tCmd.Transaction = tx;
         tCmd.CommandText = """
-            SELECT t.turn_id, b.body_text, b.byte_length, b.sha256, t.user_input_content_id,
+            SELECT t.turn_id, CAST(b.body_text AS BLOB), b.byte_length, b.sha256, t.user_input_content_id,
                    t.image_input_id, t.created_utc, b.source_scope, b.source_owner_id, t.created_commit_pos
             FROM session_turn t
             LEFT JOIN content_blob b ON b.session_id = t.session_id AND b.content_id = t.user_input_content_id
@@ -548,7 +573,7 @@ internal static class SessionContentResumeReader
                     SessionContentErrorCategory.DataCorruption,
                     $"Session turn '{turnId}' references missing user_input content_blob '{userCid}'.");
 
-            var userText  = r.GetString(1);
+            var userBytes = r.GetFieldValue<byte[]>(1);
             var userScope = r.GetString(7);
             var userOwner = r.GetString(8);
             if (!string.Equals(userScope, "user_input", StringComparison.Ordinal))
@@ -562,7 +587,8 @@ internal static class SessionContentResumeReader
                     SessionContentErrorCategory.DataCorruption,
                     $"Session turn '{turnId}' user_input blob '{userCid}' has invalid source_owner_id '{userOwner}'; expected '{expectedOwner}'.");
 
-            VerifyBlobIntegrity(sessionId, userScope, userOwner, userText, r.GetInt64(2), r.GetString(3), userCid);
+            VerifyBlobIntegrity(sessionId, userScope, userOwner, userBytes, r.GetInt64(2), r.GetString(3), userCid);
+            var userText = StrictUtf8.GetString(userBytes);
             var imgFact = r.IsDBNull(5) ? null : resolveImageInput(r.GetString(5));
             turns.Add(new VerifiedTurnRow(
                 turnId, userText, imgFact, DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(6))));
@@ -603,7 +629,8 @@ internal static class SessionContentResumeReader
                     $"Protocol message '{mid}' has non-contiguous part_index {partIndex}.");
 
             var partKind      = reader.GetString(2);
-            var bodyText      = reader.IsDBNull(3) ? null : reader.GetString(3);
+            var bodyBytes = reader.IsDBNull(3) ? null : reader.GetFieldValue<byte[]>(3);
+            string? bodyText = null;
             var itemId        = reader.IsDBNull(4) ? null : reader.GetString(4);
             var phase         = reader.IsDBNull(5) ? null : reader.GetString(5);
             var opaqueSha     = reader.IsDBNull(6) ? null : reader.GetString(6);
@@ -655,7 +682,7 @@ internal static class SessionContentResumeReader
 
                 if (factArgsCid is null)
                 {
-                    if (bodyText is not null || !reader.IsDBNull(12) || !reader.IsDBNull(13) ||
+                    if (bodyBytes is not null || !reader.IsDBNull(12) || !reader.IsDBNull(13) ||
                         sourceScope is not null || sourceOwnerId is not null)
                         throw new SessionContentStoreException(
                             SessionContentErrorCategory.DataCorruption,
@@ -663,7 +690,7 @@ internal static class SessionContentResumeReader
                 }
                 else
                 {
-                    if (bodyText is null || reader.IsDBNull(12) || reader.IsDBNull(13) || sourceOwnerId is null)
+                    if (bodyBytes is null || reader.IsDBNull(12) || reader.IsDBNull(13) || sourceOwnerId is null)
                         throw new SessionContentStoreException(
                             SessionContentErrorCategory.DataCorruption,
                             $"Tool declaration part '{mid}' has invalid or missing tool_arguments blob.");
@@ -673,7 +700,8 @@ internal static class SessionContentResumeReader
                         throw new SessionContentStoreException(
                             SessionContentErrorCategory.DataCorruption,
                             $"Tool declaration part '{mid}' arguments blob has invalid source_owner_id '{sourceOwnerId}'; expected '{expectedOwner}'.");
-                    VerifyBlobIntegrity(sessionId, sourceScope!, sourceOwnerId, bodyText, reader.GetInt64(12), reader.GetString(13), factArgsCid);
+                    VerifyBlobIntegrity(sessionId, sourceScope!, sourceOwnerId, bodyBytes, reader.GetInt64(12), reader.GetString(13), factArgsCid);
+                    bodyText = StrictUtf8.GetString(bodyBytes);
                 }
 
                 outToolCallId = factCallId;
@@ -681,7 +709,7 @@ internal static class SessionContentResumeReader
             }
             else
             {
-                if (bodyText is null || reader.IsDBNull(11) || reader.IsDBNull(12) || reader.IsDBNull(13) || sourceOwnerId is null)
+                if (bodyBytes is null || reader.IsDBNull(11) || reader.IsDBNull(12) || reader.IsDBNull(13) || sourceOwnerId is null)
                     throw new SessionContentStoreException(
                         SessionContentErrorCategory.DataCorruption,
                         $"Protocol part '{mid}' ({partKind}) is missing content_blob metadata.");
@@ -689,7 +717,8 @@ internal static class SessionContentResumeReader
                 var contentId = reader.GetString(11);
                 VerifyPartScope(role, partKind, sourceScope, mid);
                 VerifyPartOwner(msgMeta, mid, partIndex, partKind, partRunId, partInvId, phase, contentId, sourceOwnerId, turnInputBindings);
-                VerifyBlobIntegrity(sessionId, sourceScope!, sourceOwnerId, bodyText, reader.GetInt64(12), reader.GetString(13), contentId);
+                VerifyBlobIntegrity(sessionId, sourceScope!, sourceOwnerId, bodyBytes, reader.GetInt64(12), reader.GetString(13), contentId);
+                bodyText = StrictUtf8.GetString(bodyBytes);
 
                 if (partKind == "opaque_reasoning")
                 {
@@ -937,7 +966,7 @@ internal static class SessionContentResumeReader
         {
             bCmd.Transaction = tx;
             bCmd.CommandText = """
-                SELECT body_text, byte_length, sha256, source_scope, source_owner_id
+                SELECT CAST(body_text AS BLOB), byte_length, sha256, source_scope, source_owner_id
                 FROM content_blob
                 WHERE session_id = $sid AND content_id = $cid;
                 """;
@@ -948,7 +977,7 @@ internal static class SessionContentResumeReader
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.DataCorruption,
                     $"Missing compaction summary blob '{active.SummaryCid}'.");
-            summaryText = r.GetString(0);
+            var bytes = r.GetFieldValue<byte[]>(0);
             var summaryScope = r.GetString(3);
             var summaryOwner = r.GetString(4);
             if (!string.Equals(summaryScope, "compaction_summary", StringComparison.Ordinal))
@@ -960,7 +989,8 @@ internal static class SessionContentResumeReader
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.DataCorruption,
                     $"Compaction summary blob '{active.SummaryCid}' has invalid source_owner_id '{summaryOwner}'; expected '{expectedSummaryOwner}'.");
-            VerifyBlobIntegrity(sessionId, summaryScope, summaryOwner, summaryText, r.GetInt64(1), r.GetString(2), active.SummaryCid);
+            VerifyBlobIntegrity(sessionId, summaryScope, summaryOwner, bytes, r.GetInt64(1), r.GetString(2), active.SummaryCid);
+            summaryText = StrictUtf8.GetString(bytes);
         }
 
         if (string.IsNullOrWhiteSpace(summaryText))
@@ -1222,7 +1252,7 @@ internal static class SessionContentResumeReader
         {
             bCmd.Transaction = tx;
             bCmd.CommandText = """
-                SELECT body_text, byte_length, sha256, content_id
+                SELECT CAST(body_text AS BLOB), byte_length, sha256, content_id
                 FROM content_blob
                 WHERE session_id = $sid AND source_scope = 'user_input' AND source_owner_id = $owner
                 """;
@@ -1240,8 +1270,9 @@ internal static class SessionContentResumeReader
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.DataCorruption,
                     $"Missing metadata blob for session_image_input '{inputIdHex}'.");
-            metaJson = r.GetString(0);
-            VerifyBlobIntegrity(sessionId, "user_input", expectedMetaOwner, metaJson, r.GetInt64(1), r.GetString(2), r.GetString(3));
+            var bytes = r.GetFieldValue<byte[]>(0);
+            VerifyBlobIntegrity(sessionId, "user_input", expectedMetaOwner, bytes, r.GetInt64(1), r.GetString(2), r.GetString(3));
+            metaJson = StrictUtf8.GetString(bytes);
         }
 
         var fact = JsonSerializer.Deserialize(metaJson, SessionImageJsonContext.Default.SessionImageInputFact)
@@ -1277,7 +1308,7 @@ internal static class SessionContentResumeReader
                 """;
             if (location is { } indexed)
             {
-                if (indexed.AttachmentCount != fact.Input.Attachments.Length)
+                if (indexed.AttachmentCount > fact.Input.Attachments.Length)
                     throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                         $"Attachment count diverges from image input '{inputIdHex}'.");
                 var names = new List<string>();
@@ -1288,6 +1319,7 @@ internal static class SessionContentResumeReader
                     aCmd.Parameters.AddWithValue(name, image.Id.ToString("N"));
                 }
                 aCmd.CommandText += $" AND attachment_id IN ({string.Join(",", names)})";
+                // 只统计本输入首次登记的行，复用项另行核对首次提交的位置。
             }
             aCmd.Parameters.AddWithValue("$sid", sessionId);
             aCmd.Parameters.AddWithValue("$iid", inputIdHex);
@@ -1296,14 +1328,44 @@ internal static class SessionContentResumeReader
                 dbAtts[r.GetString(0)] = (r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetString(5));
         }
 
+        if (location is { } expected && expected.AttachmentCount != dbAtts.Count)
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                                                   $"Attachment ownership diverges from image input '{inputIdHex}'.");
+
         var matched = new List<(string, string, string, int, string)>(fact.Input.Attachments.Length);
         foreach (var att in fact.Input.Attachments)
         {
             var attHex = att.Id.ToString("N");
             if (!dbAtts.TryGetValue(attHex, out var row))
-                throw new SessionContentStoreException(
-                    SessionContentErrorCategory.AttachmentMissingOrDamaged,
-                    $"Missing session_attachment row for '{attHex}' of image input '{inputIdHex}'.");
+            {
+                using var shared = connection.CreateCommand();
+                shared.Transaction = tx;
+                // 每个引用都要核验。非登记者只能复用更早的输入，同批按首次展示事件严格排序。
+                shared.CommandText = """
+                    SELECT a.relative_path, a.mime_type, a.byte_length, a.sha256, a.state
+                    FROM session_attachment a
+                    JOIN session_image_input original USING(session_id, input_id)
+                    JOIN session_image_input current ON current.session_id=a.session_id AND current.input_id=$iid
+                    WHERE a.session_id=$sid AND a.attachment_id=$aid
+                      AND (original.created_commit_pos < current.created_commit_pos OR
+                           (original.created_commit_pos = current.created_commit_pos AND
+                            (SELECT MIN(first_event_index) FROM timeline_entry
+                             WHERE session_id=$sid AND image_input_id=original.input_id
+                               AND first_commit_position=original.created_commit_pos) <
+                            (SELECT MIN(first_event_index) FROM timeline_entry
+                             WHERE session_id=$sid AND image_input_id=current.input_id
+                               AND first_commit_position=current.created_commit_pos)))
+                    """;
+                shared.Parameters.AddWithValue("$sid", sessionId);
+                shared.Parameters.AddWithValue("$iid", inputIdHex);
+                shared.Parameters.AddWithValue("$aid", attHex);
+                using var existing = shared.ExecuteReader();
+                if (!existing.Read())
+                    throw new SessionContentStoreException(SessionContentErrorCategory.AttachmentMissingOrDamaged,
+                                                          $"Missing session_attachment row for '{attHex}' of image input '{inputIdHex}'.");
+                row = (existing.GetString(0), existing.GetString(1), existing.GetInt32(2), existing.GetString(3), existing.GetString(4));
+                dbAtts.Add(attHex, row);
+            }
             if (row.State != "active")
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.AttachmentMissingOrDamaged,
@@ -1965,12 +2027,12 @@ internal static class SessionContentResumeReader
         string sessionId,
         string sourceScope,
         string sourceOwnerId,
-        string bodyText,
+        byte[] bytes,
         long   byteLength,
         string sha256,
         string contentId)
     {
-        var bytes     = StrictUtf8.GetBytes(bodyText);
+
         var actualSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
         if (bytes.Length != byteLength || !string.Equals(actualSha, sha256, StringComparison.Ordinal))
             throw new SessionContentStoreException(

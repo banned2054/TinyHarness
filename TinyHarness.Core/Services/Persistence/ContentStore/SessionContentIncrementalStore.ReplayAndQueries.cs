@@ -628,6 +628,7 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendNullableField(buffer, f.InitialRunOrder?.ToString(CultureInfo.InvariantCulture));
                     AppendNullableField(buffer, f.InitialModelSelectionRevision?.ToString(CultureInfo.InvariantCulture));
                     AppendImageInput(buffer, f.ImageInput);
+                    if (f.DeferProtocol) AppendField(buffer, "defer-image-protocol");
                     break;
                 case StartRunFact f :
                     AppendField(buffer, f.TurnId);

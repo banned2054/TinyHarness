@@ -209,6 +209,7 @@ internal static class SessionContentBlobStore
             throw new SessionStoreDatabaseException(
                 $"Cannot store content blob into tombstoned session '{sessionId}'.");
 
+        byte[]? encoded = null;
         int utf8ByteLength;
         string bodySha256;
         try
@@ -222,8 +223,8 @@ internal static class SessionContentBlobStore
             }
             else
             {
-                var utf8Bytes = StrictUtf8.GetBytes(text);
-                bodySha256 = Convert.ToHexStringLower(SHA256.HashData(utf8Bytes));
+                encoded = StrictUtf8.GetBytes(text);
+                bodySha256 = Convert.ToHexStringLower(SHA256.HashData(encoded));
             }
         }
         catch (EncoderFallbackException ex)
@@ -239,13 +240,13 @@ internal static class SessionContentBlobStore
         var insert = SessionContentCommandCache.Rent(connection, tx, """
             INSERT OR IGNORE INTO content_blob (
                 session_id, content_id, source_scope, source_owner_id, body_text, byte_length, sha256, created_utc
-            ) VALUES ($sid, $cid, $scope, $owner, $body, $len, $sha, $utc);
+            ) VALUES ($sid, $cid, $scope, $owner, CAST($body AS TEXT), $len, $sha, $utc);
             """, "$sid", "$cid", "$scope", "$owner", "$body", "$len", "$sha", "$utc");
         insert[0] = sessionId;
         insert[1] = contentId;
         insert[2] = scopeName;
         insert[3] = sourceOwnerId;
-        insert[4] = text;
+        insert[4] = encoded is not null ? encoded : text.Contains('\0') ? StrictUtf8.GetBytes(text) : text;
         insert[5] = utf8ByteLength;
         insert[6] = bodySha256;
         insert[7] = createdUtcMs;
@@ -254,7 +255,7 @@ internal static class SessionContentBlobStore
 
         // 主键已存在：点查并严格校验原文、字节长、摘要与归属，任何冲突立即拒绝。
         var lookup = SessionContentCommandCache.Rent(connection, tx, """
-            SELECT source_scope, source_owner_id, body_text, byte_length, sha256
+            SELECT source_scope, source_owner_id, CAST(body_text AS BLOB), byte_length, sha256
             FROM content_blob
             WHERE session_id = $sid AND content_id = $cid;
             """, "$sid", "$cid");
@@ -268,7 +269,7 @@ internal static class SessionContentBlobStore
 
             var existingScope = reader.GetString(0);
             var existingOwner = reader.GetString(1);
-            var existingBody  = reader.GetString(2);
+            var existingBody  = StrictUtf8.GetString(reader.GetFieldValue<byte[]>(2));
             var existingLen   = reader.GetInt32(3);
             var existingSha   = reader.GetString(4);
 
@@ -364,7 +365,7 @@ internal static class SessionContentBlobStore
             using var cmd = connection.CreateCommand();
             cmd.Transaction = effectiveTx;
             cmd.CommandText = """
-                SELECT source_scope, source_owner_id, body_text, byte_length, sha256, created_utc
+                SELECT source_scope, source_owner_id, CAST(body_text AS BLOB), byte_length, sha256, created_utc
                 FROM content_blob
                 WHERE session_id = $sid AND content_id = $cid;
                 """;
@@ -378,12 +379,11 @@ internal static class SessionContentBlobStore
 
             var scope   = ParseScopeName(reader.GetString(0));
             var owner   = reader.GetString(1);
-            var body    = reader.GetString(2);
+            var actualBytes = reader.GetFieldValue<byte[]>(2);
             var byteLen = reader.GetInt32(3);
             var sha256  = reader.GetString(4);
             var created = reader.GetInt64(5);
 
-            var actualBytes = StrictUtf8.GetBytes(body);
             var actualSha   = Convert.ToHexStringLower(SHA256.HashData(actualBytes));
             if (actualBytes.Length != byteLen || !string.Equals(actualSha, sha256, StringComparison.Ordinal))
                 throw new SessionStoreDatabaseException(
@@ -395,7 +395,7 @@ internal static class SessionContentBlobStore
                 throw new SessionStoreDatabaseException(
                     $"Content blob '{blobRef.Value.ContentId}' in session '{expectedSessionId}' failed deterministic identity verification (scope or owner mismatch).");
 
-            return new SessionContentBlobRecord(blobRef.Value, scope, owner, body, byteLen, sha256, created);
+            return new SessionContentBlobRecord(blobRef.Value, scope, owner, StrictUtf8.GetString(actualBytes), byteLen, sha256, created);
         }
         finally
         {

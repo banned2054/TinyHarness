@@ -175,6 +175,16 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
 
         var protocolIndex = _writer.PersistedProtocolIndex;
         var messageId     = _writer.FormatMessageId(protocolIndex);
+        // 空集合没有协议分片，单独记录与默认投影不同的可选字段状态。
+        if (toolCalls is null || assistantMessage.Reasoning is { Count: 0 })
+        {
+            var metadata = new System.Text.Json.Nodes.JsonObject
+            {
+                ["event"] = "assistant.collections", ["protocolIndex"] = protocolIndex,
+                ["nullToolCalls"] = toolCalls is null, ["emptyReasoning"] = assistantMessage.Reasoning is { Count: 0 }
+            };
+            facts.Add(new RecordControlEventFact("audit", metadata.ToJsonString(), _writer.NextEventId()));
+        }
         var texts         = assistantMessage.DisplayTextItems;
         var primaryKind   = texts.Count > 0 && texts[0].IsAnswer(hasTools)
             ? SessionHistoryKind.Final
@@ -914,7 +924,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         return converted;
     }
 
-    private async Task PublishHistoryItemAsync(SessionHistoryItem item, CancellationToken cancellationToken)
+    internal async Task PublishHistoryItemAsync(SessionHistoryItem item, CancellationToken cancellationToken)
     {
         if (_historyItemCommitted is null) return;
         try

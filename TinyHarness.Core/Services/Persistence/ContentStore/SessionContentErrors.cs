@@ -107,7 +107,7 @@ internal static class SessionContentErrorClassifier
     private const int Win32DiskFullHResult       = unchecked((int)0x80070070);
     private const int Win32HandleDiskFullHResult = unchecked((int)0x80070027);
 
-    internal static SessionContentErrorCategory ClassifySqliteErrorCode(int sqliteErrorCode) =>
+    internal static SessionContentErrorCategory? ClassifySqliteErrorCode(int sqliteErrorCode) =>
         sqliteErrorCode switch
         {
             3 or 23  => SessionContentErrorCategory.AccessDenied,
@@ -117,7 +117,7 @@ internal static class SessionContentErrorClassifier
             13       => SessionContentErrorCategory.DiskFull,
             19       => SessionContentErrorCategory.IdentityOrOwnershipConflict,
             10 or 14 => SessionContentErrorCategory.IoFailure,
-            _        => SessionContentErrorCategory.IoFailure
+            _        => null
         };
 
     internal static SessionContentErrorCategory ClassifyCancellation(SessionContentCancellationPhase phase) =>
@@ -129,7 +129,10 @@ internal static class SessionContentErrorClassifier
             _                                               => SessionContentErrorCategory.UncertainCommitOutcome
         };
 
-    internal static SessionContentErrorCategory ClassifyException(Exception exception, bool duringCommit = false)
+    internal static SessionContentErrorCategory ClassifyException(Exception exception, bool duringCommit = false) =>
+        TryClassifyException(exception, duringCommit) ?? SessionContentErrorCategory.IoFailure;
+
+    internal static SessionContentErrorCategory? TryClassifyException(Exception exception, bool duringCommit)
     {
         ArgumentNullException.ThrowIfNull(exception);
         if (exception is SessionContentStoreException typed)
@@ -141,7 +144,7 @@ internal static class SessionContentErrorClassifier
             {
                 case SqliteException sqliteEx :
                     var cat = ClassifySqliteErrorCode(sqliteEx.SqliteErrorCode);
-                    return duringCommit && cat == SessionContentErrorCategory.IoFailure
+                    return duringCommit && cat is null or SessionContentErrorCategory.IoFailure
                         ? SessionContentErrorCategory.UncertainCommitOutcome
                         : cat;
                 case PathTooLongException :
@@ -171,7 +174,7 @@ internal static class SessionContentErrorClassifier
 
         return duringCommit
             ? SessionContentErrorCategory.UncertainCommitOutcome
-            : SessionContentErrorCategory.IoFailure;
+            : null;
     }
 
     private static SessionContentErrorCategory ClassifySessionStoreDatabaseMessage(string? message)
