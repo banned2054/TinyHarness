@@ -13,6 +13,7 @@ using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -117,7 +118,7 @@ public sealed class ModelRequestObservationTests
     [Test]
     public async Task CancelledReasoningIsPersistedAndOldAuditStillReads()
     {
-        using var directory = new TestTempDir();
+        using var directory = await V3TestSessionStore.CreateAsync();
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var sink = new CancelReasoningSink(cancellation.Cancel);
         var identity = new SessionModelIdentity("offline", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
@@ -125,7 +126,7 @@ public sealed class ModelRequestObservationTests
         using (var host = new ChatSessionHost(directory.Root, identity, Options(), new ReasoningWaitClient(),
                                               new ToolRegistry([]), "sys", events : sink,
                                               sessionWriterFactory : sessionId =>
-                                                  new SessionStoreWriter(directory.Root, sessionId)))
+                                                  directory.CreateWriter(sessionId)))
         {
             var result = (await host.SubmitTurnAsync("go", cancellation.Token)).Result!;
             Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled));
@@ -133,7 +134,7 @@ public sealed class ModelRequestObservationTests
             id = host.Session.Id;
         }
 
-        var observations = await ReadObservationsAsync(directory.Root, id);
+        var observations = await ReadObservationsAsync(directory, id);
         var persisted    = observations.Single();
         Assert.That(persisted.Outcome, Is.EqualTo("cancelled"));
         Assert.That(persisted.Phase, Is.EqualTo(ModelRequestPhase.ReceivingReasoning));
@@ -142,7 +143,7 @@ public sealed class ModelRequestObservationTests
         Assert.That(persisted.FirstReasoningMilliseconds, Is.Not.Null);
         Assert.That(persisted.FirstTextMilliseconds, Is.Null);
         Assert.That(persisted.CachedInputTokens, Is.Null);
-        var restored = (await SessionStoreReader.ReadAsync(directory.Root, id, default))!;
+        var restored = (await directory.ReadAsync(id, default))!;
         Assert.That(SessionResume.Restore(restored, directory.Root, identity, "sys").Context.Messages.Count,
                     Is.EqualTo(2));
         var oldAudit = JsonSerializer.Deserialize("""{"runId":"old","kind":"model_usage","inputTokens":42}""",
@@ -1163,18 +1164,22 @@ public sealed class ModelRequestObservationTests
                    .Select(e => (ModelRequestProgress)e.Payload!)
                    .ToArray();
 
-    private static async Task<List<ModelRequestProgress>> ReadObservationsAsync(string directory, string id)
+    private static async Task<List<ModelRequestProgress>> ReadObservationsAsync(V3TestSessionStore directory, string id)
     {
         var observations = new List<ModelRequestProgress>();
-        foreach (var line in
-                 await File.ReadAllLinesAsync(Path.Combine(directory, id + SessionStoreWriter.LogFileSuffix)))
+        await using var connection = await directory.OpenConnectionAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT payload_json FROM session_control_event
+            WHERE session_id = $id AND event_kind = 'audit'
+            """;
+        command.Parameters.AddWithValue("$id", id);
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
         {
-            using var batch = JsonDocument.Parse(line);
-            foreach (var record in batch.RootElement.GetProperty("records").EnumerateArray())
-                if (record.GetProperty("kind").GetString() == "audit" &&
-                    record.GetProperty("payload").Deserialize(PersistenceJsonContext.Default.AuditRecord)
-                         ?.ModelRequest is { } progress)
-                    observations.Add(progress);
+            if (JsonSerializer.Deserialize(reader.GetString(0), PersistenceJsonContext.Default.AuditRecord)
+                             ?.ModelRequest is { } progress)
+                observations.Add(progress);
         }
 
         return observations;

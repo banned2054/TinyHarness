@@ -12,6 +12,7 @@ using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -188,7 +189,7 @@ public class ProjectInstructionBoundaryTests
     public async Task SameRevisionScopeDiscovery_CommitsScopesOnlyWithoutEventOrGrantReset()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         // Level2 写目标：受保护元数据（.git/nested）内的写入需要审批，同时保持指令作用域在工作区内。
         var nested = Directory.CreateDirectory(Path.Combine(workspace.Root, ".git", "nested"));
@@ -210,7 +211,7 @@ public class ProjectInstructionBoundaryTests
                                                                   new TestResourcePolicy(workspace.Root)), approver,
                                              events,
                                              sessionWriterFactory : sessionId =>
-                                                 new SessionStoreWriter(store.Root, sessionId),
+                                                 store.CreateWriter(sessionId),
                                              instructionLoader : loader, initialInstructions : initial);
 
         var run = await host.SubmitTurnAsync("write twice", CancellationToken.None);
@@ -221,7 +222,7 @@ public class ProjectInstructionBoundaryTests
         Assert.That(events.Events.Count(@event => @event.Kind == HostEventKind.ProjectInstructionsChanged),
                     Is.EqualTo(1));
 
-        var restored = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var restored = await store.ReadAsync(host.Session.Id, CancellationToken.None);
         TestAssert.NotNull(restored);
         var records = restored!.Conversation!.ProjectInstructionRecords;
         Assert.That(records.Select(record => record.Action),
@@ -233,7 +234,7 @@ public class ProjectInstructionBoundaryTests
     public async Task LoaderFailureCompletesOldToolGroupAsKnownNotStartedAndFailsRun()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         Directory.CreateDirectory(Path.Combine(workspace.Root, "nested"));
         await File.WriteAllBytesAsync(Path.Combine(workspace.Root, "nested", "AGENTS.md"),
@@ -247,7 +248,7 @@ public class ProjectInstructionBoundaryTests
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, new ToolRegistry([tool]),
                                               "sys",
                                               sessionWriterFactory : sessionId =>
-                                                  new SessionStoreWriter(store.Root, sessionId),
+                                                  store.CreateWriter(sessionId),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
@@ -261,14 +262,14 @@ public class ProjectInstructionBoundaryTests
 
         Assert.That(tool.ExecuteCount, Is.EqualTo(0));
         Assert.That(client.Requests, Is.EqualTo(1));
-        var restored = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored = await store.ReadAsync(sessionId, CancellationToken.None);
         TestAssert.NotNull(restored);
         var messages = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.Messages;
         var reason   = restored!.Turns.Single().Runs.Single().ToolCalls!.Single().NotStartedReason;
         Assert.That(reason, Does.Contain("not started").And.Contain("UTF-8"));
         var history =
-            await new SessionHistoryReader().ReadPageAsync(store.Root, sessionId, 200, null, CancellationToken.None);
-        Assert.That(history.Items.Single(item => item.Kind == "tool").NotStartedReason, Is.EqualTo(reason));
+            await store.ReadHistoryItemsAsync(sessionId);
+        Assert.That(history.Single(item => item.Kind == "tool").NotStartedReason, Is.EqualTo(reason));
         Assert.That(messages.Count(message => message is { Role: ChatRole.Assistant, ToolCalls.Count: 1 }),
                     Is.EqualTo(1));
         Assert.That(messages.Single(message => message.Role == ChatRole.Tool).Content,
@@ -343,7 +344,7 @@ public class ProjectInstructionBoundaryTests
     public async Task MultiToolRoundWithSubdirectoryAndSiblingDirectory_CompletesWithoutFalseFinalDispatchFailure()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
         workspace.WriteFile("packages/README.md", "package readme");
@@ -369,14 +370,14 @@ public class ProjectInstructionBoundaryTests
         string     sessionId;
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
             run       = await host.SubmitTurnAsync("inspect packages and docs", CancellationToken.None);
         }
 
-        var restored = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored = await store.ReadAsync(sessionId, CancellationToken.None);
         TestAssert.NotNull(restored);
         var messages = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.Messages;
 
@@ -400,7 +401,7 @@ public class ProjectInstructionBoundaryTests
     public async Task MultiToolRoundWithRealDiskEditAtFinalDispatchCheckpoint_BlocksRemainingTool()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
         workspace.WriteFile("packages/README.md", "package readme");
@@ -426,14 +427,14 @@ public class ProjectInstructionBoundaryTests
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
                                               events : events,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
             run       = await host.SubmitTurnAsync("inspect packages and docs", CancellationToken.None);
         }
 
-        var restored = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored = await store.ReadAsync(sessionId, CancellationToken.None);
         TestAssert.NotNull(restored);
         var messages = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.Messages;
 
@@ -460,7 +461,7 @@ public class ProjectInstructionBoundaryTests
     public async Task MonorepoWorkflow_RetainsScopedRulesWithoutPingPongOrEmptyDirectoryAccumulation()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
         workspace.WriteFile("packages/README.md", "package readme");
@@ -499,14 +500,14 @@ public class ProjectInstructionBoundaryTests
                                                   DefaultToolTimeoutSeconds = 30
                                               },
                                               client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
             run       = await host.SubmitTurnAsync("inspect monorepo", CancellationToken.None);
         }
 
-        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored      = await store.ReadAsync(sessionId, CancellationToken.None);
         var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
 
         Assert.Multiple(() =>
@@ -537,7 +538,7 @@ public class ProjectInstructionBoundaryTests
     public async Task ConsecutiveScopeDiscoveriesWithoutExecution_SucceedWithinDiscoveryLimit()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
         workspace.WriteFile("packages/README.md", "package readme");
@@ -555,7 +556,7 @@ public class ProjectInstructionBoundaryTests
 
         var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
         using var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                             sessionWriterFactory : id => store.CreateWriter(id),
                                              instructionLoader : loader, initialInstructions : initial);
         var run = await host.SubmitTurnAsync("explore packages then docs", CancellationToken.None);
 
@@ -577,7 +578,7 @@ public class ProjectInstructionBoundaryTests
     public async Task ConsecutiveScopeDiscoveriesExceedingLimitWithoutExecution_StopsGracefully()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         var client = new FakeChatClient();
         for (var index = 0; index <= AgentLoop.MaxDiscoveryDeferralsSinceExecution; index++)
@@ -599,7 +600,7 @@ public class ProjectInstructionBoundaryTests
                                                  DefaultToolTimeoutSeconds = 30
                                              },
                                              client, tools, "sys",
-                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                             sessionWriterFactory : id => store.CreateWriter(id),
                                              instructionLoader : loader, initialInstructions : initial);
         var run = await host.SubmitTurnAsync("keep switching scopes", CancellationToken.None);
 
@@ -616,7 +617,7 @@ public class ProjectInstructionBoundaryTests
     public async Task AgentsFileCreatedInAlreadyProbedDirectory_IsTreatedAsDiskChangeAndEnforcesStrictLimit()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         workspace.WriteFile("sub/file.txt", "content");
 
@@ -639,7 +640,7 @@ public class ProjectInstructionBoundaryTests
 
         var tools = new ToolRegistry([new ReadFileTool(workspace.Workspace)]);
         using var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                             sessionWriterFactory : id => store.CreateWriter(id),
                                              instructionLoader : loader, initialInstructions : initial);
         var run = await host.SubmitTurnAsync("read sub", CancellationToken.None);
 
@@ -656,7 +657,7 @@ public class ProjectInstructionBoundaryTests
     public async Task DeletedActiveAgentsFile_TriggersDiskChangeDeferralAndStopsTrackingRemovedDirectory()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         workspace.WriteFile("packages/AGENTS.md", "PACKAGES_RULE");
         workspace.WriteFile("packages/README.md", "package readme");
@@ -683,14 +684,14 @@ public class ProjectInstructionBoundaryTests
         string     sessionId;
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
             run       = await host.SubmitTurnAsync("read docs after packages rule deleted", CancellationToken.None);
         }
 
-        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored      = await store.ReadAsync(sessionId, CancellationToken.None);
         var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
 
         Assert.Multiple(() =>
@@ -707,7 +708,7 @@ public class ProjectInstructionBoundaryTests
     public async Task AccumulatedRulesExceedRenderBudget_CurrentTargetChainRemainsFullyVisible()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var rootRule     = "ROOT_RULE_MARKER\n"     + new string('r', 5  * 1024);
         var packagesRule = "PACKAGES_RULE_MARKER\n" + new string('p', 20 * 1024);
         var docsRule     = "DOCS_RULE_MARKER\n"     + new string('d', 20 * 1024);
@@ -731,14 +732,14 @@ public class ProjectInstructionBoundaryTests
         string     sessionId;
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
             run       = await host.SubmitTurnAsync("read packages then docs", CancellationToken.None);
         }
 
-        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored      = await store.ReadAsync(sessionId, CancellationToken.None);
         var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
         var docsPrompt    = client.RequestLog[3].Messages[1].Content;
 
@@ -759,7 +760,7 @@ public class ProjectInstructionBoundaryTests
     public async Task Accumulated64Rules_Reading65thRuleDirectoryEvictsOldestWithoutScopeTooBroad()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "R");
         var initialScopes = new List<InstructionScope>();
         for (var index = 0; index < ProjectInstructionLimits.MaxDocuments - 1; index++)
@@ -798,14 +799,14 @@ public class ProjectInstructionBoundaryTests
         string     sessionId;
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
             run       = await host.SubmitTurnAsync("read 65th scoped file", CancellationToken.None);
         }
 
-        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored      = await store.ReadAsync(sessionId, CancellationToken.None);
         var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
         var refreshed     = await loader.LoadAsync(finalSnapshot, [], CancellationToken.None);
 
@@ -828,7 +829,7 @@ public class ProjectInstructionBoundaryTests
     public async Task NewDiscoveryMovingOldRuleToReadBudgetOmission_IsNotMisclassifiedAsDiskChange()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", new string('r', 1024));
         workspace.WriteFile("pkg_a/AGENTS.md", new string('a', 1020 * 1024));
         workspace.WriteFile("pkg_a/f.txt", "a");
@@ -861,7 +862,7 @@ public class ProjectInstructionBoundaryTests
         string     sessionId;
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
@@ -869,7 +870,7 @@ public class ProjectInstructionBoundaryTests
                                                    CancellationToken.None);
         }
 
-        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored      = await store.ReadAsync(sessionId, CancellationToken.None);
         var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
         var refreshed     = await loader.LoadAsync(finalSnapshot, [], CancellationToken.None);
 
@@ -893,7 +894,7 @@ public class ProjectInstructionBoundaryTests
     public async Task NestedHistoricalRuleEviction_DoesNotReloadEvictedAncestorOnBeforeModelRefresh()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE\n" + new string('r', 5 * 1024));
         workspace.WriteFile("packages/AGENTS.md", "PACKAGES_ANCESTOR\n" + new string('p', 20 * 1024));
         workspace.WriteFile("packages/core/AGENTS.md", "CORE_CHILD\n" + new string('c', 2 * 1024));
@@ -915,14 +916,14 @@ public class ProjectInstructionBoundaryTests
         string     sessionId;
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
             run       = await host.SubmitTurnAsync("read nested core then docs", CancellationToken.None);
         }
 
-        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored      = await store.ReadAsync(sessionId, CancellationToken.None);
         var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
         var refreshed     = await loader.LoadAsync(finalSnapshot, [], CancellationToken.None);
 
@@ -942,7 +943,7 @@ public class ProjectInstructionBoundaryTests
     public async Task HistoricalOmissionDoesNotTruncateCurrentTargetBody()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "ROOT_RULE");
         workspace.WriteFile("big/AGENTS.md", new string('b', ProjectInstructionLimits.MaxDocumentBytes + 128));
         workspace.WriteFile("big/file.txt", "big");
@@ -967,7 +968,7 @@ public class ProjectInstructionBoundaryTests
         string     sessionId;
         SessionRun run;
         using (var host = new ChatSessionHost(workspace.Root, Model, Options(), client, tools, "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial))
         {
             sessionId = host.Session.Id;
@@ -975,7 +976,7 @@ public class ProjectInstructionBoundaryTests
                                                    CancellationToken.None);
         }
 
-        var restored      = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
+        var restored      = await store.ReadAsync(sessionId, CancellationToken.None);
         var finalSnapshot = SessionResume.Restore(restored!, workspace.Root, Model, "sys").Context.ProjectInstructions!;
         var actualDocsLength = ProjectInstructionRenderer.MeasureRenderedLengths(finalSnapshot.Documents, finalSnapshot.Omissions)["docs/AGENTS.md"];
 
@@ -1168,11 +1169,13 @@ public class ProjectInstructionBoundaryTests
                     Does.Contain("cancelled before this call started"));
     }
 
-    [Test]
-    public async Task CancelDuringCheckToolRoundPreflight_RecordsKnownNotStartedWithoutTriggeringInspection()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CancelDuringCheckToolRoundPreflight_RecordsKnownNotStartedWithoutTriggeringInspection(bool legacy)
     {
         using var workspace = new TestTempDir();
-        using var directory = new TestTempDir();
+        using var directory = legacy ? null : await V3TestSessionStore.CreateAsync();
+        using var journal   = legacy ? new TestTempDir() : null;
         using var cts       = new CancellationTokenSource();
         workspace.WriteFile("first.txt", "before\n");
         var editTool = new EditFileTool(workspace.Workspace);
@@ -1187,16 +1190,30 @@ public class ProjectInstructionBoundaryTests
 
         var session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Model);
         var context = new TinyHarness.Core.Services.Context.ConversationContext(Options().Context);
+        if (!legacy)
+            session.RecordModelSelection(new SessionModelSelection
+            {
+                Revision                = 1,
+                PreviousRevision        = 0,
+                SelectedUtc             = DateTimeOffset.UtcNow,
+                ReasoningMappingVersion = ReasoningEffortMappings.CurrentVersion,
+                ProjectionVersion       = SessionModelSelection.CurrentProjectionVersion,
+                Model                   = Model,
+                Context                 = Options().Context,
+                MessageBoundary         = 0
+            });
         var turn    = new SessionTurn(Guid.NewGuid().ToString("N"), "edit during preflight");
         var run     = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
         turn.AddRun(run);
         session.AddTurn(turn);
 
         string sessionId;
-        using (var writer = new SessionStoreWriter(directory.Root, session.Id))
+        using (ISessionStoreWriter writer = legacy
+                   ? new SessionStoreWriter(journal!.Root, session.Id)
+                   : directory!.CreateWriter(session.Id))
         {
-            var recorder = new SessionLogRunRecorder(writer, session.Id, turn.Id, run.Id,
-                                                     token => writer.CommitAsync(session, context, token));
+            var recorder = writer.CreateRunRecorder(session.Id, turn.Id, run.Id,
+                                                    token => writer.CommitAsync(session, context, token), null)!;
             var boundary = new CancelInCheckToolRoundBoundary(cts);
             var loop = new AgentLoop(client, new ToolRegistry([editTool]), Options(),
                                      null, null, recorder, null, context, null, boundary);
@@ -1217,11 +1234,38 @@ public class ProjectInstructionBoundaryTests
             sessionId = session.Id;
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
-                                                                        CancellationToken.None);
-        var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, "sys");
-        Assert.That(restored.NeedsInspection, Is.Null);
-        Assert.That(restored.RewoundTail, Is.True);
+        // 旧日志将未配对的尾部交给 Restore 回退，保留该读者契约。
+        if (legacy)
+        {
+            using var reopened = await SessionStoreWriter.OpenExistingAsync(journal!.Root, sessionId, null, default);
+            var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, "sys");
+            Assert.That(restored.NeedsInspection, Is.Null);
+            Assert.That(restored.RewoundTail, Is.True);
+            return;
+        }
+
+        // v3 在读快照时按完整协议边界截取。核对物理尾部仍在，模型视图仅含完整前缀。
+        using var lease = await directory!.ResumeAsync(sessionId);
+        var snapshot = await directory.ReadAsync(sessionId);
+        await using var connection = await directory.OpenConnectionAsync();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT p.protocol_index, p.role FROM protocol_message p
+            JOIN session s ON s.session_id = p.session_id
+            WHERE p.session_id = $id AND p.protocol_index >= s.complete_protocol_boundary
+            """;
+        command.Parameters.AddWithValue("$id", sessionId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.That(await reader.ReadAsync(), Is.True);
+        Assert.That(reader.GetInt32(0), Is.EqualTo(snapshot.Conversation!.Messages.Count));
+        Assert.That(reader.GetString(1), Is.EqualTo("assistant").IgnoreCase);
+        Assert.That(await reader.ReadAsync(), Is.False);
+        var resumed = SessionResume.Restore(snapshot, workspace.Root, Model, "sys");
+        Assert.That(resumed.NeedsInspection, Is.Null);
+        Assert.That(resumed.Context.Messages.Select(message => message.Role),
+                    Is.EqualTo(new[] { ChatRole.System, ChatRole.User }));
+        Assert.That(resumed.Context.Messages[^1].Content, Is.EqualTo("edit during preflight"));
+        directory.AssertNoLegacyArtifacts();
     }
 
     private sealed class CancelInCheckToolRoundBoundary(CancellationTokenSource cts) : IAgentInstructionBoundary

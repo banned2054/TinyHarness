@@ -13,6 +13,7 @@ using TinyHarness.Core.Services.Tools;
 using MicrosoftChatMessage = Microsoft.Extensions.AI.ChatMessage;
 using ChatRole = TinyHarness.Core.Models.ChatCompletions.ChatRole;
 using TextContent = Microsoft.Extensions.AI.TextContent;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -42,10 +43,10 @@ public class ModelSelectionContinuityTests
     private static readonly string WorkspaceRoot =
         Path.Combine(Path.GetTempPath(), "tinyharness-model-selection-continuity-tests");
 
-    private static ChatSessionHost NewHost(TestTempDir store, FakeChatClient client, string? credentialRoute) =>
+    private static ChatSessionHost NewHost(V3TestSessionStore store, FakeChatClient client, string? credentialRoute) =>
         new(WorkspaceRoot,
             Identity, Options(), client, new ToolRegistry([]), SystemPrompt,
-            sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+            sessionWriterFactory : id => store.CreateWriter(id),
             credentialRoute : credentialRoute);
 
     /// <summary>
@@ -53,10 +54,10 @@ public class ModelSelectionContinuityTests
     ///     <para>Reopens the log and takes over the session the way resume entries do; route reconciliation stays explicit per test.</para>
     /// </summary>
     private static async Task<ChatSessionHost> ResumeHostAsync(
-        TestTempDir store, string sessionId, FakeChatClient client)
+        V3TestSessionStore store, string sessionId, FakeChatClient client)
     {
-        var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null, CancellationToken.None);
-        var restored = SessionResume.Restore(writer.LoadedSnapshot!, WorkspaceRoot, Identity, SystemPrompt,
+        var writer = await store.ResumeAsync(sessionId);
+        var restored = SessionResume.Restore(await store.ReadAsync(sessionId), WorkspaceRoot, Identity, SystemPrompt,
                                              Options().Context);
         return new ChatSessionHost(restored.Session, restored.Context, Options(), client, new ToolRegistry([]),
                                    SystemPrompt, sessionWriter : writer);
@@ -65,7 +66,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task ChangeModel_SameRouteKeepsReasoningContinuity()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "answer one"));
         var second = new FakeChatClient();
@@ -95,7 +96,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task ChangeModel_RouteChangeWithSameModelIdentityIsolatesOldReasoning()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "answer one"));
         var second = new FakeChatClient();
@@ -121,7 +122,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task ChangeReasoningEffort_PreservesRouteAndContinuity()
     {
-        using var store  = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "answer one"));
         client.Enqueue(FakeChatClient.Text("answer two"));
@@ -144,7 +145,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task ChangeModel_TimeoutPolicyChangeAdoptsNewClientAndKeepsContinuity()
     {
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       first     = new FakeChatClient();
         first.Enqueue(FakeChatClient.Text("answer one"));
         var second = new FakeChatClient();
@@ -203,7 +204,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task Constructor_SnapshotsClientTimeoutPolicyAsInitialBinding()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var timeouts = new ModelTimeouts
         {
             StreamIdleTimeoutSeconds = 42, ResponseTimeoutSeconds = 17, ApprovalTimeoutSeconds = 61
@@ -213,7 +214,7 @@ public class ModelSelectionContinuityTests
                                                      timeouts, null);
         using var host = new ChatSessionHost(WorkspaceRoot, Identity, Options(), client, new ToolRegistry([]),
                                              SystemPrompt,
-                                             sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                             sessionWriterFactory : id => store.CreateWriter(id),
                                              credentialRoute : "work|env:WORK_KEY",
                                              modelTimeouts : client.EffectiveTimeouts);
 
@@ -232,11 +233,11 @@ public class ModelSelectionContinuityTests
     public async Task ChangeModel_FirstSelectionOnEmptySessionEstablishesResumableContext()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         string    sessionId;
         using (var host = new ChatSessionHost(workspace.Root, Identity, Options(), new FakeChatClient(),
                                               new ToolRegistry([]), SystemPrompt,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               credentialRoute : "work|env:WORK_KEY"))
         {
             sessionId = host.Session.Id;
@@ -253,9 +254,8 @@ public class ModelSelectionContinuityTests
         }
 
         // 提交后的日志必须可恢复：不再因空会话被拒绝续聊。
-        using var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null,
-                                                                      CancellationToken.None);
-        var restored = SessionResume.Restore(writer.LoadedSnapshot!, workspace.Root, Identity, SystemPrompt,
+        using var writer = await store.ResumeAsync(sessionId);
+        var restored = SessionResume.Restore(await store.ReadAsync(sessionId), workspace.Root, Identity, SystemPrompt,
                                              Options().Context);
         Assert.That(restored.Context.Messages.Count, Is.EqualTo(1));
         Assert.That(restored.Context.Messages[0].Role, Is.EqualTo(ChatRole.System));
@@ -308,7 +308,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task Resume_SameRouteKeepsReasoningContinuity()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "answer one"));
         string sessionId;
@@ -338,7 +338,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task Resume_RouteChangeWithSameIdentityIsolatesOldReasoning()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "answer one"));
         string sessionId;
@@ -369,7 +369,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task Resume_LegacyLogWithoutRouteAdoptsCurrentRouteConservatively()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "answer one"));
         string sessionId;
@@ -401,12 +401,12 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task ChangeModel_IdenticalFirstSelectionStillEstablishesAndResumes()
     {
-        using var store  = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         string    sessionId;
         using (var host = new ChatSessionHost(WorkspaceRoot, Identity, Options(), client, new ToolRegistry([]),
                                               SystemPrompt,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               credentialRoute : "work|env:WORK_KEY"))
         {
             sessionId = host.Session.Id;
@@ -420,9 +420,8 @@ public class ModelSelectionContinuityTests
             Assert.That(host.PersistenceWarning, Is.Null);
         }
 
-        var reopenedWriter = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null,
-                                                                        CancellationToken.None);
-        var restored = SessionResume.Restore(reopenedWriter.LoadedSnapshot!, WorkspaceRoot, Identity, SystemPrompt,
+        var reopenedWriter = await store.ResumeAsync(sessionId);
+        var restored = SessionResume.Restore(await store.ReadAsync(sessionId), WorkspaceRoot, Identity, SystemPrompt,
                                              Options().Context);
         using var resumed = new ChatSessionHost(restored.Session, restored.Context, Options(), new FakeChatClient(),
                                                 new ToolRegistry([]), SystemPrompt,
@@ -436,7 +435,7 @@ public class ModelSelectionContinuityTests
     [Test]
     public async Task ChangeModel_IdenticalSelectionAfterDurableSaveAddsNoRevision()
     {
-        using var store  = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "answer one"));
         using var host = NewHost(store, client, "work|env:WORK_KEY");

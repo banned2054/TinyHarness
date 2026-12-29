@@ -3,9 +3,11 @@ using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Agent;
+using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -116,7 +118,7 @@ public sealed class ModelResponseCompletionTests
     [Test]
     public async Task FailureAfterConfirmedToolSurvivesRestoreAndContinues()
     {
-        using var directory = new TestTempDir();
+        using var directory = await V3TestSessionStore.CreateAsync();
         var identity =
             new SessionModelIdentity("offline-test", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
         var model = new FakeChatClient();
@@ -128,7 +130,9 @@ public sealed class ModelResponseCompletionTests
         string sessionId;
         using (var host = new ChatSessionHost(directory.Root, identity, Options(), model, new ToolRegistry([tool]),
                                               "sys",
-                                              sessionWriterFactory : id => new SessionStoreWriter(directory.Root, id)))
+                                              permissions : new PermissionEngine(directory.Root),
+                                              approver : V3TestSessionStore.AllowAllApprover,
+                                              sessionWriterFactory : id => directory.CreateWriter(id)))
         {
             var failed = (await host.SubmitTurnAsync("go", default)).Result!;
             Assert.That(failed.Status, Is.EqualTo(AgentStatus.Failed));
@@ -138,11 +142,11 @@ public sealed class ModelResponseCompletionTests
             sessionId = host.Session.Id;
         }
 
-        var snapshot = (await SessionStoreReader.ReadAsync(directory.Root, sessionId, default))!;
+        var snapshot = (await directory.ReadAsync(sessionId, default))!;
         var restored = SessionResume.Restore(snapshot, directory.Root, identity, "sys");
         var next     = new FakeChatClient();
         next.Enqueue(FakeChatClient.Text("continued"));
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null, default))
+        using (var writer = await directory.ResumeAsync(sessionId))
         using (var host = new ChatSessionHost(restored.Session, restored.Context, Options(), next,
                                               new ToolRegistry([tool]), "sys", sessionWriter : writer))
         {
@@ -155,7 +159,7 @@ public sealed class ModelResponseCompletionTests
             Assert.That(host.PersistenceWarning, Is.Null);
         }
 
-        var final = (await SessionStoreReader.ReadAsync(directory.Root, sessionId, default))!;
+        var final = (await directory.ReadAsync(sessionId, default))!;
         Assert.That(final.Turns.SelectMany(turn => turn.Runs).Select(run => run.Status),
                     Is.EqualTo(["Failed", "Completed"]));
     }

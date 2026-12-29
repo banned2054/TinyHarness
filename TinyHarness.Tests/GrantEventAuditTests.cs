@@ -14,6 +14,7 @@ using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -157,7 +158,7 @@ public class GrantEventAuditTests
         });
     }
 
-    // ---- SessionLogStore 控制记录面 ----
+    // 保留旧日志的控制记录校验，覆盖合法事件、畸形载荷与旧读者拒绝未知种类。
 
     [Test]
     public void Store_AcceptsValidGrantEventControlRecord()
@@ -196,13 +197,13 @@ public class GrantEventAuditTests
     public async Task StoreWithGrantEventRecords_RestoresWithoutRebuildingExecutableAuthority()
     {
         using var workspace = new TestTempDir();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root,
                                       new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                                ChatApiKind.ChatCompletions));
         var context = new ConversationContext();
         context.Append(ChatMessage.System("system prompt"));
-        var writer = new SessionStoreWriter(store.Root, session.Id);
+        var writer = store.CreateWriter(session.Id);
         try
         {
             await writer.CommitControlAsync(session, context,
@@ -219,7 +220,7 @@ public class GrantEventAuditTests
                                             ], CancellationToken.None);
 
             // 新程序：接受必需记录并正常恢复；恢复不重建任何可执行授权（快照无授权状态字段可建）。
-            var snapshot = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+            var snapshot = await store.ReadAsync(session.Id, CancellationToken.None);
             Assert.That(snapshot, Is.Not.Null);
             var restored = SessionResume.Restore(snapshot!, workspace.Root, "system prompt");
             Assert.That(restored.Session.Id, Is.EqualTo(session.Id));

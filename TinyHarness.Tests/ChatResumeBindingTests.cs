@@ -10,6 +10,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -379,13 +380,13 @@ public class ChatResumeBindingTests
     [Test]
     public async Task Reopen_AfterEffortOnlyChangeUsesSavedSelectionForTheNextRequest()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.Text("first answer"));
         string sessionId;
         using (var host = new ChatSessionHost(WorkspaceRoot, Identity, StartupOptions(), first,
                                               new ToolRegistry([]), SystemPrompt,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               credentialRoute : "work|env:WORK_KEY"))
         {
             sessionId = host.Session.Id;
@@ -394,12 +395,12 @@ public class ChatResumeBindingTests
             await host.ChangeReasoningEffortAsync(ModelReasoningEffort.High, CancellationToken.None);
         }
 
-        var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null,
-                                                                CancellationToken.None);
+        var writer = await store.ResumeAsync(sessionId);
         try
         {
+            var loadedSnapshot = await store.ReadAsync(sessionId);
             // 启动形状的 Options 与保存的高强度选择不一致：直接接管被拒，正是恢复绑定要弥合的差距。
-            var stale = SessionResume.Restore(writer.LoadedSnapshot!, WorkspaceRoot, Identity, SystemPrompt,
+            var stale = SessionResume.Restore(loadedSnapshot, WorkspaceRoot, Identity, SystemPrompt,
                                               StartupOptions().Context);
             TestAssert.Throws<ArgumentException>(() =>
                                                      new ChatSessionHost(stale.Session, stale.Context, StartupOptions(),
@@ -408,14 +409,14 @@ public class ChatResumeBindingTests
                                                                          sessionWriter : writer));
 
             var outcome = await ChatResumeBinding
-                                .ResolveAsync(writer.LoadedSnapshot!, Identity, StartupOptions(), new FakeChatClient(),
+                                .ResolveAsync(loadedSnapshot, Identity, StartupOptions(), new FakeChatClient(),
                                               "work|env:WORK_KEY", _ => LoadCatalog(Catalog()),
                                               (_, _, _) => Task.FromResult<IChatCompletionClient>(new FakeChatClient()),
                                               CancellationToken.None)
                                 .ConfigureAwait(false);
             Assert.That(outcome.NeedsReselection, Is.False);
             var binding = outcome.Target!;
-            var restored = SessionResume.Restore(writer.LoadedSnapshot!, WorkspaceRoot, binding.Identity, SystemPrompt,
+            var restored = SessionResume.Restore(loadedSnapshot, WorkspaceRoot, binding.Identity, SystemPrompt,
                                                  binding.Options.Context);
             var second = new FakeChatClient();
             second.Enqueue(FakeChatClient.Text("second answer"));
@@ -439,7 +440,7 @@ public class ChatResumeBindingTests
     [Test]
     public async Task Reopen_AfterModelSwitchResolvesTargetClientAndContinues()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.Text("first answer"));
         var switchedIdentity = new SessionModelIdentity("flash", "https://one.example/v1",
@@ -447,7 +448,7 @@ public class ChatResumeBindingTests
         string sessionId;
         using (var host = new ChatSessionHost(WorkspaceRoot, Identity, StartupOptions(), first,
                                               new ToolRegistry([]), SystemPrompt,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               credentialRoute : "work|env:WORK_KEY"))
         {
             sessionId = host.Session.Id;
@@ -461,13 +462,13 @@ public class ChatResumeBindingTests
                 CancellationToken.None);
         }
 
-        var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null,
-                                                                CancellationToken.None);
+        var writer = await store.ResumeAsync(sessionId);
         try
         {
+            var loadedSnapshot = await store.ReadAsync(sessionId);
             var created = new List<string>();
             var outcome = await ChatResumeBinding
-                                .ResolveAsync(writer.LoadedSnapshot!, Identity, StartupOptions(), new FakeChatClient(),
+                                .ResolveAsync(loadedSnapshot, Identity, StartupOptions(), new FakeChatClient(),
                                               "work|env:WORK_KEY", _ => LoadCatalog(Catalog()),
                                               (profile, modelId, _) =>
                                               {
@@ -478,7 +479,7 @@ public class ChatResumeBindingTests
                                 .ConfigureAwait(false);
             Assert.That(outcome.NeedsReselection, Is.False);
             var binding = outcome.Target!;
-            var restored = SessionResume.Restore(writer.LoadedSnapshot!, WorkspaceRoot, binding.Identity, SystemPrompt,
+            var restored = SessionResume.Restore(loadedSnapshot, WorkspaceRoot, binding.Identity, SystemPrompt,
                                                  binding.Options.Context);
             var second = new FakeChatClient();
             second.Enqueue(FakeChatClient.Text("second answer"));
@@ -506,13 +507,13 @@ public class ChatResumeBindingTests
     [Test]
     public async Task Reopen_SameTripleDifferentRouteKeepsRecordedAccountWithoutNewRevision()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.Text("first answer"));
         string sessionId;
         using (var host = new ChatSessionHost(WorkspaceRoot, Identity, StartupOptions(), first,
                                               new ToolRegistry([]), SystemPrompt,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               credentialRoute : "work|env:WORK_KEY"))
         {
             sessionId = host.Session.Id;
@@ -526,14 +527,14 @@ public class ChatResumeBindingTests
                 CancellationToken.None);
         }
 
-        var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null,
-                                                                CancellationToken.None);
+        var writer = await store.ResumeAsync(sessionId);
         try
         {
+            var loadedSnapshot = await store.ReadAsync(sessionId);
             var startupClient = new FakeChatClient();
             var created       = new List<string>();
             var outcome = await ChatResumeBinding
-                                .ResolveAsync(writer.LoadedSnapshot!, Identity, StartupOptions(), startupClient,
+                                .ResolveAsync(loadedSnapshot, Identity, StartupOptions(), startupClient,
                                               "work|env:WORK_KEY",
                                               _ => LoadCatalog(Catalog(withSharedTripleProfile : true,
                                                                        sharedTripleModelId : "big")),
@@ -546,7 +547,7 @@ public class ChatResumeBindingTests
                                 .ConfigureAwait(false);
             Assert.That(outcome.NeedsReselection, Is.False);
             var binding = outcome.Target!;
-            var restored = SessionResume.Restore(writer.LoadedSnapshot!, WorkspaceRoot, binding.Identity, SystemPrompt,
+            var restored = SessionResume.Restore(loadedSnapshot, WorkspaceRoot, binding.Identity, SystemPrompt,
                                                  binding.Options.Context);
             var second = new FakeChatClient();
             second.Enqueue(FakeChatClient.Text("second answer"));
@@ -806,13 +807,13 @@ public class ChatResumeBindingTests
     [Test]
     public async Task Reopen_DeletedTargetResumesUnboundThenSelectsNewTargetWithoutTouchingOldCredentials()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync();
         var       first = new FakeChatClient();
         first.Enqueue(FakeChatClient.ReasonedText("reason one", "item_1", "opaque-one", "first answer"));
         string sessionId;
         using (var host = new ChatSessionHost(WorkspaceRoot, Identity, StartupOptions(), first,
                                               new ToolRegistry([]), SystemPrompt,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               credentialRoute : "work|env:WORK_KEY"))
         {
             sessionId = host.Session.Id;
@@ -820,10 +821,10 @@ public class ChatResumeBindingTests
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), run.Result.Error);
         }
 
-        var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null,
-                                                                CancellationToken.None);
+        var writer = await store.ResumeAsync(sessionId);
         try
         {
+            var loadedSnapshot = await store.ReadAsync(sessionId);
             // A（big）连同其 profile 被彻底删除，目录只剩另一 profile 下的 B（flash）。
             var bOnly = new UserConfig
             {
@@ -852,7 +853,7 @@ public class ChatResumeBindingTests
             var startupSpare = new SessionModelIdentity("flash", "https://spare.example/v1",
                                                         ChatApiKind.ChatCompletions);
             var outcome = await ChatResumeBinding
-                                .ResolveAsync(writer.LoadedSnapshot!, startupSpare, StartupOptions(),
+                                .ResolveAsync(loadedSnapshot, startupSpare, StartupOptions(),
                                               new FakeChatClient(), "spare|env:SPARE_KEY", _ => LoadCatalog(bOnly),
                                               (profile, modelId, _) =>
                                               {
@@ -866,7 +867,7 @@ public class ChatResumeBindingTests
             Assert.That(factoryCalls, Is.Empty, "the deleted target's credentials and client factory must never be touched");
 
             // 历史事实仍可完整恢复；未绑定宿主接管历史与写入端，不伪造旧客户端，发送被拒绝。
-            var restored = SessionResume.Restore(writer.LoadedSnapshot!, WorkspaceRoot, SystemPrompt);
+            var restored = SessionResume.Restore(loadedSnapshot, WorkspaceRoot, SystemPrompt);
             Assert.That(restored.Session.Turns, Has.Count.EqualTo(1));
             using var resumed = new ChatSessionHost(restored.Session, restored.Context, StartupOptions(),
                                                     modelClient : null, new ToolRegistry([]), SystemPrompt,

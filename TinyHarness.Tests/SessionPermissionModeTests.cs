@@ -15,6 +15,7 @@ using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using TinyHarness.Core.Services.Context;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -96,13 +97,13 @@ public class SessionPermissionModeTests
     public async Task SelectionCommitsWithoutTurnAndSurvivesReopen()
     {
         using var root   = new TestTempDir();
-        using var store  = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       engine = new PermissionEngine(root.Root, resourcePolicy : new TestResourcePolicy(root.Root));
         var       model  = new AnswerModel();
-        using var host   = Host(root.Root, model, engine, id => new SessionStoreWriter(store.Root, id));
+        using var host   = Host(root.Root, model, engine, id => store.CreateWriter(id));
         await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval);
         await host.ChangeApprovalModeAsync(SessionApprovalMode.AIAutoReview);
-        var snapshot = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var snapshot = await store.ReadAsync(host.Session.Id, CancellationToken.None);
         Assert.Multiple(() =>
         {
             Assert.That(snapshot!.PermissionSelectionV2!.ApprovalMode, Is.EqualTo(SessionApprovalMode.AIAutoReview));
@@ -114,7 +115,7 @@ public class SessionPermissionModeTests
         Assert.That(restored.Session.PermissionSelectionV2, Is.EqualTo(snapshot!.PermissionSelectionV2));
         var revision = snapshot.CommitSequence;
         await host.ChangeApprovalModeAsync(SessionApprovalMode.AIAutoReview);
-        Assert.That((await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None))!
+        Assert.That((await store.ReadAsync(host.Session.Id, CancellationToken.None))!
                    .CommitSequence,
                     Is.EqualTo(revision), "相同模式不重复追加修订。");
     }
@@ -123,18 +124,18 @@ public class SessionPermissionModeTests
     public async Task FailedCommitDoesNotInstallNewMode()
     {
         using var root   = new TestTempDir();
-        using var store  = new TestTempDir();
+        using var store  = await V3TestSessionStore.CreateAsync();
         var       fail   = false;
         var       engine = new PermissionEngine(root.Root, resourcePolicy : new TestResourcePolicy(root.Root));
-        using var host = Host(root.Root, new AnswerModel(), engine,
-                              id => new SessionStoreWriter(store.Root, id)
-                              {
-                                  InjectWriteFault = (_, phase) =>
-                                  {
-                                      if (fail && phase == "before-write")
-                                          throw new IOException("injected permission save failure");
-                                  }
-                              });
+        using var host = Host(root.Root, new AnswerModel(), engine, id =>
+        {
+            var writer = store.CreateRawWriter(id);
+            writer.BeforeCommitFaultHook = (_, _) =>
+            {
+                if (fail) throw new IOException("injected permission save failure");
+            };
+            return writer;
+        });
         await host.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval);
         fail = true;
         await Assert.CatchAsync(async () =>

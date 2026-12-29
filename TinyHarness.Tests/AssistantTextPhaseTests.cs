@@ -5,9 +5,11 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Agent;
 using TinyHarness.Core.Services.ChatCompletions;
+using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -16,7 +18,7 @@ public sealed class AssistantTextPhaseTests
     [Test]
     public async Task OneResponseSeparatesCommentaryAndAnswersInHistoryAndResult()
     {
-        using var directory = new TestTempDir();
+        using var directory = await V3TestSessionStore.CreateAsync();
         var       model     = new FakeChatClient();
         model.Enqueue(TextItems(new AssistantTextItem("checking", "msg_1", "commentary"),
                                 new AssistantTextItem("first finding; ", "msg_2", "partial_answer"),
@@ -26,7 +28,7 @@ public sealed class AssistantTextPhaseTests
                                              new SessionModelIdentity("test", "https://example.invalid/v1",
                                                                       ChatApiKind.Responses),
                                              Options(), model, new ToolRegistry([]), "sys", events : sink,
-                                             sessionWriterFactory : id => new SessionStoreWriter(directory.Root, id));
+                                             sessionWriterFactory : id => directory.CreateWriter(id));
 
         var result = (await host.SubmitTurnAsync("question", default)).Result!;
 
@@ -34,8 +36,8 @@ public sealed class AssistantTextPhaseTests
         Assert.That(result.FinalMessage, Is.EqualTo("first finding; conclusion"));
         Assert.That(host.PersistenceWarning, Is.Null);
         var history =
-            await new SessionHistoryReader().ReadPageAsync(directory.Root, host.Session.Id, 200, null, default);
-        var assistant = history.Items.Where(item => item.Kind != SessionHistoryKind.User).ToArray();
+            await directory.ReadHistoryItemsAsync(host.Session.Id);
+        var assistant = history.Where(item => item.Kind != SessionHistoryKind.User).ToArray();
         Assert.That(assistant.Select(item => item.Kind), Is.EqualTo(["process", "final", "final"]));
         Assert.That(assistant.Select(item => item.Text), Is.EqualTo(["checking", "first finding; ", "conclusion"]));
         Assert.That(string.Concat(sink.Events.Where(item => item.Kind == HostEventKind.AssistantTextDelta)
@@ -49,7 +51,7 @@ public sealed class AssistantTextPhaseTests
     [TestCase(null, false)]
     public async Task ExplicitPhaseOverridesToolCallInference(string? phase, bool isAnswer)
     {
-        using var directory = new TestTempDir();
+        using var directory = await V3TestSessionStore.CreateAsync();
         var       model     = new FakeChatClient();
         var       events    = TextItems(new AssistantTextItem("first", "msg_1", phase)).ToList();
         events.RemoveAt(events.Count - 1);
@@ -60,15 +62,17 @@ public sealed class AssistantTextPhaseTests
                                              new SessionModelIdentity("test", "https://example.invalid/v1",
                                                                       ChatApiKind.Responses),
                                              Options(), model, new ToolRegistry([new FakeTool("probe")]), "sys",
-                                             sessionWriterFactory : id => new SessionStoreWriter(directory.Root, id));
+                                             permissions : new PermissionEngine(directory.Root),
+                                             approver : V3TestSessionStore.AllowAllApprover,
+                                             sessionWriterFactory : id => directory.CreateWriter(id));
 
         var result = (await host.SubmitTurnAsync("question", default)).Result!;
 
         Assert.That(result.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(result.ToolExecutions, Is.EqualTo(1));
         var history =
-            await new SessionHistoryReader().ReadPageAsync(directory.Root, host.Session.Id, 200, null, default);
-        var first = history.Items.Single(item => item.Text == "first");
+            await directory.ReadHistoryItemsAsync(host.Session.Id);
+        var first = history.Single(item => item.Text == "first");
         Assert.That(first.Kind, Is.EqualTo(isAnswer ? SessionHistoryKind.Final : SessionHistoryKind.Process));
     }
 

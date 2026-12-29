@@ -14,6 +14,7 @@ using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.ProjectInstructions;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -58,7 +59,7 @@ public class WorkspacePromptTests
     public async Task Chat_RoundTripKeepsCurrentPromptAndSeparatelySourcedProjectRules()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         workspace.WriteFile("AGENTS.md", "PROJECT_RULE_FOR_PROMPT_TEST");
         workspace.WriteFile("sample.txt", "file evidence");
         const string prompt = WorkspacePrompts.Current;
@@ -75,7 +76,7 @@ public class WorkspacePromptTests
                    var initial = await loader.LoadAsync(null, [], token);
                    return new ChatSessionHost(workspace.Root, Identity, Options(), client, tools, prompt,
                                               new PermissionEngine(workspace.Root, resourcePolicy : new TestResourcePolicy(workspace.Root)),
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               instructionLoader : loader, initialInstructions : initial);
                }, new StringReader("只分析，不修改。\n继续讨论。\n"), new StringWriter(), cancellation))
         {
@@ -92,9 +93,8 @@ public class WorkspacePromptTests
             Assert.That(request.Messages[0].Content, Does.Not.Contain("PROJECT_RULE_FOR_PROMPT_TEST"));
         }
 
-        using var writer = await SessionStoreWriter.OpenExistingAsync(store.Root, sessionId, null,
-                                                                      CancellationToken.None);
-        var snapshot = writer.LoadedSnapshot!;
+        using var writer = await store.ResumeAsync(sessionId);
+        var snapshot = await store.ReadAsync(sessionId);
         Assert.That(snapshot.Conversation!.Messages[0].Content, Is.EqualTo(prompt));
         var canonical     = snapshot.Conversation.Messages.ToArray();
         var restored      = SessionResume.Restore(snapshot, workspace.Root, Identity, prompt, new ContextOptions());

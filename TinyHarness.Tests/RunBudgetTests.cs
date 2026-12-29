@@ -15,6 +15,7 @@ using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -319,7 +320,7 @@ public class RunBudgetTests
     [TestCase(2_100_000)]
     public async Task Journal_RestoresBudgetWithoutCallingModelAgain(int inputTokens)
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"m15-budget-{Guid.NewGuid():N}");
+        using var directory = await V3TestSessionStore.CreateAsync();
         var model     = new FakeChatClient();
         model.Enqueue(FakeChatClient.TextWithUsage(inputTokens, 20, "done"));
         string            id;
@@ -329,14 +330,14 @@ public class RunBudgetTests
                                                                        ChatApiKind.ChatCompletions), Options(),
                                               model, new ToolRegistry([]), "sys",
                                               sessionWriterFactory : sessionId =>
-                                                  new SessionStoreWriter(directory, sessionId)))
+                                                  directory.CreateWriter(sessionId)))
         {
             expected = (await host.SubmitTurnAsync("go", default)).Result!.Budget!;
             id       = host.Session.Id;
             Assert.That(host.PersistenceWarning, Is.Null);
         }
 
-        var snapshot = (await SessionStoreReader.ReadAsync(directory, id, default))!;
+        var snapshot = (await directory.ReadAsync(id, default))!;
         Assert.That(snapshot.Turns.Single().Runs.Single().Budget, Is.EqualTo(expected));
         var restored = SessionResume.Restore(snapshot, Path.GetTempPath(), snapshot.Model!, "sys");
         Assert.That(restored.Session.Turns.Single().Runs.Single().Result!.Budget, Is.EqualTo(expected));

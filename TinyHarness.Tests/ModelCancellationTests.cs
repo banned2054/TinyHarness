@@ -8,6 +8,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -77,10 +78,10 @@ public class ModelCancellationTests
     public async Task Session_ModelCancellation_CommitsFailureAndAllowsNextTurn()
     {
         using var workspace = new TestTempDir();
-        using var store     = new TestTempDir();
+        using var store     = await V3TestSessionStore.CreateAsync();
         var       client    = InterruptedClient(new TaskCanceledException(TimeoutMessage), true);
         client.Enqueue(FakeChatClient.Text("Recovered answer."));
-        using var host = CreateHost(client, workspace.Root, id => new SessionStoreWriter(store.Root, id));
+        using var host = CreateHost(client, workspace.Root, id => store.CreateWriter(id));
 
         var failed = await host.SubmitTurnAsync("first", CancellationToken.None);
 
@@ -89,7 +90,7 @@ public class ModelCancellationTests
         Assert.That(failed.Result.Steps, Is.EqualTo(1));
         Assert.That(host.InspectionPending, Is.False);
         Assert.That(host.PersistenceWarning, Is.Null);
-        var saved    = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var saved    = await store.ReadAsync(host.Session.Id, CancellationToken.None);
         var savedRun = saved!.Turns.Single().Runs.Single();
         Assert.That(savedRun.Status, Is.EqualTo(nameof(AgentStatus.Failed)));
         Assert.That(savedRun.Error, Is.EqualTo(TimeoutMessage));
@@ -101,7 +102,7 @@ public class ModelCancellationTests
         Assert.That(recovered.Result.FinalMessage, Is.EqualTo("Recovered answer."));
         Assert.That(client.Requests, Is.EqualTo(2));
         TestAssert.DoesNotContainAny(message => message.Role == ChatRole.Assistant, client.RequestLog[1].Messages);
-        var continued = await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, CancellationToken.None);
+        var continued = await store.ReadAsync(host.Session.Id, CancellationToken.None);
         Assert.That(continued!.Turns.Select(turn => turn.Runs.Single().Status),
                     Is.EqualTo([nameof(AgentStatus.Failed), nameof(AgentStatus.Completed)]));
     }

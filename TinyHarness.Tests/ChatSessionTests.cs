@@ -11,6 +11,7 @@ using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -356,7 +357,7 @@ public class ChatSessionTests
     public async Task AcknowledgeInspection_ClearsTheBlockAndPersistsTheAcknowledgement()
     {
         using var ws     = new TestTempDir();
-        using var dir    = new TestTempDir();
+        using var dir    = await V3TestSessionStore.CreateAsync();
         var       client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("slow", "{}"));
         var       tool   = new GateTool();
@@ -371,7 +372,7 @@ public class ChatSessionTests
                                        SystemPrompt,
                                        engine,
                                        new InlineApprover(ApprovalResolution.Granted(GrantScope.SingleOperation)),
-                                       sessionWriterFactory : id => new SessionStoreWriter(dir.Root, id));
+                                       sessionWriterFactory : id => dir.CreateWriter(id));
 
         var first = host.SubmitTurnAsync("go", cts.Token);
         await tool.WaitStartedAsync(new CancellationTokenSource(TimeSpan.FromSeconds(10)).Token);
@@ -386,7 +387,7 @@ public class ChatSessionTests
         Assert.That(host.InspectionPending, Is.False);
         Assert.That(engine.NonReadOnlyBlockReason, Is.Null);
 
-        var snapshot = await SessionStoreReader.ReadAsync(dir.Root, host.Session.Id, CancellationToken.None);
+        var snapshot = await dir.ReadAsync(host.Session.Id, CancellationToken.None);
         TestAssert.NotNull(snapshot);
         TestAssert.NotNull(snapshot!.InspectionAcknowledgedUtc);
         var storedRun = snapshot.Turns.Single().Runs.Single();
@@ -404,7 +405,7 @@ public class ChatSessionTests
     public async Task SubmitTurn_PreservesLocalExecutionRecords()
     {
         using var    ws     = new TestTempDir();
-        using var    dir    = new TestTempDir();
+        using var    dir    = await V3TestSessionStore.CreateAsync();
         const string secret = "sk-test-secret-value";
         var          client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("slow", "{}"));
@@ -417,15 +418,17 @@ public class ChatSessionTests
                                        client,
                                        new ToolRegistry([tool]),
                                        SystemPrompt,
+                                       permissions : new PermissionEngine(ws.Root),
+                                       approver : V3TestSessionStore.AllowAllApprover,
                                        sessionWriterFactory : id =>
-            new SessionStoreWriter(dir.Root, id,
+            dir.CreateWriter(id,
                                    new Dictionary<string, string>(StringComparer.Ordinal)
                                        { ["MY_API_KEY"] = secret }));
 
         var run = await host.SubmitTurnAsync($"use {secret}", CancellationToken.None);
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
 
-        var snapshot = await SessionStoreReader.ReadAsync(dir.Root, host.Session.Id, CancellationToken.None);
+        var snapshot = await dir.ReadAsync(host.Session.Id, CancellationToken.None);
         var stored   = TestAssert.Single(snapshot!.Turns.Single().Runs.Single().ToolCalls!);
         // 本地执行事实与协议历史都保留原文。
         Assert.That(stored.Summary, Is.EqualTo($"patch({secret})"));
@@ -436,9 +439,8 @@ public class ChatSessionTests
                             StringComparison.Ordinal);
 
         host.Dispose();
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, host.Session.Id, null,
-                                                                        CancellationToken.None);
-        var restoration = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root,
+        using var reopened = await dir.ResumeAsync(host.Session.Id);
+        var restoration = SessionResume.Restore(await dir.ReadAsync(host.Session.Id), ws.Root,
                                                 new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                                          ChatApiKind.ChatCompletions),
                                                 SystemPrompt);
