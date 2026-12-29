@@ -11,6 +11,7 @@ using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -26,7 +27,7 @@ public sealed partial class MultimodalVisionModelTests
     [TestCase("assistant", "quoted-list-continuation")]
     public async Task ImageTextInDecodedToolArgumentsRejectsTheWholeModelBatch(string field, string kind)
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var main = new VisionReceiver();
         using var vision = new VisionReceiver();
@@ -53,7 +54,7 @@ public sealed partial class MultimodalVisionModelTests
         string id;
         using (var host = new ChatSessionHost(workspace.Root, MainIdentity, Options(), model, new ToolRegistry([probe]),
                    SystemText, permissions: new PermissionEngine(workspace.Root),
-                   sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId)))
+                   sessionWriterFactory: sessionId => store.CreateWriter(sessionId)))
         {
             id = host.Session.Id;
             host.CreateImageClientForTests = vision.CreateClient;
@@ -67,9 +68,9 @@ public sealed partial class MultimodalVisionModelTests
         Assert.That(vision.Requests, Is.Empty);
         Assert.That(approvals, Is.Zero);
         Assert.That(probe.Executions, Is.Zero);
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
+        var saved = await store.ReadAsync(id, Token);
         Assert.That(saved.Conversation!.Messages.All(message => message.ToolCalls is null), Is.True);
-        Assert.That(await ReadObservationJournalAsync(store.Root, id), Does.Not.Contain(payload[1..]));
+        Assert.That(string.Join("\n", await store.ReadRowsAsync(id, Token)), Does.Not.Contain(payload[1..]));
     }
 
     [Test]
@@ -110,7 +111,7 @@ public sealed partial class MultimodalVisionModelTests
     [TestCase(ImageAssistanceTiming.PreRead)]
     public async Task SourceExcerptCannotSendUnselectedPixelsAsText(ImageAssistanceTiming timing)
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         var other = CreateImages();
@@ -129,7 +130,7 @@ public sealed partial class MultimodalVisionModelTests
         Assert.That(run.Result?.Status, Is.EqualTo(timing == ImageAssistanceTiming.OnDemand ? AgentStatus.Completed : AgentStatus.Failed));
         Assert.That(vision.Requests, Is.Empty);
         Assert.That(approvals, Is.Zero);
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, Token))!;
+        var saved = await store.ReadAsync(host.Session.Id, Token);
         var withheld = saved.ImageObservations.Last();
         Assert.That(withheld.Status, Is.EqualTo(ImageObservationStatus.NotDispatched));
         Assert.That(withheld.SourceText, Is.Empty);
@@ -143,7 +144,7 @@ public sealed partial class MultimodalVisionModelTests
     public async Task ReopenedObservationCannotSendNewlyRegisteredCredential(ImageAssistanceTiming timing, ChatApiKind api)
     {
         const string key = "newly-protected+synthetic-observation";
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         using var resumedReceiver = new VisionReceiver();
@@ -158,7 +159,7 @@ public sealed partial class MultimodalVisionModelTests
         string id;
         using (var host = new ChatSessionHost(workspace.Root, identity, Options(), primary, new ToolRegistry([]), SystemText,
                    permissions: new PermissionEngine(workspace.Root),
-                   sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId)))
+                   sessionWriterFactory: sessionId => store.CreateWriter(sessionId)))
         {
             id = host.Session.Id;
             host.CreateImageClientForTests = vision.CreateClient;
@@ -167,8 +168,8 @@ public sealed partial class MultimodalVisionModelTests
             Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed), run.Result?.Error);
         }
 
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
-        var originalJournal = await ReadObservationJournalAsync(store.Root, id);
+        var saved = await store.ReadAsync(id, Token);
+        var originalJournal = await store.ReadRowsAsync(id, Token);
         Assert.That(saved.ImageObservations.Last().Output, Does.Contain(key));
         var restored = SessionResume.Restore(saved, workspace.Root, identity, SystemText);
         resumedReceiver.EnqueueRaw(api == ChatApiKind.Responses
@@ -178,7 +179,7 @@ public sealed partial class MultimodalVisionModelTests
                                                                               new UserProfileModel { Id = MainModel });
         using (var resumed = new ChatSessionHost(restored.Session, restored.Context, Options(), model,
                    new ToolRegistry([]), SystemText, new PermissionEngine(workspace.Root),
-                   sessionWriter: await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, Token),
+                   sessionWriter: await store.ResumeAsync(id, null, Token),
                    knownSecrets: new Dictionary<string, string> { ["now-protected"] = key }))
         {
             var run = await resumed.SubmitTurnAsync("continue with plain text", Token);
@@ -195,15 +196,15 @@ public sealed partial class MultimodalVisionModelTests
                             .And.Not.Contain("newly-protected").And.Not.Contain("Auxiliary image observation"));
             }
         }
-        var journal = await ReadObservationJournalAsync(store.Root, id);
-        Assert.That(journal[originalJournal.Length..], Does.Not.Contain("newly-protected"));
+        var journal = await store.ReadRowsAsync(id, Token);
+        Assert.That(string.Join("\n", journal.Except(originalJournal)), Does.Not.Contain("newly-protected"));
         Assert.That(vision.Requests, Has.Count.EqualTo(1));
     }
 
     [Test]
     public async Task ConflictingLocalToolRemainsAvailableAndImageAdmissionFailsBeforeSaving()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         var main = new FakeChatClient();

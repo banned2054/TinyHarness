@@ -8,6 +8,7 @@ using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -23,7 +24,7 @@ public sealed partial class MultimodalVisionModelTests
     {
         const string url = "https://image.invalid/mm4-synthetic-render?asset=7";
         const string callId = "duplicate-call";
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var main = new VisionReceiver();
         using var vision = new VisionReceiver();
@@ -46,7 +47,7 @@ public sealed partial class MultimodalVisionModelTests
         var identity = new SessionModelIdentity(MainModel, main.BaseUrl, api);
         using var host = new ChatSessionHost(workspace.Root, identity, Options(), model, new ToolRegistry([]), SystemText,
                                              permissions: new PermissionEngine(workspace.Root),
-                                             sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId));
+                                             sessionWriterFactory: sessionId => store.CreateWriter(sessionId));
         var approvals = 0;
         host.CreateImageClientForTests = vision.CreateClient;
         host.ConfigureImageAssistance(Config(vision.BaseUrl, api), (_, _) => Task.FromResult(++approvals > 0),
@@ -58,7 +59,7 @@ public sealed partial class MultimodalVisionModelTests
         Assert.That(vision.Requests, Has.Count.EqualTo(1));
         Assert.That(main.Requests, Has.Count.EqualTo(2));
         Assert.That(main.Requests.Last(), Does.Not.Contain("data:image/"));
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, host.Session.Id, Token))!;
+        var saved = await store.ReadAsync(host.Session.Id, Token);
         var completed = saved.ImageObservations.Last();
         Assert.That(completed.Status, Is.EqualTo(ImageObservationStatus.Completed));
         Assert.That(completed.Output, Is.EqualTo(observation));

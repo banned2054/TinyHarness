@@ -19,6 +19,7 @@ using TinyHarness.Core.Services.Runtime.WindowsSandbox;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using TinyHarness.RuntimeTempSlotTestHost;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -704,7 +705,7 @@ public class McpSessionIntegrationTests
         using var http = new HttpClient(wire);
         using var model = CredentialWireClient(http, api);
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         fixture.AddServer("https://reference.invalid/mcp", "reference", "search");
         fixture.AddServer(new McpServerSettings
         {
@@ -724,7 +725,7 @@ public class McpSessionIntegrationTests
         string id;
         using (var host = new ChatSessionHost(fixture.Workspace.Root, Identity(api), Options(), model, new ToolRegistry([]),
                                               "sys", fixture.Engine, approver, knownSecrets: knownSecrets, mcpTools: provider,
-                                              sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId)))
+                                              sessionWriterFactory: sessionId => store.CreateWriter(sessionId)))
         {
             id = host.Session.Id;
             var rejected = (await host.SubmitTurnAsync("look up a test value", deadline.Token)).Result!;
@@ -740,14 +741,14 @@ public class McpSessionIntegrationTests
             Assert.That(host.PersistenceWarning, Is.Null);
         }
 
-        var journal = await File.ReadAllTextAsync(Path.Combine(store.Root, id + SessionStoreWriter.LogFileSuffix), deadline.Token);
+        var journal = string.Join("\n", await store.ReadRowsAsync(id, deadline.Token));
         var catalogRequests = exchanges.Where(exchange => exchange.Host == "catalog.invalid").ToArray();
         Assert.Multiple(() =>
         {
             Assert.That(wire.Requests, Has.Count.EqualTo(2));
             Assert.That(wire.Requests[0], Does.Contain(ToolName));
             Assert.That(wire.Requests[1], Does.Not.Contain(protectedValue).And.Not.Contain(escapedValue).And.Not.Contain("call_mcp_1"));
-            Assert.That(journal, Does.Contain("model_usage").And.Not.Contain(protectedValue).And.Not.Contain(escapedValue)
+            Assert.That(journal, Does.Contain("model_request|").And.Not.Contain(protectedValue).And.Not.Contain(escapedValue)
                                      .And.Not.Contain("call_mcp_1"));
             Assert.That(catalogRequests.Select(exchange => exchange.Method), Does.Contain("tools/list"));
             Assert.That(catalogRequests.Select(exchange => exchange.Authorization), Is.All.EqualTo("Bearer " + bearer));
@@ -872,7 +873,7 @@ public class McpSessionIntegrationTests
         const string protectedValue = "late-registered-key-test-value";
         const string arguments = """{"query":"prefix \u006cate-registered-key-test-value suffix"}""";
         using var fixture = new McpProviderFixture();
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = deadline.Token;
         var server = fixture.AddServer("https://reference.invalid/mcp", "reference", "search");
@@ -891,7 +892,7 @@ public class McpSessionIntegrationTests
         using (var model = CredentialWireClient(initialHttp, api))
         using (var host = new ChatSessionHost(fixture.Workspace.Root, Identity(api), Options(), model, initialTools,
                                               systemPrompt, fixture.Engine, approver, ownsModelClient : false,
-                                              sessionWriterFactory : id => new SessionStoreWriter(store.Root, id),
+                                              sessionWriterFactory : id => store.CreateWriter(id),
                                               mcpTools : provider))
         {
             sessionId = host.Session.Id;
@@ -902,7 +903,7 @@ public class McpSessionIntegrationTests
             Assert.That(initialWire.Requests, Has.Count.EqualTo(2));
         }
 
-        var snapshot = (await SessionStoreReader.ReadAsync(store.Root, sessionId, token))!;
+        var snapshot = await store.ReadAsync(sessionId, token);
         var original = snapshot.Turns.Single().Runs.Single().ToolCalls!.Single();
         Assert.That(original.Capability, Is.EqualTo(scenario == "ordinary" ? $"test.{ToolName}" : ToolCapabilities.McpCall));
         if (scenario == "legacy")

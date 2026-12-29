@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Text;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Services.Permissions;
@@ -176,6 +177,45 @@ internal sealed class V3TestSessionStore : IDisposable
     /// </summary>
     internal Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken = default) =>
         Database.OpenVerifiedV3ConnectionAsync(cancellationToken);
+
+    /// <summary>
+    ///     <para>读取会话各表的原始字段，供泄露检查与续聊前后逐行比较。</para>
+    ///     <para>Reads raw session fields across tables for leak checks and row comparisons after resume.</para>
+    /// </summary>
+    internal async Task<List<string>> ReadRowsAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        AssertNoLegacyArtifacts();
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT m.name FROM sqlite_schema m
+            WHERE m.type = 'table' AND EXISTS (
+                SELECT 1 FROM pragma_table_info(m.name) WHERE name = 'session_id')
+            """;
+        var tables = new List<string>();
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) tables.Add(reader.GetString(0));
+
+        var rows = new List<string>();
+        command.Parameters.AddWithValue("$id", sessionId);
+        foreach (var table in tables)
+        {
+            command.CommandText = $"SELECT * FROM \"{table.Replace("\"", "\"\"")}\" WHERE session_id = $id";
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            var fields = new object[reader.FieldCount];
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                reader.GetValues(fields);
+                for (var i = 0; i < fields.Length; i++)
+                    if (fields[i] is byte[] bytes)
+                        fields[i] = $"blob:{Convert.ToHexString(bytes)}:{Encoding.UTF8.GetString(bytes)}";
+                rows.Add(table + "|" + string.Join("|", fields));
+            }
+        }
+
+        Assert.That(rows, Has.Some.StartsWith("session|"));
+        return rows;
+    }
 
     /// <summary>
     ///     <para>断言测试存储目录树中不存在任何旧 JSONL、旧快照或独立索引文件。</para>

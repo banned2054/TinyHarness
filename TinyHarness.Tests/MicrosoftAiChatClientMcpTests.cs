@@ -10,6 +10,7 @@ using TinyHarness.Core.Services.McpClient;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -161,7 +162,7 @@ public class MicrosoftAiChatClientMcpTests
         using var http = new HttpClient(model);
         using var fixture = new McpProviderFixture { Limits = limits };
         fixture.AddServer(McpEndpoint, "reference", "search");
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken);
         using var client = CreateModel(http, api);
         var approver = new McpApprover();
         var local = new FakeTool(LocalToolName);
@@ -169,16 +170,16 @@ public class MicrosoftAiChatClientMcpTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
         SessionRun run;
-        string journalPath;
+        string sessionId;
         string? persistenceWarning;
-        using (var host = CreateHost(api, mcp, fixture, client, approver, local, context, storeRoot: store.Root))
+        using (var host = CreateHost(api, mcp, fixture, client, approver, local, context, store: store))
         {
             run = await host.SubmitTurnAsync("search", deadline.Token);
-            journalPath = Path.Combine(store.Root, host.Session.Id + SessionStoreWriter.LogFileSuffix);
+            sessionId = host.Session.Id;
             persistenceWarning = host.PersistenceWarning;
         }
 
-        var journal = await File.ReadAllTextAsync(journalPath, deadline.Token);
+        var journal = string.Join("\n", await store!.ReadRowsAsync(sessionId, deadline.Token));
         Assert.Multiple(() =>
         {
             Assert.That(mcp.Methods, Does.Contain("tools/list"));
@@ -189,7 +190,7 @@ public class MicrosoftAiChatClientMcpTests
             Assert.That(approver.Requests, Is.Empty);
             Assert.That(local.ExecuteCount, Is.Zero);
             Assert.That(mcp.ToolsCalls, Is.Empty);
-            Assert.That(journal, Does.Contain("model_usage"));
+            Assert.That(journal, Does.Contain("model_request|"));
             Assert.That(journal, Does.Not.Contain(marker).And.Not.Contain(LocalCallId));
             Assert.That(persistenceWarning, Is.Null);
         });
@@ -230,15 +231,15 @@ public class MicrosoftAiChatClientMcpTests
         };
         var local = new FakeTool(LocalToolName);
         var context = new ConversationContext();
-        using var store = rewrittenItemId ? new TestTempDir() : null;
+        using var store = rewrittenItemId ? await V3TestSessionStore.CreateAsync(TestContext.CurrentContext.CancellationToken) : null;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
         SessionRun run;
-        string? journalPath;
-        using (var host = CreateHost(api, mcp, fixture, client, approver, local, context, storeRoot: store?.Root))
+        string? sessionId;
+        using (var host = CreateHost(api, mcp, fixture, client, approver, local, context, store: store))
         {
             run = await host.SubmitTurnAsync("search", deadline.Token);
-            journalPath = store is null ? null : Path.Combine(store.Root, host.Session.Id + SessionStoreWriter.LogFileSuffix);
+            sessionId = store is null ? null : host.Session.Id;
         }
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed), run.Result.Error);
@@ -275,15 +276,15 @@ public class MicrosoftAiChatClientMcpTests
             Assert.That(byCallId[LocalCallId]!.ToJsonString(), Does.Contain($"{LocalToolName} ok"));
         });
 
-        if (journalPath is not null)
+        if (sessionId is not null)
         {
             var streamedCall = context.Messages.SelectMany(message => message.ToolCalls ?? [])
                                       .Single(toolCall => toolCall.Id == CallId);
-            var journal = await File.ReadAllTextAsync(journalPath, deadline.Token);
+            var journal = string.Join("\n", await store!.ReadRowsAsync(sessionId, deadline.Token));
             Assert.That(streamedCall.ArgumentsJson, Is.EqualTo(arguments));
             Assert.That(run.Result.InputTokens, Is.EqualTo(ReportedInput));
             Assert.That(run.Result.OutputTokens, Is.EqualTo(ReportedOutput));
-            Assert.That(journal, Does.Contain(CallId).And.Contain("model_usage").And.Not.Contain(RewrittenItemId));
+            Assert.That(journal, Does.Contain(CallId).And.Contain("model_request|").And.Not.Contain(RewrittenItemId));
         }
     }
 
@@ -462,7 +463,7 @@ public class MicrosoftAiChatClientMcpTests
 
     private static ChatSessionHost CreateHost(
         ChatApiKind api, McpHttpScript mcp, McpProviderFixture fixture, MicrosoftAiChatClient client, McpApprover approver,
-        FakeTool local, ConversationContext context, IHostEventSink? events = null, string? storeRoot = null)
+        FakeTool local, ConversationContext context, IHostEventSink? events = null, V3TestSessionStore? store = null)
     {
         var provider = new McpToolProvider(fixture.Engine, fixture.Access, fixture.Source, fixture.Limits, diagnostics: fixture.Sink)
         {
@@ -473,7 +474,7 @@ public class MicrosoftAiChatClientMcpTests
         return new ChatSessionHost(session, context,
                                    new AgentOptions { Model = Model, MaxAgentSteps = 3, DefaultToolTimeoutSeconds = 10 }, client,
                                    new ToolRegistry([local]), "system prompt", fixture.Engine, approver, events,
-                                   sessionWriter: storeRoot is null ? null : new SessionStoreWriter(storeRoot, session.Id),
+                                   sessionWriter: store?.CreateWriter(session.Id),
                                    mcpTools: provider);
     }
 

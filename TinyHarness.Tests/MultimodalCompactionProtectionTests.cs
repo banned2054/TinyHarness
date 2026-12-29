@@ -11,6 +11,7 @@ using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -24,18 +25,18 @@ public sealed partial class MultimodalVisionModelTests
     [TestCase(ChatApiKind.Responses, true)]
     public async Task DurableObservationSummaryIsFilteredAfterCredentialRegistration(ChatApiKind api, bool registerAtDispatch)
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         using var receiver = new VisionReceiver();
         var known = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         var identity = new SessionModelIdentity(MainModel, receiver.BaseUrl, api);
         var id = await CreateCompactedObservationAsync(store, workspace, vision, identity, known);
-        var firstJournal = await ReadObservationJournalAsync(store.Root, id);
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
+        var firstJournal = await store.ReadRowsAsync(id, Token);
+        var saved = await store.ReadAsync(id, Token);
         Assert.That(saved.Conversation!.HasState, Is.True);
         Assert.That(saved.Conversation.State!.Summary, Does.Contain(CompactedObservationSecret));
-        Assert.That(firstJournal, Does.Contain("\"kind\":\"compaction-checkpoint\""));
+        Assert.That(firstJournal, Has.Some.StartsWith("context_checkpoint|"));
 
         if (!registerAtDispatch) known["registered-after-checkpoint"] = CompactedObservationSecret;
         var restored = SessionResume.Restore(saved, workspace.Root, identity, SystemText);
@@ -48,7 +49,7 @@ public sealed partial class MultimodalVisionModelTests
                    Options() with { Context = saved.ModelSelection!.Context }, model,
                    new ToolRegistry([]), SystemText, new PermissionEngine(workspace.Root),
                    events: registerAtDispatch ? new RegisterOnCompaction(known, HostEventKind.ModelRequestStarted) : null,
-                   sessionWriter: await SessionStoreWriter.OpenExistingAsync(store.Root, id, known, Token), knownSecrets: known))
+                   sessionWriter: await store.ResumeAsync(id, known, Token), knownSecrets: known))
         {
             await resumed.ChangeModelAsync(new SessionModelBinding(identity, model, ObservationContextOptions(80_000), null), Token);
             var run = await resumed.SubmitTurnAsync("continue with the plain-text follow-up", Token);
@@ -67,10 +68,12 @@ public sealed partial class MultimodalVisionModelTests
         Assert.That(receiver.Requests[0], Does.Contain("continue with the plain-text follow-up")
                      .And.Contain(ConversationContext.WithheldCompactionSummary));
         Assert.That(receiver.Requests.Last(), Does.Contain("send a second plain-text request"));
-        var reopenedJournal = await ReadObservationJournalAsync(store.Root, id);
-        Assert.That(reopenedJournal, Does.StartWith(firstJournal));
-        Assert.That(reopenedJournal[firstJournal.Length..], Does.Not.Contain(CompactedObservationSecret));
-        Assert.That((await SessionStoreReader.ReadAsync(store.Root, id, Token))!.Conversation!.State!.Summary,
+        var reopenedJournal = await store.ReadRowsAsync(id, Token);
+        // 续聊更新会话头，已提交的历史行必须完整保留。
+        var history = firstJournal.Where(row => !row.StartsWith("session|", StringComparison.Ordinal));
+        Assert.That(reopenedJournal, Is.SupersetOf(history));
+        Assert.That(string.Join("\n", reopenedJournal.Except(firstJournal)), Does.Not.Contain(CompactedObservationSecret));
+        Assert.That((await store.ReadAsync(id, Token)).Conversation!.State!.Summary,
                     Does.Contain(CompactedObservationSecret));
     }
 
@@ -89,17 +92,26 @@ public sealed partial class MultimodalVisionModelTests
     [Test]
     public async Task ObservationSummaryRegisteredBeforeFirstCheckpointIsWithheldFromDiskAndNextModelRequest()
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         var known = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         var id = await CreateCompactedObservationAsync(store, workspace, vision, MainIdentity, known,
             new RegisterOnCompaction(known));
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
+        var saved = await store.ReadAsync(id, Token);
         Assert.That(saved.Conversation!.State!.Summary, Is.EqualTo(ConversationContext.WithheldCompactionSummary));
         Assert.That(saved.ImageObservations.Select(observation => observation.Output), Has.Some.Contains(CompactedObservationSecret));
-        var checkpoint = (await ReadObservationJournalAsync(store.Root, id)).Split('\n')
-                         .Single(line => line.Contains("\"kind\":\"compaction-checkpoint\"", StringComparison.Ordinal));
+        await using var connection = await store.OpenConnectionAsync(Token);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT body_text FROM context_checkpoint JOIN content_blob USING (session_id)
+            WHERE session_id = $id AND content_id = summary_content_id
+            """;
+        command.Parameters.AddWithValue("$id", id);
+        await using var reader = await command.ExecuteReaderAsync(Token);
+        Assert.That(await reader.ReadAsync(Token), Is.True);
+        var checkpoint = reader.GetString(0);
+        Assert.That(await reader.ReadAsync(Token), Is.False);
         Assert.That(checkpoint, Does.Not.Contain(CompactedObservationSecret));
     }
 
@@ -136,7 +148,7 @@ public sealed partial class MultimodalVisionModelTests
     };
 
     private static async Task<string> CreateCompactedObservationAsync(
-        TestTempDir store, TestTempDir workspace, VisionReceiver vision, SessionModelIdentity identity,
+        V3TestSessionStore store, TestTempDir workspace, VisionReceiver vision, SessionModelIdentity identity,
         IReadOnlyDictionary<string, string> known, IHostEventSink? events = null)
     {
         var image = CreateImages();
@@ -147,7 +159,7 @@ public sealed partial class MultimodalVisionModelTests
         var wide = ObservationContextOptions(80_000);
         using var host = new ChatSessionHost(workspace.Root, identity, Options() with { Context = wide }, main,
             new ToolRegistry([]), SystemText, permissions: new PermissionEngine(workspace.Root), events: events,
-            sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId, known), knownSecrets: known);
+            sessionWriterFactory: sessionId => store.CreateWriter(sessionId, known), knownSecrets: known);
         host.CreateImageClientForTests = vision.CreateClient;
         host.ConfigureImageAssistance(Config(vision.BaseUrl, timing: ImageAssistanceTiming.PreRead), Yes, new TestCredentials());
         main.Enqueue(FakeChatClient.Text("Earlier image discussed."));

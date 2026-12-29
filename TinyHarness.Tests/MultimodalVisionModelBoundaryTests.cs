@@ -10,6 +10,7 @@ using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -22,7 +23,7 @@ public sealed partial class MultimodalVisionModelTests
     public async Task ImagePayloadEchoIsWithheldBeforeForwardingAndJournal(
         ImageAssistanceTiming timing, ChatApiKind api, bool dataUrl)
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         var image = CreateImages();
@@ -50,8 +51,8 @@ public sealed partial class MultimodalVisionModelTests
         Assert.That(main.Requests, Is.EqualTo(timing == ImageAssistanceTiming.OnDemand ? 2 : 0));
         if (timing == ImageAssistanceTiming.OnDemand)
             Assert.That(MainToolResult(main, "image-echo"), Does.Contain("withheld").And.Not.Contain(payload));
-        Assert.That(await ReadObservationJournalAsync(store.Root, id), Does.Not.Contain(payload).And.Not.Contain(encoded));
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
+        Assert.That(string.Join("\n", await store.ReadRowsAsync(id, Token)), Does.Not.Contain(payload).And.Not.Contain(encoded));
+        var saved = await store.ReadAsync(id, Token);
         var restored = SessionResume.Restore(saved, workspace.Root, MainIdentity, SystemText);
         Assert.That(restored.Context.ImageObservations.Last().Status, Is.EqualTo(ImageObservationStatus.Failed));
         Assert.That(restored.Context.Messages.Select(message => message.Content), Has.None.Contains(payload));
@@ -62,7 +63,7 @@ public sealed partial class MultimodalVisionModelTests
     public async Task CredentialInModelArgumentsRejectsTheWholeBatchBeforeHistory(bool realSdk)
     {
         const string key = "registered-batch-test-credential";
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         using var mainReceiver = new VisionReceiver();
@@ -78,7 +79,7 @@ public sealed partial class MultimodalVisionModelTests
         string id;
         using (var host = new ChatSessionHost(workspace.Root, MainIdentity, Options(), realSdk ? sdk : fake,
                    new ToolRegistry([probe]), SystemText, permissions: new PermissionEngine(workspace.Root),
-                   sessionWriterFactory: sessionId => new SessionStoreWriter(store.Root, sessionId),
+                   sessionWriterFactory: sessionId => store.CreateWriter(sessionId),
                    knownSecrets: new Dictionary<string, string> { ["test"] = key }))
         {
             id = host.Session.Id;
@@ -93,16 +94,16 @@ public sealed partial class MultimodalVisionModelTests
         Assert.That(approvals, Is.Zero);
         Assert.That(vision.Requests, Is.Empty);
         Assert.That(probe.Executions, Is.Zero);
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
+        var saved = await store.ReadAsync(id, Token);
         Assert.That(saved.Conversation!.Messages.All(message => message.ToolCalls is null), Is.True);
-        Assert.That(await ReadObservationJournalAsync(store.Root, id), Does.Not.Contain("egistered-batch-test-credential"));
+        Assert.That(string.Join("\n", await store.ReadRowsAsync(id, Token)), Does.Not.Contain("egistered-batch-test-credential"));
     }
 
     [Test]
     public async Task ReopenedInspectionCallIsCheckedBySavedCapabilityWithAssistanceDisabled()
     {
         const string key = "newly-registered-replay-credential";
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         var image = CreateImages();
@@ -121,13 +122,13 @@ public sealed partial class MultimodalVisionModelTests
             Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed), run.Result?.Error);
         }
 
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
+        var saved = await store.ReadAsync(id, Token);
         Assert.That(saved.Turns.Single().Runs.Single().ToolCalls!.Single().Capability, Is.EqualTo(InspectMediaTool.Capability));
         var restored = SessionResume.Restore(saved, workspace.Root, MainIdentity, SystemText);
         var resumedModel = new FakeChatClient();
         using var resumed = new ChatSessionHost(restored.Session, restored.Context, Options(), resumedModel,
             new ToolRegistry([]), SystemText, new PermissionEngine(workspace.Root),
-            sessionWriter: await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, Token),
+            sessionWriter: await store.ResumeAsync(id, null, Token),
             knownSecrets: new Dictionary<string, string> { ["now-protected"] = key });
         var result = (await resumed.SubmitTurnAsync("continue", Token)).Result!;
         Assert.That(result.Status, Is.EqualTo(AgentStatus.Failed));
@@ -140,7 +141,7 @@ public sealed partial class MultimodalVisionModelTests
     [TestCase(ImageAssistanceTiming.PreRead)]
     public async Task BrokenAuxiliaryStreamStopsDispatchAndRequiresInspectionAfterReopen(ImageAssistanceTiming timing)
     {
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         var image = CreateImages();
@@ -166,7 +167,7 @@ public sealed partial class MultimodalVisionModelTests
         Assert.That(vision.Requests, Has.Count.EqualTo(1));
         Assert.That(brokenStream.FailedReads, Is.GreaterThan(0));
         Assert.That(probe.Executions, Is.Zero);
-        var saved = (await SessionStoreReader.ReadAsync(store.Root, id, Token))!;
+        var saved = await store.ReadAsync(id, Token);
         Assert.That(saved.ImageObservations.Last().Status, Is.EqualTo(ImageObservationStatus.Unknown));
         if (timing == ImageAssistanceTiming.OnDemand)
             Assert.That(saved.Turns.Single().Runs.Single().ToolCalls!.Single(call => call.CallId == "broken").State,
@@ -180,10 +181,10 @@ public sealed partial class MultimodalVisionModelTests
             Assert.That(SessionResume.Restore(acknowledged, workspace.Root, MainIdentity, SystemText).NeedsInspection, Is.Null);
         }
         var restored = SessionResume.Restore(saved, workspace.Root, MainIdentity, SystemText);
-        Assert.That(await ReadObservationJournalAsync(store.Root, id), Does.Not.Contain(BrokenVisionStream.PrivateDiagnostic));
+        Assert.That(string.Join("\n", await store.ReadRowsAsync(id, Token)), Does.Not.Contain(BrokenVisionStream.PrivateDiagnostic));
         using var resumed = new ChatSessionHost(restored.Session, restored.Context, Options(), new FakeChatClient(),
             new ToolRegistry([]), SystemText, new PermissionEngine(workspace.Root),
-            sessionWriter: await SessionStoreWriter.OpenExistingAsync(store.Root, id, null, Token));
+            sessionWriter: await store.ResumeAsync(id, null, Token));
         resumed.ConfigureImageAssistance(Config(vision.BaseUrl, timing: timing), Yes, new TestCredentials());
         Assert.That(resumed.GetImageInputAvailability().Route, Is.EqualTo(ImageInputRoute.Unavailable));
         Assert.That(vision.Requests, Has.Count.EqualTo(1));
@@ -194,7 +195,7 @@ public sealed partial class MultimodalVisionModelTests
     {
         const string neighbor = "this first control";
         const string question = "How does the first control affect the selected region?";
-        using var store = new TestTempDir();
+        using var store = await V3TestSessionStore.CreateAsync(Token);
         using var workspace = new TestTempDir();
         using var vision = new VisionReceiver();
         var seed = CreateImages();
@@ -245,8 +246,6 @@ public sealed partial class MultimodalVisionModelTests
         return [..inspect.SkipLast(1), ..probe.SkipLast(1).Select(part => part with { ToolCallIndex = 1 }), probe.Last()];
     }
 
-    private static Task<string> ReadObservationJournalAsync(string root, string id) =>
-        File.ReadAllTextAsync(Path.Combine(root, id + SessionStoreWriter.LogFileSuffix), Token);
 
     private sealed class BrokenVisionStream() : MemoryStream(Encoding.UTF8.GetBytes("data: "))
     {
