@@ -190,7 +190,9 @@ public sealed partial class ChatSessionHost
                 await legacyWriter.CommitControlAsync(Session, CompleteContextSnapshot(), [observation.ToRecord()], token)
                                   .ConfigureAwait(false);
             }
-            else if (_sessionWriter is IIncrementalSessionStoreWriter incWriter)
+            // 派发前已持久化 Unknown。超时或取消时只更新上下文并通知，避免重复提交同一状态。
+            else if (_sessionWriter is IIncrementalSessionStoreWriter incWriter &&
+                     !(notify && observation.Status == ImageObservationStatus.Unknown))
             {
                 await incWriter.CommitHostMcpObservationAsync(
                     run.Id, RunMcpImageObservation.ToContentObservationFact(observation), token)

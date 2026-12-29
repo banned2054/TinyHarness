@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
 using TinyHarness.Core.Models.Permissions;
@@ -256,17 +257,29 @@ internal sealed partial class SessionHistoryCatalog
             token.ThrowIfCancellationRequested();
             command.Transaction = tx;
             command.CommandText = """
-                SELECT protocol_index, image_input_id, created_commit_pos, role,
-                       (SELECT t.turn_id FROM timeline_entry u JOIN session_turn t
-                        ON t.session_id=u.session_id AND t.turn_id=u.turn_id JOIN protocol_message_part p
-                        ON p.session_id=t.session_id AND p.content_id=t.user_input_content_id
-                        WHERE u.session_id=m.session_id AND u.first_commit_position=m.created_commit_pos
-                          AND u.entry_kind='user' AND u.image_input_id=m.image_input_id
-                          AND p.message_id=m.message_id AND p.part_index=0
-                          AND t.image_input_id=m.image_input_id AND t.created_commit_pos=m.created_commit_pos)
+                SELECT m.protocol_index, m.image_input_id, m.created_commit_pos, m.role,
+                       t.turn_id, t.created_commit_pos, t.user_input_content_id, p.content_id
                 FROM protocol_message m
-                WHERE session_id=$sid AND created_commit_pos <= $upper AND protocol_index < $boundary
-                    AND ($hasRecovery OR image_input_id IS NOT NULL) ORDER BY protocol_index
+                LEFT JOIN protocol_message_part p
+                  ON p.session_id=m.session_id AND p.message_id=m.message_id AND p.part_index=0
+                LEFT JOIN session_turn t ON t.session_id=m.session_id AND t.image_input_id=m.image_input_id
+                  AND EXISTS (SELECT 1 FROM timeline_entry u
+                        WHERE u.session_id=m.session_id AND u.turn_id=t.turn_id AND u.first_commit_position=t.created_commit_pos
+                          AND u.entry_kind='user' AND u.image_input_id=m.image_input_id
+                          AND ((t.created_commit_pos=m.created_commit_pos AND p.content_id=t.user_input_content_id)
+                            OR (t.created_commit_pos<m.created_commit_pos AND m.run_id IS NULL
+                                AND EXISTS (SELECT 1 FROM session_control_event e
+                                    WHERE e.session_id=t.session_id AND e.commit_position=t.created_commit_pos
+                                      AND e.event_index=u.first_event_index AND e.event_kind='audit'
+                                      AND e.payload_json='{"event":"image.accepted"}')
+                                AND EXISTS (SELECT 1 FROM content_blob b JOIN content_blob a
+                                    ON a.session_id=b.session_id AND a.content_id=t.user_input_content_id
+                                    WHERE b.session_id=t.session_id AND b.content_id=p.content_id
+                                      AND b.source_owner_id='msg:' || m.message_id || ':part:0'
+                                      AND a.source_owner_id='turn:' || t.turn_id AND a.source_scope='user_input'
+                                      AND b.source_scope='user_input' AND b.sha256=a.sha256))))
+                WHERE m.session_id=$sid AND m.created_commit_pos <= $upper AND m.protocol_index < $boundary
+                    AND ($hasRecovery OR m.image_input_id IS NOT NULL) ORDER BY m.protocol_index
                 """;
             command.Parameters.AddWithValue("$hasRecovery", recoveryWindows.Count != 0);
             var visibleCount = 0;
@@ -289,6 +302,20 @@ internal sealed partial class SessionHistoryCatalog
                 if (reader.GetString(3) != "User")
                     throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                         $"Canonical image input '{inputId:N}' requires a user message.");
+                if (!reader.IsDBNull(4) && reader.GetInt64(5) < createdPosition)
+                {
+                    // 延迟提交使用两个独立正文，必须分别校验实际字节及其确定性身份。
+                    try
+                    {
+                        SessionContentBlobStore.Read(connection, tx, _sessionId, new SessionContentBlobRef(_sessionId, reader.GetString(6)));
+                        SessionContentBlobStore.Read(connection, tx, _sessionId, new SessionContentBlobRef(_sessionId, reader.GetString(7)));
+                    }
+                    catch (Exception ex) when (ex is SessionStoreDatabaseException or DecoderFallbackException)
+                    {
+                        throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
+                            $"Deferred image input '{inputId:N}' failed content validation.", ex);
+                    }
+                }
                 if (!canonicalInputs.TryAdd(inputId, (createdPosition, reader.IsDBNull(4) ? null : reader.GetString(4), logicalIndex)))
                     throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption,
                         $"Session '{_sessionId}' repeats canonical image input '{inputId:N}'.");
