@@ -866,6 +866,9 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.UsageTrustLevel);
                     AppendNullableField(buffer, f.EstimatedBudgetTokens?.ToString(CultureInfo.InvariantCulture));
                     AppendField(buffer, f.AuditEventId);
+                    // 无观测的既有事实保持原摘要。
+                    if (f.Progress is not null)
+                        AppendField(buffer, JsonSerializer.Serialize(f.Progress, PersistenceJsonContext.Default.ModelRequestProgress));
                     break;
                 case RecordAmendmentTimelineEntryFact f :
                     AppendField(buffer, f.TurnId);

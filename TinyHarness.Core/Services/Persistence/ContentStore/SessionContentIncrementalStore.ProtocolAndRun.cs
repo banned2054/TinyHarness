@@ -1167,12 +1167,17 @@ internal sealed partial class SessionContentIncrementalStore
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx,
                                                       f.AuditEventId, "session_control_event");
-        InsertControlEvent(connection, tx, sessionId, pos, evIdx, f.AuditEventId, "audit",
-                           BuildSimpleJson("event", "model.request",
-                                           "requestId", f.RequestId,
-                                           "requestKind", f.RequestKind,
-                                           "outcome", f.Outcome,
-                                           "usageTrustLevel", f.UsageTrustLevel));
+        var audit = new System.Text.Json.Nodes.JsonObject
+        {
+            ["event"]           = "model.request",
+            ["requestId"]       = f.RequestId,
+            ["requestKind"]     = f.RequestKind,
+            ["outcome"]         = f.Outcome,
+            ["usageTrustLevel"] = f.UsageTrustLevel
+        };
+        if (f.Progress is not null)
+            audit["modelRequest"] = JsonSerializer.SerializeToNode(f.Progress, PersistenceJsonContext.Default.ModelRequestProgress);
+        InsertControlEvent(connection, tx, sessionId, pos, evIdx, f.AuditEventId, "audit", audit.ToJsonString());
     }
 
     private static void InsertMcpObservationControlEvent(

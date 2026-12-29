@@ -801,7 +801,8 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
             RawReasoningTokens : progress.ReasoningTokens,
             UsageTrustLevel : trust,
             EstimatedBudgetTokens : progress.EstimatedInputTokens > 0 ? progress.EstimatedInputTokens : null,
-            AuditEventId : _writer.NextEventId());
+            AuditEventId : _writer.NextEventId(),
+            Progress : progress);
 
         await _writer.CommitRecorderBatchAsync(
             [fact], protocolMessagesAppended : 0, finishedRunId : null, cancellationToken).ConfigureAwait(false);

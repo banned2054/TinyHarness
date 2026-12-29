@@ -475,7 +475,8 @@ internal sealed record RecordModelRequestFact(
     int?    RawReasoningTokens,
     string  UsageTrustLevel,
     int?    EstimatedBudgetTokens,
-    string  AuditEventId) : SessionContentFact;
+    string  AuditEventId,
+    Models.Session.ModelRequestProgress? Progress = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>
