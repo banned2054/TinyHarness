@@ -1,0 +1,26 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TinyHarness.Desktop.ViewModels"
+             x:Class="TinyHarness.Desktop.Presentation.Views.StoreMaintenanceView"
+             x:DataType="vm:StoreMaintenanceViewModel">
+    <Expander Header="会话存储维护" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+        <StackPanel Spacing="6" Margin="8">
+            <ProgressBar IsIndeterminate="True" IsVisible="{Binding Busy}" />
+            <ScrollViewer MaxHeight="130">
+                <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+            </ScrollViewer>
+            <TextBox PlaceholderText="备份目录（绝对路径）" Text="{Binding Backup, Mode=TwoWay}" IsEnabled="{Binding !Busy}" />
+            <TextBox PlaceholderText="独立恢复空目录（绝对路径）" Text="{Binding Restore, Mode=TwoWay}" IsEnabled="{Binding !Busy}" />
+            <WrapPanel>
+                <Button Margin="2" Content="只读保全" Command="{Binding Preserve}" />
+                <Button Margin="2" Content="预检" Command="{Binding Inspect}" />
+                <Button Margin="2" Content="准备备份" Command="{Binding Prepare}" />
+                <Button Margin="2" Content="迁移" Command="{Binding Migrate}" />
+                <Button Margin="2" Content="续作" Command="{Binding Resume}" />
+                <Button Margin="2" Content="撤销到副本" Command="{Binding Abort}" />
+                <Button Margin="2" Content="回退预览" Command="{Binding Preview}" />
+                <Button Margin="2" Content="确认回退到副本" Command="{Binding Confirm}" />
+            </WrapPanel>
+        </StackPanel>
+    </Expander>
+</UserControl>

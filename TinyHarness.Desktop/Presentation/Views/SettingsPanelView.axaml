@@ -76,6 +76,7 @@
                                                IsVisible="{Binding General.HasConfigFolderError}" Margin="0,10,0,0" />
                                     <!-- 通用分区：偏好、权限与审核。 -->
                                     <StackPanel IsVisible="{Binding General.IsActive}" Margin="0,10,0,0">
+                                        <views:StoreMaintenanceView DataContext="{Binding Maintenance}" />
                                         <TextBlock Classes="settings-group-title" Text="偏好设置" />
                                         <Border Classes="settings-group">
                                             <StackPanel>

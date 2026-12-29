@@ -88,6 +88,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     internal bool IsStoreBlockedForWrite(string? storeDirectory)
     {
+        if (_factory.MaintenanceActive) return true;
         if (storeDirectory is null) return false;
         if (RuntimeForStore(storeDirectory) is { } runtime) return runtime.IsReadOnly;
         return _storeModes.TryGetValue(SessionStoreOperations.StoreKey(storeDirectory), out var resolution) &&
@@ -188,6 +189,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                                               new PermissionSettingsViewModel(UserConfigPath, InitializeAsync),
                                               Network,
                                               new WindowsSandboxSettingsViewModel(UserConfigPath, InitializeAsync));
+        Maintenance = new StoreMaintenanceViewModel(MaintainStoreAsync);
+        Settings.Maintenance = Maintenance;
         Settings.General.ProjectDeletionPromptChanged += OnProjectDeletionPromptChanged;
         Settings.General.ArchivedSessionDeletionPromptChanged += OnArchivedSessionDeletionPromptChanged;
         Settings.General.ModelPickerStyleChanged += OnModelPickerStyleChanged;
@@ -1199,6 +1202,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         try
         {
             (store, changed) = await PrepareAsync();
+            if (changed) Maintenance.Reset();
+            OnPropertyChanged(nameof(StoreBlocked));
             if (_closing) return;
             await LoadSessionRowsAsync(store);
             SelectedSession ??= ConversationDraft();
@@ -2085,7 +2090,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             _storeModes.TryGetValue(SessionStoreOperations.StoreKey(current), out var mode) &&
             mode.Mode == SessionStoreMode.Blocked)
             return;
-        if (_closing || _storeDirectory is null || _projectSyncSource is not null) return;
+        if (_factory.MaintenanceActive || _closing || _storeDirectory is null || _projectSyncSource is not null) return;
         var source   = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _projectSyncSource   = source;

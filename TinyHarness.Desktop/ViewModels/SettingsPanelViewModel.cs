@@ -18,6 +18,7 @@ namespace TinyHarness.Desktop.ViewModels;
 /// </summary>
 public sealed class SettingsPanelViewModel : ObservableObject
 {
+    public StoreMaintenanceViewModel? Maintenance { get; internal set; }
     private SettingsSectionViewModel? _activeSection;
     private string                    _errorText = string.Empty;
     private bool                      _hasError;

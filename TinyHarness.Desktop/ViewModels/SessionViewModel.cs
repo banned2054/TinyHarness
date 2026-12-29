@@ -247,7 +247,7 @@ public sealed partial class SessionViewModel : ObservableObject
         // 旧索引可能保留 CRLF 中的回车，侧栏在加载历史之前就会显示缓存标题。
         var cachedTitle = SessionTitlePreview.FirstLine(title ?? string.Empty, int.MaxValue);
         _title = cachedTitle.Length == 0 ? "新对话" : cachedTitle;
-        SendCommand            = new AsyncCommand(SendAsync, ShowError) { Enabled = () => ImageDraft.CanSend };
+        SendCommand            = new AsyncCommand(SendAsync, ShowError) { Enabled = () => !_factory.AdmissionsClosed && ImageDraft.CanSend };
         ImageDraft.Changed += OnImageDraftChanged;
         ViewportChangedCommand = new RelayCommand<TimelineViewport?>(viewport =>
         {
@@ -639,6 +639,7 @@ public sealed partial class SessionViewModel : ObservableObject
     private sealed record PendingDraftRestore(
         MessageItemViewModel Placeholder, ComposerImageDraft.Snapshot Snapshot, long ClearedRevision);
 
+    internal bool BusyForMaintenance => IsRunning || _opening || _changing || _deleteMutationPending || _archiveMutationPending;
     public bool CanConfigure       => _runtime is null && !_opening && !_changing && !_deleteMutationPending;
     public bool CanChooseWorkspace => Id is null       && CanConfigure;
 
@@ -1241,6 +1242,7 @@ public sealed partial class SessionViewModel : ObservableObject
     /// </summary>
     public async Task SendAsync()
     {
+        if (_factory.AdmissionsClosed) throw new InvalidOperationException("存储维护中。");
         if (_deleteMutationPending) throw new InvalidOperationException("正在删除会话，请稍后重试。");
         if (_changing) throw new InvalidOperationException("正在切换模型，请稍后发送。");
         if (_archiveMutationPending) throw new InvalidOperationException("正在保存会话归档状态，请稍后发送。");
@@ -2964,7 +2966,7 @@ public sealed partial class SessionViewModel : ObservableObject
 
     private async Task ConfirmPermissionMigrationAsync()
     {
-        if (IsRunning || _opening || _changing || _deleteMutationPending)
+        if (_factory.AdmissionsClosed || IsRunning || _opening || _changing || _deleteMutationPending)
             throw new InvalidOperationException("请先停止当前运行或切换，再确认权限迁移。");
         _changing = true;
         OnPropertyChanged(nameof(CanChangeModel));

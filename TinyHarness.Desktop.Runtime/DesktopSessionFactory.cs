@@ -221,11 +221,64 @@ public sealed partial class DesktopSessionFactory
         Func<DesktopApproval?, ValueTask>? approvalChanged, CancellationToken            cancellationToken) =>
         OpenAsync(request, events, approvalChanged, null, cancellationToken);
 
+    internal Func<Task>? BeforeOpenForMaintenanceTests { get; set; }
+    private readonly Lock _maintenanceLock = new();
+    private TaskCompletionSource? _idle;
+    private int _opens;
+    internal bool MaintenanceActive { get; private set; }
+    internal bool Reopening { get; private set; }
+    internal bool AdmissionsClosed => MaintenanceActive || Reopening;
+
+    internal Task BeginMaintenance()
+    {
+        lock (_maintenanceLock)
+        {
+            if (AdmissionsClosed) throw new InvalidOperationException("存储维护中。");
+            MaintenanceActive = true;
+            return _opens == 0 ? Task.CompletedTask :
+                (_idle = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+    }
+
+    internal void SetReopening(bool value)
+    {
+        lock (_maintenanceLock)
+        {
+            Reopening = value;
+            MaintenanceActive = false;
+        }
+    }
+
     /// <summary>
     ///     <para>为本次会话绑定桌面预览解码器，缺少解码器时不能批准 MCP 图片外发。</para>
     ///     <para>Binds the desktop preview decoder for this session. Without it MCP image approval is unavailable.</para>
     /// </summary>
     internal async Task<DesktopSession> OpenAsync(
+        DesktopSessionRequest request, Func<DesktopEvent, ValueTask> events,
+        Func<DesktopApproval?, ValueTask>? approvalChanged,
+        Func<byte[], UserImageAttachment, CancellationToken, Task<bool>>? canPreviewImageAsync,
+        CancellationToken cancellationToken)
+    {
+        lock (_maintenanceLock)
+        {
+            if (AdmissionsClosed) throw new InvalidOperationException("存储维护中。");
+            _opens++;
+        }
+        try
+        {
+            if (BeforeOpenForMaintenanceTests is { } wait) await wait();
+            return await OpenAdmittedAsync(request, events, approvalChanged, canPreviewImageAsync, cancellationToken);
+        }
+        finally
+        {
+            lock (_maintenanceLock)
+            {
+                if (--_opens == 0) _idle?.TrySetResult();
+            }
+        }
+    }
+
+    private async Task<DesktopSession> OpenAdmittedAsync(
         DesktopSessionRequest request, Func<DesktopEvent, ValueTask> events,
         Func<DesktopApproval?, ValueTask>? approvalChanged,
         Func<byte[], UserImageAttachment, CancellationToken, Task<bool>>? canPreviewImageAsync,
