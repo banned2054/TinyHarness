@@ -415,12 +415,12 @@ internal static class Program
     ///     <para>
     ///         回合、审批与检查确认共享一个 <see cref="ExclusiveInputReader" />；
     ///         <see cref="ChatCancellation" /> 区分活动回合取消与空闲会话退出。
-    ///         终态回合追加到受保护 JSONL 会话日志供离线查看；保存失败必须报告，终态不代表保存成功。
+    ///         终态回合追加到受保护的 SQLite v3 会话库供离线查看；保存失败必须报告，终态不代表保存成功。
     ///     </para>
     ///     <para>
     ///         Turns, approvals, and inspection confirmation share one <see cref="ExclusiveInputReader" />;
     ///         <see cref="ChatCancellation" /> distinguishes active-turn cancellation from idle-session exit.
-    ///         Terminal turns are appended to the protected JSONL session log for offline inspection;
+    ///         Terminal turns are appended to the protected SQLite v3 session store for offline inspection;
     ///         save failures must be reported, and a terminal state does not prove persistence.
     ///     </para>
     ///     <para>
@@ -823,7 +823,7 @@ internal static class Program
         }, token);
         await WriteHeaderAsync("TinyHarness chat", composition, console.Host?.Session.Id).ConfigureAwait(false);
         await
-            Console.Out.WriteLineAsync("  storage   : append-only JSONL session log; protocol history is saved verbatim " +
+            Console.Out.WriteLineAsync("  storage   : SQLite v3 session store; protocol history is saved verbatim " +
                                        "without harness encryption, so pasted secrets may be stored. Keep the session store private.");
 
         console.WorkspaceTrustHandler = composition.Access.ChangeAsync;
@@ -1459,9 +1459,6 @@ internal static class Program
             }
         };
 
-        // 生产路径已切换 SQLite v3 权威库，不再创建独立 session-index.db 更新器。
-        SessionIndexUpdater? sessionIndexUpdater = null;
-
         // 组合授权指纹守卫：捕获组合实际消费的可信用户配置指纹，并注入同一函数的取值器——run 与
         // chat 的宿主在每次发送/派发前重读该配置重算，失配或取值失败即撤销授权并闩死会话。
         // 权限、常设信任与沙箱边界始终来自该可信配置，项目配置不参与指纹。
@@ -1492,7 +1489,7 @@ internal static class Program
                                     knownSecrets, sandbox, settings, permissionSystemPaths, permissionSystemRoots,
                                     standingNetworkEnabled, executionPolicy, model, tools,
                                     permissions, defaultApprovalMode, options,
-                                    sessionStoreDirectory, access, sessionIndexUpdater, standingTrust,
+                                    sessionStoreDirectory, access, standingTrust,
                                     compositionGuard, commandRules);
     }
 
@@ -1812,10 +1809,10 @@ internal static class Program
     }
 
     /// <summary>
-    ///     <para>使用脚本模型与临时工作区，离线检查读写工具闭环、审批流程与会话索引读回。</para>
+    ///     <para>使用脚本模型与临时工作区，离线检查读写工具闭环、审批流程与 SQLite v3 会话读回。</para>
     ///     <para>
     ///         Uses a scripted model and disposable workspace to exercise the read/write tool loop,
-    ///         approval flow, and session-index read-back offline.
+    ///         approval flow, and SQLite v3 session read-back offline.
     ///     </para>
     /// </summary>
     private static async Task<int> RunSmokeAsync(string? configPath)
@@ -1872,219 +1869,196 @@ internal static class Program
         };
 
         var sessionDirectory = Path.Combine(Path.GetTempPath(), $"tinyharness-smoke-session-{Guid.NewGuid():N}");
-        // 与 run/chat 相同接入会话索引更新器；提交通知的失败会被 writer 静默吞掉（含缺 SQLite 原生库的
-        // DllNotFoundException），索引是否真正可用只能靠下方对索引行的读回验证暴露。
-        var sessionIndexUpdater = new SessionIndexUpdater(new SessionIndexStore(sessionDirectory));
-        const string systemPrompt = WorkspacePrompts.Current;
-        AgentResult result;
-        string? persistenceWarning;
-        string? sessionId;
-        string? sessionLogPath;
-        var instructionLoader = new ProjectInstructionLoader(workspace);
-        var initialInstructions = await instructionLoader.LoadAsync(null, [], cts.Token).ConfigureAwait(false);
-        using (var host = new ChatSessionHost(fixture.Root,
-                                              new SessionModelIdentity(config.Model,
-                                                                       config.Endpoint ?? "offline-smoke://local",
-                                                                       config.ChatApi),
-                                              options,
-                                              script,
-                                              tools,
-                                              systemPrompt,
-                                              permissions,
-                                              approver,
-                                              sessionWriterFactory : sessionId =>
-                                                  new SessionStoreWriter(sessionDirectory, sessionId, null,
-                                                                         sessionIndexUpdater.HandleBatchCommittedAsync),
-                                              instructionLoader : instructionLoader,
-                                              initialInstructions : initialInstructions))
-        {
-            result = (await host.SubmitTurnAsync("smoke: inspect the fixture workspace and apply one patch.",
-                                                 cts.Token).ConfigureAwait(false)).Result!;
-            persistenceWarning = host.PersistenceWarning;
-            sessionId          = host.Session.Id;
-            sessionLogPath     = host.PersistencePath;
-        }
-
-        await Console.Out.WriteLineAsync($"  status       : {result.Status}");
-        await Console.Out.WriteLineAsync($"  steps        : {result.Steps}");
-        await Console.Out.WriteLineAsync($"  toolExecs    : {result.ToolExecutions}");
-        await Console.Out.WriteLineAsync($"  finalMessage : {result.FinalMessage}");
-        if (persistenceWarning is { Length: > 0 })
-            await Console.Out.WriteLineAsync($"  warning      : {persistenceWarning}");
-        if (!string.IsNullOrWhiteSpace(result.Error))
-            await Console.Out.WriteLineAsync($"  error        : {result.Error}");
-
-        if (result.Status != AgentStatus.Completed ||
-            persistenceWarning is not null         ||
-            sessionId is null                      ||
-            sessionLogPath is null)
-        {
-            TryDeleteSmokeDirectory(sessionDirectory);
-            return 1;
-        }
-
         try
         {
-            var logFiles = Directory.Exists(sessionDirectory)
-                ? Directory.GetFiles(sessionDirectory, "*" + SessionStoreWriter.LogFileSuffix)
-                : [];
-            if (logFiles.Length != 1 ||
-                !string.Equals(Path.GetFullPath(logFiles[0]),
-                               Path.GetFullPath(sessionLogPath),
-                               StringComparison.OrdinalIgnoreCase))
-                throw new SessionStoreException("Smoke expected one authoritative session JSONL file.");
-
-            var restoredSnapshot = await SessionStoreReader.ReadAsync(sessionDirectory, sessionId, cts.Token)
-                                                           .ConfigureAwait(false)
-                                ?? throw new SessionStoreException("Smoke session log could not be read back.");
-            var modelIdentity = new SessionModelIdentity(config.Model, config.Endpoint ?? "offline-smoke://local",
-                                                         config.ChatApi);
-            var restoration = SessionResume.Restore(restoredSnapshot, fixture.Root, modelIdentity, systemPrompt,
-                                                    options.Context);
-            if (restoration.Context.BuildModelView()[0].Content != WorkspacePrompts.Current)
-                throw new SessionStoreException("Smoke did not retain the current workspace behavior prompt.");
-            var historyReader = new SessionHistoryReader();
-            var historyPage = await historyReader.ReadPageAsync(sessionDirectory, sessionId,
-                                                                SessionHistoryReader.MaxPageItems, null, cts.Token)
-                                                 .ConfigureAwait(false);
-            if (historyPage.Warning is { Length: > 0 } firstPageWarning)
-                throw new SessionStoreException($"Smoke history read was incomplete: {firstPageWarning}");
-            var history = historyPage.Items.ToList();
-            while (historyPage.NextCursor is { } cursor)
+            var runtime = await SessionStoreRuntime.OpenOrInitializeAsync(sessionDirectory, cts.Token)
+                                                   .ConfigureAwait(false);
+            const string systemPrompt = WorkspacePrompts.Current;
+            AgentResult result;
+            string? persistenceWarning;
+            string? sessionId;
+            string? sessionLogPath;
+            var instructionLoader   = new ProjectInstructionLoader(workspace);
+            var initialInstructions = await instructionLoader.LoadAsync(null, [], cts.Token).ConfigureAwait(false);
+            using (var host = new ChatSessionHost(fixture.Root,
+                                                  new SessionModelIdentity(config.Model,
+                                                                           config.Endpoint ?? "offline-smoke://local",
+                                                                           config.ChatApi),
+                                                  options,
+                                                  script,
+                                                  tools,
+                                                  systemPrompt,
+                                                  permissions,
+                                                  approver,
+                                                  sessionWriterFactory : id =>
+                                                      SessionStoreOfflineSmoke.CreateWriter(runtime.Database, id),
+                                                  instructionLoader : instructionLoader,
+                                                  initialInstructions : initialInstructions))
             {
-                historyPage = await historyReader.ReadPageAsync(sessionDirectory, sessionId,
-                                                                SessionHistoryReader.MaxPageItems, cursor, cts.Token)
-                                                 .ConfigureAwait(false);
-                if (historyPage.Warning is { Length: > 0 } pageWarning)
-                    throw new SessionStoreException($"Smoke history read was incomplete: {pageWarning}");
-                history.AddRange(historyPage.Items);
+                result = (await host.SubmitTurnAsync("smoke: inspect the fixture workspace and apply one patch.",
+                                                     cts.Token).ConfigureAwait(false)).Result!;
+                persistenceWarning = host.PersistenceWarning;
+                sessionId          = host.Session.Id;
+                sessionLogPath     = host.PersistencePath;
             }
 
-            var toolItems = history.Where(item => item.Kind == SessionHistoryKind.Tool).ToArray();
-            var confirmedDiff = toolItems.SelectMany(item => item.PatchChanges ?? [])
-                                         .Any(change => change.State == PatchChange.ConfirmedState &&
-                                                        !string.IsNullOrWhiteSpace(change.Diff));
-            if (restoration.Session.Id != sessionId                   ||
-                toolItems.Length       != plan.ExpectedToolExecutions ||
-                !confirmedDiff)
-                throw new
-                    SessionStoreException("Smoke journal restore/history did not contain the expected tools and confirmed patch diff.");
+            await Console.Out.WriteLineAsync($"  status       : {result.Status}");
+            await Console.Out.WriteLineAsync($"  steps        : {result.Steps}");
+            await Console.Out.WriteLineAsync($"  toolExecs    : {result.ToolExecutions}");
+            await Console.Out.WriteLineAsync($"  finalMessage : {result.FinalMessage}");
+            if (persistenceWarning is { Length: > 0 })
+                await Console.Out.WriteLineAsync($"  warning      : {persistenceWarning}");
+            if (!string.IsNullOrWhiteSpace(result.Error))
+                await Console.Out.WriteLineAsync($"  error        : {result.Error}");
 
-            var legacyArtifacts = Directory.GetFiles(sessionDirectory, "*.session.json")
-                                           .Concat(Directory.GetFiles(sessionDirectory, "*.audit.jsonl")).ToArray();
-            if (legacyArtifacts.Length != 0)
-                throw new
-                    SessionStoreException("Smoke found a legacy snapshot or separate audit sidecar beside the journal.");
+            if (result.Status != AgentStatus.Completed ||
+                persistenceWarning is not null         ||
+                sessionId is null                      ||
+                sessionLogPath is null)
+                return 1;
 
-            if (restoration.Context.ProjectInstructions?.Revision != initialInstructions.Revision)
-                throw new SessionStoreException("Smoke did not restore the initial project instruction sources.");
-            await File.WriteAllTextAsync(Path.Combine(fixture.Root, "AGENTS.md"),
-                                         "Smoke refreshed project rules: preserve confirmed file facts.\n", cts.Token)
-                      .ConfigureAwait(false);
-            using (var resumedWriter = await SessionStoreWriter.OpenExistingAsync(sessionDirectory, sessionId,
-                       null, cts.Token, sessionIndexUpdater.HandleBatchCommittedAsync).ConfigureAwait(false))
-            using (var refreshedHost = new ChatSessionHost(restoration.Session, restoration.Context, options,
-                                                           new SmokeScriptClient([new SmokeStep()]), tools,
-                                                           systemPrompt, permissions, approver,
-                                                           sessionWriter : resumedWriter,
-                                                           instructionLoader : instructionLoader))
-            {
-                var refreshRun = await refreshedHost
-                                      .SubmitTurnAsync("smoke: verify refreshed project instructions.", cts.Token)
-                                      .ConfigureAwait(false);
-                if (refreshRun.Result?.Status != AgentStatus.Completed ||
-                    refreshedHost.PersistenceWarning is not null       ||
-                    restoration.Context.ProjectInstructions?.Revision == initialInstructions.Revision)
-                    throw new SessionStoreException("Smoke did not reliably refresh resumed project instructions.");
-            }
-
-            var refreshedSnapshot = await SessionStoreReader.ReadAsync(sessionDirectory, sessionId, cts.Token)
-                                                            .ConfigureAwait(false)
-                                 ?? throw new SessionStoreException("Smoke refreshed log could not be read.");
-            var refreshedRestore = SessionResume.Restore(refreshedSnapshot, fixture.Root, modelIdentity, systemPrompt,
-                                                         options.Context);
-            if (refreshedRestore.Context.ProjectInstructions?.Revision !=
-                restoration.Context.ProjectInstructions?.Revision)
-                throw new SessionStoreException("Smoke refreshed instruction sources did not survive another restore.");
-            await
-                Console.Out
-                       .WriteLineAsync("  instructions : verified initial load, update and resumed source integrity");
-
-            await
-                Console.Out.WriteLineAsync("  session log  : verified read, restore, history and confirmed patch diff");
-            await Console.Out.WriteLineAsync("  prompt       : verified current behavior prompt after journal restore");
-        }
-        catch (Exception ex) when (ex is IOException
-                                      or UnauthorizedAccessException
-                                      or SessionStoreException
-                                      or InvalidOperationException)
-        {
-            await Console.Error.WriteLineAsync($"  session log verification failed: {ex.Message}");
-            TryDeleteSmokeDirectory(sessionDirectory);
-            return 1;
-        }
-
-        // 索引行读回是发布产物的硬门槛：原生库缺失或 schema 建库失败时，writer 只会静默记录，
-        // 这里必须把缺口转成 smoke 失败，而不是留给列表投影降级成全量扫描。
-        // 原生加载失败可能以任意异常类型出现（如包裹 DllNotFoundException 的 TypeInitializationException），
-        // 除取消外一律按 smoke 失败处理。
-        try
-        {
-            var indexRow = await new SessionIndexStore(sessionDirectory).GetRowAsync(sessionId, cts.Token)
-                                                                        .ConfigureAwait(false);
-            if (indexRow is null         ||
-                indexRow.Summary is null ||
-                !string.Equals(indexRow.Id, sessionId, StringComparison.OrdinalIgnoreCase))
-                throw new SessionStoreException("Smoke session was not reflected in the SQLite index.");
-            await Console.Out.WriteLineAsync("  session index: verified SQLite summary row for the smoke session");
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            await Console.Error.WriteLineAsync($"  session index verification failed: {ex.Message}");
-            TryDeleteSmokeDirectory(sessionDirectory);
-            return 1;
-        }
-
-        // 脚本客户端拒绝工具闭环或内容不匹配；还需核对工具与审批次数，防止跳过补丁或进程执行。
-        var passed = result.ToolExecutions == plan.ExpectedToolExecutions &&
-                     approver.Prompts      == plan.ExpectedApprovalPrompts;
-        if (!passed)
-            await Console.Error.WriteLineAsync(
-                                               $"Smoke expected {plan.ExpectedToolExecutions} tool executions and {plan.ExpectedApprovalPrompts} approvals; " +
-                                               $"observed {result.ToolExecutions} executions and {approver.Prompts} approvals.");
-        if (passed)
-        {
-            await M15OfflineSmoke.RunAsync(fixture.Root, sessionDirectory,
-                                           new SessionModelIdentity(config.Model,
-                                                                    config.Endpoint ?? "offline-smoke://local",
-                                                                    config.ChatApi), cts.Token)
-                                 .ConfigureAwait(false);
-            await
-                Console.Out
-                       .WriteLineAsync("  m15          : control/work/budget/restore passed (separate offline session)");
-            await ModelResponseOfflineSmoke.RunAsync(fixture.Root, sessionDirectory,
-                                                     new SessionModelIdentity(config.Model,
-                                                                              config.Endpoint ??
-                                                                              "offline-smoke://local",
-                                                                              config.ChatApi), cts.Token)
-                                           .ConfigureAwait(false);
-            await Console.Out.WriteLineAsync(
-                                             "  responses    : empty/termination/failure/restore/continue/timing/cache/cancel passed (offline)");
-            // 业务 schema 的 NativeAOT 证明：真实迁移、业务库读写、重开、备份与恢复都必须在本产物中可执行。
             try
             {
-                await SessionStoreOfflineSmoke.RunAsync(fixture.Root, cts.Token).ConfigureAwait(false);
+                var database = await SessionStoreOfflineSmoke.OpenAsync(sessionDirectory, cts.Token)
+                                                             .ConfigureAwait(false);
+                if (sessionLogPath != database.DatabasePath)
+                    throw new SessionStoreException("Smoke writer did not use the v3 database.");
+                var restoredSnapshot = await SessionContentIsolatedRuntime
+                                            .ReadPersistedSessionAsync(database, sessionId, cts.Token)
+                                            .ConfigureAwait(false);
+                var modelIdentity = new SessionModelIdentity(config.Model, config.Endpoint ?? "offline-smoke://local",
+                                                             config.ChatApi);
+                var restoration = SessionResume.Restore(restoredSnapshot, fixture.Root, modelIdentity, systemPrompt,
+                                                        options.Context);
+                if (restoration.Context.BuildModelView()[0].Content != WorkspacePrompts.Current)
+                    throw new SessionStoreException("Smoke did not retain the current workspace behavior prompt.");
+                var catalog = await SessionHistoryCatalog.OpenContentAsync(database, sessionId, cts.Token)
+                                                         .ConfigureAwait(false);
+                var request = new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                                       SessionHistoryReader.MaxPageItems,
+                                                       SessionHistoryReader.MaxPageBytes);
+                var window    = await catalog.ReadWindowAsync(request, cts.Token).ConfigureAwait(false);
+                var toolItems = window.Items.Where(item => item.Kind == SessionHistoryKind.Tool).ToArray();
+                var (patches, _) = await SessionCommand
+                                        .ReadWindowToolExtrasAsync(database, sessionId, toolItems, cts.Token)
+                                        .ConfigureAwait(false);
+                var confirmedDiff = patches.Values.SelectMany(changes => changes)
+                                           .Any(change => change.State == PatchChange.ConfirmedState &&
+                                                          !string.IsNullOrWhiteSpace(change.Diff));
+                if (restoration.Session.Id != sessionId                   ||
+                    toolItems.Length       != plan.ExpectedToolExecutions ||
+                    !confirmedDiff)
+                    throw new
+                        SessionStoreException("Smoke journal restore/history did not contain the expected tools and confirmed patch diff.");
+
+                if (restoration.Context.ProjectInstructions?.Revision != initialInstructions.Revision)
+                    throw new SessionStoreException("Smoke did not restore the initial project instruction sources.");
+                await File.WriteAllTextAsync(Path.Combine(fixture.Root, "AGENTS.md"),
+                                             "Smoke refreshed project rules: preserve confirmed file facts.\n",
+                                             cts.Token)
+                          .ConfigureAwait(false);
+                using (var resumedWriter = await SessionStoreOfflineSmoke.ResumeAsync(sessionDirectory, sessionId,
+                           cts.Token).ConfigureAwait(false))
+                using (var refreshedHost = new ChatSessionHost(restoration.Session, restoration.Context, options,
+                                                               new SmokeScriptClient([new SmokeStep()]), tools,
+                                                               systemPrompt, permissions, approver,
+                                                               sessionWriter : resumedWriter,
+                                                               instructionLoader : instructionLoader))
+                {
+                    var refreshRun = await refreshedHost
+                                          .SubmitTurnAsync("smoke: verify refreshed project instructions.", cts.Token)
+                                          .ConfigureAwait(false);
+                    if (refreshRun.Result?.Status != AgentStatus.Completed ||
+                        refreshedHost.PersistenceWarning is not null       ||
+                        restoration.Context.ProjectInstructions?.Revision == initialInstructions.Revision)
+                        throw new SessionStoreException("Smoke did not reliably refresh resumed project instructions.");
+                }
+
+                var refreshedSnapshot = await SessionStoreOfflineSmoke.ReadAsync(sessionDirectory, sessionId, cts.Token)
+                                                                      .ConfigureAwait(false)
+                                     ?? throw new SessionStoreException("Smoke refreshed log could not be read.");
+                var refreshedRestore = SessionResume.Restore(refreshedSnapshot, fixture.Root, modelIdentity,
+                                                             systemPrompt, options.Context);
+                if (refreshedRestore.Context.ProjectInstructions?.Revision !=
+                    restoration.Context.ProjectInstructions?.Revision)
+                    throw new SessionStoreException("Smoke refreshed instruction sources did not survive another restore.");
+                await Console.Out
+                             .WriteLineAsync("  instructions : verified initial load, update and resumed source integrity");
+
+                await Console.Out.WriteLineAsync("  session log  : verified read, restore, history and confirmed patch diff");
+                await Console.Out.WriteLineAsync("  prompt       : verified current behavior prompt after journal restore");
+            }
+            catch (Exception ex) when (ex is IOException
+                                          or UnauthorizedAccessException
+                                          or SessionStoreException
+                                          or SessionContentStoreException
+                                          or InvalidOperationException)
+            {
+                await Console.Error.WriteLineAsync($"  session log verification failed: {ex.Message}");
+                return 1;
+            }
+
+            try
+            {
+                var reopened = await SessionStoreOfflineSmoke.OpenAsync(sessionDirectory, cts.Token)
+                                                             .ConfigureAwait(false);
+                var rows = await SessionContentIsolatedRuntime.ListSessionsAsync(reopened, 2, cts.Token)
+                                                              .ConfigureAwait(false);
+                if (rows.Count != 1 || rows[0].SessionId != sessionId)
+                    throw new SessionStoreException("Smoke session missing from the v3 list.");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                await Console.Error.WriteLineAsync($"  session store verification failed: {ex.Message}");
-                TryDeleteSmokeDirectory(sessionDirectory);
+                await Console.Error.WriteLineAsync($"  v3 session list verification failed: {ex.Message}");
                 return 1;
             }
-        }
 
-        TryDeleteSmokeDirectory(sessionDirectory);
-        return passed ? 0 : 1;
+            // 脚本客户端拒绝工具闭环或内容不匹配；还需核对工具与审批次数，防止跳过补丁或进程执行。
+            var passed = result.ToolExecutions == plan.ExpectedToolExecutions &&
+                         approver.Prompts      == plan.ExpectedApprovalPrompts;
+            if (!passed)
+                await Console.Error.WriteLineAsync(
+                    $"Smoke expected {plan.ExpectedToolExecutions} tool executions and {plan.ExpectedApprovalPrompts} approvals; " +
+                    $"observed {result.ToolExecutions} executions and {approver.Prompts} approvals.");
+            if (passed)
+            {
+                await M15OfflineSmoke.RunAsync(fixture.Root, sessionDirectory,
+                                               new SessionModelIdentity(config.Model,
+                                                                        config.Endpoint ?? "offline-smoke://local",
+                                                                        config.ChatApi), cts.Token)
+                                     .ConfigureAwait(false);
+                await Console.Out
+                             .WriteLineAsync("  m15          : control/work/budget/restore passed (separate offline session)");
+                await ModelResponseOfflineSmoke.RunAsync(fixture.Root, sessionDirectory,
+                                                         new SessionModelIdentity(config.Model,
+                                                                                  config.Endpoint ??
+                                                                                  "offline-smoke://local",
+                                                                                  config.ChatApi), cts.Token)
+                                               .ConfigureAwait(false);
+                await Console.Out.WriteLineAsync(
+                    "  responses    : empty/termination/failure/restore/continue/timing/cache/cancel passed (offline)");
+                // 业务 schema 的 NativeAOT 证明：真实迁移、业务库读写、重开、备份与恢复都必须在本产物中可执行。
+                try
+                {
+                    await SessionStoreOfflineSmoke.RunAsync(fixture.Root, sessionDirectory, sessionId, cts.Token)
+                                                  .ConfigureAwait(false);
+                    SessionStoreOfflineSmoke.VerifyFiles(sessionDirectory);
+                    SessionStoreOfflineSmoke.VerifyFiles(fixture.Root);
+                    await Console.Out.WriteLineAsync("  SQLite v3    : reopened, no JSONL or session-index.db");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    await Console.Error.WriteLineAsync($"  session store verification failed: {ex.Message}");
+                    return 1;
+                }
+            }
+
+            return passed ? 0 : 1;
+        }
+        finally
+        {
+            TryDeleteSmokeDirectory(sessionDirectory);
+        }
     }
 
     private static void TryDeleteSmokeDirectory(string path)
@@ -2153,7 +2127,6 @@ internal static class Program
         AgentOptions                        Options,
         string?                             SessionStoreDirectory,
         WorkspaceAccessCoordinator          Access,
-        SessionIndexUpdater?                SessionIndexUpdater,
         StandingTrustState                  StandingTrust    = StandingTrustState.None,
         PermissionCompositionGuard?         CompositionGuard = null,
         PersistentCommandRuleService?       CommandRules     = null);

@@ -1,22 +1,19 @@
 using System.Text.Json;
-using TinyHarness.Core.Models.Configuration;
-using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Project;
-using TinyHarness.Core.Models.Session;
-using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Cli.Commands;
 
 /// <summary>
 ///     <para>
-///         NativeAOT 离线 smoke 中的业务库证明：在隔离临时目录里构造旧文件与会话日志，执行真实迁移、业务库读写、
+///         NativeAOT 离线 smoke 中的业务库证明：在隔离临时目录里构造旧组织文件并恢复独立 v3 库，执行真实迁移、业务库读写、
 ///         进程内重开、备份、校验与恢复，随后断言并把所有临时目录清理掉。
 ///     </para>
 ///     <para>
 ///         The business-database proof inside the NativeAOT offline smoke: isolated temporary directories hold legacy
-///         files and session logs, then the real migration, business read/write, in-process reopen, backup,
+///         metadata and a separate v3 store, then the real migration, business read/write, in-process reopen, backup,
 ///         verification, and restore run and are asserted before every temporary directory is removed.
 ///     </para>
 /// </summary>
@@ -44,11 +41,19 @@ internal static class SessionStoreOfflineSmoke
     ///     <para>本次 smoke 的临时根目录；业务库验证使用其中的固定子目录并在结束时清理。</para>
     ///     <para>The temporary root of this smoke run; the verification uses and then clears a fixed subdirectory inside it.</para>
     /// </param>
+    /// <param name="content">
+    ///     <para>本次 smoke 的 v3 源库目录。</para>
+    ///     <para>The v3 source directory for this smoke run.</para>
+    /// </param>
+    /// <param name="sessionId">
+    ///     <para>恢复后应能重开的会话。</para>
+    ///     <para>The session to reopen after restore.</para>
+    /// </param>
     /// <param name="cancellationToken">
     ///     <para>取消文件写入、迁移、备份与恢复。</para>
     ///     <para>Cancels fixture writes, migration, backup, and restore.</para>
     /// </param>
-    public static async Task RunAsync(string root, CancellationToken cancellationToken)
+    public static async Task RunAsync(string root, string content, string sessionId, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         var workDirectory = Path.Combine(Path.GetFullPath(root), WorkDirectoryName);
@@ -63,7 +68,6 @@ internal static class SessionStoreOfflineSmoke
             var projectId       = Guid.NewGuid().ToString("N");
             var archivedId      = Guid.NewGuid().ToString("N");
             var boundSessionId  = Guid.NewGuid().ToString("N");
-            var pendingSessionId = Guid.NewGuid().ToString("N");
             var projectCatalogPath = ProjectStore.FilePath(storeDirectory);
             var pinStatePath       = SessionStorePinStore.FilePath(storeDirectory);
             var archiveStatePath   = SessionStoreArchiveStore.FilePath(storeDirectory);
@@ -72,10 +76,14 @@ internal static class SessionStoreOfflineSmoke
             WritePinState(pinStatePath, projectId, archivedId);
             WriteArchiveState(archiveStatePath, archivedId);
             WriteSidebarPreferences(sidebarPath, storeDirectory, projectId, boundSessionId);
-            await WriteSessionLogAsync(storeDirectory, boundSessionId, workspaceRoot, projectId, cancellationToken)
-               .ConfigureAwait(false);
-            await WriteSessionLogAsync(storeDirectory, pendingSessionId, workspaceRoot, null, cancellationToken)
-               .ConfigureAwait(false);
+            var backup = Directory.CreateDirectory(Path.Combine(workDirectory, "v3-backup")).FullName;
+            var target = Directory.CreateDirectory(Path.Combine(workDirectory, "v3-restore")).FullName;
+            await SessionContentBackupV2.CreateAsync(content, backup, cancellationToken).ConfigureAwait(false);
+            await SessionContentRestoreDrill
+                 .RestoreIsolatedAsync(backup, target, BackupKind.AuthoritativeRestorable, cancellationToken)
+                 .ConfigureAwait(false);
+            var copy = await ReadAsync(target, sessionId, cancellationToken).ConfigureAwait(false);
+            Require(copy.Id == sessionId && copy.Turns.Count == 2, "v3 restore lost the resumed session");
 
             var legacyFiles  = new[] { projectCatalogPath, pinStatePath, archiveStatePath, sidebarPath };
             var legacyBefore = legacyFiles.ToDictionary(path => path, File.ReadAllBytes, StringComparer.Ordinal);
@@ -91,7 +99,7 @@ internal static class SessionStoreOfflineSmoke
             Require(result.Batches.All(batch => batch.SwitchedThisRun), "every batch must switch in the first run");
             Require(result.Batches[0].ImportedRows == 6, "organization import must bring six rows");
             Require(result.Batches[1].ImportedRows == 1, "project import must bring one project");
-            Require(result.Batches[2].ImportedRows == 1, "placement import must bring the bound session row");
+            Require(result.Batches[2].ImportedRows == 0, "metadata alone must not create placements");
 
             var inspection = await SessionStoreMigration.InspectAsync(storeDirectory, cancellationToken)
                                                        .ConfigureAwait(false);
@@ -115,12 +123,7 @@ internal static class SessionStoreOfflineSmoke
 
             var placements = await SessionStorePlacementStore.LoadAllAsync(storeDirectory, cancellationToken)
                                                             .ConfigureAwait(false);
-            Require(placements.TryGetValue(boundSessionId, out var boundPlacement) &&
-                    boundPlacement is { State: SessionProjectAssignmentState.Project, ProjectId: var placementProjectId } &&
-                    string.Equals(placementProjectId, projectId, StringComparison.Ordinal),
-                    "the project-bound session must be imported as assigned");
-            Require(!placements.ContainsKey(pendingSessionId),
-                    "an unbound legacy session must stay without a placement row");
+            Require(placements.Count == 0, "sidebar order must not create session placements");
 
             await SessionStoreOrganizationStore.SetSessionArchivedAsync(storeDirectory, boundSessionId, true,
                                                                         cancellationToken).ConfigureAwait(false);
@@ -155,6 +158,7 @@ internal static class SessionStoreOfflineSmoke
             Require(Directory.EnumerateFiles(backupDirectory).Any(),
                     "the backup source directory must stay untouched by the restore");
 
+            VerifyFiles(workDirectory);
             await Console.Out
                          .WriteLineAsync("session store: verified migration, read/write, reopen, backup and restore")
                          .ConfigureAwait(false);
@@ -244,27 +248,58 @@ internal static class SessionStoreOfflineSmoke
     }
 
     /// <summary>
-    ///     <para>
-    ///         用真实写入器提交一条只含身份批次（以及可选项目归属）的会话日志，覆盖有绑定与无绑定两种旧日志。
-    ///     </para>
-    ///     <para>
-    ///         Commits a session log containing only the identity batch (plus an optional project binding) through the
-    ///         real writer, covering both a bound and an unbound legacy log.
-    ///     </para>
+    ///     <para>清理前检查整个临时目录，禁止旧会话与索引文件。</para>
+    ///     <para>Rejects legacy sessions and indexes throughout the temporary tree before cleanup.</para>
     /// </summary>
-    private static async Task WriteSessionLogAsync(
-        string storeDirectory, string sessionId, string workspaceRoot, string? projectId,
-        CancellationToken cancellationToken)
+    internal static void VerifyFiles(string root)
     {
-        using var writer = new SessionStoreWriter(storeDirectory, sessionId);
-        var model = new SessionModelIdentity("offline-smoke", "https://offline.invalid/v1",
-                                             ChatApiKind.ChatCompletions);
-        var created = DateTimeOffset.UtcNow;
-        var session = projectId is null
-            ? new ChatSession(sessionId, workspaceRoot, model, created)
-            : new ChatSession(sessionId, workspaceRoot, model, created, projectId);
-        var context = new ConversationContext(new ContextOptions());
-        await writer.CommitAsync(session, context, cancellationToken).ConfigureAwait(false);
+        foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            Require(!path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) &&
+                    !path.EndsWith(".session.json", StringComparison.OrdinalIgnoreCase) &&
+                    !Path.GetFileName(path).StartsWith("session-index.db", StringComparison.OrdinalIgnoreCase),
+                    $"unexpected legacy file {path}");
+    }
+
+    internal static async Task<SessionContentDatabase> OpenAsync(string directory, CancellationToken token)
+    {
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(directory, token).ConfigureAwait(false);
+        Require(!runtime.IsReadOnly, "expected writable v3 store");
+        return runtime.Database;
+    }
+
+    internal static SessionContentLockedWriter CreateWriter(SessionContentDatabase database, string id) =>
+        SessionContentIsolatedRuntime.CreateLockedWriter(new SessionContentIncrementalStore(database), id, ownsStore : true);
+
+    internal static async Task<PersistedSession> ReadAsync(string directory, string id, CancellationToken token)
+    {
+        var database = await OpenAsync(directory, token).ConfigureAwait(false);
+        return await SessionContentIsolatedRuntime.ReadPersistedSessionAsync(database, id, token).ConfigureAwait(false);
+    }
+
+    internal static async Task<SessionContentLockedWriter> ResumeAsync(string directory, string id, CancellationToken token)
+    {
+        var database = await OpenAsync(directory, token).ConfigureAwait(false);
+        var lease = SessionContentIsolatedRuntime.AcquireSessionLock(directory, id);
+        try
+        {
+            var store = new SessionContentIncrementalStore(database);
+            try
+            {
+                var writer = await SessionContentStoreWriter.OpenExistingAsync(store, id, null, true, token)
+                                                            .ConfigureAwait(false);
+                return new SessionContentLockedWriter(writer, lease);
+            }
+            catch
+            {
+                await store.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+        catch
+        {
+            await lease.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>

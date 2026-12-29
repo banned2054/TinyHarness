@@ -424,107 +424,6 @@ internal static class SessionCommand
                                                   resolution.Config.WorkspaceRoot);
     }
 
-    private static async Task WriteStoredSessionAsync(
-        ICliConsole       io, string storeDirectory, PersistedSession session, DisplaySecretRedactor redactor,
-        CancellationToken cancellationToken)
-    {
-        var historyReader = new SessionHistoryReader();
-        var firstHistoryPage = await historyReader.ReadPageAsync(storeDirectory, session.Id,
-                                                                 SessionHistoryReader.MaxPageItems, null,
-                                                                 cancellationToken).ConfigureAwait(false);
-
-        var hasHistory = firstHistoryPage is { Items.Count: > 0 };
-        await io.WriteLineAsync($"session         : {session.Id}", cancellationToken).ConfigureAwait(false);
-        await io.WriteLineAsync($"format          : {SessionLogFormat.FormatName}", cancellationToken)
-                .ConfigureAwait(false);
-        await io.WriteLineAsync($"workspace       : {session.WorkspaceRoot}", cancellationToken).ConfigureAwait(false);
-        var chatApi = session.Model is null
-            ? string.Empty
-            : $" ({ChatApiKindParser.ToValueString(session.Model.ChatApi)})";
-        await io.WriteLineAsync(session.Model is null
-                                    ? "model           : (unknown)"
-                                    : $"model           : {session.Model.ModelId}{chatApi} @ {session.Model.Endpoint}",
-                                cancellationToken).ConfigureAwait(false);
-        await io.WriteLineAsync($"created         : {session.CreatedUtc.LocalDateTime:yyyy-MM-dd HH:mm:ss}",
-                                cancellationToken)
-                .ConfigureAwait(false);
-        await io
-             .WriteLineAsync($"updated         : {session.UpdatedUtc.LocalDateTime:yyyy-MM-dd HH:mm:ss} (commit {session.CommitSequence})",
-                             cancellationToken).ConfigureAwait(false);
-        await io.WriteLineAsync($"turns           : {session.Turns.Count}", cancellationToken).ConfigureAwait(false);
-        if (session.WorkItems.Count > 0)
-        {
-            await io.WriteLineAsync("work items (claims, not verified outcomes):", cancellationToken)
-                    .ConfigureAwait(false);
-            foreach (var item in session.WorkItems)
-                await io.WriteLineAsync(TerminalDisplay.Format($"  {item.Id} [{item.Status}] {item.DisplayTitle} " +
-                                                               $"(author {item.Source}; source turn {item.SourceTurnId})",
-                                                               redactor),
-                                        cancellationToken).ConfigureAwait(false);
-        }
-
-        foreach (var amendment in session.Amendments)
-            await io.WriteLineAsync(TerminalDisplay.Format($"amendment {amendment.Id}: " +
-                                                           $"{(amendment.CanonicalMessageIndex is null ? "accepted, not applied; resubmit to continue" : "applied")} — {amendment.DisplayText}",
-                                                           redactor), cancellationToken).ConfigureAwait(false);
-        await io
-             .WriteLineAsync(session.Conversation is { } conversation
-                                 ? $"conversation    : {conversation.Messages.Count} messages " +
-                                   "(verbatim protocol stored; resume checks required)"
-                                 : "conversation    : not stored",
-                             cancellationToken)
-             .ConfigureAwait(false);
-
-        // 区分历史未知副作用与当前确认状态；待检查的会话续聊时仍阻断副作用。
-        if (session.PendingInspectionReason is not null   ||
-            session.InspectionAcknowledgedUtc is not null ||
-            session.Turns.SelectMany(turn => turn.Runs).Any(run => run.NeedsInspection == true))
-        {
-            await io.WriteLineAsync(session.InspectionAcknowledgedUtc is { } acknowledged
-                                        ? $"inspection      : acknowledged {acknowledged.LocalDateTime:yyyy-MM-dd HH:mm:ss}; " +
-                                          "side effects are not blocked by this inspection"
-                                        : "inspection      : needs inspection (pending; side effects blocked until " +
-                                          "confirmed on resume)",
-                                    cancellationToken)
-                    .ConfigureAwait(false);
-            if (session.InspectionAcknowledgedUtc is null && session.PendingInspectionReason is { } reason)
-                await io.WriteLineAsync($"  reason        : {TerminalDisplay.Format(reason, redactor)}",
-                                        cancellationToken).ConfigureAwait(false);
-        }
-
-        for (var i = 0; i < session.Turns.Count; i++)
-        {
-            var turn = session.Turns[i];
-            await io.WriteLineAsync(string.Empty, cancellationToken).ConfigureAwait(false);
-            await io.WriteLineAsync($"turn {i + 1} <{turn.Id}> {turn.CreatedUtc.LocalDateTime:yyyy-MM-dd HH:mm:ss}",
-                                    cancellationToken).ConfigureAwait(false);
-            if (!hasHistory)
-                await io.WriteLineAsync($"  input : {TerminalDisplay.Format(turn.UserInput, redactor)}",
-                                        cancellationToken)
-                        .ConfigureAwait(false);
-
-            foreach (var run in turn.Runs)
-                await WriteRunSummaryAsync(io, run, redactor, !hasHistory, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (!hasHistory) return;
-        await io.WriteLineAsync(string.Empty, cancellationToken).ConfigureAwait(false);
-        await io.WriteLineAsync("history (append-only JSONL):", cancellationToken).ConfigureAwait(false);
-        var page = firstHistoryPage;
-        while (true)
-        {
-            foreach (var item in page.Items)
-                await WriteHistoryItemAsync(io, item, redactor, cancellationToken).ConfigureAwait(false);
-            if (page.Warning is { Length: > 0 } pageWarning)
-                await io.WriteLineAsync($"  history warning: {TerminalDisplay.Format(pageWarning, redactor)}",
-                                        cancellationToken).ConfigureAwait(false);
-            if (page.NextCursor is null) break;
-            page = await historyReader.ReadPageAsync(storeDirectory, session.Id,
-                                                     SessionHistoryReader.MaxPageItems, page.NextCursor,
-                                                     cancellationToken).ConfigureAwait(false);
-        }
-    }
-
     private static async Task WriteStoredV3SessionAsync(
         ICliConsole io, SessionContentDatabase database, SessionHistoryCatalog catalog, DisplaySecretRedactor redactor,
         CancellationToken cancellationToken)
@@ -721,7 +620,7 @@ internal static class SessionCommand
         }
     }
 
-    private static async Task<(Dictionary<(string RunId, string InvocationId), IReadOnlyList<PatchChange>> Patches,
+    internal static async Task<(Dictionary<(string RunId, string InvocationId), IReadOnlyList<PatchChange>> Patches,
         Dictionary<(string RunId, string InvocationId), (bool SideEffects, bool NotStarted)> Calls)> ReadWindowToolExtrasAsync(
             SessionContentDatabase database, string sessionId, IReadOnlyList<SessionHistoryItem> items,
             CancellationToken cancellationToken)

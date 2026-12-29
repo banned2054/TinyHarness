@@ -1,3 +1,4 @@
+using TinyHarness.Cli.Commands;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Persistence;
@@ -18,6 +19,7 @@ internal static class M15OfflineSmoke
     internal static async Task RunAsync(
         string workspace, string directory, SessionModelIdentity identity, CancellationToken cancellationToken)
     {
+        var database = await SessionStoreOfflineSmoke.OpenAsync(directory, cancellationToken).ConfigureAwait(false);
         var options = new AgentOptions
         {
             Model = identity.ModelId, MaxAgentSteps = 8, DefaultToolTimeoutSeconds = 30, EnableWorkItems = true
@@ -45,7 +47,7 @@ internal static class M15OfflineSmoke
         using (var host = new ChatSessionHost(workspace, identity, options, script, new ToolRegistry([]),
                                               "M15 offline smoke",
                                               events : sink,
-                                              sessionWriterFactory : id => new SessionStoreWriter(directory, id)))
+                                              sessionWriterFactory : id => SessionStoreOfflineSmoke.CreateWriter(database, id)))
         {
             sink.Host = host;
             var result =
@@ -59,14 +61,14 @@ internal static class M15OfflineSmoke
             sessionId = host.Session.Id;
         }
 
-        var snapshot = await SessionStoreReader.ReadAsync(directory, sessionId, cancellationToken).ConfigureAwait(false)
+        var snapshot = await SessionStoreOfflineSmoke.ReadAsync(directory, sessionId, cancellationToken).ConfigureAwait(false)
                     ?? throw new InvalidDataException("M15 smoke log missing.");
         Require(snapshot.WorkItems.Single().Status == "completed" &&
                 snapshot.Amendments.Single().CanonicalMessageIndex is not null,
                 "work-item or amendment projection missing");
         var restored      = SessionResume.Restore(snapshot, workspace, identity, "M15 offline smoke");
         var budgetOptions = options with { Budget = new RunBudgetLimits { MaxModelRequests = 1 } };
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(directory, sessionId, null, cancellationToken)
+        using (var writer = await SessionStoreOfflineSmoke.ResumeAsync(directory, sessionId, cancellationToken)
                                                     .ConfigureAwait(false))
         using (var host = new ChatSessionHost(restored.Session, restored.Context, budgetOptions,
                                               new SmokeScriptClient([
@@ -83,7 +85,7 @@ internal static class M15OfflineSmoke
                     host.PersistenceWarning is null, "budget terminal or restored work state failed");
         }
 
-        var completed = (await SessionStoreReader.ReadAsync(directory, sessionId, cancellationToken)
+        var completed = (await SessionStoreOfflineSmoke.ReadAsync(directory, sessionId, cancellationToken)
                                                  .ConfigureAwait(false))!;
         Require(completed.Turns[^1].Runs[^1].Budget?.LimitReason == "model-requests", "budget fact did not round-trip");
     }

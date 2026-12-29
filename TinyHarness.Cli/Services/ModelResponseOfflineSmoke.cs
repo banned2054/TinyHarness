@@ -1,5 +1,5 @@
+using TinyHarness.Cli.Commands;
 using System.Runtime.CompilerServices;
-using System.Text.Json;
 using TinyHarness.Cli.Models;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -32,17 +32,19 @@ internal static class ModelResponseOfflineSmoke
     internal static async Task RunAsync(
         string workspace, string directory, SessionModelIdentity identity, CancellationToken cancellationToken)
     {
+        var database = await SessionStoreOfflineSmoke.OpenAsync(directory, cancellationToken).ConfigureAwait(false);
         var options = new AgentOptions { Model = identity.ModelId, MaxAgentSteps = 4, DefaultToolTimeoutSeconds = 30 };
         Require(options.Budget is { MaxWallClockSeconds: 0, MaxTotalTokens: 0 },
                 "default optional run limits are enabled");
         using var       display      = new StringWriter();
-        await using var sink         = new ConsoleHostEventSink(output : display);
+        await using var console = new ConsoleHostEventSink(output : display);
+        var sink = new ObservationSink(console);
         var             model        = new ResponseClient(false);
         var             tools        = new ToolRegistry([new ReadFileTool(new Workspace(workspace))]);
         const string    systemPrompt = "Offline response completion smoke";
         string          sessionId;
         using (var host = new ChatSessionHost(workspace, identity, options, model, tools, systemPrompt, events : sink,
-                                              sessionWriterFactory : id => new SessionStoreWriter(directory, id)))
+                                              sessionWriterFactory : id => SessionStoreOfflineSmoke.CreateWriter(database, id)))
         {
             var result = (await host.SubmitTurnAsync("read sample", cancellationToken).ConfigureAwait(false)).Result!;
             // 空的 stop 回答按有界重试（最多 2 次）原样重发：1 次工具调用 + 1 次空响应 + 2 次重试共 4 次请求，
@@ -58,11 +60,11 @@ internal static class ModelResponseOfflineSmoke
             sessionId = host.Session.Id;
         }
 
-        var snapshot = await SessionStoreReader.ReadAsync(directory, sessionId, cancellationToken).ConfigureAwait(false)
+        var snapshot = await SessionStoreOfflineSmoke.ReadAsync(directory, sessionId, cancellationToken).ConfigureAwait(false)
                     ?? throw new InvalidDataException("Response smoke log missing.");
         var restored     = SessionResume.Restore(snapshot, workspace, identity, systemPrompt);
         var resumedModel = new ResponseClient(true);
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(directory, sessionId, null, cancellationToken)
+        using (var writer = await SessionStoreOfflineSmoke.ResumeAsync(directory, sessionId, cancellationToken)
                                                     .ConfigureAwait(false))
         using (var host = new ChatSessionHost(restored.Session, restored.Context, options, resumedModel, tools,
                                               systemPrompt, events : sink, sessionWriter : writer))
@@ -77,7 +79,7 @@ internal static class ModelResponseOfflineSmoke
                     "new turn failed or replayed a tool");
         }
 
-        var final = (await SessionStoreReader.ReadAsync(directory, sessionId, cancellationToken)
+        var final = (await SessionStoreOfflineSmoke.ReadAsync(directory, sessionId, cancellationToken)
                                              .ConfigureAwait(false))!;
         Require(final.Turns.SelectMany(turn => turn.Runs).Select(run => run.Status)
                      .SequenceEqual(["Failed", "Failed", "Completed"]), "terminal facts did not round-trip");
@@ -89,14 +91,15 @@ internal static class ModelResponseOfflineSmoke
                 !rendered.Contains("cached input tokens=", StringComparison.Ordinal) &&
                 !rendered.Contains("private reasoning", StringComparison.Ordinal),
                 "request progress or reasoning privacy failed");
-        var observations = await ReadObservationsAsync(directory, sessionId, cancellationToken).ConfigureAwait(false);
-        // 首轮 4 次请求（含 2 次空响应重试）与恢复后 2 次请求的观测全部落盘；每次重试的空响应都保留思考阶段事实。
-        // Observations for the first run's four requests (including two empty-response retries) and the two resumed
-        // requests all round-trip; every retried empty response keeps its reasoning-phase fact.
+        var observations = sink.Finished;
+        var persisted = await VerifyRequestsAsync(directory, sessionId, observations, cancellationToken)
+                           .ConfigureAwait(false);
         Require(observations.Count == 6 &&
                 observations.Skip(1).Take(3).All(observation => observation.FirstReasoningMilliseconds is not null) &&
-                observations[4].FirstStreamEventMilliseconds is null && observations[5].CachedInputTokens == 0,
-                "request timings or optional cache values did not round-trip");
+                observations[4].FirstStreamEventMilliseconds is null &&
+                persisted[4] is { InputTokens: null, OutputTokens: null, CachedInputTokens: null } &&
+                persisted[5] is { InputTokens: 12, OutputTokens: 3, CachedInputTokens: 0 },
+                "request timings or persisted token usage did not round-trip");
 
         using var contentDisplay = new StringWriter();
         await using var contentSink =
@@ -119,9 +122,10 @@ internal static class ModelResponseOfflineSmoke
         }
 
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var cancelledSink = new ObservationSink(new CancelReasoningSink(cancel));
         using (var host = new ChatSessionHost(workspace, identity, options, new ResponseClient(false, true), tools,
-                                              systemPrompt, events : new CancelReasoningSink(cancel),
-                                              sessionWriterFactory : id => new SessionStoreWriter(directory, id)))
+                                              systemPrompt, events : cancelledSink,
+                                              sessionWriterFactory : id => SessionStoreOfflineSmoke.CreateWriter(database, id)))
         {
             var cancelled =
                 (await host.SubmitTurnAsync("cancel reasoning", cancel.Token).ConfigureAwait(false)).Result!;
@@ -130,9 +134,8 @@ internal static class ModelResponseOfflineSmoke
             sessionId = host.Session.Id;
         }
 
-        var cancelledObservation =
-            (await ReadObservationsAsync(directory, sessionId, cancellationToken).ConfigureAwait(false)).Single();
-        Require(cancelledObservation is
+        await VerifyRequestsAsync(directory, sessionId, cancelledSink.Finished, cancellationToken).ConfigureAwait(false);
+        Require(cancelledSink.Finished.Single() is
                 {
                     Outcome                   : "cancelled",
                     FirstReasoningMilliseconds: not null,
@@ -143,25 +146,47 @@ internal static class ModelResponseOfflineSmoke
     }
 
     /// <summary>
-    ///     <para>通过生成的 JSON 元数据读取同一日志中的观测记录，供原生 smoke 验证。</para>
-    ///     <para>Reads observations from the same journal using generated JSON metadata for native smoke validation.</para>
+    ///     <para>按时间与请求序号对照结束事件核验 v3 请求结果与 token 用量。阶段时点只存在于事件中。</para>
+    ///     <para>Checks stored outcomes and token usage in order against completion events. Phase timings are event-only.</para>
     /// </summary>
-    private static async Task<List<ModelRequestProgress>> ReadObservationsAsync(
-        string directory, string id, CancellationToken cancellationToken)
+    private static async Task<List<(string Outcome, int? InputTokens, int? OutputTokens, int? CachedInputTokens)>>
+        VerifyRequestsAsync(string directory, string id, List<ModelRequestProgress> events, CancellationToken token)
     {
-        var result = new List<ModelRequestProgress>();
-        var path   = Path.Combine(directory, id + SessionStoreWriter.LogFileSuffix);
-        foreach (var line in await File.ReadAllLinesAsync(path, cancellationToken).ConfigureAwait(false))
-        {
-            using var batch = JsonDocument.Parse(line);
-            foreach (var record in batch.RootElement.GetProperty("records").EnumerateArray())
-                if (record.GetProperty("kind").GetString() == "audit" &&
-                    record.GetProperty("payload").Deserialize(PersistenceJsonContext.Default.AuditRecord)
-                         ?.ModelRequest is { } progress)
-                    result.Add(progress);
-        }
+        var database = await SessionStoreOfflineSmoke.OpenAsync(directory, token).ConfigureAwait(false);
+        await using var connection = await database.OpenVerifiedV3ConnectionAsync(token).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT outcome, raw_input_tokens, raw_output_tokens, raw_cached_input_tokens
+            FROM model_request
+            WHERE session_id = $id
+            ORDER BY started_utc, request_id
+            """;
+        command.Parameters.AddWithValue("$id", id);
+        var rows = new List<(string Outcome, int? InputTokens, int? OutputTokens, int? CachedInputTokens)>();
+        await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        while (await reader.ReadAsync(token).ConfigureAwait(false))
+            rows.Add((reader.GetString(0),
+                      reader.IsDBNull(1) ? null : reader.GetInt32(1),
+                      reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                      reader.IsDBNull(3) ? null : reader.GetInt32(3)));
+        Require(rows.Count == events.Count, "v3 request count did not match completion events");
+        for (var i = 0; i < rows.Count; i++)
+            Require(rows[i] == (events[i].Outcome, events[i].InputTokens, events[i].OutputTokens,
+                                events[i].CachedInputTokens),
+                    "unexpected v3 request result");
+        return rows;
+    }
 
-        return result;
+    private sealed class ObservationSink(IHostEventSink inner) : IHostEventSink
+    {
+        internal List<ModelRequestProgress> Finished { get; } = [];
+
+        public ValueTask PublishAsync(HostEvent value, CancellationToken cancellationToken)
+        {
+            if (value is { Kind: HostEventKind.ModelRequestFinished, Payload: ModelRequestProgress progress })
+                Finished.Add(progress);
+            return inner.PublishAsync(value, cancellationToken);
+        }
     }
 
     /// <summary>
