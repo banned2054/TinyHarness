@@ -129,7 +129,9 @@ internal sealed partial class SessionContentIncrementalStore
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
-                            "Prepared", "Pending", BuildSimpleJson("capability", f.Capability, "sideEffects", sideEffects ? "true" : "false", "summary", f.Summary));
+                            "Prepared", "Pending",
+                            BuildToolEventJson(f.ExecutionPolicy, "capability", f.Capability,
+                                               "sideEffects", sideEffects ? "true" : "false", "summary", f.Summary));
 
         txState.SetToolCall(f.RunId, tc with
         {
@@ -263,7 +265,8 @@ internal sealed partial class SessionContentIncrementalStore
             var evIdx = nextEventIndex++;
             SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
             InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
-                                "KnownNotStarted", "KnownNotStarted", BuildSimpleJson("deniedReason", f.DeniedReason));
+                                "KnownNotStarted", "KnownNotStarted",
+                                BuildToolEventJson(f.ExecutionPolicy, "deniedReason", f.DeniedReason));
 
             txState.SetToolCall(f.RunId, tc with
             {
@@ -298,7 +301,8 @@ internal sealed partial class SessionContentIncrementalStore
             var evIdx = nextEventIndex++;
             SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
             InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
-                                "Authorized", "Pending", BuildSimpleJson("authorizationStatus", f.Status.ToString()));
+                                "Authorized", "Pending",
+                                BuildToolEventJson(f.ExecutionPolicy, "authorizationStatus", f.Status.ToString()));
 
             txState.SetToolCall(f.RunId, tc with
             {
@@ -607,7 +611,8 @@ internal sealed partial class SessionContentIncrementalStore
         var evIdx = nextEventIndex++;
         SessionContentBatchCommitter.ReserveEventSlot(connection, tx, sessionId, pos, evIdx, f.EventId, "tool_call_event");
         InsertToolCallEvent(connection, tx, sessionId, pos, evIdx, f.EventId, f.RunId, f.InvocationId,
-                            "ConfirmedResult", "ConfirmedResult", BuildSimpleJson("succeeded", f.Succeeded ? "true" : "false"));
+                            "ConfirmedResult", "ConfirmedResult",
+                            BuildToolEventJson(f.ExecutionPolicy, "succeeded", f.Succeeded ? "true" : "false"));
 
             if (tc.RequiresMcpImageObservationIntent || tc.HasMcpImageObservationIntent)
         {
@@ -837,4 +842,7 @@ internal sealed partial class SessionContentIncrementalStore
         cmd.ExecuteNonQuery();
     }
 
+
+    private static string BuildToolEventJson(string? executionPolicy, params string[] fields) =>
+        executionPolicy is null ? BuildSimpleJson(fields) : BuildSimpleJson([.. fields, "executionPolicy", executionPolicy]);
 }

@@ -1539,7 +1539,11 @@ internal static class SessionContentResumeReader
                     InputTokens            = hasMeta ? meta.InputTokens : null,
                     OutputTokens           = hasMeta ? meta.OutputTokens : null,
                     Budget                 = hasMeta ? meta.Budget : null,
-                    ToolCalls              = runTools
+                    ToolCalls              = runTools,
+                    NeedsInspection = runTools?.Any(call => call is
+                    {
+                        SideEffects: true, State: nameof(ToolCallExecutionState.UnknownResult)
+                    }) == true
                 });
             }
         }

@@ -275,6 +275,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
             Capability : preparation.Capability,
             Summary : preparation.Summary,
             RequiresMcpImageObservationIntent : requiresMcpIntent,
+            ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
             EventId : _writer.NextEventId());
 
         await _writer.CommitRecorderBatchAsync([fact], protocolMessagesAppended : 0, finishedRunId : null,
@@ -321,6 +322,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 Capability : preparation.Capability,
                 Summary : preparation.Summary,
                 RequiresMcpImageObservationIntent : true,
+                ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
                 EventId : _writer.NextEventId())
         };
 
@@ -408,6 +410,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
             {
                 RunId        = RunId,
                 Kind         = "tool.permission",
+                ExecutionPolicy = _redactor.RedactNullable(preparation.ExecutionPolicy),
                 InvocationId = invocationId,
                 ToolName     = _redactor.Redact(preparation.ToolName),
                 CallId       = _redactor.Redact(preparation.CallId),
@@ -434,6 +437,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 Outcome : outcome,
                 DeniedReason : isDenied ? (deniedReason ?? outcome) : null,
                 ProtocolExplanationText : isDenied ? (deniedReason ?? outcome) : null,
+                ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
                 EventId : _writer.NextEventId())
         };
 
@@ -567,6 +571,7 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 TimedOut : result.TimedOut,
                 OutputTruncated : result.OutputTruncated,
                 PatchFiles : patchFiles,
+                ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
                 EventId : _writer.NextEventId(),
                 McpObservationTerminal : mcpTerminal,
                 McpObservationEventId : mcpTerminalEventId));

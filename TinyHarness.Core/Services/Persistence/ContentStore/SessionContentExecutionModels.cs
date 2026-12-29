@@ -232,7 +232,8 @@ internal sealed record PrepareToolCallFact(
     string Capability,
     string Summary,
     bool   RequiresMcpImageObservationIntent,
-    string EventId) : SessionContentFact;
+    string EventId,
+    string? ExecutionPolicy = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>T3：工具准备失败并结算为 <c>KnownNotStarted</c>。</para>
@@ -260,7 +261,8 @@ internal sealed record AuthorizeToolCallFact(
     string                            Outcome,
     string?                           DeniedReason,
     string?                           ProtocolExplanationText,
-    string                            EventId) : SessionContentFact;
+    string                            EventId,
+    string? ExecutionPolicy = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>
@@ -326,7 +328,8 @@ internal sealed record SettleToolConfirmedResultFact(
     IReadOnlyList<SessionContentPatchFileInput>?  PatchFiles,
     string                                        EventId,
     SessionContentMcpImageObservationFact?        McpObservationTerminal = null,
-    string?                                       McpObservationEventId  = null) : SessionContentFact;
+    string?                                       McpObservationEventId  = null,
+    string? ExecutionPolicy = null) : SessionContentFact;
 
 /// <summary>
 ///     <para>

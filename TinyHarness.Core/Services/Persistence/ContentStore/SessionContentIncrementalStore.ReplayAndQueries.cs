@@ -658,6 +658,7 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.Summary);
                     AppendField(buffer, f.RequiresMcpImageObservationIntent ? "1" : "0");
                     AppendField(buffer, f.EventId);
+                    if (f.ExecutionPolicy is not null) AppendField(buffer, f.ExecutionPolicy);
                     break;
                 case FailToolPreparationFact f :
                     AppendField(buffer, f.TurnId);
@@ -681,6 +682,7 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendNullableField(buffer, f.DeniedReason);
                     AppendNullableField(buffer, f.ProtocolExplanationText);
                     AppendField(buffer, f.EventId);
+                    if (f.ExecutionPolicy is not null) AppendField(buffer, f.ExecutionPolicy);
                     break;
                 case CommitExecutionIntentFact f :
                     AppendField(buffer, f.TurnId);
@@ -718,6 +720,7 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendPatchFiles(buffer, f.PatchFiles);
                     AppendField(buffer, f.EventId);
                     AppendMcpObservation(buffer, f.McpObservationTerminal, f.McpObservationEventId);
+                    if (f.ExecutionPolicy is not null) AppendField(buffer, f.ExecutionPolicy);
                     break;
                 case SettleToolUnknownResultFact f :
                     AppendField(buffer, f.TurnId);
