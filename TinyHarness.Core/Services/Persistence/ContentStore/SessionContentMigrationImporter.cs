@@ -116,7 +116,7 @@ internal static class SessionContentMigrationImporter
                          prepared.OrganizationId == org.MigrationId &&
                          prepared.OrganizationDigest == source.OrganizationDigest),
                         Error.IdentityOrOwnershipConflict);
-            var suffix = SessionStoreWriter.LogFileSuffix;
+            var suffix = SessionLogFormat.LogFileSuffix;
             ids = files.Keys.Where(k => k.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
                        .Select(k => k[..^suffix.Length]).ToArray();
             Require(ids.All(IsId));
@@ -329,7 +329,7 @@ internal static class SessionContentMigrationImporter
         var source = new MigrationSource(identity, org.MigrationId, marker.ContentMigrationId, epoch,
                                          snapshot.Fingerprint(), files, sortedDeleted,
                                          SessionContentMigrationReconciler.Organization(db, tx, sortedDeleted));
-        var suffix = SessionStoreWriter.LogFileSuffix;
+        var suffix = SessionLogFormat.LogFileSuffix;
         var ids = files.Keys.Where(k => k.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
                        .Select(k => k[..^suffix.Length]).ToArray();
         Require(ids.All(IsId));
@@ -359,7 +359,7 @@ internal static class SessionContentMigrationImporter
             cmd.Parameters.AddWithValue("$root", identity.WorkspaceRoot);
             cmd.Parameters.AddWithValue("$model", identity.Model.ModelId);
             cmd.Parameters.AddWithValue("$time", identity.CreatedUtc.ToUnixTimeMilliseconds());
-            cmd.Parameters.AddWithValue("$digest", source.Files[identity.Id + SessionStoreWriter.LogFileSuffix]);
+            cmd.Parameters.AddWithValue("$digest", source.Files[identity.Id + SessionLogFormat.LogFileSuffix]);
             cmd.ExecuteNonQuery();
         }
         foreach (var (i, request) in plan.Requests.Index())

@@ -266,7 +266,7 @@ internal sealed partial class SessionHistoryCatalog
                                                       .ConfigureAwait(false);
         if (deleted is not null && deleted.Contains(sessionId))
             throw new SessionStoreException($"Session '{sessionId}' has been deleted and cannot be reopened.");
-        var path = SessionStoreWriter.LegacyLogPath(directory, sessionId);
+        var path = SessionLogAccessProbe.LegacyLogPath(directory, sessionId);
         SessionStorePaths.EnsureStoreLeaf(directory, path);
         if (!File.Exists(path)) return null;
         var catalog = new SessionHistoryCatalog(directory, path, sessionId);
@@ -395,9 +395,9 @@ internal sealed partial class SessionHistoryCatalog
     internal async Task<SessionHistoryPage> ReadPageAsync(
         int limit, SessionHistoryCursor? cursor, CancellationToken cancellationToken)
     {
-        if (limit is < 1 or > SessionHistoryReader.MaxPageItems)
+        if (limit is < 1 or > SessionHistoryPagingLimits.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(limit),
-                                                  $"Page limit must be between 1 and {SessionHistoryReader.MaxPageItems}.");
+                                                  $"Page limit must be between 1 and {SessionHistoryPagingLimits.MaxPageItems}.");
         if (cursor is not null) ValidateCursor(cursor);
         if (TestPageGate is not null) await TestPageGate(cancellationToken).ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -463,11 +463,11 @@ internal sealed partial class SessionHistoryCatalog
                         if (item is null) continue;
                         item = item.WithImageInputDisplayId();
                         var size = ItemSize(item);
-                        if (size > (TestPageByteLimit ?? SessionHistoryReader.MaxPageBytes) - pageBytes)
+                        if (size > (TestPageByteLimit ?? SessionHistoryPagingLimits.MaxPageBytes) - pageBytes)
                         {
                             if (items.Count == 0)
                                 throw new SessionStoreException(
-                                    $"A single history item exceeds the {SessionHistoryReader.MaxPageBytes:N0}-byte page budget; it cannot be returned without omission.");
+                                    $"A single history item exceeds the {SessionHistoryPagingLimits.MaxPageBytes:N0}-byte page budget; it cannot be returned without omission.");
                             pageSealed = true;
                             exceededBudget = true;
                             break;
@@ -491,7 +491,7 @@ internal sealed partial class SessionHistoryCatalog
                         ? new SessionHistoryCursor(_sessionId, upper, lastSequence, lastRecordIndex, warning)
                         : null;
                     if (exceededBudget && warning is null)
-                        warning = $"Page stopped at the {SessionHistoryReader.MaxPageBytes:N0}-byte UTF-8 item budget; continue with NextCursor.";
+                        warning = $"Page stopped at the {SessionHistoryPagingLimits.MaxPageBytes:N0}-byte UTF-8 item budget; continue with NextCursor.";
                     await EnsureNotDeletedAsync(cancellationToken).ConfigureAwait(false);
                     if (!TryVerifyFileSnapshot())
                         throw new CatalogSnapshotInvalidException(
@@ -580,12 +580,12 @@ internal sealed partial class SessionHistoryCatalog
     {
         if (_contentDatabase is not null)
             return await ReadContentWindowAsync(request, runId, null, cancellationToken).ConfigureAwait(false);
-        if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
+        if (request.MaxItems is < 1 or > SessionHistoryPagingLimits.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(request),
-                                                  $"Window item budget must be between 1 and {SessionHistoryReader.MaxPageItems}.");
-        if (request.MaxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+                                                  $"Window item budget must be between 1 and {SessionHistoryPagingLimits.MaxPageItems}.");
+        if (request.MaxBytes is < 1 or > SessionHistoryPagingLimits.MaxPageBytes)
             throw new ArgumentOutOfRangeException(nameof(request),
-                                                  $"Window byte budget must be between 1 and {SessionHistoryReader.MaxPageBytes}.");
+                                                  $"Window byte budget must be between 1 and {SessionHistoryPagingLimits.MaxPageBytes}.");
         if (request.Direction == HistoryWindowDirection.Tail
                 ? request.Anchor is not null
                 : request.Anchor is not { Sequence: >= 1, RecordIndex: >= 0 })
@@ -1352,12 +1352,12 @@ internal sealed partial class SessionHistoryCatalog
                                                 runId, stableKey, cancellationToken).ConfigureAwait(false);
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
         ArgumentException.ThrowIfNullOrWhiteSpace(stableKey);
-        if (maxItems is < 1 or > SessionHistoryReader.MaxPageItems)
+        if (maxItems is < 1 or > SessionHistoryPagingLimits.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(maxItems),
-                                                  $"Window item budget must be between 1 and {SessionHistoryReader.MaxPageItems}.");
-        if (maxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+                                                  $"Window item budget must be between 1 and {SessionHistoryPagingLimits.MaxPageItems}.");
+        if (maxBytes is < 1 or > SessionHistoryPagingLimits.MaxPageBytes)
             throw new ArgumentOutOfRangeException(nameof(maxBytes),
-                                                  $"Window byte budget must be between 1 and {SessionHistoryReader.MaxPageBytes}.");
+                                                  $"Window byte budget must be between 1 and {SessionHistoryPagingLimits.MaxPageBytes}.");
         if (TestPageGate is not null) await TestPageGate(cancellationToken).ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -1893,12 +1893,12 @@ internal sealed partial class SessionHistoryCatalog
     private async Task<HistoryWindow> ReadWindowCoreAsync(
         HistoryWindowRequest request, Func<SessionCatalogEntry, bool>? predicate, CancellationToken cancellationToken)
     {
-        if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
+        if (request.MaxItems is < 1 or > SessionHistoryPagingLimits.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(request),
-                                                  $"Window item budget must be between 1 and {SessionHistoryReader.MaxPageItems}.");
-        if (request.MaxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+                                                  $"Window item budget must be between 1 and {SessionHistoryPagingLimits.MaxPageItems}.");
+        if (request.MaxBytes is < 1 or > SessionHistoryPagingLimits.MaxPageBytes)
             throw new ArgumentOutOfRangeException(nameof(request),
-                                                  $"Window byte budget must be between 1 and {SessionHistoryReader.MaxPageBytes}.");
+                                                  $"Window byte budget must be between 1 and {SessionHistoryPagingLimits.MaxPageBytes}.");
         if (request.Direction == HistoryWindowDirection.Tail
                 ? request.Anchor is not null
                 : request.Anchor is not { Sequence: >= 1, RecordIndex: >= 0 })
@@ -2480,7 +2480,7 @@ internal sealed partial class SessionHistoryCatalog
         {
             using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024,
                                               FileOptions.Asynchronous | FileOptions.SequentialScan);
-            var buffer = new byte[SessionStoreWriter.MaxSnapshotBytes];
+            var buffer = new byte[SessionLogFormat.MaxSnapshotBytes];
             foreach (var batch in _batches.Values)
             {
                 if (batch.Length <= 0 || batch.Length > buffer.Length) return false;
@@ -2524,8 +2524,8 @@ internal sealed partial class SessionHistoryCatalog
         if (!File.Exists(_path))
             throw new SessionStoreException($"Session log '{_path}' does not exist.");
         var length = new FileInfo(_path).Length;
-        if (length > SessionStoreWriter.MaxLogBytes)
-            throw new SessionStoreException($"Session log '{_path}' exceeds the {SessionStoreWriter.MaxLogBytes:N0}-byte limit.");
+        if (length > SessionLogFormat.MaxLogBytes)
+            throw new SessionStoreException($"Session log '{_path}' exceeds the {SessionLogFormat.MaxLogBytes:N0}-byte limit.");
 
         var projection = new SessionStoreReader.ProjectionBuilder(_sessionId, _path);
         var userHistory = new SessionUserHistoryProjection();

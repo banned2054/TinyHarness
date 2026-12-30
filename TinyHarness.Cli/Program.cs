@@ -1935,8 +1935,8 @@ internal static class Program
                 var catalog = await SessionHistoryCatalog.OpenContentAsync(database, sessionId, cts.Token)
                                                          .ConfigureAwait(false);
                 var request = new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                                       SessionHistoryReader.MaxPageItems,
-                                                       SessionHistoryReader.MaxPageBytes);
+                                                       SessionHistoryPagingLimits.MaxPageItems,
+                                                       SessionHistoryPagingLimits.MaxPageBytes);
                 var window    = await catalog.ReadWindowAsync(request, cts.Token).ConfigureAwait(false);
                 var toolItems = window.Items.Where(item => item.Kind == SessionHistoryKind.Tool).ToArray();
                 var (patches, _) = await SessionCommand

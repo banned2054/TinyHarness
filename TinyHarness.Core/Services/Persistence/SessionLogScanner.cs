@@ -16,7 +16,7 @@ namespace TinyHarness.Core.Services.Persistence;
 /// </summary>
 internal static class SessionLogScanner
 {
-    internal const int MaxBatchBytes = SessionStoreWriter.MaxSnapshotBytes;
+    internal const int MaxBatchBytes = SessionLogFormat.MaxSnapshotBytes;
     internal const int MaxJsonDepth  = SessionStoreReader.MaxJsonDepth;
     internal const int BufferSize    = 64 * 1024;
 
@@ -119,14 +119,14 @@ internal static class SessionLogScanner
         ArgumentNullException.ThrowIfNull(onBatch);
         if (!SessionStorePaths.IsValidSessionId(sessionId))
             throw new SessionStoreException($"'{sessionId}' is not a valid session id.");
-        if (byteCeiling is < 0 or > SessionStoreWriter.MaxLogBytes)
+        if (byteCeiling is < 0 or > SessionLogFormat.MaxLogBytes)
             throw new
-                SessionStoreException($"Session log ceiling must be between 0 and {SessionStoreWriter.MaxLogBytes:N0} bytes.");
+                SessionStoreException($"Session log ceiling must be between 0 and {SessionLogFormat.MaxLogBytes:N0} bytes.");
         if (upperSequence is < 1)
             throw new SessionStoreException("A session log upper sequence must be positive.");
-        if (startOffset is < 0 or > SessionStoreWriter.MaxLogBytes)
+        if (startOffset is < 0 or > SessionLogFormat.MaxLogBytes)
             throw new
-                SessionStoreException($"Session log scan start must be between 0 and {SessionStoreWriter.MaxLogBytes:N0} bytes.");
+                SessionStoreException($"Session log scan start must be between 0 and {SessionLogFormat.MaxLogBytes:N0} bytes.");
         if (startSequence < 1)
             throw new SessionStoreException("A session log scan start sequence must be positive.");
 
@@ -140,9 +140,9 @@ internal static class SessionLogScanner
         var capturedLength = byteCeiling ?? stream.Length;
         if (stream.Length < capturedLength)
             throw new SessionStoreException($"Session log '{path}' was shortened below its captured read ceiling.");
-        if (capturedLength > SessionStoreWriter.MaxLogBytes)
+        if (capturedLength > SessionLogFormat.MaxLogBytes)
             throw new
-                SessionStoreException($"Session log '{path}' exceeds the {SessionStoreWriter.MaxLogBytes:N0}-byte limit.");
+                SessionStoreException($"Session log '{path}' exceeds the {SessionLogFormat.MaxLogBytes:N0}-byte limit.");
         if (capturedLength < startOffset)
             throw new SessionStoreException($"Session log '{path}' was shortened below its captured read ceiling.");
         if (startOffset > 0) stream.Position = startOffset;
@@ -459,7 +459,7 @@ internal static class SessionLogScanner
                 case "run-amendment" :
                 case "work-item" :
                 case SessionImageObservation.Kind :
-                    SessionStoreWriter.ValidateControlRecord(record with { Id = string.Empty });
+                    SessionLogFormat.ValidateControlRecord(record with { Id = string.Empty });
                     break;
                 case "checkpoint" :
                     throw new

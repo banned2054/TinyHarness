@@ -1518,7 +1518,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 }
                 case "permission-selection" :
                 {
-                    SessionStoreWriter.ValidateControlRecord(record);
+                    SessionLogFormat.ValidateControlRecord(record);
                     long? rev = record.Payload.TryGetProperty("revision", out var revProp) &&
                                 revProp.TryGetInt64(out var parsedRev)
                         ? parsedRev
@@ -1529,7 +1529,7 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 }
                 case "permission-migration" :
                 {
-                    SessionStoreWriter.ValidateControlRecord(record);
+                    SessionLogFormat.ValidateControlRecord(record);
                     long? rev = record.Payload.TryGetProperty("revision", out var revProp) &&
                                 revProp.TryGetInt64(out var parsedRev)
                         ? parsedRev

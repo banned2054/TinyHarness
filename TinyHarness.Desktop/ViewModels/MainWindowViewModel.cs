@@ -1400,7 +1400,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     {
                         var json = detail.GetString(4);
                         using var document = JsonDocument.Parse(json);
-                        if (SessionStoreWriter.ReadSchemaName(document.RootElement) == SessionPermissionSelectionV2.CurrentSchema)
+                        if (SessionLogFormat.ReadSchemaName(document.RootElement) == SessionPermissionSelectionV2.CurrentSchema)
                         {
                             var selection = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.SessionPermissionSelectionV2)
                                             ?? throw new InvalidDataException("Null permission selection.");

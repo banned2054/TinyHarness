@@ -52,9 +52,9 @@ public static class SessionStoreDeletion
         var pendingDirectory = PendingDirectory(directory);
         var sessions = new HashSet<string>(StringComparer.Ordinal);
         if (!Directory.Exists(pendingDirectory)) return sessions;
-        foreach (var path in Directory.EnumerateFiles(pendingDirectory, "*" + SessionStoreWriter.LogFileSuffix))
+        foreach (var path in Directory.EnumerateFiles(pendingDirectory, "*" + SessionLogFormat.LogFileSuffix))
         {
-            var id = Path.GetFileName(path)[..^SessionStoreWriter.LogFileSuffix.Length];
+            var id = Path.GetFileName(path)[..^SessionLogFormat.LogFileSuffix.Length];
             if (SessionStorePaths.IsValidSessionId(id) && id == id.ToLowerInvariant()) sessions.Add(id);
         }
         return sessions;
@@ -107,7 +107,7 @@ public static class SessionStoreDeletion
 
         sessionId = sessionId.ToLowerInvariant();
         var lockPath = Path.Combine(directory, sessionId + ".lock");
-        var logPath  = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        var logPath  = Path.Combine(directory, sessionId + SessionLogFormat.LogFileSuffix);
         SessionStorePaths.EnsureStoreLeaf(directory, lockPath);
         SessionStorePaths.EnsureStoreLeaf(directory, logPath);
 
@@ -168,7 +168,7 @@ public static class SessionStoreDeletion
     private static string PendingLogPath(string store, string sessionId)
     {
         var directory = PendingDirectory(store);
-        var path = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(directory, sessionId + SessionLogFormat.LogFileSuffix);
         SessionStorePaths.EnsureStoreLeaf(directory, path);
         return path;
     }

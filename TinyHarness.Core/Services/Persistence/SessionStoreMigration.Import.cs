@@ -774,7 +774,7 @@ public static partial class SessionStoreMigration
         {
             cancellationToken.ThrowIfCancellationRequested();
             var fileName  = Path.GetFileName(file);
-            var sessionId = fileName[..^SessionStoreWriter.LogFileSuffix.Length];
+            var sessionId = fileName[..^SessionLogFormat.LogFileSuffix.Length];
             if (!IsStoreIdentifier(sessionId))
             {
                 AddDiagnostic(diagnostics,
@@ -893,7 +893,7 @@ public static partial class SessionStoreMigration
     {
         try
         {
-            return Directory.EnumerateFiles(storeDirectory, "*" + SessionStoreWriter.LogFileSuffix)
+            return Directory.EnumerateFiles(storeDirectory, "*" + SessionLogFormat.LogFileSuffix)
                             .Order(StringComparer.Ordinal)
                             .ToList();
         }

@@ -242,7 +242,7 @@ internal static partial class Program
                 var t1 = Stopwatch.GetTimestamp();
                 tail = await catalog.ReadWindowAsync(
                     new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                             SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes),
+                                             SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
                     CancellationToken.None).ConfigureAwait(false);
                 tailMs = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
                 break;

@@ -111,7 +111,7 @@ public static class SessionSummaryBuilder
             throw new ArgumentException("A session id must contain exactly 32 hexadecimal characters.",
                                         nameof(sessionId));
         sessionId = sessionId.ToLowerInvariant();
-        var path = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(directory, sessionId + SessionLogFormat.LogFileSuffix);
         SessionStorePaths.EnsureStoreLeaf(directory, path);
         if (!File.Exists(path)) return null;
         var sourceInfo     = new FileInfo(path);
@@ -244,7 +244,7 @@ public static class SessionSummaryBuilder
                         if (_turnCount == 1) _title = SummarizeTitle(turn.UserInput);
                         break;
                     case "permission-selection" :
-                        var permissionSchema = SessionStoreWriter.ReadSchemaName(record.Payload);
+                        var permissionSchema = SessionLogFormat.ReadSchemaName(record.Payload);
                         if (permissionSchema == SessionPermissionSelectionV2.CurrentSchema)
                         {
                             var selection =

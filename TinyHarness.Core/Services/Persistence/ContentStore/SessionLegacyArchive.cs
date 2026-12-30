@@ -269,7 +269,7 @@ internal static class SessionLegacyArchive
                 continue;
             }
 
-            if (key.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) &&
+            if (key.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) &&
                 !key.Contains('/'))
             {
                 var path = Resolve(root, key);
@@ -357,7 +357,7 @@ internal static class SessionLegacyArchive
         foreach (var (remKey, remDigest) in manifest.ExpectedRemainingSnapshot.LegacyFileFingerprints)
         {
             // 剩余旧根不得遗漏任何待归档日志或旧图片条目。
-            var isRootLog = remKey.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) &&
+            var isRootLog = remKey.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) &&
                             !remKey.Contains('/');
             var isImage = remKey.Contains(".images/", StringComparison.OrdinalIgnoreCase) ||
                           remKey.EndsWith(".images/", StringComparison.OrdinalIgnoreCase);
@@ -394,7 +394,7 @@ internal static class SessionLegacyArchive
                         !reconstructed.ContainsKey(dirKey), Error.IdentityOrOwnershipConflict);
                 reconstructed.Add(dirKey, "directory");
             }
-            else if (entry.SourceRelativePath.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) &&
+            else if (entry.SourceRelativePath.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) &&
                      !entry.SourceRelativePath.Contains('/'))
             {
                 Require(entry.ArchiveRelativePath == entry.SourceRelativePath &&

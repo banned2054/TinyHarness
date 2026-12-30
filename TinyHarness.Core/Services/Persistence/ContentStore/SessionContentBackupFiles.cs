@@ -624,7 +624,7 @@ internal static partial class SessionContentBackupFiles
                 var locks = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var name in names)
                 {
-                    foreach (var suffix in new[] { SessionStoreWriter.LogFileSuffix, ".images", ".lock" })
+                    foreach (var suffix in new[] { SessionLogFormat.LogFileSuffix, ".images", ".lock" })
                         if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) &&
                             (suffix != ".lock" || IsId(name[..^suffix.Length])))
                         {

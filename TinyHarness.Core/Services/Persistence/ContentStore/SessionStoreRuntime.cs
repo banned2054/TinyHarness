@@ -372,7 +372,7 @@ internal static class SessionStoreRuntime
     {
         foreach (var name in entryNames)
         {
-            if (name.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ||
+            if (name.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ||
                 name.EndsWith(".images", StringComparison.OrdinalIgnoreCase) ||
                 name.Equals(SessionStorePaths.LegacyIndexDatabaseFileName, StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith(SessionStorePaths.LegacyIndexDatabaseFileName + "-", StringComparison.OrdinalIgnoreCase))

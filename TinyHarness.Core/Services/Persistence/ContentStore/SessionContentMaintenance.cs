@@ -302,7 +302,7 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
                 {
                     var original = await SessionLegacyPreservation.VerifyAsync(legacy, token);
                     Require(!status.Delta!.Deleted.Any(id => original.Files.Any(file =>
-                        file.Path == id + SessionStoreWriter.LogFileSuffix)), SessionContentErrorCategory.IdentityOrOwnershipConflict);
+                        file.Path == id + SessionLogFormat.LogFileSuffix)), SessionContentErrorCategory.IdentityOrOwnershipConflict);
                     var digest = (await TransferAsync(snapshot, BackupJson.Name, "manifest", token)).Sha256;
                     var manifest = await SessionContentBackupV2.VerifyForRestore(snapshot, token);
                     var proof = new RollbackProof(manifest.StoreIdentity, manifest.OrganizationMigrationId,

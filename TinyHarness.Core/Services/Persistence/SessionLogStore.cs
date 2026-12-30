@@ -17,11 +17,6 @@ using TinyHarness.Core.Services.Context;
 
 namespace TinyHarness.Core.Services.Persistence;
 
-public static class SessionLogFormat
-{
-    public const string FormatName = "tinyharness.session-log/1";
-}
-
 internal static class SessionLogWriter
 {
     public const string FormatName = SessionLogFormat.FormatName;
@@ -71,19 +66,11 @@ internal sealed record SessionWriterOpenResult(
 /// </summary>
 public sealed class SessionStoreWriter : ISessionStoreWriter
 {
-    public const int  MaxSnapshotBytes = 8    * 1024 * 1024;
-    public const long MaxLogBytes      = 256L * 1024 * 1024;
+    // 仅供尚未迁移的测试编译转发；生产代码一律引用 SessionLogFormat 契约。
+    public const int  MaxSnapshotBytes = SessionLogFormat.MaxSnapshotBytes;
+    public const long MaxLogBytes      = SessionLogFormat.MaxLogBytes;
 
-    internal static readonly AsyncLocal<Action<string>?> LegacyAccessForTests = new();
-
-    internal static string LegacyLogPath(string directory, string id)
-    {
-        var path = Path.Combine(directory, id + LogFileSuffix);
-        LegacyAccessForTests.Value?.Invoke(path);
-        return path;
-    }
-
-    public const string LogFileSuffix = ".session.jsonl";
+    public const string LogFileSuffix = SessionLogFormat.LogFileSuffix;
 
     // Win32 ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION 的 HRESULT，仅 Windows 的共享检查会返回。
     private const    int SharingViolationHResult = unchecked((int)0x80070020);
@@ -140,7 +127,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         Directory.CreateDirectory(directory);
         _directory      = Path.GetFullPath(directory);
         SessionId       = sessionId.ToLowerInvariant();
-        SnapshotPath    = LegacyLogPath(directory, SessionId);
+        SnapshotPath    = SessionLogAccessProbe.LegacyLogPath(directory, SessionId);
         _knownSecrets   = knownSecrets;
         _redactor       = new SecretRedactor(_knownSecrets);
         _batchCommitted = batchCommitted;
@@ -945,7 +932,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
             throw new ArgumentException("A session id must contain exactly 32 hexadecimal characters.",
                                         nameof(sessionId));
         sessionId = sessionId.ToLowerInvariant();
-        var path = SessionStoreWriter.LegacyLogPath(directory, sessionId);
+        var path = SessionLogAccessProbe.LegacyLogPath(directory, sessionId);
         if (!File.Exists(path))
             throw new SessionStoreException($"No JSONL session log '{path}' exists.");
 
@@ -999,7 +986,7 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
             throw new ArgumentException("A session id must contain exactly 32 hexadecimal characters.",
                                         nameof(sessionId));
         sessionId = sessionId.ToLowerInvariant();
-        var path = SessionStoreWriter.LegacyLogPath(directory, sessionId);
+        var path = SessionLogAccessProbe.LegacyLogPath(directory, sessionId);
         if (!File.Exists(path))
             return SessionWriterOpenResult
                .FromFailure(new SessionStoreException($"No JSONL session log '{path}' exists."));
@@ -1144,73 +1131,11 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         State            = c.State.ToString()
     };
 
-    internal static void ValidateControlRecord(SessionLogRecord record)
-    {
-        if (!string.IsNullOrEmpty(record.Id))
-            throw new SessionStoreException("Control record IDs are assigned by the writer.");
-        switch (record.Kind)
-        {
-            case "session-title" :
-                (record.Payload.Deserialize(SessionLogJsonContext.Default.SessionTitle)
-              ?? throw new InvalidDataException("Missing session title state.")).Validate();
-                break;
-            case "permission-selection" :
-                // /1 与 /2 共用 kind；按 payload 的 schema 字段分发，未知协议一律拒绝。
-                // /1 旧记录走迁移流程，不在运行时直接生效。
-                var permissionSchema = ReadSchemaName(record.Payload);
-                if (permissionSchema == SessionPermissionSelectionV2.CurrentSchema)
-                    (record.Payload.Deserialize(PermissionPersistenceJsonContext.Default
-                                                   .SessionPermissionSelectionV2)
-                  ?? throw new InvalidDataException("Missing permission selection.")).Validate();
-                else
-                    (record.Payload.Deserialize(PermissionPersistenceJsonContext.Default.LegacyPermissionSelection)
-                  ?? throw new InvalidDataException("Missing permission selection.")).Validate();
-                break;
-            case "permission-migration" :
-                (record.Payload.Deserialize(PermissionPersistenceJsonContext.Default.PermissionMigrationRecord)
-              ?? throw new InvalidDataException("Missing permission migration record.")).Validate();
-                break;
-            case "permission-grant-event" :
-                // 授权事件为必需记录：旧程序按未知 kind 拒读（符合必需记录哲学）；恢复不重建可执行授权。
-                (record.Payload.Deserialize(PermissionPersistenceJsonContext.Default.PermissionGrantEventRecord)
-              ?? throw new InvalidDataException("Missing permission grant event record.")).Validate();
-                break;
-            case "model-selection" :
-                (record.Payload.Deserialize(SessionLogJsonContext.Default.SessionModelSelection)
-              ?? throw new InvalidDataException("Missing model selection payload.")).Validate();
-                break;
-            case "run-amendment" :
-                (record.Payload.Deserialize(SessionLogJsonContext.Default.RunAmendment)
-              ?? throw new InvalidDataException("Missing amendment payload.")).Validate();
-                break;
-            case "user-input" :
-                (record.Payload.Deserialize(SessionImageJsonContext.Default.SessionImageInputFact)
-              ?? throw new InvalidDataException("Missing user-input fact.")).ValidateAndGetText();
-                break;
-            case SessionImageObservation.Kind :
-                SessionImageObservation.Read(record.Payload);
-                break;
-            case "work-item" :
-                (record.Payload.Deserialize(SessionLogJsonContext.Default.SessionWorkItem)
-              ?? throw new InvalidDataException("Missing work-item payload.")).Validate();
-                break;
-            default : throw new SessionStoreException($"Unknown control record kind '{record.Kind}'.");
-        }
-    }
+    internal static void ValidateControlRecord(SessionLogRecord record) =>
+        SessionLogFormat.ValidateControlRecord(record);
 
-    /// <summary>
-    ///     <para>读取控制记录 payload 的 schema 名称；缺失或非字符串返回 null，由分发端按未知协议拒绝。</para>
-    ///     <para>
-    ///         Reads a control-record payload's schema name; missing or non-string values return null for the
-    ///         dispatcher to reject as an unknown schema.
-    ///     </para>
-    /// </summary>
     internal static string? ReadSchemaName(JsonElement payload) =>
-        payload.ValueKind == JsonValueKind.Object        &&
-        payload.TryGetProperty("schema", out var schema) &&
-        schema.ValueKind == JsonValueKind.String
-            ? schema.GetString()
-            : null;
+        SessionLogFormat.ReadSchemaName(payload);
 
     private async Task WriteBatchAsync(SessionLogBatch batch, byte[] bytes, CancellationToken cancellationToken)
     {
@@ -1270,10 +1195,11 @@ public sealed class SessionStoreWriter : ISessionStoreWriter
         return persisted;
     }
 
-    internal static string BatchId(string sessionId, long sequence) => $"{sessionId}:{sequence:D20}";
+    internal static string BatchId(string sessionId, long sequence) =>
+        SessionLogFormat.BatchId(sessionId, sequence);
 
     internal static string RecordId(string sessionId, long sequence, int index) =>
-        $"{sessionId}:{sequence:D20}:{index:D4}";
+        SessionLogFormat.RecordId(sessionId, sequence, index);
 
     private SessionStoreException PoisonedException() =>
         new($"Session '{SessionId}' journal writer is poisoned after a failed append: {WriteFailure ?? "unknown write failure"}.");
@@ -1330,11 +1256,11 @@ public static class SessionStoreReader
         var deleted = await SessionStoreTombstoneStore.TryLoadForReadsAsync(directory, cancellationToken)
                                                       .ConfigureAwait(false);
         var entries = new List<SessionStoreEntry>();
-        SessionStoreWriter.LegacyAccessForTests.Value?.Invoke(Path.Combine(directory, "*" + SessionStoreWriter.LogFileSuffix));
-        foreach (var path in Directory.EnumerateFiles(directory, "*" + SessionStoreWriter.LogFileSuffix))
+        SessionLogAccessProbe.LegacyAccessForTests.Value?.Invoke(Path.Combine(directory, "*" + SessionLogFormat.LogFileSuffix));
+        foreach (var path in Directory.EnumerateFiles(directory, "*" + SessionLogFormat.LogFileSuffix))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var id = Path.GetFileName(path)[..^SessionStoreWriter.LogFileSuffix.Length];
+            var id = Path.GetFileName(path)[..^SessionLogFormat.LogFileSuffix.Length];
             if (deleted is not null && deleted.Contains(id.ToLowerInvariant())) continue;
             try
             {
@@ -1368,13 +1294,13 @@ public static class SessionStoreReader
         if (!SessionStorePaths.IsValidSessionId(sessionId))
             throw new SessionStoreException($"'{sessionId}' is not a valid session id.");
         sessionId = sessionId.ToLowerInvariant();
-        var path = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(directory, sessionId + SessionLogFormat.LogFileSuffix);
         SessionStorePaths.EnsureStoreLeaf(directory, path);
         if (!File.Exists(path)) return null;
         var length = new FileInfo(path).Length;
-        if (length > SessionStoreWriter.MaxLogBytes)
+        if (length > SessionLogFormat.MaxLogBytes)
             throw new SessionStoreException($"Session log '{path}' exceeds " +
-                                            $"the {SessionStoreWriter.MaxLogBytes:N0}-byte limit.");
+                                            $"the {SessionLogFormat.MaxLogBytes:N0}-byte limit.");
 
         var builder = new ProjectionBuilder(sessionId, path);
         SessionStorePaths.EnsureStoreLeaf(directory, path);
@@ -1514,7 +1440,7 @@ public static class SessionStoreReader
                         break;
                     case "permission-selection" :
                         // /1 与 /2 共用 kind 且共享一条连续修订链；迁移记录不占用链上修订。
-                        if (SessionStoreWriter.ReadSchemaName(record.Payload) ==
+                        if (SessionLogFormat.ReadSchemaName(record.Payload) ==
                             SessionPermissionSelectionV2.CurrentSchema)
                         {
                             var selectionV2 = Read<SessionPermissionSelectionV2>(record.Payload,

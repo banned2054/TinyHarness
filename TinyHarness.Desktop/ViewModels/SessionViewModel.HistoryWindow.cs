@@ -86,8 +86,8 @@ internal sealed record HistoryBudget(
 /// </remarks>
 public sealed partial class SessionViewModel
 {
-    private const int    MaxPageItems             = SessionHistoryReader.MaxPageItems;
-    private const int    MaxPageBytes             = SessionHistoryReader.MaxPageBytes;
+    private const int    MaxPageItems             = SessionHistoryPagingLimits.MaxPageItems;
+    private const int    MaxPageBytes             = SessionHistoryPagingLimits.MaxPageBytes;
     private const double MinimumPrefetchDistance  = 1200;
     private const int    ShrunkPrefetchPageItems  = 50;
     private const double PrefetchShrinkRatio      = 0.75;

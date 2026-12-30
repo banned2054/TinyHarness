@@ -644,8 +644,8 @@ public sealed class R6ACrossEndProductionTests
         legacyContext.Append(ChatMessage.Assistant("legacy reply"));
         run.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "legacy reply", Steps = 1 }, now.AddSeconds(3));
 
-        var priorProbe = SessionStoreWriter.LegacyAccessForTests.Value;
-        SessionStoreWriter.LegacyAccessForTests.Value = null;
+        var priorProbe = SessionLogAccessProbe.LegacyAccessForTests.Value;
+        SessionLogAccessProbe.LegacyAccessForTests.Value = null;
         try
         {
             using var legacyWriter = new SessionStoreWriter(fixture.Store, sessionId);
@@ -653,7 +653,7 @@ public sealed class R6ACrossEndProductionTests
         }
         finally
         {
-            SessionStoreWriter.LegacyAccessForTests.Value = priorProbe;
+            SessionLogAccessProbe.LegacyAccessForTests.Value = priorProbe;
         }
 
         File.WriteAllText(Path.Combine(fixture.Store, SessionStoreMigration.LeaseFileName), "");
@@ -838,12 +838,12 @@ public sealed class R6ACrossEndProductionTests
         public string ConfigDir => Path.Combine(Root, "config");
         public string UserConfigPath => Path.Combine(ConfigDir, "user-config.json");
 
-        private readonly Action<string>? _priorProbe = SessionStoreWriter.LegacyAccessForTests.Value;
+        private readonly Action<string>? _priorProbe = SessionLogAccessProbe.LegacyAccessForTests.Value;
         private readonly System.Collections.Concurrent.ConcurrentQueue<string> _accesses = new();
 
         public CrossEndFixture(string? endpointOverride = null)
         {
-            SessionStoreWriter.LegacyAccessForTests.Value = _accesses.Enqueue;
+            SessionLogAccessProbe.LegacyAccessForTests.Value = _accesses.Enqueue;
             var chatEndpoint = endpointOverride ?? "https://example.invalid/v1";
             var credField = endpointOverride is null
                 ? "\"apiKeyCredentialTarget\": \"tinyharness-r6a-cred\""
@@ -935,7 +935,7 @@ public sealed class R6ACrossEndProductionTests
 
         public void Dispose()
         {
-            SessionStoreWriter.LegacyAccessForTests.Value = _priorProbe;
+            SessionLogAccessProbe.LegacyAccessForTests.Value = _priorProbe;
             if (Directory.Exists(Root))
             {
                 // Windows 下 SQLite 句柄释放或外部扫描可能触发短暂共享冲突，仅对 ERROR_SHARING_VIOLATION 做有界重试，不吞异常。

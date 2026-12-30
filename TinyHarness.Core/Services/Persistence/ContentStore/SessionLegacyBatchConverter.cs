@@ -71,9 +71,9 @@ internal sealed class SessionLegacyBatchConverter
         string root, string id, CancellationToken token)
     {
         Require(IsId(id));
-        var path = Path.Combine(root, id + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(root, id + SessionLogFormat.LogFileSuffix);
         await using var file = SessionMigrationReadHandles.Read(path);
-        Require(file.Length <= SessionStoreWriter.MaxLogBytes);
+        Require(file.Length <= SessionLogFormat.MaxLogBytes);
         var result = new List<(SessionLogBatch, string)>();
         using var line = new MemoryStream();
         var buffer = new byte[65536];
@@ -93,9 +93,9 @@ internal sealed class SessionLegacyBatchConverter
                     using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
                     var batch = doc.RootElement.Deserialize(Json.SessionLogBatch);
                     if (batch == null || batch.SessionId != id || batch.Format != SessionLogFormat.FormatName ||
-                        batch.Sequence != seq || batch.BatchId != SessionStoreWriter.BatchId(id, seq) ||
+                        batch.Sequence != seq || batch.BatchId != SessionLogFormat.BatchId(id, seq) ||
                         batch.Records is not { Count: > 0 } ||
-                        batch.Records.Where((r, i) => r == null || r.Id != SessionStoreWriter.RecordId(id, seq, i)).Any())
+                        batch.Records.Where((r, i) => r == null || r.Id != SessionLogFormat.RecordId(id, seq, i)).Any())
                         throw new InvalidDataException($"Invalid source batch {id}/{seq}.");
                     result.Add((batch, Convert.ToHexStringLower(SHA256.HashData(bytes))));
                 }

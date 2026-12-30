@@ -114,7 +114,7 @@ internal sealed partial class SessionHistoryCatalog
                         break;
                     case "permission-selection":
                         using (var document = JsonDocument.Parse(json))
-                        if (SessionStoreWriter.ReadSchemaName(document.RootElement) == SessionPermissionSelectionV2.CurrentSchema)
+                        if (SessionLogFormat.ReadSchemaName(document.RootElement) == SessionPermissionSelectionV2.CurrentSchema)
                         {
                             v2 = JsonSerializer.Deserialize(json, PermissionPersistenceJsonContext.Default.SessionPermissionSelectionV2)
                                  ?? throw new InvalidDataException("Null permission selection.");

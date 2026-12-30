@@ -108,7 +108,7 @@ internal static class SessionLegacyPreservation
                 continue;
             }
             var type = path.Contains(".images/", StringComparison.OrdinalIgnoreCase) ? "image" :
-                       path.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ? "log" : "organization";
+                       path.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ? "log" : "organization";
             var file = await TransferAsync(root, path, type, token, target).ConfigureAwait(false);
             Require(file.Sha256 == digest);
             files.Add(file);

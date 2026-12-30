@@ -226,7 +226,7 @@ internal static class SessionContentRollbackDrill
                 legacyManifest.State == expectedOriginState, Error.IdentityOrOwnershipConflict);
 
         // 防复活校验：旧格式备份若含当前已删除/pending 墓碑会话，拒绝回退。
-        var suffix = SessionStoreWriter.LogFileSuffix;
+        var suffix = SessionLogFormat.LogFileSuffix;
         foreach (var entry in legacyManifest.Files)
         {
             if (entry.Type == "log" && entry.Path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))

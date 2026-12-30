@@ -87,7 +87,7 @@ internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, str
         key.Equals("attachments", StringComparison.OrdinalIgnoreCase);
 
     private static bool Watched(string key) =>
-        key.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ||
+        key.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ||
         key.EndsWith(".json", StringComparison.OrdinalIgnoreCase) &&
         !key.Equals(SessionStoreMigration.MarkerFileName, StringComparison.OrdinalIgnoreCase) &&
         !key.Equals(ContentFile, StringComparison.OrdinalIgnoreCase);

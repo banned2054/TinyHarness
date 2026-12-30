@@ -74,7 +74,7 @@ internal static class SessionContentMigrationProbe
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (path == SessionStoreMigration.LeaseFileName) continue;
-                foreach (var suffix in new[] { SessionStoreWriter.LogFileSuffix, ".lock", ".images" })
+                foreach (var suffix in new[] { SessionLogFormat.LogFileSuffix, ".lock", ".images" })
                     if (path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && path.Length > suffix.Length &&
                         (suffix != ".lock" || IsId(path[..^suffix.Length])))
                         sessions.Add(path[..^suffix.Length] + ".lock");

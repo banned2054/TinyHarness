@@ -113,7 +113,7 @@ public sealed partial class SessionViewModel : ObservableObject
     ///         matching the history-page projection budget.
     ///     </para>
     /// </summary>
-    private const int MaxTurnCopyBytes = SessionHistoryReader.MaxPageBytes;
+    private const int MaxTurnCopyBytes = SessionHistoryPagingLimits.MaxPageBytes;
 
     /// <summary>
     ///     <para>待确认用户气泡在首发阶段的提示；正式历史替换占位后随之消失。</para>

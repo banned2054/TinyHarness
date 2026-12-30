@@ -52,7 +52,7 @@ internal sealed class SessionContentMigrationJournal(string id, MigrationSource 
         Require(reader.Read() == (maps.Length > 0));
         if (maps.Length > 0)
             Require(reader.GetInt64(0) == Progress(maps).Tail && reader.GetInt64(1) == reader.GetInt64(0) &&
-                    reader.GetString(2) == source.Files[id + SessionStoreWriter.LogFileSuffix]);
+                    reader.GetString(2) == source.Files[id + SessionLogFormat.LogFileSuffix]);
         return maps;
     }
 

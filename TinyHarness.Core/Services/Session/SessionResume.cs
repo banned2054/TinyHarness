@@ -95,13 +95,11 @@ public static class SessionResume
     /// </param>
     /// <param name="snapshot">
     ///     <para>
-    ///         应由 <see cref="Persistence.SessionStoreWriter.OpenExistingAsync" /> 严格读取并完成日志校验；
-    ///         本方法不读盘或复核日志。
+    ///         应由当前权威存储严格读取并完成持久化校验；本方法不读盘或复核存储内容。
     ///     </para>
     ///     <para>
-    ///         Should be strictly read and log-validated by
-    ///         <see cref="Persistence.SessionStoreWriter.OpenExistingAsync" />;
-    ///         this method neither reads files nor rechecks the log.
+    ///         Should be strictly read and persistence-validated by the authoritative store;
+    ///         this method neither reads files nor rechecks the stored content.
     ///     </para>
     /// </param>
     /// <exception cref="SessionStoreException">

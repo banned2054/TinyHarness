@@ -154,7 +154,7 @@ internal sealed partial class SessionHistoryCatalog
             var upper = CheckContentSnapshot(connection, tx);
             if (!force && _version != 0 && upper == _upperSequence) return;
             if (TestGate is not null) await TestGate(token).ConfigureAwait(false);
-            var limit = Math.Min(TestMaxCatalogEntries ?? int.MaxValue, SessionHistoryReader.MaxPageItems + 1);
+            var limit = Math.Min(TestMaxCatalogEntries ?? int.MaxValue, SessionHistoryPagingLimits.MaxPageItems + 1);
 
             using var command = connection.CreateCommand();
             command.Transaction = tx;
@@ -346,7 +346,7 @@ internal sealed partial class SessionHistoryCatalog
     internal Task<SessionHistoryItem> ReadContentToolDetailsAsync(SessionHistoryItem item, int maxBytes, CancellationToken token) =>
         ReadBoundContentAsync((connection, tx) =>
         {
-            if (maxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+            if (maxBytes is < 1 or > SessionHistoryPagingLimits.MaxPageBytes)
                 throw new ArgumentOutOfRangeException(nameof(maxBytes));
             if (item.SessionId != _sessionId || item.Kind != SessionHistoryKind.Tool ||
                 item.ContentRow is not { } row || item.RunId is null || item.InvocationId is null)
@@ -568,16 +568,16 @@ internal sealed partial class SessionHistoryCatalog
     internal Task<HistoryWindow> ReadSequentialWindowAsync(
         string? firstKey, (long, int)? after, CancellationToken token) =>
         ReadContentWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Later, after,
-            SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes), null, firstKey, token,
+            SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes), null, firstKey, token,
             sequential: true);
 
     private Task<HistoryWindow> ReadContentWindowAsync(
         HistoryWindowRequest request, string? runId, string? stableKey, CancellationToken token,
         bool sequential = false) => Task.Run(async () =>
     {
-        if (request.MaxItems is < 1 or > SessionHistoryReader.MaxPageItems)
+        if (request.MaxItems is < 1 or > SessionHistoryPagingLimits.MaxPageItems)
             throw new ArgumentOutOfRangeException(nameof(request));
-        if (request.MaxBytes is < 1 or > SessionHistoryReader.MaxPageBytes)
+        if (request.MaxBytes is < 1 or > SessionHistoryPagingLimits.MaxPageBytes)
             throw new ArgumentOutOfRangeException(nameof(request));
         if (!sequential && (request.Direction == HistoryWindowDirection.Tail
                 ? request.Anchor is not null

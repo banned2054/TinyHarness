@@ -11,8 +11,8 @@ namespace TinyHarness.Core.Services.Persistence;
 /// </summary>
 public sealed class SessionHistoryReader
 {
-    public const int MaxPageItems = 200;
-    public const int MaxPageBytes = 8 * 1024 * 1024;
+    public const int MaxPageItems = SessionHistoryPagingLimits.MaxPageItems;
+    public const int MaxPageBytes = SessionHistoryPagingLimits.MaxPageBytes;
 
     /// <summary>
     ///     <para>读取稳定历史页；首屏捕获上界，续页只扫描到游标绑定的序号。</para>
@@ -65,7 +65,7 @@ public sealed class SessionHistoryReader
             throw new SessionStoreException($"'{sessionId}' is not a valid session id.");
         sessionId = sessionId.ToLowerInvariant();
 
-        var path = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(directory, sessionId + SessionLogFormat.LogFileSuffix);
         SessionStorePaths.EnsureStoreLeaf(directory, path);
         if (!File.Exists(path)) throw new SessionStoreException($"Session log '{path}' does not exist.");
 
