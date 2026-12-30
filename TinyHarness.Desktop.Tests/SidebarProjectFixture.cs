@@ -39,38 +39,60 @@ internal sealed class SidebarProjectFixture
 
     public static async Task<SidebarProjectFixture> CreateAsync(string prefix)
     {
-        var root = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
+        var root  = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
         var store = Path.Combine(root, "sessions");
-        Directory.CreateDirectory(store);
-        var first   = Path.Combine(root, "work-a");
-        var second  = Path.Combine(root, "work-b");
-        var third   = Path.Combine(root, "work-c");
-        var scratch = Path.Combine(root, "scratch");
-        Directory.CreateDirectory(first);
-        Directory.CreateDirectory(second);
-        Directory.CreateDirectory(third);
-        Directory.CreateDirectory(scratch);
-        var database = await DesktopSessionHistory.DatabaseAsync(store);
-        async Task<string> CreateProjectAsync(string rootPath)
+        try
         {
-            var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(database, rootPath, null, CancellationToken.None);
-            return project.Id;
-        }
+            Directory.CreateDirectory(store);
+            var first   = Path.Combine(root, "work-a");
+            var second  = Path.Combine(root, "work-b");
+            var third   = Path.Combine(root, "work-c");
+            var scratch = Path.Combine(root, "scratch");
+            Directory.CreateDirectory(first);
+            Directory.CreateDirectory(second);
+            Directory.CreateDirectory(third);
+            Directory.CreateDirectory(scratch);
+            var database = await DesktopSessionHistory.DatabaseAsync(store);
+            async Task<string> CreateProjectAsync(string rootPath)
+            {
+                var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(database, rootPath, null, CancellationToken.None);
+                return project.Id;
+            }
 
-        var fixture = new SidebarProjectFixture
+            var fixture = new SidebarProjectFixture
+            {
+                First           = first,
+                Second          = second,
+                Third           = third,
+                Scratch         = scratch,
+                Store           = store,
+                Config          = Path.Combine(root, "user.json"),
+                FirstProjectId  = await CreateProjectAsync(first),
+                SecondProjectId = await CreateProjectAsync(second),
+                ThirdProjectId  = await CreateProjectAsync(third)
+            };
+            await DesktopOfflineConfig.SaveAsync(fixture.Config, store, Identity.Endpoint);
+            return fixture;
+        }
+        catch (Exception)
         {
-            First           = first,
-            Second          = second,
-            Third           = third,
-            Scratch         = scratch,
-            Store           = store,
-            Config          = Path.Combine(root, "user.json"),
-            FirstProjectId  = await CreateProjectAsync(first),
-            SecondProjectId = await CreateProjectAsync(second),
-            ThirdProjectId  = await CreateProjectAsync(third)
-        };
-        await DesktopOfflineConfig.SaveAsync(fixture.Config, store, Identity.Endpoint);
-        return fixture;
+            // 创建中途失败时尽力清理已创建的临时根；清理失败不得覆盖原始异常。
+            try
+            {
+                var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+                var tempRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+                if (Directory.Exists(fullRoot) &&
+                    string.Equals(Path.GetDirectoryName(fullRoot), tempRoot, StringComparison.OrdinalIgnoreCase) &&
+                    Path.GetFileName(fullRoot).StartsWith(prefix, StringComparison.Ordinal) &&
+                    (File.GetAttributes(fullRoot) & FileAttributes.ReparsePoint) == 0)
+                    Directory.Delete(fullRoot, recursive: true);
+            }
+            catch (Exception)
+            {
+                // 保留原始创建异常由下方 throw; 原样抛出。
+            }
+            throw;
+        }
     }
 
     internal async Task<string> SeedAsync(string root, string project, int index, CancellationToken token) =>

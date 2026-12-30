@@ -182,6 +182,142 @@ public sealed class DesktopSidebarDeltaUpdateTests
         TestContext.Progress.WriteLine($"sidebar_rows_events_after_single_row_change={sidebarCounter.TotalEvents}");
     }
 
+    /// <summary>
+    ///     <para>
+    ///         同一刷新周期内同时发生摘要活动时间推进与另一项目改名：项目名称收敛到改名结果、分组实例复用、会话行数不变，
+    ///         且目标会话活动时间推进。
+    ///     </para>
+    ///     <para>
+    ///         A summary activity advance and another project's rename in one refresh cycle converge the project name,
+    ///         reuse the group instance, keep the session row count unchanged, and advance the target activity.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task SummaryChangeAndProjectRenameInSameCycle_ConvergeNameKeepGroupAndCount()
+    {
+        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-delta-");
+        try
+        {
+            var targetId = await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 0, CancellationToken.None);
+            await fixture.SeedAsync(fixture.Second, fixture.SecondProjectId, 1, CancellationToken.None);
+
+            await using (var model = fixture.Window())
+            {
+                await model.InitializeAsync();
+
+                ProjectViewModel GroupById(string id) =>
+                    model.Projects.Single(item => item.Project is { } project && project.Id == id);
+
+                var group6               = GroupById(fixture.SecondProjectId);
+                var rowCountBefore       = model.Sessions.Count;
+                var targetRow            = model.Sessions.Single(session => session.Id == targetId);
+                var targetActivityBefore = targetRow.LastActivityUtc;
+
+                // 外部同时发生：另一会话摘要活动时间推进 1 小时，目标项目改名。
+                await SidebarProjectFixture.ShiftActivityAsync(fixture.Store, targetId, 1);
+                var renamed6 = await RenameProjectAsync(fixture.Store, fixture.SecondProjectId, "联合改名项目-06",
+                                                        CancellationToken.None);
+
+                await model.InitializeAsync();
+                await model.CheckProjectCatalogAsync(CancellationToken.None);
+
+                Assert.That(GroupById(fixture.SecondProjectId).Name, Is.EqualTo(renamed6.Name), "联合变化后组名必须收敛。");
+                Assert.That(GroupById(fixture.SecondProjectId), Is.SameAs(group6), "联合变化仍必须复用原分组实例。");
+                Assert.That(model.Sessions.Count, Is.EqualTo(rowCountBefore), "联合变化不改行数。");
+                Assert.That(model.Sessions.Single(session => session.Id == targetId), Is.SameAs(targetRow),
+                            "联合变化不得替换既有会话行实例。");
+                Assert.That(targetRow.LastActivityUtc, Is.GreaterThan(targetActivityBefore),
+                            "联合变化中目标摘要活动时间必须推进。");
+            }
+        }
+        finally
+        {
+            await DeleteFixtureRootAsync(fixture.Store, "tinyharness-sidebar-delta-");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         轻量刷新把目标会话摘要活动时间推进应用到目标行，其余行数量与 ID 集合保持不变。
+    ///     </para>
+    ///     <para>
+    ///         The lightweight refresh applies the target summary's activity advance to the target row while every
+    ///         other row's count and id set stay unchanged.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task LightRefresh_SummaryChange_AdvancesTargetActivityAndKeepsRowCounts()
+    {
+        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-delta-");
+        try
+        {
+            var targetId = await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 0, CancellationToken.None);
+            await fixture.SeedAsync(fixture.Second, fixture.SecondProjectId, 1, CancellationToken.None);
+            await fixture.SeedAsync(fixture.Third, fixture.ThirdProjectId, 2, CancellationToken.None);
+
+            await using (var model = fixture.Window())
+            {
+                await model.InitializeAsync();
+
+                var targetRow       = model.Sessions.Single(session => session.Id == targetId);
+                var targetActivity  = targetRow.LastActivityUtc;
+                var countBefore     = model.Sessions.Count;
+                var otherIdsBefore  = model.Sessions.Where(session => session.Id != targetId)
+                                                   .Select(session => session.Id)
+                                                   .OrderBy(id => id, StringComparer.Ordinal)
+                                                   .ToArray();
+
+                await SidebarProjectFixture.ShiftActivityAsync(fixture.Store, targetId, 1);
+                await model.RefreshSessionListAsync(fixture.Store);
+
+                Assert.That(model.Sessions.Single(session => session.Id == targetId).LastActivityUtc,
+                            Is.GreaterThan(targetActivity), "轻刷新必须把摘要活动时间推进到目标行。");
+                Assert.That(model.Sessions.Count, Is.EqualTo(countBefore), "轻刷新不改行数。");
+                var otherIdsAfter = model.Sessions.Where(session => session.Id != targetId)
+                                                 .Select(session => session.Id)
+                                                 .OrderBy(id => id, StringComparer.Ordinal)
+                                                 .ToArray();
+                Assert.That(otherIdsAfter, Is.EqualTo(otherIdsBefore), "轻刷新后其他行的数量与 ID 集合不变。");
+            }
+        }
+        finally
+        {
+            await DeleteFixtureRootAsync(fixture.Store, "tinyharness-sidebar-delta-");
+        }
+    }
+
+    /// <summary>
+    ///     <para>在 ViewModel 释放后删除夹具临时根；仅对共享冲突尾延迟有界重试，超时或其他异常原样抛出。</para>
+    ///     <para>
+    ///         Deletes the fixture's temporary root after the ViewModel is released; retries only sharing-violation
+    ///         tail delays within a bound and lets timeout or any other exception propagate.
+    ///     </para>
+    /// </summary>
+    private static async Task DeleteFixtureRootAsync(string storeDirectory, string expectedPrefix)
+    {
+        var root     = Path.GetFullPath(Path.GetDirectoryName(storeDirectory)!);
+        var tempRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+        if (!string.Equals(Path.GetDirectoryName(root), tempRoot, StringComparison.OrdinalIgnoreCase) ||
+            !Path.GetFileName(root).StartsWith(expectedPrefix, StringComparison.Ordinal) ||
+            (Directory.Exists(root) && (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0))
+            throw new InvalidOperationException($"Refusing to clean unexpected fixture directory '{root}'.");
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            try
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+                return;
+            }
+            catch (IOException ex) when ((ex.HResult & 0xFFFF) == 0x0020 && DateTime.UtcNow < deadline)
+            {
+                // 仅共享冲突（ERROR_SHARING_VIOLATION）在 ViewModel 释放后的句柄尾延迟窗口内重试，超时后原异常抛出。
+                await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+    }
+
     /// <summary>以外部写者身份重读目录册并按当前修订号改名。</summary>
     private static async Task<Project> RenameProjectAsync(
         string store, string projectId, string newName, CancellationToken cancellationToken)

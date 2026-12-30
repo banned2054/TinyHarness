@@ -4,6 +4,7 @@ using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
 using TinyHarness.Core.Models.Configuration;
+using TinyHarness.Core.Models.Context;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
@@ -13,6 +14,9 @@ namespace TinyHarness.Tests;
 
 public class SessionStoreTests
 {
+    private static readonly SessionModelIdentity Identity =
+        new("offline", "https://offline.invalid/v1", ChatApiKind.ChatCompletions);
+
     private static ChatSession NewSession(string? id = null) =>
         new(id ?? Guid.NewGuid().ToString("N"), Path.Combine(Path.GetTempPath(), "tinyharness-log-tests"),
             new SessionModelIdentity("test-model", "https://example.invalid/v1", ChatApiKind.ChatCompletions));
@@ -249,6 +253,53 @@ public class SessionStoreTests
         Assert.That(bound.SessionId, Is.EqualTo(session.Id));
         Assert.That((await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None))!.CommitSequence,
                     Is.EqualTo(2));
+    }
+
+    /// <summary>
+    ///     <para>提交通知在序号推进后携带批次前缀长度；通知抛出异常不影响提交或 writer 健康。</para>
+    ///     <para>
+    ///         The commit notification fires after the sequence advance carrying the batch's prefix length; a throwing
+    ///         notification leaves the commit and writer health untouched.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task BatchCommittedHook_FiresAfterCommitAndSurvivesFailures()
+    {
+        using var dir           = new TestTempDir();
+        var       created       = DateTimeOffset.UtcNow;
+        var       sessionId     = Guid.NewGuid().ToString("N");
+        var       notifications = new List<(long Sequence, long PrefixLength)>();
+        using (var writer = new SessionStoreWriter(dir.Root, sessionId, null,
+                                                   (batch, prefixLength, _) =>
+                                                   {
+                                                       notifications.Add((batch.Sequence, prefixLength));
+                                                       return ValueTask.CompletedTask;
+                                                   }))
+        {
+            await writer.CommitAsync(new ChatSession(sessionId, dir.Root, Identity, created),
+                                     new ConversationContext(new ContextOptions()), CancellationToken.None);
+            Assert.That(writer.CommitSequence, Is.EqualTo(1));
+            Assert.That(notifications, Has.Count.EqualTo(1));
+            Assert.That(notifications[0].Sequence, Is.EqualTo(1));
+            Assert.That(notifications[0].PrefixLength, Is.EqualTo(0), "首个批次前日志为空");
+        }
+
+        var failingId = Guid.NewGuid().ToString("N");
+        using (var failing = new SessionStoreWriter(dir.Root, failingId, null,
+                                                    (_, _, _) => ValueTask.FromException(
+                                                     new InvalidOperationException(
+                                                      "index down"))))
+        {
+            await Assert.DoesNotThrowAsync(() => failing.CommitAsync(
+                                                                     new ChatSession(failingId, dir.Root, Identity,
+                                                                         created),
+                                                                     new ConversationContext(new ContextOptions()),
+                                                                     CancellationToken.None));
+            Assert.That(failing.IsHealthy, Is.True);
+        }
+
+        var stored = await SessionStoreReader.ReadAsync(dir.Root, failingId, CancellationToken.None);
+        Assert.That(stored, Is.Not.Null, "通知失败不得影响已提交日志");
     }
 
     private static async Task<string[]> ReadLinesSharedAsync(string path)
