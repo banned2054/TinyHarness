@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Persistence;
 
 namespace TinyHarness.Core.Services.Persistence;
@@ -17,13 +15,13 @@ namespace TinyHarness.Core.Services.Persistence;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         各叠加点（严格恢复、摘要构建、降级扫描、索引更新）共用同一映射，避免历史上 JSONL 归属在任一投影里复活；
+///         各叠加点（严格恢复、摘要构建、降级扫描）共用同一映射，避免历史上 JSONL 归属在任一投影里复活；
 ///         迁移进行中或标记损坏时按类型化异常拒绝，而不是把日志推导值当作权威。
 ///     </para>
 ///     <para>
-///         Every overlay point (strict recovery, summary building, the degraded scan, and index updates) shares one
-///         mapping, so historical JSONL ownership cannot resurrect in any projection; a running migration or a damaged
-///         marker is refused with a typed exception instead of treating log-derived values as authoritative.
+///         Every overlay point (strict recovery, summary building, and the degraded scan) shares one mapping, so
+///         historical JSONL ownership cannot resurrect in any projection; a running migration or a damaged marker is
+///         refused with a typed exception instead of treating log-derived values as authoritative.
 ///     </para>
 /// </remarks>
 internal static class SessionPlacementOverlay
@@ -126,36 +124,6 @@ internal static class SessionPlacementOverlay
         var placement = await SessionStorePlacementStore.GetAsync(storeDirectory, sessionId, cancellationToken)
                                                        .ConfigureAwait(false);
         return ApplyPlacement(summary, placement.State, placement.ProjectId);
-    }
-
-    /// <summary>
-    ///     <para>用业务库归属刷新可用的列表索引。缺失或不可用时跳过，预期存储失败记诊断，取消继续传播。</para>
-    ///     <para>
-    ///         Refreshes the list index from business placements when available. Skips unavailable indexes, logs
-    ///         expected storage failures, and propagates cancellation.
-    ///     </para>
-    /// </summary>
-    public static async Task SyncIndexQuietlyAsync(string storeDirectory, CancellationToken cancellationToken)
-    {
-        try
-        {
-            var index        = new SessionIndexStore(storeDirectory);
-            var availability = await index.GetAvailabilityAsync(cancellationToken).ConfigureAwait(false);
-            if (availability.Status != SessionIndexAvailabilityStatus.Available) return;
-            var placements = await SessionStorePlacementStore.LoadAllAsync(storeDirectory, cancellationToken)
-                                                             .ConfigureAwait(false);
-            await index.SyncPlacementProjectionAsync(placements, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is SessionIndexException or SessionStoreException or SessionStoreMigrationException
-                                       or IOException or UnauthorizedAccessException)
-        {
-            // 业务库归属已提交，索引投影由后台对账追平。
-            Trace.TraceError("Placement projection sync for '{0}' failed: {1}", storeDirectory, ex.Message);
-        }
     }
 
     private static PersistedSession ApplyPlacement(
