@@ -141,7 +141,7 @@ public sealed partial class ChatSessionHost
             var records = new List<SessionLogRecord>();
             if (initialInput is not null) records.Add(UserHistoryRecord(control.Run, initialInput, initialImages));
             records.AddRange(amendments.Select(amendment =>
-                UserHistoryRecord(control.Run, amendment.DisplayText, amendment.ImageInput?.Input)));
+                UserHistoryRecord(control.Run, amendment.DisplayText, amendment.ImageInput?.Input, amendment.Id)));
             if (records.Count == 0) return;
             var appended = await _sessionWriter!.AppendRecordsAsync(records, cancellationToken).ConfigureAwait(false);
             RecordUserHistory(control, appended);
@@ -174,10 +174,15 @@ public sealed partial class ChatSessionHost
         }
     }
 
-    private SessionLogRecord UserHistoryRecord(SessionRun run, string text, UserImageInput? images = null) =>
+    private SessionLogRecord UserHistoryRecord(SessionRun run, string text, UserImageInput? images = null,
+                                               string? amendmentId = null) =>
         new(string.Empty, "history", JsonSerializer.SerializeToElement(new SessionHistoryItem
         {
-            Id = string.Empty, SessionId = Session.Id, TurnId = run.TurnId, RunId = run.Id,
+            Id = _sessionWriter is IIncrementalSessionStoreWriter
+                ? images is not null ? SessionHistoryItem.ImageInputDisplayId(Session.Id, images.Id)
+                : amendmentId is null ? $"{Session.Id}:turn:{run.TurnId}:user" : $"{Session.Id}:amend:{amendmentId}"
+                : string.Empty,
+            SessionId = Session.Id, TurnId = run.TurnId, RunId = run.Id,
             Kind = SessionHistoryKind.User, Text = text, ImageInput = images
         }, SessionHistoryJsonContext.Default.SessionHistoryItem));
 

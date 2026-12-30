@@ -106,6 +106,86 @@ public class MigrationReconciliationTests
         Assert.That((guard.ModelCalls, guard.ToolCalls), Is.EqualTo((0, 0)));
     }
 
+    [TestCase(ChatApiKind.ChatCompletions)]
+    [TestCase(ChatApiKind.Responses)]
+    public async Task MigratedLegacySessionWithoutModelSelectionPreservesInitialModelAcrossResumeCatalogSwitchAndReimport(
+        ChatApiKind protocol)
+    {
+        using var dir = new TestTempDir();
+        using var ws  = new TestTempDir();
+        var initialModel = new SessionModelIdentity("legacy-model", "https://legacy-provider.invalid/v1", protocol);
+        PreflightTests.CreateDatabase(dir.Root, false, "");
+        File.WriteAllText(Path.Combine(dir.Root, Store + ".lock"), "");
+        var path = Path.Combine(dir.Root, Store + SessionStoreWriter.LogFileSuffix);
+        var identity = new SessionLogIdentity(Store, ws.Root, initialModel, Now);
+        File.WriteAllText(
+            path,
+            Line(Batch(1, ("identity", JsonSerializer.SerializeToElement(identity, Json.SessionLogIdentity)))) +
+            Line(Batch(2,
+                ("turn", JsonSerializer.SerializeToElement(new SessionLogTurn("turn", "hello", Now), Json.SessionLogTurn)),
+                ("run", JsonSerializer.SerializeToElement(new SessionLogRun("turn", new()
+                {
+                    Id = "run", StartedUtc = Now, FinishedUtc = Now.AddSeconds(1),
+                    Status = "Completed", FinalMessage = "world", Steps = 1
+                }), Json.SessionLogRun)),
+                Message("System", "system"),
+                Message("User", "hello"),
+                Message("Assistant", "world"))));
+
+        // 中断续作 + 重复导入 + 正式切换至生产 S7。
+        var cuts = 0;
+        await Assert.ThrowsAsync<IOException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default, cut : p =>
+        {
+            if (p == "after" && ++cuts == 1) throw new IOException("stop-after-identity");
+        }));
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentCutover.SwitchAsync(dir.Root, default);
+
+        const string initialAuditSql =
+            "SELECT count(*) FROM session_control_event WHERE session_id='" + Store +
+            "' AND event_kind='audit' AND instr(payload_json,'session.initial-model')>0";
+        Assert.That(Sql(dir.Root, initialAuditSql), Is.EqualTo(1L));
+        Assert.That(Sql(dir.Root, "SELECT commit_position FROM session_control_event WHERE session_id='" + Store +
+                                  "' AND event_kind='audit' AND instr(payload_json,'session.initial-model')>0"),
+                    Is.EqualTo(1L));
+
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(dir.Root, default);
+        var resumed = await SessionContentIsolatedRuntime.ReadPersistedSessionAsync(runtime.Database, Store, default);
+        Assert.That(resumed.Model, Is.EqualTo(initialModel));
+        Assert.That(resumed.ModelSelections, Is.Empty);
+
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, Store, default);
+        Assert.That(catalog.Metadata.Model, Is.EqualTo(initialModel));
+        Assert.That(catalog.Metadata.ModelSelections, Is.Empty);
+
+        // 迁移后切换至另一端点与协议并提交新选择，再重开核对初始模型身份不被首次后续选择覆盖。
+        var switchedProtocol = protocol == ChatApiKind.Responses ? ChatApiKind.ChatCompletions : ChatApiKind.Responses;
+        var switchedModel = new SessionModelIdentity("switched-model", "https://switched-provider.invalid/v1", switchedProtocol);
+        var restored = SessionResume.Restore(resumed, ws.Root, "system");
+        await using (var store = new SessionContentIncrementalStore(runtime.Database))
+        using (var writer = await SessionContentStoreWriter.OpenExistingAsync(store, Store, null, ownsStore : false, default))
+        using (var host = new ChatSessionHost(restored.Session, restored.Context,
+                                              new AgentOptions { Model = initialModel.ModelId, MaxAgentSteps = 4, DefaultToolTimeoutSeconds = 30 },
+                                              new OfflineGuard(), new ToolRegistry([]), "system",
+                                              sessionWriter : writer))
+        {
+            await host.ChangeModelAsync(
+                new SessionModelBinding(switchedModel, new OfflineGuard(), new Core.Models.Context.ContextOptions { ContextWindowTokens = 64_000 },
+                                        null, "switched-profile|cred:test", "switched-profile", null, false, null, null),
+                default);
+        }
+
+        var reopened = await SessionContentIsolatedRuntime.ReadPersistedSessionAsync(runtime.Database, Store, default);
+        Assert.That(reopened.Model, Is.EqualTo(initialModel));
+        Assert.That(reopened.ModelSelection?.Model, Is.EqualTo(switchedModel));
+
+        var catalogAfterSwitch = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, Store, default);
+        Assert.That(catalogAfterSwitch.Metadata.Model, Is.EqualTo(initialModel));
+        Assert.That(catalogAfterSwitch.Metadata.ModelSelections.Last().Model, Is.EqualTo(switchedModel));
+        Assert.That(Sql(dir.Root, initialAuditSql), Is.EqualTo(1L));
+    }
+
     [Test]
     public async Task MigrationAndReconciliationEmitZeroHttpModelRequestsAndZeroToolSideEffects()
     {

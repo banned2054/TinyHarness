@@ -3210,6 +3210,11 @@ internal sealed partial class SessionHistoryCatalog
     internal async Task TestRebuildWithEntryCapAsync(int maxEntries, CancellationToken cancellationToken)
     {
         TestMaxCatalogEntries = maxEntries;
+        if (_contentDatabase is not null)
+        {
+            await RefreshContentAsync(cancellationToken, force : true).ConfigureAwait(false);
+            return;
+        }
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

@@ -615,6 +615,93 @@ public sealed class R6ACrossEndProductionTests
         Assert.That(await command.ExecuteScalarAsync(), Is.GreaterThan(0L));
     }
 
+    [TestCase(ChatApiKind.ChatCompletions)]
+    [TestCase(ChatApiKind.Responses)]
+    public async Task MigratedLegacySessionWithoutModelSelectionMatchesRealProviderAndPreservesInitialModel(
+        ChatApiKind protocol)
+    {
+        using var fixture = new CrossEndFixture();
+        var backupRoot = Path.Combine(fixture.Root, "backup");
+        Directory.CreateDirectory(backupRoot);
+        var expectedProfile = protocol == ChatApiKind.Responses ? "responses-profile" : "chat-profile";
+        var expectedModelId = protocol == ChatApiKind.Responses ? "resp-model" : "chat-model";
+        var switchedProfile = protocol == ChatApiKind.Responses ? "chat-profile" : "responses-profile";
+        var switchedModelId = protocol == ChatApiKind.Responses ? "chat-model" : "resp-model";
+        var initialModel    = new SessionModelIdentity(expectedModelId, "https://example.invalid/v1", protocol);
+        var sessionId       = Guid.NewGuid().ToString("N");
+        var now             = new DateTimeOffset(2026, 12, 30, 8, 0, 0, TimeSpan.Zero);
+
+        // 构造无 model-selection 记录的真实旧 JSONL 会话（S1），经正式保全 + 导入 + 切换链路迁至 S7。
+        Directory.CreateDirectory(fixture.Store);
+        var legacySession = new ChatSession(sessionId, fixture.Workspace, initialModel, now);
+        var legacyContext = new ConversationContext(new ContextOptions { ContextWindowTokens = 64_000 });
+        legacyContext.Append(ChatMessage.System("system"));
+        var turn = new SessionTurn(Guid.NewGuid().ToString("N"), "legacy hello", now.AddSeconds(1));
+        var run  = new SessionRun(Guid.NewGuid().ToString("N"), sessionId, turn.Id, now.AddSeconds(2));
+        legacySession.AddTurn(turn);
+        turn.AddRun(run);
+        legacyContext.Append(ChatMessage.User(turn.UserInput));
+        legacyContext.Append(ChatMessage.Assistant("legacy reply"));
+        run.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "legacy reply", Steps = 1 }, now.AddSeconds(3));
+
+        var priorProbe = SessionStoreWriter.LegacyAccessForTests.Value;
+        SessionStoreWriter.LegacyAccessForTests.Value = null;
+        try
+        {
+            using var legacyWriter = new SessionStoreWriter(fixture.Store, sessionId);
+            await legacyWriter.CommitAsync(legacySession, legacyContext, CancellationToken.None);
+        }
+        finally
+        {
+            SessionStoreWriter.LegacyAccessForTests.Value = priorProbe;
+        }
+
+        File.WriteAllText(Path.Combine(fixture.Store, SessionStoreMigration.LeaseFileName), "");
+        File.WriteAllText(Path.Combine(fixture.Store, sessionId + ".lock"), "");
+        await SessionLegacyPreservation.CreateAsync(fixture.Store, backupRoot, CancellationToken.None);
+        await SessionContentMigrationImporter.ImportAsync(fixture.Store, CancellationToken.None, backupRoot);
+        await SessionContentCutover.SwitchAsync(fixture.Store, CancellationToken.None);
+
+        // 验证 FindTarget 直接按初始模型身份唯一匹配到真实提供方。
+        var user = await UserConfigStore.LoadAsync(fixture.UserConfigPath, CancellationToken.None);
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(fixture.Store, CancellationToken.None);
+        var persisted = await SessionContentIsolatedRuntime.ReadPersistedSessionAsync(runtime.Database, sessionId, CancellationToken.None);
+        Assert.That(persisted.Model, Is.EqualTo(initialModel));
+        Assert.That(persisted.ModelSelections, Is.Empty);
+        var target = DesktopSessionFactory.FindTarget(user, persisted.ModelSelection, persisted.Model!);
+        Assert.That(target, Is.Not.Null);
+        Assert.That(target!.Value.Profile.Name, Is.EqualTo(expectedProfile));
+        Assert.That(target.Value.Model.Id, Is.EqualTo(expectedModelId));
+
+        // 经 DesktopSessionFactory 正式打开链验证自动绑定真实提供方，且切换模型后重开仍保留初始模型身份。
+        var factory = fixture.CreateFactory(new ScriptedChatClient("after-switch"));
+        await using (var opened = await factory.OpenAsync(
+            new DesktopSessionRequest(fixture.Workspace, SessionId : sessionId),
+            _ => ValueTask.CompletedTask, null, CancellationToken.None))
+        {
+            Assert.That(opened.Host.Session.InitialModel, Is.EqualTo(initialModel));
+            Assert.That(opened.Host.Session.ModelSelection?.GetProfileName(), Is.EqualTo(expectedProfile));
+            Assert.That(opened.Host.Session.ModelSelection?.Model, Is.EqualTo(initialModel));
+
+            await opened.ChangeModelAsync(switchedProfile, switchedModelId, null,
+                                          opened.Host.Session.ModelSelection!.Revision);
+            var turn2 = await opened.Host.SubmitTurnAsync("after switch", CancellationToken.None);
+            Assert.That(turn2.Result?.Status, Is.EqualTo(AgentStatus.Completed), turn2.Result?.Error);
+        }
+
+        await using (var reopened = await factory.OpenAsync(
+            new DesktopSessionRequest(fixture.Workspace, SessionId : sessionId),
+            _ => ValueTask.CompletedTask, null, CancellationToken.None))
+        {
+            Assert.That(reopened.Host.Session.InitialModel, Is.EqualTo(initialModel));
+            Assert.That(reopened.Host.Session.ModelSelection?.GetProfileName(), Is.EqualTo(switchedProfile));
+            Assert.That(reopened.Host.Session.ModelSelection?.Model.ModelId, Is.EqualTo(switchedModelId));
+        }
+
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, sessionId, CancellationToken.None);
+        Assert.That(catalog.Metadata.Model, Is.EqualTo(initialModel));
+    }
+
     private static Process StartLockHolderProcess(string lockPath)
     {
         var escaped = lockPath.Replace("'", "''", StringComparison.Ordinal);
@@ -849,7 +936,23 @@ public sealed class R6ACrossEndProductionTests
         public void Dispose()
         {
             SessionStoreWriter.LegacyAccessForTests.Value = _priorProbe;
-            if (Directory.Exists(Root)) Directory.Delete(Root, true);
+            if (Directory.Exists(Root))
+            {
+                // Windows 下 SQLite 句柄释放或外部扫描可能触发短暂共享冲突，仅对 ERROR_SHARING_VIOLATION 做有界重试，不吞异常。
+                for (var attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        Directory.Delete(Root, true);
+                        break;
+                    }
+                    catch (IOException ex) when ((ex.HResult & 0xffff) == 32 && attempt < 40)
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+            }
+
             Assert.That(_accesses, Is.Empty);
         }
     }

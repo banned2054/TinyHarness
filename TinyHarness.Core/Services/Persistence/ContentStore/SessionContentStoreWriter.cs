@@ -750,6 +750,15 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
             string? finishedRunId            = null;
             string? committedUserDisplayId   = null;
 
+            // 无选择记录的旧会话仍需保留首次绑定的端点和协议，不能从后续切换反推。
+            if (_lastCommittedPosition == 0 && session.ModelSelections.Count == 0)
+            {
+                facts.Add(new RecordControlEventFact(
+                    "audit",
+                    SessionContentResumeReader.SerializeInitialModelAudit(session.InitialModel),
+                    NextEventIdLocked()));
+            }
+
             // 从旧会话恢复的保守阻断可能没有对应的 v3 工具事件，首次落库时单独保留。
             if (_lastCommittedPosition == 0 && session.InspectionAcknowledgedUtc is null &&
                 session.PendingInspectionReason is { Length: > 0 } reason)
@@ -1311,11 +1320,42 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
                 commitPos = _lastCommittedPosition;
             }
 
+            // 发现工具期间已持久化输入。延迟发布时沿用原展示身份与提交位置。
+            await using var lookup = facts.Count == 0
+                ? await Database.OpenVerifiedV3ConnectionAsync(cancellationToken).ConfigureAwait(false)
+                : null;
+            using var position = lookup?.CreateCommand();
+            if (position is not null)
+            {
+                position.CommandText = """
+                    SELECT first_commit_position FROM timeline_entry
+                    WHERE session_id=$sid AND turn_id=$turn AND display_entry_id=$id AND entry_kind='user'
+                    """;
+                position.Parameters.AddWithValue("$sid", SessionId);
+                position.Parameters.Add("$turn", SqliteType.Text);
+                position.Parameters.Add("$id", SqliteType.Text);
+            }
             var bound = new SessionLogRecord[records.Count];
             for (var i = 0; i < records.Count; i++)
             {
                 var record = records[i];
                 var id     = $"{SessionId}:{commitPos:D20}:{i:D4}";
+                if (position is not null && record.Kind == "history" &&
+                    record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem) is
+                        { Kind: SessionHistoryKind.User, Id.Length: > 0 } item)
+                {
+                    position.Parameters["$turn"].Value = item.TurnId;
+                    position.Parameters["$id"].Value = item.Id;
+                    if (await position.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not long sequence)
+                        throw new SessionStoreException("Deferred user history has no committed timeline entry.");
+                    bound[i] = record with
+                    {
+                        Id = id,
+                        Payload = JsonSerializer.SerializeToElement(item with { Sequence = sequence },
+                                                                   SessionHistoryJsonContext.Default.SessionHistoryItem)
+                    };
+                    continue;
+                }
                 if (record.Kind == "history" && acceptedAmendmentDisplayId is not null &&
                     record.Payload.ValueKind == JsonValueKind.Object)
                 {

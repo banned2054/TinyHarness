@@ -169,7 +169,12 @@ internal sealed class SessionLegacyBatchConverter
                     Require(i == 0 && batch.Sequence == 1 && Identity == null);
                     Identity = p.Deserialize(Json.SessionLogIdentity);
                     Require(Identity?.Id == batch.SessionId);
-                    _currentModel = Identity!.Model;
+                    var initialModel = Identity!.Model ?? throw new InvalidDataException("Missing initial model.");
+                    _currentModel = initialModel;
+                    facts.Add((i, new RecordControlEventFact(
+                        "audit",
+                        SessionContentResumeReader.SerializeInitialModelAudit(initialModel),
+                        key)));
                     break;
                 case "project-binding":
                     SessionLogProjectBinding.Parse(p);

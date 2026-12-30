@@ -633,7 +633,7 @@ public sealed partial class ChatSessionHost : IDisposable
         try
         {
             budget = new RunBudget(_options.Budget, control.Token);
-            if (_sessionWriter is IIncrementalSessionStoreWriter writer && _approver is not null && CanDiscoverExternalTools())
+            if (_sessionWriter is IIncrementalSessionStoreWriter writer && CanDiscoverExternalTools())
                 await writer.CommitBeforeMcpApprovalAsync(Session, _context, cancellationToken).ConfigureAwait(false);
             else if (_sessionWriter is not null)
                 await _sessionWriter.CommitAsync(Session, _context, cancellationToken).ConfigureAwait(false);

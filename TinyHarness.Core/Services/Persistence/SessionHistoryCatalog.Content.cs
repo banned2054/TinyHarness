@@ -21,6 +21,7 @@ internal sealed partial class SessionHistoryCatalog
     private Query.ImageLocations? _imageLocations;
     private Dictionary<Guid, List<(string Id, ImageObservationReference Image)>> _imageReferences = [];
     internal long ContentWindowImageReferencesVisited { get; private set; }
+    internal Func<CancellationToken, Task>? TestBeforeWindowRead { get; set; }
     internal Func<SqliteConnection, IDisposable>? TestWindowMeasurement { get; set; }
     private Dictionary<string, RunHistorySummary> _contentRanges = new(StringComparer.Ordinal);
 
@@ -143,7 +144,7 @@ internal sealed partial class SessionHistoryCatalog
             }
         }, token);
 
-    private Task RefreshContentAsync(CancellationToken token) => Task.Run(async () =>
+    private Task RefreshContentAsync(CancellationToken token, bool force = false) => Task.Run(async () =>
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -151,7 +152,9 @@ internal sealed partial class SessionHistoryCatalog
             await using var connection = await _contentDatabase!.OpenVerifiedV3ConnectionAsync(token).ConfigureAwait(false);
             using var tx = connection.BeginTransaction(deferred: true);
             var upper = CheckContentSnapshot(connection, tx);
-            if (_version != 0 && upper == _upperSequence) return;
+            if (!force && _version != 0 && upper == _upperSequence) return;
+            if (TestGate is not null) await TestGate(token).ConfigureAwait(false);
+            var limit = Math.Min(TestMaxCatalogEntries ?? int.MaxValue, SessionHistoryReader.MaxPageItems + 1);
 
             using var command = connection.CreateCommand();
             command.Transaction = tx;
@@ -163,7 +166,7 @@ internal sealed partial class SessionHistoryCatalog
                 WHERE t.session_id=$sid AND t.first_commit_position <= $upper
                 ORDER BY t.first_commit_position DESC, t.first_event_index DESC LIMIT $limit
                 """;
-            command.Parameters.AddWithValue("$limit", SessionHistoryReader.MaxPageItems + 1);
+            command.Parameters.AddWithValue("$limit", limit + 1);
             command.Parameters.AddWithValue("$sid", _sessionId);
             command.Parameters.AddWithValue("$upper", upper);
             using var reader = command.ExecuteReader();
@@ -181,7 +184,8 @@ internal sealed partial class SessionHistoryCatalog
             }
             reader.Close();
             entries.Reverse();
-            var partial = entries.Count > SessionHistoryReader.MaxPageItems;
+            var partial = entries.Count > limit;
+            if (partial) entries.RemoveAt(0);
             (long, int)? first = null;
             if (partial)
             {
@@ -264,10 +268,21 @@ internal sealed partial class SessionHistoryCatalog
         CancellationToken token)
     {
         var runs = rows.Where(row => row.RunId is not null && row.Kind is ("process" or "tool"))
-                       .Select(row => row.RunId!).Where(run => !_contentRanges.ContainsKey(run)).Distinct(StringComparer.Ordinal);
-        var ranges = new Dictionary<string, RunHistorySummary>(_contentRanges, StringComparer.Ordinal);
-        foreach (var (run, summary) in ReadContentRanges(connection, tx, runs, _upperSequence, token))
-            ranges[run] = summary;
+                       .Select(row => row.RunId!).Distinct(StringComparer.Ordinal).ToArray();
+        var missing = runs.Where(run => !_contentRanges.ContainsKey(run));
+        RetainContentRanges(runs, ReadContentRanges(connection, tx, missing, _upperSequence, token));
+    }
+
+    private void RetainContentRanges(IEnumerable<string> requested, Dictionary<string, RunHistorySummary> ranges)
+    {
+        // 本次请求必须完整保留，其余位置才用于旧摘要。
+        foreach (var run in requested)
+            if (_contentRanges.TryGetValue(run, out var summary)) ranges[run] = summary;
+        foreach (var pair in _contentRanges)
+        {
+            if (ranges.Count >= MaxCachedRunSummaries) break;
+            ranges.TryAdd(pair.Key, pair.Value);
+        }
         _contentRanges = ranges;
     }
 
@@ -306,6 +321,8 @@ internal sealed partial class SessionHistoryCatalog
 
     private async Task EnsureContentRunRangesAsync(IReadOnlyCollection<string> runIds, CancellationToken token)
     {
+        if (runIds.All(_contentRanges.ContainsKey)) return;
+        if (TestSummaryGate is not null) await TestSummaryGate(token).ConfigureAwait(false);
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -314,10 +331,7 @@ internal sealed partial class SessionHistoryCatalog
             await using var connection = await _contentDatabase!.OpenVerifiedV3ConnectionAsync(token).ConfigureAwait(false);
             using var tx = connection.BeginTransaction(deferred: true);
             CheckContentSnapshot(connection, tx);
-            var ranges = new Dictionary<string, RunHistorySummary>(_contentRanges, StringComparer.Ordinal);
-            foreach (var (run, summary) in ReadContentRanges(connection, tx, missing, _upperSequence, token))
-                ranges[run] = summary;
-            _contentRanges = ranges;
+            RetainContentRanges(runIds, ReadContentRanges(connection, tx, missing, _upperSequence, token));
         }
         finally
         {
@@ -569,6 +583,7 @@ internal sealed partial class SessionHistoryCatalog
                 ? request.Anchor is not null
                 : request.Anchor is not { Sequence: >= 1, RecordIndex: >= 0 }))
             throw new ArgumentException("Only earlier/later windows take a valid anchor.", nameof(request));
+        if (TestBeforeWindowRead is not null) await TestBeforeWindowRead(token).ConfigureAwait(false);
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {

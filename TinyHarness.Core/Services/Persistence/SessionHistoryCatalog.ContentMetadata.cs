@@ -34,6 +34,7 @@ internal sealed partial class SessionHistoryCatalog
     {
         string workspace;
         string initialModel;
+        SessionModelIdentity? recordedInitialModel = null;
         SessionTitle title;
         DateTimeOffset created;
         string? projectId;
@@ -91,7 +92,7 @@ internal sealed partial class SessionHistoryCatalog
                 WHERE session_id=$sid AND commit_position <= $upper AND event_kind IN
                     ('model-selection','permission-selection','permission-migration','work-item','image-observation')
                     OR (session_id=$sid AND commit_position <= $upper AND event_kind='audit'
-                        AND instr(payload_json, 'session.recovered') > 0)
+                        AND (instr(payload_json, 'session.recovered') > 0 OR (commit_position=1 AND instr(payload_json, 'session.initial-model') > 0)))
                 ORDER BY commit_position, event_index
                 """;
             command.Parameters.AddWithValue("$sid", _sessionId);
@@ -155,6 +156,7 @@ internal sealed partial class SessionHistoryCatalog
                                                                              reader.GetInt64(0), invocation);
                         break;
                     case "audit":
+                        if (reader.GetInt64(0) == 1) recordedInitialModel ??= SessionContentResumeReader.ReadInitialModel(json, initialModel);
                         if (TryReadRecoveryBoundary(json) is { } boundary)
                             recoveryWindows.Add((reader.GetInt64(0), boundary));
                         break;
@@ -216,7 +218,7 @@ internal sealed partial class SessionHistoryCatalog
         {
             SessionId = _sessionId, WorkspaceRoot = workspace, Title = title, CreatedUtc = created,
             ProjectId = projectId, ProjectAssignmentState = assignment, CommitSequence = upper,
-            Model = models.FirstOrDefault()?.Model ?? new SessionModelIdentity(initialModel, "https://isolated.invalid/v1", ChatApiKind.ChatCompletions),
+            Model = recordedInitialModel ?? models.FirstOrDefault()?.Model ?? new SessionModelIdentity(initialModel, "https://isolated.invalid/v1", ChatApiKind.ChatCompletions),
             ModelSelections = models, PermissionSelection = legacy, PermissionSelectionV2 = v2,
             PermissionMigration = migration, HasHistoricalRuns = hasRuns, LastRunError = lastError,
             RunRevisions = revisions, WorkItems = workItems, ImageInputs = [],

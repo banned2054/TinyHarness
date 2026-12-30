@@ -267,10 +267,10 @@ public class MaintenanceTests
         const string mapping = "SELECT value FROM store_meta WHERE key GLOB 'content_migration_v1.mapping.*'";
         var prefix = MigrationImportTests.Sql(store.Root, batches);
         var previous = MigrationImportTests.Sql(store.Root, mapping)!.ToString()!;
-        Assert.That(MigrationImportTests.Sql(store.Root, "SELECT COUNT(*) FROM commit_batch"), Is.EqualTo(2));
+        Assert.That(MigrationImportTests.Sql(store.Root, "SELECT COUNT(*) FROM commit_batch"), Is.EqualTo(3));
         var resumed = await new SessionContentMaintenance(store.Root).ResumeAsync(backup.Root, default);
         Assert.That(resumed.State, Is.EqualTo(MigrationState.S7), resumed.ToString());
-        Assert.That(MigrationImportTests.Sql(store.Root, batches + " WHERE commit_position<=2"), Is.EqualTo(prefix));
+        Assert.That(MigrationImportTests.Sql(store.Root, batches + " WHERE commit_position<=3"), Is.EqualTo(prefix));
         Assert.That(MigrationImportTests.Sql(store.Root, mapping), Does.StartWith(previous[..^1] + ","));
         foreach (var sql in new[]
         {

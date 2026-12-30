@@ -73,13 +73,15 @@ public class MigrationImportTests
             if (point == p && ++n == (p is "before" or "after" ? 2 : 1)) throw new IOException(point);
         }));
         if (point != "external")
-            Assert.That(Sql(root, "SELECT count(*) FROM commit_batch"), Is.EqualTo(point == "after" ? 2 : 0));
+            Assert.That(Sql(root, "SELECT count(*) FROM commit_batch"), Is.EqualTo(point == "after" ? 3 : 1));
         await SessionContentMigrationImporter.ImportAsync(root, default);
         await SessionContentMigrationImporter.ImportAsync(root, default);
         var probe = await SessionContentMigrationProbe.InspectAsync(root, 0, default);
         Assert.That(probe.Authority.State, Is.EqualTo(MigrationState.S3));
         Assert.That(probe.Blocks, Is.Empty);
-        Assert.That(Sql(root, "SELECT count(DISTINCT legacy_batch_id) FROM commit_batch"), Is.EqualTo(2));
+        Assert.That(Sql(root, "SELECT count(DISTINCT legacy_batch_id) FROM commit_batch"), Is.EqualTo(3));
+        Assert.That(Sql(root, "SELECT count(*) FROM session_control_event WHERE event_kind='audit' AND instr(payload_json,'session.initial-model')>0"),
+                    Is.EqualTo(1));
     }
 
     [Test]

@@ -692,7 +692,8 @@ internal static class SessionContentMigrationReconciler
                    .SequenceEqual(target.Turns.SelectMany(t => t.Runs)
                        .Select(r => (r.Id, r.Status, r.Steps, r.ToolExecutions, r.ModelSelectionRevision))));
         Require(old.Id == target.Id && old.WorkspaceRoot == target.WorkspaceRoot && old.Title == target.Title &&
-                (old.ModelSelection?.Model ?? old.Model)?.ModelId == (target.ModelSelection?.Model ?? target.Model)?.ModelId &&
+                old.Model == target.Model &&
+                (old.ModelSelection?.Model ?? old.Model) == (target.ModelSelection?.Model ?? target.Model) &&
                 old.InspectionAcknowledgedUtc?.ToUnixTimeMilliseconds() == target.InspectionAcknowledgedUtc?.ToUnixTimeMilliseconds() &&
                 (old.PendingInspectionReason == null) == (target.PendingInspectionReason == null));
         Require(JsonSerializer.Serialize(old.ImageObservations.ToArray(), json.SessionImageObservationArray) ==

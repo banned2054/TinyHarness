@@ -103,6 +103,7 @@ internal static class SessionContentResumeReader
         // 1. 会话根与账本一致性核对。
         string  workspaceRoot;
         string  initialModelId;
+        SessionModelIdentity? recordedInitialModel = null;
         string? titleName;
         bool    titlePending;
         long    lastCommitPos;
@@ -263,6 +264,7 @@ internal static class SessionContentResumeReader
                         break;
                     }
                     case "audit" :
+                        if (cPos == 1) recordedInitialModel ??= ReadInitialModel(json, initialModelId);
                         if (cPos == 1 && cPos > authAckPos && json.Contains("inspection.pending", StringComparison.Ordinal))
                         {
                             using var marker = JsonDocument.Parse(json);
@@ -451,7 +453,7 @@ internal static class SessionContentResumeReader
             }
         }
 
-        var initialModel = modelSelections.FirstOrDefault()?.Model
+        var initialModel = recordedInitialModel ?? modelSelections.FirstOrDefault()?.Model
                         ?? new SessionModelIdentity(initialModelId, "https://isolated.invalid/v1", ChatApiKind.ChatCompletions);
 
         // 8. 推导阻断原因与确认时间（以权威 commit_position 与观察状态为准）。
@@ -2075,4 +2077,27 @@ internal static class SessionContentResumeReader
         root.TryGetProperty(propertyName, out var el) && el.ValueKind == JsonValueKind.String
             ? el.GetString()
             : null;
+    internal const string InitialModelAuditEventName = "session.initial-model";
+
+    internal static string SerializeInitialModelAudit(SessionModelIdentity model)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        var identity = new System.Text.Json.Nodes.JsonObject
+        {
+            ["event"] = InitialModelAuditEventName,
+            ["model"] = JsonSerializer.SerializeToNode(model, SessionLogJsonContext.Default.SessionModelIdentity)
+        };
+        return identity.ToJsonString();
+    }
+
+    internal static SessionModelIdentity? ReadInitialModel(string json, string expectedId)
+    {
+        if (!json.Contains(InitialModelAuditEventName, StringComparison.Ordinal)) return null;
+        using var document = JsonDocument.Parse(json);
+        if (TryGetString(document.RootElement, "event") != InitialModelAuditEventName) return null;
+        var model = document.RootElement.GetProperty("model").Deserialize(SessionLogJsonContext.Default.SessionModelIdentity);
+        if (model is null || model.ModelId != expectedId)
+            throw new SessionContentStoreException(SessionContentErrorCategory.DataCorruption, "Initial model identity mismatch.");
+        return model;
+    }
 }

@@ -77,12 +77,19 @@ public class ChatSessionPersistenceTests
 
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(items.Select(item => item.Kind), Is.EqualTo(new[] { "user", "final" }));
-        // v3 时间线中 user 条目归属回合（RunId 为空）且空 summary 归一为 ""，其余持久化字段与实时事件逐字段一致。
+        // 用户行存储在回合下，查询投影恢复 Run 归属，与实时事件逐字段一致。
+        Assert.That(items[0].RunId, Is.EqualTo(run.Id));
+        await using (var connection = await store.OpenConnectionAsync())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT run_id FROM timeline_entry WHERE session_id=$sid AND entry_kind='user'";
+            command.Parameters.AddWithValue("$sid", host.Session.Id);
+            Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(DBNull.Value));
+        }
         var normalizedLive = liveItems
                             .Select(item => JsonSerializer.Serialize(
                                 item with
                                 {
-                                    RunId   = item.Kind == SessionHistoryKind.User ? null : item.RunId,
                                     Summary = string.IsNullOrEmpty(item.Summary) ? null : item.Summary
                                 },
                                 SessionHistoryJsonContext.Default.SessionHistoryItem))
@@ -175,14 +182,16 @@ public class ChatSessionPersistenceTests
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
         Assert.That(tool.ExecuteCount, Is.Zero);
         Assert.That(callFact.State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
-        Assert.That(denied.Approval, Is.EqualTo("Denied"));
+        Assert.That(denied.Approval, Is.EqualTo("Permission denied by the approver: denied by test"));
         Assert.That(denied.Succeeded, Is.Null);
         Assert.That(denied.ExitCode, Is.Null);
         await using (var conn = await store.OpenConnectionAsync())
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT event_kind, payload_json FROM tool_call_event WHERE session_id = $sid";
+            cmd.CommandText = "SELECT authorization_status FROM tool_call WHERE session_id = $sid";
             cmd.Parameters.AddWithValue("$sid", sessionId);
+            Assert.That(await cmd.ExecuteScalarAsync(), Is.EqualTo("ExplicitlyDenied"));
+            cmd.CommandText = "SELECT event_kind, payload_json FROM tool_call_event WHERE session_id = $sid";
             var events = new List<string>();
             await using var reader = await cmd.ExecuteReaderAsync();
             while (await reader.ReadAsync()) events.Add(reader.GetString(0) + ":" + reader.GetString(1));

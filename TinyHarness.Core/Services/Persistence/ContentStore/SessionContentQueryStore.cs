@@ -218,7 +218,17 @@ internal static class SessionContentQueryStore
         return $"""
             SELECT t.display_entry_id, t.first_commit_position, t.first_event_index,
                    t.last_settled_commit_position, t.row_version, t.turn_id,
-                   CASE WHEN t.entry_kind='user' AND (t.image_input_id IS NOT NULL OR t.display_entry_id=t.session_id || ':turn:' || t.turn_id || ':user') THEN
+                   CASE WHEN t.entry_kind='user' AND t.run_id IS NULL AND
+                             (t.display_entry_id LIKE '%:amend:%' OR (t.image_input_id IS NOT NULL AND EXISTS (
+                                 SELECT 1 FROM session_control_event a WHERE a.session_id=t.session_id
+                                   AND a.commit_position=t.first_commit_position AND a.event_kind='run-amendment'))) THEN
+                       (SELECT r.run_id FROM session_control_event e JOIN session_run r
+                          ON r.session_id=e.session_id AND r.turn_id=t.turn_id AND r.run_id=json_extract(e.payload_json,'$.runId')
+                        WHERE e.session_id=t.session_id AND e.commit_position=t.first_commit_position
+                          AND e.event_kind='run-amendment' AND
+                          (t.display_entry_id=t.session_id || ':amend:' || json_extract(e.payload_json,'$.id')
+                           OR t.image_input_id=replace(json_extract(e.payload_json,'$.imageInputId'),'-','')))
+                   WHEN t.entry_kind='user' AND (t.image_input_id IS NOT NULL OR t.display_entry_id=t.session_id || ':turn:' || t.turn_id || ':user') THEN
                        (SELECT r.run_id FROM session_run r WHERE r.session_id=t.session_id AND r.turn_id=t.turn_id
                         ORDER BY r.run_order LIMIT 1)
                    ELSE t.run_id END,
@@ -1733,8 +1743,9 @@ internal static class SessionContentQueryStore
             CallId = reader.IsDBNull(16) ? null : reader.GetString(16),
             ToolName = reader.IsDBNull(17) ? null : reader.GetString(17),
             Capability = reader.IsDBNull(18) ? null : reader.GetString(18),
-            Approval = !reader.IsDBNull(20) ? reader.GetString(20) :
-                !reader.IsDBNull(19) && reader.GetString(19) == "ExplicitlyDenied" ? "Denied" : null,
+            Approval = !reader.IsDBNull(19) && reader.GetString(19) == "ExplicitlyDenied" &&
+                       (reader.IsDBNull(20) || reader.GetString(20) == "denied") ? "Denied" :
+                !reader.IsDBNull(20) ? reader.GetString(20) : null,
             NotStartedReason = reader.IsDBNull(21) ? null : reader.GetString(21),
             PreparationError = reader.IsDBNull(22) ? null : reader.GetString(22),
             HasArguments = reader.GetInt32(23) == 1,
