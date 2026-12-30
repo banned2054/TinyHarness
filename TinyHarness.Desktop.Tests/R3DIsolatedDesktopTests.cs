@@ -415,7 +415,9 @@ public sealed class R3DIsolatedDesktopTests
             var before = db.StrictResumeReadCount;
             var rows = await MainWindowViewModel.ReadContentRowsAsync(db, 10, default);
             var catalog = await SessionHistoryCatalog.OpenContentAsync(db, id, default);
-            var jsonCatalog = await SessionHistoryCatalog.LoadAsync(jsonDirectory, id, default);
+            jsonWriter.Dispose();
+            await DesktopSessionHistory.MigrateAsync(jsonDirectory);
+            var jsonCatalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(jsonDirectory), id, default);
             Assert.That(db.StrictResumeReadCount, Is.EqualTo(before));
             Assert.That(rows.Single().Summary!.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.PendingInitialization));
             Assert.That(rows.Single().Summary!.TurnCount, Is.EqualTo(1));
@@ -431,7 +433,7 @@ public sealed class R3DIsolatedDesktopTests
             await using var manager = new DesktopSessionManager();
             var factory = new DesktopSessionFactory();
             var contentPage = new SessionViewModel(manager, factory, root, id, db.StoreDirectory) { IsolatedDatabase = db };
-            var jsonPage = new SessionViewModel(manager, factory, root, id, jsonDirectory) { UseLegacyCatalogForTests = true };
+            var jsonPage = new SessionViewModel(manager, factory, root, id, jsonDirectory);
             await contentPage.LoadHistoryAsync();
             await jsonPage.LoadHistoryAsync();
             Assert.That(contentPage.WorkItems.Select(item => item.Title), Is.EqualTo(jsonPage.WorkItems.Select(item => item.Title)));
@@ -444,6 +446,8 @@ public sealed class R3DIsolatedDesktopTests
                 SELECT COALESCE(sum(length(CAST(payload_json AS BLOB))), 0) FROM session_control_event
                 WHERE session_id=$sid AND commit_position <= $upper AND event_kind IN
                     ('model-selection','permission-selection','permission-migration','work-item','image-observation')
+                    OR (session_id=$sid AND commit_position <= $upper AND event_kind='audit'
+                        AND (instr(payload_json, 'session.recovered') > 0 OR (commit_position=1 AND instr(payload_json, 'session.initial-model') > 0)))
                 """;
             controlBytes.Parameters.AddWithValue("$sid", id);
             controlBytes.Parameters.AddWithValue("$upper", catalog.Metadata.CommitSequence);
@@ -474,6 +478,9 @@ public sealed class R3DIsolatedDesktopTests
             var prepared = new PreparedUserImageInput(input, ImmutableDictionary<Guid, ImmutableArray<byte>>.Empty
                 .Add(image.Id, ImmutableArray.CreateRange(bytes)));
             var id = Guid.NewGuid().ToString("N");
+            var jsonDirectory = Path.Combine(root, "jsonl");
+            if (projectId is not null)
+                projectId = (await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(jsonDirectory), root, null, default)).Id;
             var session = new ChatSession(id, root, ModelId, null, projectId, assignmentState);
             session.RecordModelSelection(new SessionModelSelection
             {
@@ -500,15 +507,17 @@ public sealed class R3DIsolatedDesktopTests
             var database = await SessionContentIsolatedRuntime.OpenOrCreateDatabaseAsync(Path.Combine(root, "store"), default);
             await using var store = new SessionContentIncrementalStore(database);
             using var contentWriter = new SessionContentStoreWriter(store, id);
-            var jsonDirectory = Path.Combine(root, "jsonl");
             using var jsonWriter = new SessionStoreWriter(jsonDirectory, id);
+            var sourceContext = new ConversationContext();
+            sourceContext.Append(context.Messages[0]);
+            sourceContext.Append(context.Messages[1]);
             await contentWriter.SaveImagesAsync(prepared, default);
             await jsonWriter.SaveImagesAsync(prepared, default);
-            await jsonWriter.CommitAsync(session, context, default);
+            await jsonWriter.CommitAsync(session, sourceContext, default);
             var recorder = (SessionContentRunRecorder)contentWriter.CreateRunRecorder(id, firstTurnId, firstRun.Id,
                 token => contentWriter.CommitAsync(session, context, token), async (item, token) =>
                 {
-                    if (item.Kind == SessionHistoryKind.Final)
+                    if (item.Kind == SessionHistoryKind.Final && item.Text != "image done")
                         await jsonWriter.AppendRecordsAsync([new SessionLogRecord(string.Empty, "history",
                             JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem))], token);
                 });
@@ -523,7 +532,8 @@ public sealed class R3DIsolatedDesktopTests
             }
             firstRun.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "image done" });
             await contentWriter.CommitAsync(session, context, default);
-            await jsonWriter.CommitAsync(session, context, default);
+            sourceContext.Append(context.Messages[^1]);
+            await jsonWriter.CommitAsync(session, sourceContext, default);
             await using (var connection = await database.OpenVerifiedV3ConnectionAsync(default))
             using (var placement = connection.CreateCommand())
             {
@@ -551,11 +561,13 @@ public sealed class R3DIsolatedDesktopTests
             var observationRecord = observation.ToRecord();
             await contentWriter.CommitHostMcpObservationAsync(firstRun.Id,
                 RunMcpImageObservation.ToContentObservationFact(observation), default);
-            await jsonWriter.CommitControlAsync(session, context, [observationRecord], default);
+            await jsonWriter.CommitControlAsync(session, sourceContext, [observationRecord], default);
 
             var strictReadsBefore = database.StrictResumeReadCount;
             var catalog = await SessionHistoryCatalog.OpenContentAsync(database, id, default);
-            var jsonCatalog = await SessionHistoryCatalog.LoadAsync(jsonDirectory, id, default);
+            jsonWriter.Dispose();
+            await DesktopSessionHistory.MigrateAsync(jsonDirectory);
+            var jsonCatalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(jsonDirectory), id, default);
             Assert.That(jsonCatalog, Is.Not.Null);
             Assert.That(catalog.Metadata.ProjectAssignmentState, Is.EqualTo(assignmentState));
             Assert.That(catalog.Metadata.ProjectAssignmentState, Is.EqualTo(jsonCatalog!.Metadata.ProjectAssignmentState));
@@ -604,6 +616,8 @@ public sealed class R3DIsolatedDesktopTests
                     FROM session_control_event
                     WHERE session_id=$sid AND commit_position <= $upper AND event_kind IN
                         ('model-selection','permission-selection','permission-migration','work-item','image-observation')
+                    OR (session_id=$sid AND commit_position <= $upper AND event_kind='audit'
+                        AND (instr(payload_json, 'session.recovered') > 0 OR (commit_position=1 AND instr(payload_json, 'session.initial-model') > 0)))
                     """;
                 controlAccounting.Parameters.AddWithValue("$sid", id);
                 controlAccounting.Parameters.AddWithValue("$upper", catalog.Metadata.CommitSequence);
@@ -635,7 +649,6 @@ public sealed class R3DIsolatedDesktopTests
             };
             var jsonPage = new SessionViewModel(manager, new DesktopSessionFactory(), root, id, jsonDirectory)
             {
-                UseLegacyCatalogForTests = true
             };
             await contentPage.LoadHistoryAsync();
             await jsonPage.LoadHistoryAsync();
@@ -1200,7 +1213,9 @@ public sealed class R3DIsolatedDesktopTests
             while (earliest.HasEarlier)
                 earliest = await page.CatalogForTests.ReadRunWindowAsync(firstRun,
                     new(HistoryWindowDirection.Earlier, earliest.DisplayPositions[0], 100, 65536), default);
-            var firstKey = earliest.Items[0].Id;
+            var firstTools = earliest.Items.Where(item => item.Kind == SessionHistoryKind.Tool).Take(5).ToArray();
+            Assert.That(firstTools, Has.Length.EqualTo(5));
+            var firstKey = firstTools[0].Id;
             page.Draft = "second long run";
             await page.SendAsync().WaitAsync(TimeSpan.FromSeconds(30));
             await page.Completion.WaitAsync(TimeSpan.FromMinutes(3));
@@ -1208,7 +1223,7 @@ public sealed class R3DIsolatedDesktopTests
             Assert.That(page.CatalogForTests!.SnapshotEntries().Entries.All(entry => entry.RunId != firstRun), Is.True);
             page.IsSelected = true;
             page.TestHistoryBudget = new HistoryBudget(2400, 50, 600, 32L * 1024 * 1024, 5, 4L * 1024 * 1024);
-            Assert.That(await page.ReloadGroupAroundKeyAsync(firstRun, firstKey), Is.True);
+            Assert.That(await page.ReloadGroupAroundKeyAsync(firstRun, firstTools[2].Id), Is.True);
             Assert.That(firstGroup.Items.OfType<ToolActivityItemViewModel>().Any(tool =>
                 tool.ContentRow?.DisplayEntryId == firstKey), Is.True);
             Assert.That(firstGroup.HasLaterItems, Is.True);
@@ -1229,7 +1244,7 @@ public sealed class R3DIsolatedDesktopTests
                         Is.EqualTo(next.Items.Select(item => item.Id)));
             Assert.That(await page.ReadGroupWindowForTestsAsync(firstRun, HistoryWindowDirection.Earlier, 5), Is.True);
             Assert.That(firstGroup.Items.OfType<ToolActivityItemViewModel>().Select(tool => tool.ContentRow!.DisplayEntryId),
-                        Is.EqualTo(earliest.Items.Take(5).Select(item => item.Id)));
+                        Is.EqualTo(firstTools.Select(item => item.Id)));
             var firstReply = page.Items.OfType<MessageItemViewModel>().First(item => item.IsAssistantMessage && item.RunId == firstRun);
             Assert.That(await page.GetTurnCopyTextAsync(firstReply, default), Does.Contain("long reply 1"));
             if (!measureComplexity) return;
@@ -1241,8 +1256,8 @@ public sealed class R3DIsolatedDesktopTests
                 command.Parameters.AddWithValue("$run", firstRun);
                 Assert.That(command.ExecuteNonQuery(), Is.EqualTo(2));
             }
-            var shortId = earliest.Items[0].Id;
-            var longId = earliest.Items[0].Id.Replace("call-00000001", "call-00000064", StringComparison.Ordinal);
+            var shortId = firstKey;
+            var longId = firstKey.Replace("call-00000001", "call-00000064", StringComparison.Ordinal);
             long MeasureEntry(string id) => MeasureVmSteps(connection, () =>
                 SessionContentQueryStore.ReadAroundKey(connection, null, page.Id!, SessionContentWindowScope.Main,
                     id, 0, 0, 65536));
@@ -1908,9 +1923,22 @@ public sealed class R3DIsolatedDesktopTests
             var legacyStore = Path.Combine(root, "jsonl");
             var identity = new SessionModelIdentity("offline", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
             var legacy = new ChatSession(Guid.NewGuid().ToString("N"), root, identity);
-            await DesktopSessionHistory.SubmitAsync(legacyStore, legacy, new ScriptedChatClient("reply"),
-                                                    SystemPrompt, "question", default);
-            var jsonPage = new SessionViewModel(manager, factory, root, legacy.Id, legacyStore) { UseLegacyCatalogForTests = true };
+            var legacyTurn = new SessionTurn(Guid.NewGuid().ToString("N"), "question");
+            var legacyRun = new SessionRun(Guid.NewGuid().ToString("N"), legacy.Id, legacyTurn.Id);
+            legacyTurn.AddRun(legacyRun);
+            legacy.AddTurn(legacyTurn);
+            var legacyContext = new ConversationContext();
+            legacyContext.Append(ChatMessage.System(SystemPrompt));
+            legacyContext.Append(ChatMessage.User("question"));
+            using (var source = new SessionStoreWriter(legacyStore, legacy.Id))
+            {
+                await source.CommitAsync(legacy, legacyContext, default);
+                legacyContext.Append(ChatMessage.Assistant("reply"));
+                legacyRun.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "reply" });
+                await source.CommitAsync(legacy, legacyContext, default);
+            }
+            await DesktopSessionHistory.MigrateAsync(legacyStore);
+            var jsonPage = new SessionViewModel(manager, factory, root, legacy.Id, legacyStore);
             await jsonPage.LoadHistoryAsync();
             var jsonMessages = jsonPage.Items.OfType<MessageItemViewModel>().ToArray();
             Assert.That(jsonMessages.Select(m => (m.IsAssistantMessage, m.Content)),

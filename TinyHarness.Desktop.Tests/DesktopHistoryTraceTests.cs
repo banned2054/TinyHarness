@@ -80,7 +80,7 @@ public sealed class DesktopHistoryTraceTests
         Directory.CreateDirectory(output);
         var id = Guid.NewGuid().ToString("N");
         var session = new ChatSession(id, temp.Root, new SessionModelIdentity("offline", "https://offline.invalid/v1", ChatApiKind.ChatCompletions));
-        using (var writer = new SessionStoreWriter(store, id))
+        using (var writer = await DesktopSessionHistory.TimelineWriterAsync(store, id))
         {
             await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
             var items = Enumerable.Range(0, 220).Select(i => new SessionHistoryItem
@@ -89,7 +89,7 @@ public sealed class DesktopHistoryTraceTests
                 Text = "private message " + i
             }).ToArray();
             foreach (var batch in items.Chunk(100))
-                await writer.AppendRecordsAsync(batch.Select(item => new SessionLogRecord(string.Empty, "history",
+                await writer.AppendTimelineAsync(batch.Select(item => new SessionLogRecord(string.Empty, "history",
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem))).ToArray(), CancellationToken.None);
         }
         HistoryTrace.Initialize(output);
@@ -97,9 +97,10 @@ public sealed class DesktopHistoryTraceTests
         {
             await using var manager = new DesktopSessionManager();
             var page = new SessionViewModel(manager, new DesktopSessionFactory(), temp.Root, id, store,
-                dispatch: action => { action(); return ValueTask.CompletedTask; }) { UseLegacyCatalogForTests = true };
+                dispatch: action => { action(); return ValueTask.CompletedTask; });
             page.IsSelected = true;
             await page.EnsureHistoryLoadedAsync();
+            page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
             await page.HistoryPumpCompletion;
             using var headless = HeadlessUnitTestSession.StartNew(typeof(DesktopBottomFollowTests.HeadlessApp));
             await headless.Dispatch(async () =>

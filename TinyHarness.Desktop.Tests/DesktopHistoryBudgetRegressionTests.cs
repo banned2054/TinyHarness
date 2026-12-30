@@ -69,7 +69,7 @@ public sealed class DesktopHistoryBudgetRegressionTests
             var turn = new SessionTurn("turn", "question");
             turn.AddRun(new SessionRun("run", sessionId, "turn"));
             session.AddTurn(turn);
-            using (var writer = new SessionStoreWriter(root, sessionId))
+            using (var writer = await DesktopSessionHistory.TimelineWriterAsync(root, sessionId))
             {
                 await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
                 var history = Enumerable.Range(0, 4).Select(index => new SessionHistoryItem
@@ -77,12 +77,12 @@ public sealed class DesktopHistoryBudgetRegressionTests
                     Id = string.Empty, SessionId = sessionId, TurnId = "turn", RunId = "run",
                     Kind = SessionHistoryKind.Process, Text = $"note {index}"
                 });
-                await writer.AppendRecordsAsync(history.Select(item => new SessionLogRecord(
+                await writer.AppendTimelineAsync(history.Select(item => new SessionLogRecord(
                     string.Empty, "history", JsonSerializer.SerializeToElement(
                         item, SessionHistoryJsonContext.Default.SessionHistoryItem))).ToArray(), CancellationToken.None);
             }
 
-            var catalog = await SessionHistoryCatalog.LoadAsync(root, sessionId, CancellationToken.None);
+            var catalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(root), sessionId, CancellationToken.None);
             Assert.That(catalog, Is.Not.Null);
             var window = await catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
                 200, SessionHistoryReader.MaxPageBytes), CancellationToken.None);
@@ -135,7 +135,7 @@ public sealed class DesktopHistoryBudgetRegressionTests
             var turn = new SessionTurn("turn", "question");
             turn.AddRun(new SessionRun("run", sessionId, "turn"));
             session.AddTurn(turn);
-            using (var writer = new SessionStoreWriter(root, sessionId))
+            using (var writer = await DesktopSessionHistory.TimelineWriterAsync(root, sessionId))
             {
                 await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
                 var records = Enumerable.Range(0, 30).Select(index => new SessionHistoryItem
@@ -143,12 +143,12 @@ public sealed class DesktopHistoryBudgetRegressionTests
                     Id = string.Empty, SessionId = sessionId, TurnId = "turn", RunId = "run",
                     Kind = SessionHistoryKind.User, Text = $"live {index}"
                 });
-                await writer.AppendRecordsAsync(records.Select(item => new SessionLogRecord(
+                await writer.AppendTimelineAsync(records.Select(item => new SessionLogRecord(
                     string.Empty, "history", JsonSerializer.SerializeToElement(
                         item, SessionHistoryJsonContext.Default.SessionHistoryItem))).ToArray(), CancellationToken.None);
             }
 
-            var catalog = (await SessionHistoryCatalog.LoadAsync(root, sessionId, CancellationToken.None))!;
+            var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(root), sessionId, CancellationToken.None))!;
             var window = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
                 200, SessionHistoryReader.MaxPageBytes), CancellationToken.None);
             var live = window.Items.Where(item => item.Text?.StartsWith("live ", StringComparison.Ordinal) == true).ToArray();
@@ -157,7 +157,6 @@ public sealed class DesktopHistoryBudgetRegressionTests
             var page = new SessionViewModel(manager, new DesktopSessionFactory(), root, sessionId, root)
             {
                 IsSelected = true,
-                UseLegacyCatalogForTests = true,
                 TestHistoryBudget = HistoryBudget.Default with { FullTimelineRecords = 10, WindowRecords = 10 }
             };
             page.ApplyLiveEvent(new DesktopEvent("state", "run", "running"));
@@ -200,7 +199,6 @@ public sealed class DesktopHistoryBudgetRegressionTests
             var gapPage = new SessionViewModel(manager, new DesktopSessionFactory(), root, sessionId, root)
             {
                 IsSelected = true,
-                UseLegacyCatalogForTests = true,
                 TestHistoryBudget = HistoryBudget.Default with { FullTimelineRecords = 10, WindowRecords = 20 }
             };
             gapPage.ApplyLiveEvent(new DesktopEvent("state", "run", "running"));

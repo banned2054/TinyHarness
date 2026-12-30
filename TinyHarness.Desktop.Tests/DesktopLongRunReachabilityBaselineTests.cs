@@ -67,7 +67,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         }
         finally
         {
-            TryDelete(tempRoot);
+            await DesktopSessionHistory.DeleteHistoryRootAsync(tempRoot);
         }
     }
 
@@ -127,7 +127,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         }
         finally
         {
-            TryDelete(tempRoot);
+            await DesktopSessionHistory.DeleteHistoryRootAsync(tempRoot);
         }
     }
 
@@ -306,23 +306,18 @@ public sealed class DesktopLongRunReachabilityBaselineTests
 
     private static async Task<List<SessionHistoryItem>> ReadRunHistoryAsync(string storeRoot, string sessionId)
     {
-        var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+        var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(storeRoot), sessionId, CancellationToken.None))!;
         var items   = new List<SessionHistoryItem>();
-        SessionHistoryCursor? cursor = null;
+        (long, int)? anchor = null;
         while (true)
         {
-            var pageResult = await catalog.ReadPageAsync(200, cursor, CancellationToken.None);
-            foreach (var item in pageResult.Items)
-            {
-                if (item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool)
-                    items.Add(item);
-            }
-
-            if (pageResult.NextCursor is null) break;
-            cursor = pageResult.NextCursor;
+            var direction = anchor is null ? HistoryWindowDirection.Tail : HistoryWindowDirection.Earlier;
+            var page = await catalog.ReadWindowAsync(new HistoryWindowRequest(direction, anchor, 200,
+                SessionHistoryReader.MaxPageBytes), CancellationToken.None);
+            items.InsertRange(0, page.Items.Where(item => item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool));
+            if (!page.HasEarlier) return items;
+            anchor = (page.Items[0].Sequence, page.RecordIndexes[0]);
         }
-
-        return items;
     }
 
     private static ProcessGroupItemViewModel ExpandSingleGroup(SessionViewModel page)
@@ -405,7 +400,6 @@ public sealed class DesktopLongRunReachabilityBaselineTests
             return ValueTask.CompletedTask;
         })
         {
-            UseLegacyCatalogForTests = true,
             ModelOptions = [new ModelChoice("offline", "offline")]
         };
 
@@ -413,6 +407,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
     {
         page.IsSelected = true;
         await page.EnsureHistoryLoadedAsync();
+        page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
         await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
     }
 
@@ -530,7 +525,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         turn.AddRun(run);
 
         var pad = new string('a', bodyLength);
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         var batch = new List<SessionLogRecord>(totalItems);
@@ -545,7 +540,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
                 JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem)));
         }
 
-        var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+        var appended = await writer.AppendTimelineAsync(batch, CancellationToken.None);
         return appended
             .Select((rec, idx) => new ExpectedEntry(idx + 1, rec.Id, SessionHistoryKind.Process, run.Id, null, null, null, false))
             .ToList();
@@ -565,7 +560,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         var perItem = targetTotalBytes / totalItems;
         var rem     = targetTotalBytes % totalItems;
 
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         var batch     = new List<SessionLogRecord>(totalItems);
@@ -587,7 +582,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
                 JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem)));
         }
 
-        var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+        var appended = await writer.AppendTimelineAsync(batch, CancellationToken.None);
         var expected = appended
             .Select((rec, idx) => new ExpectedEntry(idx + 1, rec.Id, SessionHistoryKind.Process, run.Id, null, null, null, false))
             .ToList();
@@ -620,7 +615,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         var editsRemaining  = editCount;
         var writesRemaining = writeCount;
 
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         for (var pos = 1; pos <= totalGroup; pos++)
@@ -639,7 +634,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
                     Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
                     Kind = SessionHistoryKind.Process, Text = procText
                 };
-                var appendedProc = await writer.AppendRecordsAsync(
+                var appendedProc = await writer.AppendTimelineAsync(
                     [new SessionLogRecord(string.Empty, "history",
                         JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem))],
                     CancellationToken.None);
@@ -709,7 +704,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
                         ? $"ok:{toolName}:{toolsWritten}:" + new string('o', extraBodyBytes)
                         : $"ok:{toolName}:{toolsWritten}"
             };
-            var appendedTool = await writer.AppendRecordsAsync(
+            var appendedTool = await writer.AppendTimelineAsync(
                 [new SessionLogRecord(string.Empty, "history",
                     JsonSerializer.SerializeToElement(toolItem, SessionHistoryJsonContext.Default.SessionHistoryItem))],
                 CancellationToken.None);
@@ -737,7 +732,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
             // 24 个 Run（顶层仅 24 项 << 600，每组约 100 项 << 400），独立触发 2,400 条主时间线记录边界。
             var expectedIds = await SeedMultiRunProcessRecordsAsync(storeRoot, sessionId, runCount: 24, totalRecords);
 
-            var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+            var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(storeRoot), sessionId, CancellationToken.None))!;
             Assert.That(catalog.EntryCount, Is.EqualTo(totalRecords));
 
             await using var manager = new DesktopSessionManager();
@@ -810,7 +805,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
             var sessionId = $"e{totalTopLevel:x31}";
             var expectedIds = await SeedTopLevelFinalMessagesAsync(storeRoot, sessionId, totalTopLevel, bodyBytesPerItem: 32);
 
-            var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+            var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(storeRoot), sessionId, CancellationToken.None))!;
             Assert.That(catalog.EntryCount, Is.EqualTo(totalTopLevel));
 
             await using var manager = new DesktopSessionManager();
@@ -883,7 +878,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
             var (expectedIds, actualSeededBytes) = await SeedTopLevelExactBytesAsync(storeRoot, sessionId, totalItems, targetTotalBytes);
             Assert.That(actualSeededBytes, Is.EqualTo(targetTotalBytes));
 
-            var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+            var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(storeRoot), sessionId, CancellationToken.None))!;
             Assert.That(catalog.EntryCount, Is.EqualTo(totalItems));
 
             await using var manager = new DesktopSessionManager();
@@ -978,7 +973,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         }
 
         var ids = new List<string>(totalRecords);
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         var perRun = totalRecords / runCount;
@@ -1000,7 +995,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
 
-            var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+            var appended = await writer.AppendTimelineAsync(batch, CancellationToken.None);
             foreach (var rec in appended) ids.Add(rec.Id);
         }
 
@@ -1020,7 +1015,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
 
         var pad = new string('f', bodyBytesPerItem);
         var ids = new List<string>(totalItems);
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         const int batchSize = 200;
@@ -1040,7 +1035,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
 
-            var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+            var appended = await writer.AppendTimelineAsync(batch, CancellationToken.None);
             foreach (var rec in appended) ids.Add(rec.Id);
         }
 
@@ -1063,7 +1058,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         var ids     = new List<string>(totalItems);
         var totalUtf8 = 0L;
 
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         // 每批 4 条（~2 MiB << 8 MiB 单批上限），避免命中批次体积上限。
@@ -1089,7 +1084,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
 
-            var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+            var appended = await writer.AppendTimelineAsync(batch, CancellationToken.None);
             foreach (var rec in appended) ids.Add(rec.Id);
         }
 

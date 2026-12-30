@@ -57,16 +57,19 @@ public sealed class DesktopLongRunGroupPagingTests
             await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
             var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
             group.ToggleCommand.Execute(null);
+            await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
             for (var i = 0; i < 6 && group.HasEarlierItems; i++)
             {
                 page.UpdateViewport(new TimelineViewport(396, 0, 13307, null, null));
                 await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+                await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
             }
             Assert.That(group.HasEarlierItems, Is.False);
             Assert.That(group.Items.Count, Is.EqualTo(400));
             var first = (MessageItemViewModel)group.Items[0];
             Assert.That(first.Id, Is.EqualTo(expected[0].Id));
             first.GetProcessReasoningProjection()!.ToggleReasoningCommand.Execute(null);
+            Assert.That(() => first.Reasoning, Is.EqualTo("expanded").After(10000, 20));
             ((ToolActivityItemViewModel)group.Items[1]).ToggleDetailsCommand.Execute(null);
             var anchor = group.Items[20];
             var key = ConversationItemViewModel.LogOrderKey(anchor.Seq, anchor.RecordIndex);
@@ -82,6 +85,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     VisibleRows = new HashSet<long> { key }
                 });
                 await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+                await page.MountedGroupSummaryCompletion.WaitAsync(TimeSpan.FromSeconds(10));
             }
 
             await Report(12911, 13307, -411, 799, 1);
@@ -95,10 +99,11 @@ public sealed class DesktopLongRunGroupPagingTests
             Assert.That(page.GroupWindowRevision, Is.EqualTo(revision + 2));
             Assert.That(((MessageItemViewModel)group.Items[0]).GetProcessReasoningProjection()!.IsReasoningExpanded, Is.True);
             Assert.That(((ToolActivityItemViewModel)group.Items[1]).IsExpanded, Is.True);
+            Assert.That(() => ((MessageItemViewModel)group.Items[0]).Reasoning, Is.EqualTo("expanded").After(10000, 20));
         }
         finally
         {
-            TryDelete(root);
+            await DesktopSessionHistory.DeleteHistoryRootAsync(root);
         }
     }
 
@@ -265,6 +270,7 @@ public sealed class DesktopLongRunGroupPagingTests
                 var reopened = CreatePage(manager, storeRoot, tempRoot, sessionId);
                 reopened.IsSelected = true;
                 await reopened.EnsureHistoryLoadedAsync();
+                reopened.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
                 await reopened.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
 
                 var reopenGroup = reopened.Items.OfType<ProcessGroupItemViewModel>().Single();
@@ -375,6 +381,7 @@ public sealed class DesktopLongRunGroupPagingTests
                 var page = CreatePage(manager, storeRoot, tempRoot, session401);
                 page.IsSelected = true;
                 await page.EnsureHistoryLoadedAsync();
+                page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
                 await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
 
                 var group = page.Items.OfType<ProcessGroupItemViewModel>().Single();
@@ -619,7 +626,7 @@ public sealed class DesktopLongRunGroupPagingTests
             var storeRoot = CreateStoreRoot(tempRoot);
             var sessionId = "0000000000000000000000000000a874";
             var expected  = await SeedLongRun874Async(storeRoot, sessionId, extraBodyBytes: 0);
-            var fileBytes = new FileInfo(Path.Combine(storeRoot, sessionId + SessionStoreWriter.LogFileSuffix)).Length;
+            var fileBytes = new FileInfo((await DesktopSessionHistory.DatabaseAsync(storeRoot)).DatabasePath).Length;
 
             const int runs = 5;
             var coldOpenMs    = new List<double>(runs);
@@ -800,6 +807,7 @@ public sealed class DesktopLongRunGroupPagingTests
             page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = groupBudget };
             page.IsSelected = true;
             await page.EnsureHistoryLoadedAsync();
+            page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
             await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
 
             var groupA = page.Items.OfType<ProcessGroupItemViewModel>().Single(g => g.RunId == "run-a");
@@ -1020,14 +1028,14 @@ public sealed class DesktopLongRunGroupPagingTests
                     CallId       = $"call-{toolNum}",
                     InvocationId = $"inv-{toolNum}",
                     ToolName     = "read_file",
-                    Capability   = "fs.read",
+                    Capability   = "filesystem.read",
                     SideEffects  = true,
                     Summary      = $"tool {toolNum}",
                     State        = ToolCallExecutionState.UnknownResult
                 });
             }
             run.RecordExecutionIntent(intentRecords.ToArray());
-            using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+            using (var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId))
             {
                 await writer.CommitAsync(session, context, CancellationToken.None);
                 for (var start = 1; start <= totalItems; start += 10)
@@ -1046,7 +1054,7 @@ public sealed class DesktopLongRunGroupPagingTests
                             {
                                 Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
                                 Kind = SessionHistoryKind.Tool, CallId = callId, InvocationId = invId,
-                                ToolName = "read_file", Capability = "fs.read", Summary = $"tool {toolNum}",
+                                ToolName = "read_file", Capability = "filesystem.read", Summary = $"tool {toolNum}",
                                 State = "ConfirmedResult", Succeeded = true
                             };
                             expectedLogicalKeys.Add($"{run.Id}:{invId}");
@@ -1065,7 +1073,7 @@ public sealed class DesktopLongRunGroupPagingTests
                             JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
                     }
 
-                    var appended = await writer.AppendRecordsAsync(records, CancellationToken.None);
+                    var appended = await writer.AppendTimelineAsync(records, CancellationToken.None);
                     for (var i = 0; i < appended.Count; i++)
                     {
                         var idx = start + i;
@@ -1219,7 +1227,7 @@ public sealed class DesktopLongRunGroupPagingTests
             turnB.AddRun(runB);
 
             var middleFinalIds = new List<string>();
-            using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+            using (var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId))
             {
                 await writer.CommitAsync(session, context, CancellationToken.None);
 
@@ -1239,7 +1247,7 @@ public sealed class DesktopLongRunGroupPagingTests
                             JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
                     }
 
-                    var appended = await writer.AppendRecordsAsync(records, CancellationToken.None);
+                    var appended = await writer.AppendTimelineAsync(records, CancellationToken.None);
                     if (capture is not null)
                         foreach (var rec in appended) capture.Add(rec.Id);
                 }
@@ -1349,7 +1357,7 @@ public sealed class DesktopLongRunGroupPagingTests
             }
 
             var oldIds = new List<string>(oldGroupCount);
-            using var writer = new SessionStoreWriter(storeRoot, sessionId);
+            using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
             await writer.CommitAsync(session, context, CancellationToken.None);
 
             // run-old 50 条完全位于旧段；随后写入 70 个其他 Run（各 1 条）形成驻留尾段与超过 64 个其他组。
@@ -1365,7 +1373,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     string.Empty, "history",
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
-            foreach (var rec in await writer.AppendRecordsAsync(oldRecords, CancellationToken.None))
+            foreach (var rec in await writer.AppendTimelineAsync(oldRecords, CancellationToken.None))
                 oldIds.Add(rec.Id);
 
             var otherRecords = new SessionLogRecord[otherRunCount];
@@ -1380,7 +1388,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     string.Empty, "history",
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
-            await writer.AppendRecordsAsync(otherRecords, CancellationToken.None);
+            await writer.AppendTimelineAsync(otherRecords, CancellationToken.None);
 
             await using var manager = new DesktopSessionManager();
             var page = CreatePage(manager, storeRoot, tempRoot, sessionId);
@@ -1429,7 +1437,7 @@ public sealed class DesktopLongRunGroupPagingTests
                 Id = string.Empty, SessionId = sessionId, TurnId = "turn-70", RunId = "run-70",
                 Kind = SessionHistoryKind.Process, Text = "other-70-tail"
             };
-            await writer.AppendRecordsAsync(
+            await writer.AppendTimelineAsync(
                 [new SessionLogRecord(string.Empty, "history",
                     JsonSerializer.SerializeToElement(appended, SessionHistoryJsonContext.Default.SessionHistoryItem))],
                 CancellationToken.None);
@@ -1646,7 +1654,7 @@ public sealed class DesktopLongRunGroupPagingTests
 
             // 视口变化解除失败标记后允许重试并清除错误提示。
             shouldFail = false;
-            page.UpdateViewport(new TimelineViewport(500, 0, 5000, null, null, []));
+            page.UpdateViewport(new TimelineViewport(500, 2250, 5000, null, null, []));
             await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(10));
             oldGroup.ToggleCommand.Execute(null);
             oldGroup.ToggleCommand.Execute(null);
@@ -1814,7 +1822,7 @@ public sealed class DesktopLongRunGroupPagingTests
         }
 
         var oldIds = new List<string>(oldGroupCount);
-        using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+        using (var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             var oldRecords = new SessionLogRecord[oldGroupCount];
@@ -1829,7 +1837,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     string.Empty, "history",
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
-            foreach (var rec in await writer.AppendRecordsAsync(oldRecords, CancellationToken.None))
+            foreach (var rec in await writer.AppendTimelineAsync(oldRecords, CancellationToken.None))
                 oldIds.Add(rec.Id);
 
             var otherRecords = new SessionLogRecord[otherRunCount];
@@ -1844,7 +1852,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     string.Empty, "history",
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
-            await writer.AppendRecordsAsync(otherRecords, CancellationToken.None);
+            await writer.AppendTimelineAsync(otherRecords, CancellationToken.None);
         }
 
         var manager = new DesktopSessionManager();
@@ -1903,7 +1911,7 @@ public sealed class DesktopLongRunGroupPagingTests
             session.AddTurn(turn);
             turn.AddRun(run);
             var expectedIds = new List<string>(totalItems);
-            using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+            using (var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId))
             {
                 await writer.CommitAsync(session, context, CancellationToken.None);
                 for (var start = 1; start <= totalItems; start += 10)
@@ -1921,7 +1929,7 @@ public sealed class DesktopLongRunGroupPagingTests
                             JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
                     }
 
-                    var appended = await writer.AppendRecordsAsync(records, CancellationToken.None);
+                    var appended = await writer.AppendTimelineAsync(records, CancellationToken.None);
                     foreach (var rec in appended) expectedIds.Add(rec.Id);
                 }
             }
@@ -2084,6 +2092,7 @@ public sealed class DesktopLongRunGroupPagingTests
             page.TestHistoryBudget = HistoryBudget.Default with { GroupItems = limit };
             page.IsSelected = true;
             await page.EnsureHistoryLoadedAsync();
+            page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
             await page.HistoryPumpCompletion.WaitAsync(TimeSpan.FromSeconds(30));
             await HeadlessSession.Value.Dispatch(() =>
             {
@@ -2237,7 +2246,7 @@ public sealed class DesktopLongRunGroupPagingTests
         turnB.AddRun(runB);
 
         var tallText = string.Join('\n', Enumerable.Range(1, 6).Select(line => $"Line {line}: tall message block."));
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         async Task AppendAsync(string turnId, string runId, string kind, int count, string prefix)
@@ -2254,7 +2263,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem));
             }
 
-            await writer.AppendRecordsAsync(batch, CancellationToken.None);
+            await writer.AppendTimelineAsync(batch, CancellationToken.None);
         }
 
         await AppendAsync("turn-0", "run-0", SessionHistoryKind.Final, beforeMessages, "before");
@@ -2338,20 +2347,18 @@ public sealed class DesktopLongRunGroupPagingTests
 
     private static async Task<List<SessionHistoryItem>> ReadRunHistoryAsync(string storeRoot, string sessionId)
     {
-        var catalog = (await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None))!;
+        var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(storeRoot), sessionId, CancellationToken.None))!;
         var items   = new List<SessionHistoryItem>();
-        SessionHistoryCursor? cursor = null;
+        (long, int)? anchor = null;
         while (true)
         {
-            var pageResult = await catalog.ReadPageAsync(200, cursor, CancellationToken.None);
-            foreach (var item in pageResult.Items)
-                if (item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool)
-                    items.Add(item);
-            if (pageResult.NextCursor is null) break;
-            cursor = pageResult.NextCursor;
+            var direction = anchor is null ? HistoryWindowDirection.Tail : HistoryWindowDirection.Earlier;
+            var page = await catalog.ReadWindowAsync(new HistoryWindowRequest(direction, anchor, 200,
+                SessionHistoryReader.MaxPageBytes), CancellationToken.None);
+            items.InsertRange(0, page.Items.Where(item => item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool));
+            if (!page.HasEarlier) return items;
+            anchor = (page.Items[0].Sequence, page.RecordIndexes[0]);
         }
-
-        return items;
     }
 
     private static double Median(List<double> values)
@@ -2383,7 +2390,6 @@ public sealed class DesktopLongRunGroupPagingTests
             return ValueTask.CompletedTask;
         })
         {
-            UseLegacyCatalogForTests = true,
             ModelOptions = [new ModelChoice("offline", "offline")]
         };
 
@@ -2401,7 +2407,7 @@ public sealed class DesktopLongRunGroupPagingTests
             turn.AddRun(new SessionRun($"run-{i}", sessionId, turn.Id, FixedUtc));
 
         var pad = new string('a', bodyLength);
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         var batch = new List<SessionLogRecord>(totalItems);
@@ -2419,7 +2425,7 @@ public sealed class DesktopLongRunGroupPagingTests
         var expected = new List<ExpectedEntry>();
         foreach (var chunk in batch.Chunk(totalItems / runs))
         {
-            var appended = await writer.AppendRecordsAsync(chunk, CancellationToken.None);
+            var appended = await writer.AppendTimelineAsync(chunk, CancellationToken.None);
             foreach (var rec in appended)
                 expected.Add(new ExpectedEntry(expected.Count + 1, rec.Id, SessionHistoryKind.Process,
                     $"run-{1 + expected.Count * runs / totalItems}", null, null, null, false));
@@ -2441,7 +2447,7 @@ public sealed class DesktopLongRunGroupPagingTests
         var perItem = targetTotalBytes / totalItems;
         var rem     = targetTotalBytes % totalItems;
 
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         var batch = new List<SessionLogRecord>(totalItems);
@@ -2460,7 +2466,7 @@ public sealed class DesktopLongRunGroupPagingTests
                 JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem)));
         }
 
-        var appended = await writer.AppendRecordsAsync(batch, CancellationToken.None);
+        var appended = await writer.AppendTimelineAsync(batch, CancellationToken.None);
         return appended
             .Select((rec, idx) => new ExpectedEntry(idx + 1, rec.Id, SessionHistoryKind.Process, run.Id, null, null, null, false))
             .ToList();
@@ -2492,7 +2498,7 @@ public sealed class DesktopLongRunGroupPagingTests
         var editsRemaining  = editCount;
         var writesRemaining = writeCount;
 
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         for (var pos = 1; pos <= totalGroup; pos++)
@@ -2511,7 +2517,7 @@ public sealed class DesktopLongRunGroupPagingTests
                     Id = string.Empty, SessionId = sessionId, TurnId = turn.Id, RunId = run.Id,
                     Kind = SessionHistoryKind.Process, Text = procText, Reasoning = pos == 1 ? firstReasoning : null
                 };
-                var appendedProc = await writer.AppendRecordsAsync(
+                var appendedProc = await writer.AppendTimelineAsync(
                     [new SessionLogRecord(string.Empty, "history",
                         JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem))],
                     CancellationToken.None);
@@ -2550,7 +2556,7 @@ public sealed class DesktopLongRunGroupPagingTests
                 CallId           = callId,
                 InvocationId     = invocationId,
                 ToolName         = toolName,
-                Capability       = isNotStarted ? "shell.execute" : "fs.read",
+                Capability       = isNotStarted ? "shell.execute" : "filesystem.read",
                 SideEffects      = !isNotStarted,
                 Summary          = $"{toolName} #{toolsWritten}",
                 NotStartedReason = null,
@@ -2570,7 +2576,7 @@ public sealed class DesktopLongRunGroupPagingTests
                 CallId           = callId,
                 InvocationId     = invocationId,
                 ToolName         = toolName,
-                Capability       = isNotStarted ? "shell.execute" : "fs.read",
+                Capability       = isNotStarted ? "shell.execute" : "filesystem.read",
                 Summary          = $"{toolName} #{toolsWritten}",
                 NotStartedReason = reason,
                 State            = finalState.ToString(),
@@ -2581,7 +2587,7 @@ public sealed class DesktopLongRunGroupPagingTests
                         ? $"ok:{toolName}:{toolsWritten}:" + new string('o', extraBodyBytes)
                         : $"ok:{toolName}:{toolsWritten}"
             };
-            var appendedTool = await writer.AppendRecordsAsync(
+            var appendedTool = await writer.AppendTimelineAsync(
                 [new SessionLogRecord(string.Empty, "history",
                     JsonSerializer.SerializeToElement(toolItem, SessionHistoryJsonContext.Default.SessionHistoryItem))],
                 CancellationToken.None);

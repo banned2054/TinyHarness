@@ -70,7 +70,7 @@ public sealed class DesktopHistoryWindowTests
             }
         }
         await using var manager = new DesktopSessionManager();
-        var page = fixture.NewPage(manager, session.Id, legacy: false);
+        var page = fixture.NewPage(manager, session.Id);
         page.TestHistoryBudget = HistoryBudget.Default with { FullTimelineRecords = 20, WindowRecords = 12 };
         await LoadAsync(page);
         Assert.That(page.IsWindowedHistory, Is.True, page.HistoryNotice);
@@ -96,8 +96,9 @@ public sealed class DesktopHistoryWindowTests
 
         Assert.That(page.Items.OfType<MessageItemViewModel>().LastOrDefault()?.Content, Is.EqualTo("reply 307"),
                     "首屏最新回复可见。");
+        await ReportTopAsync(page);
         Assert.That(page.HasEarlierHistory || page.HasLaterHistory, Is.False, "308 条一次补齐，两端无剩余。");
-        Assert.That(page.IsWindowedHistory, Is.False, "308 条在完整时间线阈值内，不启用有界窗口。");
+        Assert.That(page.IsWindowedHistory, Is.True, "v3 首屏通过有界窗口加载。");
         Assert.That(page.ResidentRecordCount, Is.GreaterThanOrEqualTo(308), "轻量时间线包含全部 308 条追加记录。");
         Assert.That(page.Items.OfType<MessageItemViewModel>().Count(item => item.Content.StartsWith("reply ", StringComparison.Ordinal)),
                     Is.EqualTo(308), "308 条回复全部挂载，不缺失不重复。");
@@ -128,7 +129,8 @@ public sealed class DesktopHistoryWindowTests
 
         Assert.That(page.Items.OfType<MessageItemViewModel>().LastOrDefault()?.Content, Is.EqualTo("final 19"),
                     "2,000 条样本首屏显示最新回复。");
-        Assert.That(page.IsWindowedHistory, Is.False, "顶层项仅数十个，不启用有界窗口。");
+        Assert.That(page.IsWindowedHistory, Is.True);
+        await ReportTopAsync(page);
         Assert.That(page.HasEarlierHistory, Is.False, "默认 2,400 条预算内一次补齐到起点。");
         Assert.That(page.ResidentRecordCount, Is.GreaterThanOrEqualTo(2_000), "完整时间线包含全部 2,000 条追加记录。");
         AssertNoManualHistoryButtons();
@@ -303,7 +305,7 @@ public sealed class DesktopHistoryWindowTests
         await using var manager = new DesktopSessionManager();
 
         var page = itemFixture.NewPage(manager, itemId);
-        page.TestWindowPageBytes = 64;
+        page.TestWindowPageBytes = 4;
         await page.EnsureMetadataLoadedAsync();
         await page.LoadHistoryAsync().WaitAsync(Limit);
         Assert.That(page.HistoryNotice, Does.Contain("单项上限"), "单项超限明确标注可展示范围。");
@@ -494,7 +496,7 @@ public sealed class DesktopHistoryWindowTests
 
     private static async Task<List<SessionHistoryItem>> CollectFinalRepliesAsync(Fixture fixture, string id)
     {
-        var catalog = await SessionHistoryCatalog.LoadAsync(fixture.Store, id, CancellationToken.None);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), id, CancellationToken.None);
         Assert.That(catalog, Is.Not.Null);
         var window = await catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
                                                                             SessionHistoryReader.MaxPageItems,
@@ -558,14 +560,13 @@ public sealed class DesktopHistoryWindowTests
             }
         }
 
-        public SessionViewModel NewPage(DesktopSessionManager manager, string id, bool legacy = true) => new(
+        public SessionViewModel NewPage(DesktopSessionManager manager, string id) => new(
             manager, new DesktopSessionFactory(), Root, id, Store, dispatch : action =>
             {
                 action();
                 return ValueTask.CompletedTask;
             })
         {
-            UseLegacyCatalogForTests = legacy,
             ModelOptions = [new ModelChoice("offline", "offline")]
         };
 
@@ -606,7 +607,7 @@ public sealed class DesktopHistoryWindowTests
             var session = new ChatSession(Guid.NewGuid().ToString("N"), Root, Identity);
             var client  = new QueuedClient();
             client.EnqueueText("offline answer");
-            await DesktopSessionHistory.SubmitAsync(Store, session, client, "history window tests", "seed session",
+            await DesktopSessionHistory.SubmitV3Async(Store, session, client, "history window tests", "seed session",
                                                      CancellationToken.None);
             return session;
         }
@@ -639,7 +640,7 @@ public sealed class DesktopHistoryWindowTests
                 session.AddTurn(turn);
             }
 
-            using (var writer = new SessionStoreWriter(Store, sessionId))
+            using (var writer = await DesktopSessionHistory.TimelineWriterAsync(Store, sessionId))
             {
                 await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
             }
@@ -692,8 +693,8 @@ public sealed class DesktopHistoryWindowTests
 
         public async Task AppendAsync(string sessionId, IReadOnlyList<SessionHistoryItem> items)
         {
-            using var writer = await SessionStoreWriter.OpenExistingAsync(Store, sessionId, null, CancellationToken.None);
-            await writer.AppendRecordsAsync(items.Select(item => new SessionLogRecord(
+            using var writer = await DesktopSessionHistory.TimelineWriterAsync(Store, sessionId, reopen : true);
+            await writer.AppendTimelineAsync(items.Select(item => new SessionLogRecord(
                                                          string.Empty, "history",
                                                          JsonSerializer.SerializeToElement(
                                                              item, SessionHistoryJsonContext.Default.SessionHistoryItem)))

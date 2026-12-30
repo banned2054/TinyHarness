@@ -50,9 +50,9 @@ public sealed class DesktopHistoryLifecycleTests
         var release = Signal();
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(entered, finish),
-                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, seed.SessionId);
+                                                              new Credentials(), fixture.Config), fixture, seed.SessionId);
         await page.EnsureMetadataLoadedAsync();
-        page.CatalogForTests!.TestPageGate = async _ =>
+        page.CatalogForTests!.TestBeforeWindowRead = async _ =>
         {
             blocked.TrySetResult();
             await release.Task;
@@ -93,7 +93,7 @@ public sealed class DesktopHistoryLifecycleTests
         var seed = await fixture.SeedPagedSessionAsync(Notes(3));
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, seed.SessionId);
+                                                              new Credentials(), fixture.Config), fixture, seed.SessionId);
         await page.EnsureMetadataLoadedAsync();
         var calls = 0;
         page.CatalogForTests!.TestPageGate = _ => ++calls == 1
@@ -116,12 +116,12 @@ public sealed class DesktopHistoryLifecycleTests
         var id = operation == "migration" ? await fixture.CreateLegacySessionAsync(seed.SessionId) : seed.SessionId;
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, id);
+                                                              new Credentials(), fixture.Config), fixture, id);
         await page.EnsureMetadataLoadedAsync();
         await page.MetadataConfigCompletion.WaitAsync(Limit);
         var blocked = Signal();
         var release = Signal();
-        page.CatalogForTests!.TestPageGate = async _ =>
+        page.CatalogForTests!.TestBeforeWindowRead = async _ =>
         {
             blocked.TrySetResult();
             await release.Task;
@@ -165,7 +165,7 @@ public sealed class DesktopHistoryLifecycleTests
         var finish = Signal();
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(entered, finish),
-                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, legacyId);
+                                                              new Credentials(), fixture.Config), fixture, legacyId);
         await page.EnsureHistoryLoadedAsync();
         Assert.That(page.PermissionMigrationPending, Is.True);
         await page.MetadataConfigCompletion.WaitAsync(Limit);
@@ -206,7 +206,7 @@ public sealed class DesktopHistoryLifecycleTests
         var       entered = Signal();
         var       finish  = Signal();
         var factory = new DesktopSessionFactory((_, _) => new ScriptedModel(entered, finish), new Credentials(),
-                                                fixture.Config) { UseLegacyStoreForTests = true };
+                                                fixture.Config);
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, factory, fixture, id);
         await page.EnsureMetadataLoadedAsync();
@@ -216,19 +216,21 @@ public sealed class DesktopHistoryLifecycleTests
         // 第 1 次读取是共享首屏；首屏后的后台补齐在第 2 次读取阻塞，模拟视口详情读取被阻塞。
         // The first read is the shared first screen; the background fill after it blocks at the second read, standing
         // in for a blocked viewport detail read.
-        page.CatalogForTests!.TestPageGate = async _ =>
+        page.CatalogForTests!.TestBeforeWindowRead = async _ =>
         {
             if (++calls != 2) return;
             blocked.TrySetResult();
             await release.Task;
         };
         await page.EnsureHistoryLoadedAsync();
+        page.IsSelected = true;
+        page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
         await blocked.Task.WaitAsync(Limit);
         Assert.That(page.HasEarlierHistory, Is.True, "前置：首屏之后仍有未加载历史。");
         var seedGroup = page.Items.OfType<ProcessGroupItemViewModel>().Single();
         var seedNotes  = seedGroup.Items.Count;
-        Assert.That(seedNotes + page.Items.OfType<MessageItemViewModel>().Count(), Is.EqualTo(200),
-                    "前置：首屏只挂载最新的 200 条（种子用户消息与回复计入页内）。");
+        Assert.That(seedNotes + page.Items.OfType<MessageItemViewModel>().Count(), Is.EqualTo(50),
+                    "前置：首屏只挂载最新的 50 条（种子用户消息与回复计入页内）。");
 
         await fixture.AppendHistoryAsync(id, [Process(id, "late-note", "late", seed.TurnId, seed.RunId)]);
         // 加入同一在途读取：后续路径都不得等待它。
@@ -283,9 +285,11 @@ public sealed class DesktopHistoryLifecycleTests
         Assert.That(page.HasEarlierHistory, Is.True);
         Assert.That(page.Notice, Is.Empty, "正常取消不进入错误提示。");
 
-        // 切回后重新加载：把更早的 5 条说明与迟到的 1 条按需并入同一过程组，不重不漏。
-        // Loading again after switching back merges the 5 earlier notes and the late 1 into the same group.
+        // 切回后依次请求两端，合并未挂载的旧说明和迟到的说明。
+        page.UpdateViewport(new TimelineViewport(600, 0, 12000, null, null));
         await page.LoadHistoryAsync().WaitAsync(Limit);
+        page.UpdateViewport(new TimelineViewport(600, 11400, 12000, null, null));
+        await page.HistoryPumpCompletion.WaitAsync(Limit);
         var notes = seedGroup.Items.OfType<MessageItemViewModel>()
                          .Where(item => item.Content.StartsWith("note ", StringComparison.Ordinal) || item.Content == "late")
                          .ToArray();
@@ -293,7 +297,7 @@ public sealed class DesktopHistoryLifecycleTests
         Assert.That(notes.Select(item => item.Id).Distinct().Count(), Is.EqualTo(206), "按稳定历史 ID 去重。");
         Assert.That(page.HasEarlierHistory, Is.False);
         Assert.That(page.Notice, Is.Empty);
-        Assert.That(page.CatalogForTests!.FullScanCount, Is.EqualTo(1), "全程只有首屏一次完整扫描，追加核对与补齐只扫描后缀。");
+        Assert.That(page.CatalogForTests!.FullScanCount, Is.Zero, "v3 追加核对与补齐不得触发旧日志扫描。");
     }
 
     /// <summary>
@@ -313,7 +317,7 @@ public sealed class DesktopHistoryLifecycleTests
         var id      = (await fixture.SeedPagedSessionAsync(Notes(205))).SessionId;
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, id);
+                                                              new Credentials(), fixture.Config), fixture, id);
         await page.EnsureMetadataLoadedAsync();
         var release = Signal();
         var blocked = Signal();
@@ -321,20 +325,22 @@ public sealed class DesktopHistoryLifecycleTests
         // 第 1 次读取是共享首屏；首屏后的后台补齐在第 2 次读取阻塞，第 3 次起放行以便重试。
         // The first read is the shared first screen; the background fill after it blocks at the second read, and reads
         // from the third on pass so the retry can succeed.
-        page.CatalogForTests!.TestPageGate = async _ =>
+        page.CatalogForTests!.TestBeforeWindowRead = async _ =>
         {
             if (++calls != 2) return;
             blocked.TrySetResult();
             await release.Task;
         };
         await page.EnsureHistoryLoadedAsync();
+        page.IsSelected = true;
+        page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
         await blocked.Task.WaitAsync(Limit);
         Assert.That(page.HasEarlierHistory, Is.True);
         var noticeBefore = page.Notice;
         Assert.That(page.Notice, Is.Empty, "前置：首屏加载没有错误提示。");
         var firstPage = page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.Count +
                         page.Items.OfType<MessageItemViewModel>().Count();
-        Assert.That(firstPage, Is.EqualTo(200));
+        Assert.That(firstPage, Is.EqualTo(50));
 
         page.IsSelected = true;
         // 加入同一在途读取，等待它结束即等待后台补齐结束。
@@ -358,6 +364,7 @@ public sealed class DesktopHistoryLifecycleTests
         // 切回 A 并重新加载：得到完整时间线，不重不漏。
         // Switching back to A and loading again yields the complete timeline without duplicates or gaps.
         page.IsSelected = true;
+        page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
         await page.LoadHistoryAsync().WaitAsync(Limit);
         Assert.That(page.Items.OfType<ProcessGroupItemViewModel>().Single().Items.Count +
                     page.Items.OfType<MessageItemViewModel>().Count(),
@@ -391,7 +398,7 @@ public sealed class DesktopHistoryLifecycleTests
             separateBatches : true)).SessionId;
         await using var manager = new DesktopSessionManager();
         var page = NewPage(manager, new DesktopSessionFactory((_, _) => new ScriptedModel(Signal(), Signal()),
-                                                              new Credentials(), fixture.Config) { UseLegacyStoreForTests = true }, fixture, id);
+                                                              new Credentials(), fixture.Config), fixture, id);
         await page.LoadHistoryAsync();
         var finals = page.Items.OfType<MessageItemViewModel>()
                          .Where(item => item.IsAssistantMessage && item.Content is "first" or "last").ToArray();
@@ -419,9 +426,10 @@ public sealed class DesktopHistoryLifecycleTests
         var catalog = page.CatalogForTests!;
         await catalog.TestRebuildWithEntryCapAsync(2, default);
         Assert.That(catalog.HasRelocatableEarlier, Is.True);
-        var copied = new List<string>();
-        Assert.That(await catalog.VisitReplySegmentsAsync(runId, (finals[1].Seq, finals[1].RecordIndex),
-                                                          new(), (_, _, body) => copied.Add(body), default), Is.True);
+        var text = await catalog.ReadContentTurnCopyAsync(turnId, runId, (finals[1].Seq, finals[1].RecordIndex),
+                                                          [], default);
+        Assert.That(text, Is.Not.Null);
+        var copied = text!.Split("\n\n");
         Assert.That(copied, Is.EqualTo(new[] { "before", "first", "late", "last" }));
     }
 
@@ -497,7 +505,6 @@ public sealed class DesktopHistoryLifecycleTests
             return ValueTask.CompletedTask;
         })
     {
-        UseLegacyCatalogForTests = true,
         ModelOptions = [new ModelChoice("offline", "offline")]
     };
 
@@ -698,7 +705,7 @@ public sealed class DesktopHistoryLifecycleTests
             var session    = new ChatSession(Guid.NewGuid().ToString("N"), Root, Identity);
             var client     = new QueuedClient();
             client.EnqueueText("offline answer");
-            await DesktopSessionHistory.SubmitAsync(Store, session, client, "history lifecycle tests", "seed session",
+            await DesktopSessionHistory.SubmitV3Async(Store, session, client, "history lifecycle tests", "seed session",
                                                     CancellationToken.None);
             var seededTurn = session.Turns.Single();
             var seededRun  = seededTurn.Runs.Single().Id;
@@ -716,15 +723,15 @@ public sealed class DesktopHistoryLifecycleTests
 
         public async Task AppendHistoryAsync(string sessionId, IReadOnlyList<SessionHistoryItem> items)
         {
-            using var writer = await SessionStoreWriter.OpenExistingAsync(Store, sessionId, null, CancellationToken.None);
-            await writer.AppendRecordsAsync(items.Select(item => new SessionLogRecord(string.Empty, "history",
+            using var writer = await DesktopSessionHistory.TimelineWriterAsync(Store, sessionId, reopen : true);
+            await writer.AppendTimelineAsync(items.Select(item => new SessionLogRecord(string.Empty, "history",
                     JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem)))
                                                  .ToArray(), CancellationToken.None);
         }
 
         public async Task<string> CreateLegacySessionAsync(string sessionId)
         {
-            var snapshot = (await SessionStoreReader.ReadAsync(Store, sessionId, CancellationToken.None))!;
+            var snapshot = (await DesktopSessionHistory.ReadAsync(Store, sessionId, CancellationToken.None))!;
             var legacy = snapshot with
             {
                 Id = Guid.NewGuid().ToString("N"), ModelSelections = [],
@@ -736,7 +743,7 @@ public sealed class DesktopHistoryLifecycleTests
                 Conversation = snapshot.Conversation! with { CheckpointModelSelectionRevision = null }
             };
             var restored = SessionResume.Restore(legacy, Root, legacy.Conversation.Messages[0].Content);
-            using var writer = new SessionStoreWriter(Store, legacy.Id);
+            using var writer = await DesktopSessionHistory.TimelineWriterAsync(Store, legacy.Id);
             await writer.CommitAsync(restored.Session, restored.Context, CancellationToken.None);
             return legacy.Id;
         }
