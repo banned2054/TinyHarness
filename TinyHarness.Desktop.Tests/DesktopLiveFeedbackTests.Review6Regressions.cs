@@ -12,6 +12,7 @@ using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Desktop.Presentation.Views.Conversation;
 using TinyHarness.Desktop.Runtime;
@@ -49,15 +50,9 @@ public sealed partial class DesktopLiveFeedbackTests
         var       fixture   = await Fixture.CreateAsync(root.Root, supportsImageInput : true);
         var       token     = TestContext.CurrentContext.CancellationToken;
         var       sessionId = Guid.NewGuid().ToString("N");
-        var       turn1Id   = Guid.NewGuid().ToString("N");
-        var       run1Id    = Guid.NewGuid().ToString("N");
 
         var session = new ChatSession(sessionId, fixture.First, Fixture.Identity);
-        var turn1   = new SessionTurn(turn1Id, "seed");
-        turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
-        session.AddTurn(turn1);
-
-        using var writer = new SessionStoreWriter(fixture.Store, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(fixture.Store, sessionId);
         await writer.CommitAsync(session, new ConversationContext(), token);
 
         // 写入 410 条小记录（82 轮 × 5 条：User + 3×Process + Final = 410 条记录，仅 246 个顶层项，
@@ -74,7 +69,7 @@ public sealed partial class DesktopLiveFeedbackTests
             seedRecords.Add(UserHistoryLogRecord(sessionId, tid, rid, $"final-{turn}", kind : SessionHistoryKind.Final));
         }
 
-        await writer.AppendRecordsAsync(seedRecords, token);
+        await writer.AppendTimelineAsync(seedRecords, token);
 
         await using var manager             = new DesktopSessionManager();
         var             firstEarlierEntered = Signal();
@@ -86,7 +81,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                               {
                                                   action();
                                                   return ValueTask.CompletedTask;
-                                              }) { UseLegacyCatalogForTests = true };
+                                              });
         controlled.IsSelected = true;
         await controlled.EnsureMetadataLoadedAsync();
         controlled.CatalogForTests!.TestPageGate = async ct =>
@@ -107,6 +102,7 @@ public sealed partial class DesktopLiveFeedbackTests
         };
 
         // 启动 LoadHistoryAsync：Tail 立即完成，随后自动前插第 1 次 Earlier 卡在 TestPageGate。
+        controlled.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
         var loadTask = controlled.LoadHistoryAsync();
         await firstEarlierEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(controlled.HasEarlierHistory, Is.True);
@@ -120,19 +116,26 @@ public sealed partial class DesktopLiveFeedbackTests
         {
             var img  = SinglePreparedImageInput("live-img ");
             var fact = new SessionImageInputFact(SessionImageInputFact.SchemaName, liveTurnId, null, 0, img.Input);
-            var turn = new SessionTurn(liveTurnId, fact.ValidateAndGetText()) { ImageInput = fact };
-            turn.AddRun(new SessionRun(liveRunId, sessionId, liveTurnId));
-            session.AddTurn(turn);
             await writer.SaveImagesAsync(img, token);
-            await writer.CommitAsync(session, new ConversationContext(), token);
-            var batch = await writer.AppendRecordsAsync([
-                UserHistoryLogRecord(sessionId, liveTurnId, liveRunId, fact.ValidateAndGetText(), imageInput : img.Input)
-            ], token);
-            liveItem = DeserializeHistory(batch[0]).WithImageInputDisplayId();
+            var metadata = new SessionContentImageInputFact(img.Input.Id.ToString("N"), 0,
+                fact.ToRecord().Payload.GetRawText(), img.Input.Attachments.Select(a =>
+                    new SessionContentImageAttachmentInput(a.Id.ToString("N"),
+                        SessionContentAttachmentStore.GetCanonicalRelativePath(sessionId, a.Id.ToString("N")),
+                        a.MimeType, a.ByteLength, a.Sha256.ToLowerInvariant())).ToArray());
+            var displayId = SessionHistoryItem.ImageInputDisplayId(sessionId, img.Input.Id);
+            var receipt = await writer.CommitRecorderBatchAsync([
+                new StartTurnWithUserMessageFact(liveTurnId, 82, fact.ValidateAndGetText(), "live", 0, displayId,
+                                                 "live-turn", liveRunId, 0, ImageInput : metadata, DeferProtocol : true)
+            ], 0, null, token);
+            liveItem = DeserializeHistory(UserHistoryLogRecord(sessionId, liveTurnId, liveRunId, fact.ValidateAndGetText(),
+                                                               imageInput : img.Input)) with
+            {
+                Id = displayId, Sequence = receipt.CommitPosition
+            };
         }
         else
         {
-            var batch = await writer.AppendRecordsAsync([
+            var batch = await writer.AppendTimelineAsync([
                 UserHistoryLogRecord(sessionId, liveTurnId, liveRunId, "live-text-411")
             ], token);
             liveItem = DeserializeHistory(batch[0]);
@@ -179,11 +182,7 @@ public sealed partial class DesktopLiveFeedbackTests
         var       sessionId = Guid.NewGuid().ToString("N");
 
         var session = new ChatSession(sessionId, fixture.First, Fixture.Identity);
-        var turn0   = new SessionTurn("t-0", "seed");
-        turn0.AddRun(new SessionRun("r-0", sessionId, "t-0"));
-        session.AddTurn(turn0);
-
-        using var writer = new SessionStoreWriter(fixture.Store, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(fixture.Store, sessionId);
         await writer.CommitAsync(session, new ConversationContext(), token);
 
         var seedRecords = new List<SessionLogRecord>(410);
@@ -198,7 +197,7 @@ public sealed partial class DesktopLiveFeedbackTests
             seedRecords.Add(UserHistoryLogRecord(sessionId, tid, rid, $"final-{turn}", kind : SessionHistoryKind.Final));
         }
 
-        await writer.AppendRecordsAsync(seedRecords, token);
+        await writer.AppendTimelineAsync(seedRecords, token);
 
         var firstEarlierEntered = Signal();
         var releaseFirstEarlier = Signal();
@@ -210,7 +209,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        }) { UseLegacyCatalogForTests = true };
+                                        });
         page.IsSelected = true;
         await page.EnsureMetadataLoadedAsync();
         page.CatalogForTests!.TestPageGate = async ct =>
@@ -277,12 +276,13 @@ public sealed partial class DesktopLiveFeedbackTests
         try
         {
             // 1. 首屏加载尾部并卡住首次自动 Earlier。
+            page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
             var loadTask = page.LoadHistoryAsync();
             await firstEarlierEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             PushUiState();
 
             // 2. 交错追加并实时挂载新正式历史。
-            var liveBatch = await writer.AppendRecordsAsync([
+            var liveBatch = await writer.AppendTimelineAsync([
                 UserHistoryLogRecord(sessionId, "t-live", "r-live", "live-msg-411")
             ], token);
             var liveItem = DeserializeHistory(liveBatch[0]);
@@ -320,7 +320,7 @@ public sealed partial class DesktopLiveFeedbackTests
             }, CancellationToken.None);
 
             // 6. 磁盘新增一条未挂载的真实缺口记录：执行 SettleHistoryBudgetAsync 后 HasLaterHistory 必须如实为 true。
-            await writer.AppendRecordsAsync([
+            await writer.AppendTimelineAsync([
                 UserHistoryLogRecord(sessionId, "t-gap", "r-gap", "unmounted-disk-record-412")
             ], token);
             var settleTask = (Task)typeof(SessionViewModel)
@@ -377,11 +377,7 @@ public sealed partial class DesktopLiveFeedbackTests
         var       sessionId = Guid.NewGuid().ToString("N");
 
         var session = new ChatSession(sessionId, fixture.First, Fixture.Identity);
-        var turn0   = new SessionTurn("t-0", "seed");
-        turn0.AddRun(new SessionRun("r-0", sessionId, "t-0"));
-        session.AddTurn(turn0);
-
-        using var writer = new SessionStoreWriter(fixture.Store, sessionId);
+        using var writer = await DesktopSessionHistory.TimelineWriterAsync(fixture.Store, sessionId);
         await writer.CommitAsync(session, new ConversationContext(), token);
 
         var seedRecords = new List<SessionLogRecord>(410);
@@ -396,7 +392,7 @@ public sealed partial class DesktopLiveFeedbackTests
             seedRecords.Add(UserHistoryLogRecord(sessionId, tid, rid, $"final-{turn}", kind : SessionHistoryKind.Final));
         }
 
-        await writer.AppendRecordsAsync(seedRecords, token);
+        await writer.AppendTimelineAsync(seedRecords, token);
 
         // 1. 中间缺口 #411 未挂载，仅实时挂载更晚的 #412：自动前插刷新目录后必须如实报告 HasLaterHistory = true。
         await using var manager = new DesktopSessionManager();
@@ -405,7 +401,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        }) { UseLegacyCatalogForTests = true };
+                                        });
         page.IsSelected = true;
         await page.EnsureMetadataLoadedAsync();
 
@@ -428,12 +424,13 @@ public sealed partial class DesktopLiveFeedbackTests
                 hasLaterEvents.Add(page.HasLaterHistory);
         };
 
+        page.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
         var loadTask = page.LoadHistoryAsync();
         await firstEarlierEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         // 写入 #411（不挂载，制造真实中间缺口）和 #412（实时挂载）。
-        await writer.AppendRecordsAsync([UserHistoryLogRecord(sessionId, "t-gap", "r-gap", "gap-411")], token);
-        var liveBatch = await writer.AppendRecordsAsync([UserHistoryLogRecord(sessionId, "t-live", "r-live", "live-412")], token);
+        await writer.AppendTimelineAsync([UserHistoryLogRecord(sessionId, "t-gap", "r-gap", "gap-411")], token);
+        var liveBatch = await writer.AppendTimelineAsync([UserHistoryLogRecord(sessionId, "t-live", "r-live", "live-412")], token);
         SetRunning(page);
         page.ApplyLiveEvent(new DesktopEvent("state", "r-live", "运行中"));
         page.ApplyLiveEvent(new DesktopEvent("history", "r-live", History : DeserializeHistory(liveBatch[0])));
@@ -451,7 +448,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                          {
                                              action();
                                              return ValueTask.CompletedTask;
-                                         }) { UseLegacyCatalogForTests = true };
+                                         });
         page2.IsSelected = true;
         await page2.EnsureMetadataLoadedAsync();
         var freshEntered = Signal();
@@ -461,7 +458,7 @@ public sealed partial class DesktopLiveFeedbackTests
         {
             if (Interlocked.Increment(ref page2Reads) == 2)
             {
-                await writer.AppendRecordsAsync([UserHistoryLogRecord(sessionId, "t-after-switch", "r-after-switch", "disk-413")], ct);
+                await writer.AppendTimelineAsync([UserHistoryLogRecord(sessionId, "t-after-switch", "r-after-switch", "disk-413")], ct);
             }
         };
         page2.CatalogForTests!.TestGate = async ct =>
@@ -478,6 +475,7 @@ public sealed partial class DesktopLiveFeedbackTests
                 staleHasLaterAfterDeselect.Add(page2.HasLaterHistory);
         };
 
+        page2.UpdateViewport(new TimelineViewport(600, 0, 600, null, null));
         var load2 = page2.LoadHistoryAsync();
         await freshEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         deselected       = true;
@@ -550,7 +548,7 @@ public sealed partial class DesktopLiveFeedbackTests
             DefaultToolTimeoutSeconds = 10,
             Context                   = new TinyHarness.Core.Models.Context.ContextOptions()
         };
-        var writer      = new SessionStoreWriter(fixture.Store, session.Id);
+        var writer      = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id);
         var permissions = new TinyHarness.Core.Services.Permissions.PermissionEngine(fixture.First);
         using var host = new TinyHarness.Core.Services.Session.ChatSessionHost(
             session, new ConversationContext(options.Context), options, model,
@@ -572,7 +570,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    }) { UseLegacyCatalogForTests = true };
+                                    });
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
         page.IsSelected = true;
@@ -584,7 +582,7 @@ public sealed partial class DesktopLiveFeedbackTests
         await page.LoadHistoryAsync();
         var catalog       = page.CatalogForTests!;
         var baselineScans = catalog.FullScanCount;
-        Assert.That(baselineScans, Is.EqualTo(2));
+        Assert.That(baselineScans, Is.Zero, "v3 含图历史不得触发旧日志扫描。");
 
         // 2. T2：无关纯文本轮次在 MCP discovery 阻塞期间提交推迟纯文本补充。
         page.Draft = "plain-turn-2";
@@ -594,14 +592,20 @@ public sealed partial class DesktopLiveFeedbackTests
         await page.SendAsync();
 
         // 阻塞期间刷新一次同一目录实例：不得触发全量扫描！
-        await catalog.EnsureFreshAsync(CancellationToken.None);
-        Assert.That(catalog.FullScanCount, Is.EqualTo(baselineScans),
-                    "真实宿主下无关纯文本轮次在 MCP discovery 期间提交推迟补充时，EnsureFreshAsync 不得触发全量扫描。");
+        try
+        {
+            await catalog.EnsureFreshAsync(CancellationToken.None);
+            Assert.That(catalog.FullScanCount, Is.EqualTo(baselineScans),
+                        "真实宿主下无关纯文本轮次在 MCP discovery 期间提交推迟补充时，EnsureFreshAsync 不得触发全量扫描。");
+        }
+        finally
+        {
+            if (outcome == "cancel") page.CancelCommand.Execute(null);
+            else releaseDiscovery.TrySetResult();
+            await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        }
 
         // 3. 放行／取消／失败收尾并完成 SettleHistoryBudgetAsync：FullScanCount 仍保持零增长！
-        if (outcome == "cancel") page.CancelCommand.Execute(null);
-        else releaseDiscovery.TrySetResult();
-        await page.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         await batcher.FlushAsync();
 
         Assert.That(ReferenceEquals(page.CatalogForTests, catalog), Is.True);

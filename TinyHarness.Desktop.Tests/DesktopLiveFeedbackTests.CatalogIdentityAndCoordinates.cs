@@ -405,7 +405,7 @@ public sealed partial class DesktopLiveFeedbackTests
             DefaultToolTimeoutSeconds = 10,
             Context                   = new TinyHarness.Core.Models.Context.ContextOptions()
         };
-        var writer      = new SessionStoreWriter(fixture.Store, session.Id);
+        var writer      = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id);
         var permissions = new TinyHarness.Core.Services.Permissions.PermissionEngine(fixture.First);
         using var host = new ChatSessionHost(
             session, new ConversationContext(options.Context), options, model,
@@ -424,7 +424,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    }) { UseLegacyCatalogForTests = true };
+                                    });
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
         page.IsSelected = true;
@@ -447,9 +447,11 @@ public sealed partial class DesktopLiveFeedbackTests
         page.IsSelected = true;
         await page.LoadHistoryAsync();
         var activeCatalog = page.CatalogForTests!;
-        Assert.That(activeCatalog.FullScanCount, Is.EqualTo(3), "目录必须真实进入恢复路径。");
-        Assert.That(activeCatalog.SnapshotEntries().Entries.All(e => e.IsProjectedInput && e.HistorySequence is null), Is.True,
-                    "三条输入此时均应为未绑定投影。");
+        Assert.That(activeCatalog.FullScanCount, Is.Zero);
+        var inputs = activeCatalog.SnapshotEntries().Entries.Where(e => e.Kind == SessionHistoryKind.User).ToArray();
+        Assert.That(inputs, Has.Length.EqualTo(3));
+        Assert.That(inputs.All(e => !e.IsProjectedInput && e.SourceSequence == e.Sequence && e.Sequence > 0), Is.True,
+                    "v3 在发布实时事件之前就应持久化三条正式输入。");
         // 待确认占位存在期间，未绑定投影被跳过，仍为 3 条待确认气泡。
         Assert.That(page.Items.OfType<MessageItemViewModel>().Where(m => m.IsUserMessage).Count(), Is.EqualTo(3));
 
@@ -463,7 +465,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(ReferenceEquals(page.CatalogForTests, activeCatalog), Is.True, "Run 收尾应在同一目录实例上增量刷新。");
 
         // 5. Run 结束后直接从同一目录实例再次读取窗口并应用，以及再次淘汰并重新加载，均不得重新冒出未绑定重复气泡！
-        var postRunWindow = await activeCatalog.ReadWindowAsync(
+        var postRunWindow = await activeCatalog.ReadSegmentedWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes),
             CancellationToken.None);
         Assert.That(postRunWindow.Items.Count(item => item.Kind == SessionHistoryKind.User), Is.EqualTo(3),
@@ -514,24 +516,22 @@ public sealed partial class DesktopLiveFeedbackTests
         turn.AddRun(new SessionRun(runId, sessionId, turnId));
         session.AddTurn(turn);
 
-        using var writer = new SessionStoreWriter(fixture.Store, sessionId);
+        using var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, sessionId);
         await writer.SaveImagesAsync(img1, token);
-        await writer.CommitAsync(session, new ConversationContext(), token);
+        await writer.CommitBeforeMcpApprovalAsync(session, new ConversationContext(), token);
         await writer.AppendRecordsAsync([AmendmentLogRecord(turnId, runId, "补充A")], token);
 
         // 1. 捕获正式 history 落盘前的旧目录窗口快照（UpperSequence 停留在 run-amendment 批次）。
-        var staleCatalog = (await SessionHistoryCatalog.LoadAsync(fixture.Store, sessionId, token))!;
-        var staleWindow  = await staleCatalog.ReadWindowAsync(
+        var staleCatalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), sessionId, token))!;
+        var staleWindow  = await staleCatalog.ReadSegmentedWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
-        Assert.That(staleWindow.Items.Count(i => i.IsProjectedInput), Is.EqualTo(2));
+        Assert.That(staleWindow.Items.Count(i => i.Kind == SessionHistoryKind.User && !i.IsProjectedInput), Is.EqualTo(2));
+        var original = staleWindow.Items;
+        staleWindow = staleWindow with { Items = original.Select(item => item with { IsProjectedInput = true }).ToArray() };
 
         // 2. 随后正式 history 落盘并经实时事件确认，且 Run 结束（IsRunning = false）。
-        var formalBatch = await writer.AppendRecordsAsync([
-            UserHistoryLogRecord(sessionId, turnId, runId, fact1.ValidateAndGetText(), imageInput : img1.Input),
-            UserHistoryLogRecord(sessionId, turnId, runId, "补充A")
-        ], token);
-        var formalInit = DeserializeHistory(formalBatch[0]).WithImageInputDisplayId();
-        var formalA    = DeserializeHistory(formalBatch[1]);
+        var formalInit = original[0];
+        var formalA = original[1];
 
         await using var manager = new DesktopSessionManager();
         var             page    = Page(manager, fixture.Factory, fixture.First);
@@ -605,48 +605,49 @@ public sealed partial class DesktopLiveFeedbackTests
         SessionHistoryItem formalB;
         SessionHistoryItem formalC;
         SessionHistoryItem formalD;
-        using (var writer = new SessionStoreWriter(fixture.Store, sessionId))
+        using (var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, sessionId))
         {
             // Turn 1 故意缺少正式 User history，触发全局 RequiresRecovery。
             await writer.SaveImagesAsync(imgT1, token);
-            await writer.CommitAsync(session, new ConversationContext(), token);
+            await writer.CommitBeforeMcpApprovalAsync(session, new ConversationContext(), token);
             await writer.AppendRecordsAsync([
                 UserHistoryLogRecord(sessionId, turn1Id, run1Id, "t1-reply", kind : SessionHistoryKind.Final)
             ], token);
+
+            turn1.Runs.Single().Finish(new TinyHarness.Core.Models.Agent.AgentResult { Status = TinyHarness.Core.Models.Agent.AgentStatus.Completed });
+            await writer.CommitAsync(session, new ConversationContext(), token);
 
             // Turn 2：依次写入首发 turn、图片补充 A(idx=1)、纯文本 B(idx=0)、同正文纯文本 C(idx=0)、图片补充 D(idx=1)。
             var turn2 = new SessionTurn(turn2Id, factT2.ValidateAndGetText()) { ImageInput = factT2 };
             turn2.AddRun(new SessionRun(run2Id, sessionId, turn2Id));
             session.AddTurn(turn2);
             await writer.SaveImagesAsync(imgT2, token);
-            await writer.CommitAsync(session, new ConversationContext(), token);
+            await writer.CommitBeforeMcpApprovalAsync(session, new ConversationContext(), token);
 
             await writer.SaveImagesAsync(imgA, token);
             await writer.AppendRecordsAsync([
                 factA.ToRecord(),
                 AmendmentLogRecord(turn2Id, run2Id, factA.ValidateAndGetText(), id : idA, imageInputId : imgA.Input.Id)
             ], token);
-            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续")], token);
-            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续")], token);
+            var idB = Guid.NewGuid().ToString("N");
+            var idC = Guid.NewGuid().ToString("N");
+            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续", idB)], token);
+            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续", idC)], token);
             await writer.SaveImagesAsync(imgD, token);
             await writer.AppendRecordsAsync([
                 factD.ToRecord(),
                 AmendmentLogRecord(turn2Id, run2Id, factD.ValidateAndGetText(), id : idD, imageInputId : imgD.Input.Id)
             ], token);
 
-            // 同一批次补写全部正式 history（模拟 MCP discovery 完成/取消/失败时的 OpenAmendmentHistoryAsync）。
-            var formalBatch = await writer.AppendRecordsAsync([
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, factT2.ValidateAndGetText(), imageInput : imgT2.Input),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, factA.ValidateAndGetText(), imageInput : imgA.Input),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, "继续"),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, "继续"),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, factD.ValidateAndGetText(), imageInput : imgD.Input)
-            ], token);
-            formalT2 = DeserializeHistory(formalBatch[0]).WithImageInputDisplayId();
-            formalA  = DeserializeHistory(formalBatch[1]).WithImageInputDisplayId();
-            formalB  = DeserializeHistory(formalBatch[2]);
-            formalC  = DeserializeHistory(formalBatch[3]);
-            formalD  = DeserializeHistory(formalBatch[4]).WithImageInputDisplayId();
+            var batch = await PublishDeferredAsync(writer, sessionId, turn2Id, run2Id, token,
+                (factT2.ValidateAndGetText(), imgT2.Input, null), (factA.ValidateAndGetText(), imgA.Input, idA),
+                ("继续", null, idB), ("继续", null, idC), (factD.ValidateAndGetText(), imgD.Input, idD));
+            Assert.That(batch, Has.Length.EqualTo(5));
+            (formalT2, formalA, formalB, formalC, formalD) = (batch[0], batch[1], batch[2], batch[3], batch[4]);
+            Assert.That(batch.Select(item => item.Text), Is.EqualTo(new[]
+            {
+                factT2.ValidateAndGetText(), factA.ValidateAndGetText(), "继续", "继续", factD.ValidateAndGetText()
+            }));
         }
 
         var expectedRun2Ids = new[] { formalT2.Id, formalA.Id, formalB.Id, formalC.Id, formalD.Id };
@@ -658,10 +659,10 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        }) { UseLegacyCatalogForTests = true };
+                                        });
         page.IsSelected = true;
         await page.LoadHistoryAsync();
-        Assert.That(page.CatalogForTests!.FullScanCount, Is.EqualTo(3));
+        Assert.That(page.CatalogForTests!.FullScanCount, Is.Zero);
 
         var loadedRun2 = page.Items.OfType<MessageItemViewModel>().Where(m => m.IsUserMessage && m.RunId == run2Id).ToArray();
         Assert.That(loadedRun2.Select(m => m.Id), Is.EqualTo(expectedRun2Ids),
@@ -676,7 +677,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                              {
                                                  action();
                                                  return ValueTask.CompletedTask;
-                                             }) { UseLegacyCatalogForTests = true };
+                                             });
         mixedPage.IsSelected = true;
         SetRunning(mixedPage);
         mixedPage.ApplyLiveEvent(new DesktopEvent("state", run2Id, "运行中"));
@@ -692,7 +693,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                          {
                                              action();
                                              return ValueTask.CompletedTask;
-                                         }) { UseLegacyCatalogForTests = true };
+                                         });
         paged.TestHistoryBudget = new HistoryBudget(FullTimelineRecords: 2, WindowRecords: 2, WindowTopLevelItems: 2,
                                                     WindowBodyBytes: 32L * 1024 * 1024, GroupItems: 400,
                                                     GroupBodyBytes: 4L * 1024 * 1024);
@@ -785,39 +786,42 @@ public sealed partial class DesktopLiveFeedbackTests
         SessionHistoryItem formalA1;
         SessionHistoryItem formalImg;
         SessionHistoryItem formalA2;
-        using (var writer = new SessionStoreWriter(fixture.Store, sessionId))
+        using (var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, sessionId))
         {
             // Turn 1 真实缺少正式 User history（触发全局 RequiresRecovery 并必须持续保留展示）。
             await writer.SaveImagesAsync(imgT1, token);
-            await writer.CommitAsync(session, new ConversationContext(), token);
+            await writer.CommitBeforeMcpApprovalAsync(session, new ConversationContext(), token);
             await writer.AppendRecordsAsync([
                 UserHistoryLogRecord(sessionId, turn1Id, run1Id, "t1-final", kind : SessionHistoryKind.Final)
             ], token);
+
+            turn1.Runs.Single().Finish(new TinyHarness.Core.Models.Agent.AgentResult { Status = TinyHarness.Core.Models.Agent.AgentStatus.Completed });
+            await writer.CommitAsync(session, new ConversationContext(), token);
 
             // Turn 2：首条消息正文为“继续”，随后两条纯文本补充也为“继续”，中间夹带一条图片补充，全部同批补写正式 history。
             var turn2 = new SessionTurn(turn2Id, "继续");
             turn2.AddRun(new SessionRun(run2Id, sessionId, turn2Id));
             session.AddTurn(turn2);
-            await writer.CommitAsync(session, new ConversationContext(), token);
-            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续")], token);
+            await writer.CommitBeforeMcpApprovalAsync(session, new ConversationContext(), token);
+            var idA1 = Guid.NewGuid().ToString("N");
+            var idA2 = Guid.NewGuid().ToString("N");
+            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续", idA1)], token);
             await writer.SaveImagesAsync(imgAmend, token);
             await writer.AppendRecordsAsync([
                 factImg.ToRecord(),
                 AmendmentLogRecord(turn2Id, run2Id, factImg.ValidateAndGetText(), id : idImg, imageInputId : imgAmend.Input.Id)
             ], token);
-            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续")], token);
+            await writer.AppendRecordsAsync([AmendmentLogRecord(turn2Id, run2Id, "继续", idA2)], token);
+            var batch = await PublishDeferredAsync(writer, sessionId, turn2Id, run2Id, token,
+                ("继续", null, null), ("继续", null, idA1), (factImg.ValidateAndGetText(), imgAmend.Input, idImg),
+                ("继续", null, idA2));
 
-            var formalBatch = await writer.AppendRecordsAsync([
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, "继续"),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, "继续"),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, factImg.ValidateAndGetText(), imageInput : imgAmend.Input),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, "继续"),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, "t2-final", kind : SessionHistoryKind.Final)
-            ], token);
-            formalFirst = DeserializeHistory(formalBatch[0]);
-            formalA1    = DeserializeHistory(formalBatch[1]);
-            formalImg   = DeserializeHistory(formalBatch[2]).WithImageInputDisplayId();
-            formalA2    = DeserializeHistory(formalBatch[3]);
+            using var timeline = await DesktopSessionHistory.TimelineWriterAsync(fixture.Store, sessionId, reopen : true);
+            await timeline.AppendTimelineAsync([UserHistoryLogRecord(sessionId, turn2Id, run2Id, "t2-final",
+                                                                     kind : SessionHistoryKind.Final)], token);
+            Assert.That(batch, Has.Length.EqualTo(4));
+            (formalFirst, formalA1, formalImg, formalA2) = (batch[0], batch[1], batch[2], batch[3]);
+            Assert.That(batch.Select(item => item.Text), Is.EqualTo(new[] { "继续", "继续", factImg.ValidateAndGetText(), "继续" }));
         }
 
         await using var manager = new DesktopSessionManager();
@@ -826,10 +830,10 @@ public sealed partial class DesktopLiveFeedbackTests
                                             {
                                                 action();
                                                 return ValueTask.CompletedTask;
-                                            }) { UseLegacyCatalogForTests = true };
+                                            });
         fullPage.IsSelected = true;
         await fullPage.LoadHistoryAsync();
-        Assert.That(fullPage.CatalogForTests!.FullScanCount, Is.EqualTo(3));
+        Assert.That(fullPage.CatalogForTests!.FullScanCount, Is.Zero);
 
         var allUsers = fullPage.Items.OfType<MessageItemViewModel>().Where(m => m.IsUserMessage).ToArray();
         Assert.That(allUsers, Has.Length.EqualTo(5), "缺史 Turn 1 必须保留，Turn 2 首条与全部补充各自独立展示。");
@@ -845,7 +849,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                              {
                                                  action();
                                                  return ValueTask.CompletedTask;
-                                             }) { UseLegacyCatalogForTests = true };
+                                             });
         smallPage.TestHistoryBudget = new HistoryBudget(FullTimelineRecords: 2, WindowRecords: 2, WindowTopLevelItems: 2,
                                                         WindowBodyBytes: 32L * 1024 * 1024, GroupItems: 400,
                                                         GroupBodyBytes: 4L * 1024 * 1024);
@@ -875,6 +879,25 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(observedImgT1, Is.EqualTo(1));
         Assert.That(observedImgAmend, Is.EqualTo(1));
         Assert.That(smallPage.Items.OfType<MessageItemViewModel>().Count(m => m.ImageInput?.Id == imgT1.Input.Id), Is.EqualTo(1));
+    }
+
+    private static async Task<SessionHistoryItem[]> PublishDeferredAsync(
+        TinyHarness.Core.Services.Persistence.ContentStore.SessionContentLockedWriter writer,
+        string sessionId, string turnId, string runId, CancellationToken token,
+        params (string Text, UserImageInput? Image, string? Amendment)[] inputs)
+    {
+        var records = inputs.Select(input =>
+        {
+            var id = input.Image is not null ? SessionHistoryItem.ImageInputDisplayId(sessionId, input.Image.Id)
+                : input.Amendment is null ? $"{sessionId}:turn:{turnId}:user" : $"{sessionId}:amend:{input.Amendment}";
+            var record = UserHistoryLogRecord(sessionId, turnId, runId, input.Text, imageInput : input.Image);
+            var item = DeserializeHistory(record) with { Id = id };
+            return record with { Payload = JsonSerializer.SerializeToElement(item, SessionHistoryJsonContext.Default.SessionHistoryItem) };
+        }).ToArray();
+        var published = (await writer.AppendRecordsAsync(records, token)).Select(DeserializeHistory).ToArray();
+        Assert.That(published.Select(item => item.Id), Is.EqualTo(records.Select(record => DeserializeHistory(record).Id)));
+        Assert.That(published.Select(item => item.Sequence), Is.Ordered.Ascending.And.Unique);
+        return published;
     }
 
     private static PreparedUserImageInput SinglePreparedImageInput(string leadingText)

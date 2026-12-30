@@ -53,20 +53,13 @@ public sealed partial class DesktopLiveFeedbackTests
         SessionHistoryItem initialFormal;
         SessionHistoryItem amend1Formal;
         SessionHistoryItem amend2Formal;
-        using (var writer = new SessionStoreWriter(fixture.Store, sessionId))
+        using (var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, sessionId))
         {
             await writer.SaveImagesAsync(prepared, token);
             await writer.CommitAsync(session, new ConversationContext(), token);
 
-            // 首条正式用户历史省略 imageInput，真实触发当前轮次的 UseHistoryWithImage 恢复路径。
-            var initialBatch = await writer.AppendRecordsAsync([
-                new SessionLogRecord(string.Empty, "audit",
-                                     JsonSerializer.SerializeToElement(new AuditRecord { RunId = runId, Kind = "run.started" },
-                                                                       PersistenceJsonContext.Default.AuditRecord)),
-                UserHistoryLogRecord(sessionId, turnId, runId, imageText)
-            ], token);
-            initialFormal = DeserializeHistory(initialBatch[1]) with { ImageInput = prepared.Input };
-            initialFormal = initialFormal.WithImageInputDisplayId();
+            initialFormal = (await DesktopSessionHistory.WindowAsync(fixture.Store, sessionId, token)).Items.Single();
+            Assert.That(initialFormal.ImageInput?.Id, Is.EqualTo(prepared.Input.Id));
 
             var batch1 = await writer.AppendRecordsAsync([
                 AmendmentLogRecord(turnId, runId, "继续"),
@@ -87,7 +80,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        }) { UseLegacyCatalogForTests = true };
+                                        });
         page.IsSelected = true;
 
         // 模拟当前活动 Run 正在运行：首条含图消息已实时确认，两条同正文补充仍处于待确认占位（正式历史已落盘但尚未实时发布）。
@@ -106,14 +99,14 @@ public sealed partial class DesktopLiveFeedbackTests
         await page.LoadHistoryAsync();
 
         var catalog = page.CatalogForTests!;
-        Assert.That(catalog.FullScanCount, Is.EqualTo(3), "断言目录真实进入 SessionUserHistoryProjection.RequiresRecovery 恢复路径。");
+        Assert.That(catalog.FullScanCount, Is.Zero);
         var entries = catalog.SnapshotEntries().Entries;
         Assert.That(entries, Has.Count.EqualTo(3));
-        Assert.That(entries.All(e => e.IsProjectedInput && e.HistorySequence is not null), Is.True,
+        Assert.That(entries.All(e => !e.IsProjectedInput && e.SourceSequence == e.Sequence && e.Sequence > 0), Is.True,
                     "每条目录项都必须已绑定正式 history 记录。");
-        Assert.That(entries[0].UseHistoryWithImage, Is.True);
-        Assert.That(entries[1].UseHistoryDirectly && entries[1].Id == amend1Formal.Id, Is.True);
-        Assert.That(entries[2].UseHistoryDirectly && entries[2].Id == amend2Formal.Id, Is.True);
+        Assert.That(entries[0].Id == initialFormal.Id, Is.True);
+        Assert.That(entries[1].Id == amend1Formal.Id, Is.True);
+        Assert.That(entries[2].Id == amend2Formal.Id, Is.True);
 
         var expectedIds = new[] { initialFormal.Id, amend1Formal.Id, amend2Formal.Id };
         var users = page.Items.OfType<MessageItemViewModel>().Where(m => m.IsUserMessage).ToArray();
@@ -124,7 +117,7 @@ public sealed partial class DesktopLiveFeedbackTests
                     "两条待确认占位应已被各自的正式历史原地替换。");
 
         // 再次加载相同目录窗口，不得产生重复。
-        var repeatedWindow = await catalog.ReadWindowAsync(
+        var repeatedWindow = await catalog.ReadSegmentedWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
         page.ApplyHistoryBatch(repeatedWindow.Items);
         Assert.That(page.Items.OfType<MessageItemViewModel>().Where(m => m.IsUserMessage).Select(m => m.Id),
@@ -177,7 +170,7 @@ public sealed partial class DesktopLiveFeedbackTests
         SessionHistoryItem amend1Formal;
         SessionHistoryItem amend2Formal;
         SessionHistoryItem amend3Formal;
-        using (var writer = new SessionStoreWriter(fixture.Store, sessionId))
+        using (var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, sessionId))
         {
             // Turn 1：只有持久化图片 turn，故意没有正式 User history，触发整个目录的全局 RequiresRecovery。
             await writer.SaveImagesAsync(image1, token);
@@ -186,6 +179,9 @@ public sealed partial class DesktopLiveFeedbackTests
                 UserHistoryLogRecord(sessionId, turn1Id, run1Id, "turn 1 answer", kind : SessionHistoryKind.Final)
             ], token);
 
+            turn1.Runs.Single().Finish(new TinyHarness.Core.Models.Agent.AgentResult { Status = TinyHarness.Core.Models.Agent.AgentStatus.Completed });
+            await writer.CommitAsync(session, new ConversationContext(), token);
+
             // Turn 2（当前活动 Run）：含图首发与三条正文完全相同的纯文本补充，每条都有完整正式 history（含 imageInput）。
             var turn2 = new SessionTurn(turn2Id, text2) { ImageInput = imageFact2 };
             turn2.AddRun(new SessionRun(run2Id, sessionId, turn2Id));
@@ -193,13 +189,9 @@ public sealed partial class DesktopLiveFeedbackTests
             await writer.SaveImagesAsync(image2, token);
             await writer.CommitAsync(session, new ConversationContext(), token);
 
-            var initBatch = await writer.AppendRecordsAsync([
-                new SessionLogRecord(string.Empty, "audit",
-                                     JsonSerializer.SerializeToElement(new AuditRecord { RunId = run2Id, Kind = "run.started" },
-                                                                       PersistenceJsonContext.Default.AuditRecord)),
-                UserHistoryLogRecord(sessionId, turn2Id, run2Id, text2, imageInput : image2.Input)
-            ], token);
-            turn2InitialFormal = DeserializeHistory(initBatch[1]).WithImageInputDisplayId();
+            turn2InitialFormal = (await DesktopSessionHistory.WindowAsync(fixture.Store, sessionId, token)).Items
+                .Single(item => item.Kind == SessionHistoryKind.User && item.TurnId == turn2Id);
+            Assert.That(turn2InitialFormal.ImageInput?.Id, Is.EqualTo(image2.Input.Id));
 
             var b1 = await writer.AppendRecordsAsync([
                 AmendmentLogRecord(turn2Id, run2Id, "继续"),
@@ -220,15 +212,15 @@ public sealed partial class DesktopLiveFeedbackTests
             amend3Formal = DeserializeHistory(b3[1]);
         }
 
-        var catalog = await SessionHistoryCatalog.LoadAsync(fixture.Store, sessionId, token);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), sessionId, token);
         Assert.That(catalog, Is.Not.Null);
-        Assert.That(catalog!.FullScanCount, Is.EqualTo(3), "较早轮次缺少正式历史必须触发全局目录恢复（三次扫描）。");
+        Assert.That(catalog!.FullScanCount, Is.Zero);
         var entries = catalog.SnapshotEntries().Entries;
-        Assert.That(entries.Single(e => e.TurnId == turn1Id && e.Kind == SessionHistoryKind.User).HistorySequence, Is.Null,
-                    "较早轮次确实未绑定正式历史，是恢复触发源。");
-        var run2Entries = entries.Where(e => e.RunId == run2Id && e.Kind == SessionHistoryKind.User).ToArray();
+        Assert.That(entries.Single(e => e.TurnId == turn1Id && e.Kind == SessionHistoryKind.User).SourceSequence, Is.Positive,
+                    "v3 应在接收图片时保存独立时间线位置。");
+        var run2Entries = entries.Where(e => e.TurnId == turn2Id && e.Kind == SessionHistoryKind.User).ToArray();
         Assert.That(run2Entries, Has.Length.EqualTo(4));
-        Assert.That(run2Entries.All(e => e.IsProjectedInput && e.HistorySequence is not null && e.UseHistoryDirectly), Is.True,
+        Assert.That(run2Entries.All(e => !e.IsProjectedInput && e.SourceSequence == e.Sequence && e.Sequence > 0), Is.True,
                     "当前 Run 的全部输入均进入恢复目录项且已绑定正式历史。");
 
         await using var manager = new DesktopSessionManager();
@@ -237,7 +229,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                         {
                                             action();
                                             return ValueTask.CompletedTask;
-                                        }) { UseLegacyCatalogForTests = true };
+                                        });
         page.IsSelected = true;
 
         // 模拟 run2 正在运行且 amend1 已挂载在时间线上，再经目录重载（不经 pending，验证已挂载消息也不会误删同正文其他正式 ID）。
@@ -247,7 +239,7 @@ public sealed partial class DesktopLiveFeedbackTests
         page.ApplyLiveEvent(new DesktopEvent("history", run2Id, History : amend1Formal));
 
         await page.LoadHistoryAsync();
-        Assert.That(page.CatalogForTests!.FullScanCount, Is.EqualTo(3));
+        Assert.That(page.CatalogForTests!.FullScanCount, Is.Zero);
 
         var expectedRun2Ids = new[] { turn2InitialFormal.Id, amend1Formal.Id, amend2Formal.Id, amend3Formal.Id };
         var run2Users = page.Items.OfType<MessageItemViewModel>()
@@ -300,7 +292,7 @@ public sealed partial class DesktopLiveFeedbackTests
         session.AddTurn(turn);
 
         // 构造真实日志：turn（图片 img1，尚无正式 User history）+ 两条尚未写正式 history 的 run-amendment（纯文本与另一张图片 img2）。
-        using (var writer = new SessionStoreWriter(fixture.Store, sessionId))
+        using (var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, sessionId))
         {
             await writer.SaveImagesAsync(img1, token);
             await writer.CommitAsync(session, new ConversationContext(), token);
@@ -316,16 +308,18 @@ public sealed partial class DesktopLiveFeedbackTests
             ], token);
         }
 
-        var catalog = await SessionHistoryCatalog.LoadAsync(fixture.Store, sessionId, token);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), sessionId, token);
         Assert.That(catalog, Is.Not.Null);
-        Assert.That(catalog!.FullScanCount, Is.EqualTo(3));
-        var window = await catalog.ReadWindowAsync(
+        Assert.That(catalog!.FullScanCount, Is.Zero);
+        var window = await catalog.ReadSegmentedWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
         Assert.That(window.Items, Has.Count.EqualTo(3));
-        Assert.That(window.Items.All(item => item.IsProjectedInput), Is.True, "三条输入均无正式 history，全部应为未绑定投影。");
+        Assert.That(window.Items.All(item => item.Kind == SessionHistoryKind.User && !item.IsProjectedInput), Is.True);
+        // 重放未绑定输入，以独立覆盖旧投影与待确认消息的协调。
+        window = window with { Items = window.Items.Select(item => item with { IsProjectedInput = true }).ToArray() };
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
+        var             page    = Page(manager, fixture.Factory, fixture.First);
         SetRunning(page);
         page.ApplyLiveEvent(new DesktopEvent("state", runId, "运行中"));
 
@@ -417,7 +411,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
+        var             page    = Page(manager, fixture.Factory, fixture.First);
         page.IsSelected = true;
 
         // 启动活动 Run 并等待 Round 1 阻塞。
@@ -454,7 +448,7 @@ public sealed partial class DesktopLiveFeedbackTests
         // 场景 B：再次淘汰 A，建立一个包含 A 但尚不包含新输入 B 的真实目录快照。
         EvictTopLevel(page, page.Items.OfType<MessageItemViewModel>().Single(m => m.Id == formalA.Id));
         Assert.That(page.Items.OfType<MessageItemViewModel>().Any(m => m.Id == formalA.Id), Is.False, "A 已被第二次淘汰。");
-        var snapshotBeforeB = (await SessionHistoryCatalog.LoadAsync(page.StoreDirectory!, page.Id!, CancellationToken.None))!;
+        var snapshotBeforeB = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(page.StoreDirectory!), page.Id!, CancellationToken.None))!;
         var windowWithOnlyA = await snapshotBeforeB.ReadWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes),
             CancellationToken.None);

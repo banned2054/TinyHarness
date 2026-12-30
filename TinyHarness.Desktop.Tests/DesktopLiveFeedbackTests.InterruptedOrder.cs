@@ -430,7 +430,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
+        var             page    = Page(manager, fixture.Factory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "turn 1 prompt";
@@ -509,7 +509,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
+        var             page    = Page(manager, fixture.Factory, fixture.First);
         page.IsSelected = true;
 
         // 1-3. 首轮发送，等待正式用户历史实时确认并进入时间线。
@@ -534,7 +534,7 @@ public sealed partial class DesktopLiveFeedbackTests
         page.IsSelected = false;
         for (var index = 0; index < 4; index++)
         {
-            var decoy = Page(manager, fixture.LegacyFactory, fixture.First);
+            var decoy = Page(manager, fixture.Factory, fixture.First);
             decoy.IsSelected = true;
             decoy.IsSelected = false;
         }
@@ -552,12 +552,12 @@ public sealed partial class DesktopLiveFeedbackTests
 
         // 10. 目录恢复后的真实 RecordIndex 与当前显示位置。
         var entry = page.CatalogForTests!.SnapshotEntries().Entries
-                           .Single(e => e.Kind == SessionHistoryKind.User && e.RunId == runId);
-        Assert.That(entry.RecordIndex, Is.EqualTo(1), "run.started audit 占 0 号位，正式用户历史在批内位于 1。");
+                           .Single(e => e.Kind == SessionHistoryKind.User && e.Id == confirmed.Id);
+        Assert.That(entry.RecordIndex, Is.Zero, "v3 时间线独立编号，控制事件不占用首条用户消息位置。");
         var reloaded = page.Items.OfType<MessageItemViewModel>().Single(m => m.IsUserMessage);
         Assert.That(reloaded.Id, Is.EqualTo(confirmed.Id), "重载挂载的是同一条正式用户历史。");
-        Assert.That((reloaded.Seq, reloaded.RecordIndex), Is.EqualTo((entry.Sequence, 1)), "显示位置应使用目录真实批内位置。");
-        AssertAnchor(page, runId, entry.Sequence, 1, "历史重载必须用目录真实批内位置校正活动 Run 的用户消息锚点。");
+        Assert.That((reloaded.Seq, reloaded.RecordIndex), Is.EqualTo((entry.Sequence, entry.RecordIndex)), "显示位置应使用目录真实批内位置。");
+        AssertAnchor(page, runId, entry.Sequence, entry.RecordIndex, "历史重载必须用目录真实批内位置校正活动 Run 的用户消息锚点。");
 
 
         // 11-12. 解除模型阻塞开始返回流式正文，在尚未落盘 Process／Tool／Final 之前取消。
@@ -567,7 +567,7 @@ public sealed partial class DesktopLiveFeedbackTests
         var interruptedGroup = page.Items.OfType<ProcessGroupItemViewModel>().Single();
         Assert.That(interruptedGroup.RunId, Is.EqualTo(runId));
         Assert.That(interruptedGroup.Seq, Is.EqualTo(-1), "未落盘过程组不得伪造持久化序号。");
-        Assert.That(interruptedGroup.DisplayAnchor, Is.EqualTo(((long Sequence, int RecordIndex, int SubOrder)?)(entry.Sequence, 1, 1)),
+        Assert.That(interruptedGroup.DisplayAnchor, Is.EqualTo(((long Sequence, int RecordIndex, int SubOrder)?)(entry.Sequence, entry.RecordIndex, 1)),
                     "未落盘过程组应锚定在校正后的用户消息位置之后。");
 
         page.CancelCommand.Execute(null);
@@ -722,7 +722,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
+        var             page    = Page(manager, fixture.Factory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "继续";
@@ -752,7 +752,7 @@ public sealed partial class DesktopLiveFeedbackTests
         page.IsSelected = true;
         await page.LoadHistoryAsync();
         var catalogIds = page.CatalogForTests!.SnapshotEntries().Entries
-                               .Where(e => e.Kind == SessionHistoryKind.User && e.RunId == runId)
+                               .Where(e => e.Kind == SessionHistoryKind.User && e.TurnId == first.TurnId)
                                .Select(e => e.Id)
                                .ToArray();
         Assert.That(catalogIds, Has.Length.EqualTo(3), "磁盘历史必须完整保留三条独立用户消息。");
@@ -802,7 +802,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
+        var             page    = Page(manager, fixture.Factory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "继续";
@@ -821,7 +821,7 @@ public sealed partial class DesktopLiveFeedbackTests
         await page.LoadHistoryAsync();
 
         var catalogIds = page.CatalogForTests!.SnapshotEntries().Entries
-                               .Where(e => e.Kind == SessionHistoryKind.User && e.RunId == runId)
+                               .Where(e => e.Kind == SessionHistoryKind.User && e.TurnId == first.TurnId)
                                .Select(e => e.Id)
                                .ToArray();
         Assert.That(catalogIds, Has.Length.EqualTo(2), "磁盘上应有首条消息与补充两条独立正式记录。");
@@ -870,7 +870,7 @@ public sealed partial class DesktopLiveFeedbackTests
         ]);
 
         await using var manager = new DesktopSessionManager();
-        var             page    = Page(manager, fixture.LegacyFactory, fixture.First);
+        var             page    = Page(manager, fixture.Factory, fixture.First);
         page.IsSelected = true;
 
         page.Draft = "继续";
@@ -887,12 +887,12 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(pending.Content, Is.EqualTo("继续"));
         // 直接从会话日志建目录读取真实正式记录，等价于窗口读取送给时间线的条目。
         // Read the real formal records from a catalog built on the session log, equivalent to what a window read delivers.
-        var catalog = (await SessionHistoryCatalog.LoadAsync(page.StoreDirectory!, page.Id!, CancellationToken.None))!;
-        var (version, entries) = catalog.SnapshotEntries();
-        var firstEntry     = entries.Single(e => e.Kind == SessionHistoryKind.User && e.RunId == runId && e.Id == first.Id);
-        var amendmentEntry = entries.Single(e => e.Kind == SessionHistoryKind.User && e.RunId == runId && e.Id != first.Id);
-        var firstItem = (await catalog.ReadEntryItemAsync(firstEntry, version, CancellationToken.None))!;
-        var amendmentItem = (await catalog.ReadEntryItemAsync(amendmentEntry, version, CancellationToken.None))!;
+        var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(page.StoreDirectory!), page.Id!, CancellationToken.None))!;
+        var (_, entries) = catalog.SnapshotEntries();
+        var window = await DesktopSessionHistory.WindowAsync(page.StoreDirectory!, page.Id!, default);
+        var firstItem = window.Items.Single(e => e.Kind == SessionHistoryKind.User && e.RunId == runId && e.Id == first.Id);
+        var amendmentItem = window.Items.Single(e => e.Kind == SessionHistoryKind.User && e.RunId == runId && e.Id != first.Id);
+        var firstEntry = entries.Single(e => e.Id == firstItem.Id);
         Assert.That(amendmentItem.IsProjectedInput, Is.False, "纯文本会话的正式补充历史不是目录输入投影。");
 
         // 已有正式消息被逐出后由历史路径重新挂载：不得因待确认占位正文相同而被过滤，也不得占用该占位。
@@ -1256,7 +1256,7 @@ public sealed partial class DesktopLiveFeedbackTests
             DefaultToolTimeoutSeconds = 10,
             Context                   = new TinyHarness.Core.Models.Context.ContextOptions()
         };
-        var writer      = new TinyHarness.Core.Services.Persistence.SessionStoreWriter(fixture.Store, session.Id);
+        var writer      = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id);
         var permissions = new TinyHarness.Core.Services.Permissions.PermissionEngine(fixture.First);
         using var host = new TinyHarness.Core.Services.Session.ChatSessionHost(
             session, new TinyHarness.Core.Services.Context.ConversationContext(options.Context), options, model,
@@ -1269,7 +1269,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    }) { UseLegacyCatalogForTests = true };
+                                    });
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
         page.IsSelected = true;
@@ -1328,7 +1328,7 @@ public sealed partial class DesktopLiveFeedbackTests
                 return ValueTask.CompletedTask;
             });
             var budgetSession = new ChatSession(Guid.NewGuid().ToString("N"), fixture.First, Fixture.Identity);
-            var budgetWriter  = new TinyHarness.Core.Services.Persistence.SessionStoreWriter(fixture.Store, budgetSession.Id);
+            var budgetWriter  = await DesktopSessionHistory.WriterAsync(fixture.Store, budgetSession.Id);
             var budgetSink    = new DesktopEventSink(update => budgetBatcher.PublishAsync(update), new Dictionary<string, string>(), false);
             using var realBudgetHost = new TinyHarness.Core.Services.Session.ChatSessionHost(
                 budgetSession,
@@ -1357,7 +1357,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                               {
                                                   action();
                                                   return ValueTask.CompletedTask;
-                                              }) { UseLegacyCatalogForTests = true };
+                                              });
             typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                                     .SetValue(budgetPage, new DesktopSession(realBudgetHost, approvals));
             budgetPage.IsSelected = true;
@@ -1553,7 +1553,7 @@ public sealed partial class DesktopLiveFeedbackTests
             DefaultToolTimeoutSeconds = 10,
             Context                   = new TinyHarness.Core.Models.Context.ContextOptions()
         };
-        var writer      = new TinyHarness.Core.Services.Persistence.SessionStoreWriter(fixture.Store, session.Id);
+        var writer      = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id);
         var permissions = new TinyHarness.Core.Services.Permissions.PermissionEngine(fixture.First);
         var autoApprove = new AutoApproveProvider();
         using var host = new TinyHarness.Core.Services.Session.ChatSessionHost(
@@ -1577,7 +1577,6 @@ public sealed partial class DesktopLiveFeedbackTests
                                         return ValueTask.CompletedTask;
                                     })
         {
-            UseLegacyCatalogForTests = true,
             TestTimeProvider = clock
         };
         page.PropertyChanged += (_, args) =>
@@ -1736,7 +1735,7 @@ public sealed partial class DesktopLiveFeedbackTests
             DefaultToolTimeoutSeconds = 10,
             Context                   = new TinyHarness.Core.Models.Context.ContextOptions()
         };
-        var writer      = new TinyHarness.Core.Services.Persistence.SessionStoreWriter(fixture.Store, session.Id);
+        var writer      = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id);
         var permissions = new TinyHarness.Core.Services.Permissions.PermissionEngine(fixture.First);
         using var host = new TinyHarness.Core.Services.Session.ChatSessionHost(
             session, new TinyHarness.Core.Services.Context.ConversationContext(options.Context), options, model,
@@ -1754,7 +1753,6 @@ public sealed partial class DesktopLiveFeedbackTests
                                         return ValueTask.CompletedTask;
                                     })
         {
-            UseLegacyCatalogForTests = true,
             TestTimeProvider = clock
         };
         typeof(SessionViewModel).GetField("_runtime", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!

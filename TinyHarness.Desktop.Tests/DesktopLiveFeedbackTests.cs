@@ -257,7 +257,7 @@ public sealed partial class DesktopLiveFeedbackTests
         {
             action();
             return ValueTask.CompletedTask;
-        }) { UseLegacyCatalogForTests = factory.UseLegacyStoreForTests };
+        });
 
     private static SessionHistoryItem History(string id, string run, string kind, string? text = null) => new()
     {
@@ -330,10 +330,6 @@ public sealed partial class DesktopLiveFeedbackTests
         public Func<TinyHarnessConfig, string, IChatCompletionClient>? ClientFactory { get; set; }
 
         public DesktopSessionFactory Factory => new(ClientFactory ?? DefaultClient, new Credentials(), Config);
-        public DesktopSessionFactory LegacyFactory => new(ClientFactory ?? DefaultClient, new Credentials(), Config)
-        {
-            UseLegacyStoreForTests = true
-        };
 
         private IChatCompletionClient DefaultClient(TinyHarnessConfig config, string key) => new Model(null, null);
 

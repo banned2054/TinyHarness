@@ -523,9 +523,11 @@ public sealed partial class DesktopLiveFeedbackTests
             Model = "offline", MaxAgentSteps = 8, DefaultToolTimeoutSeconds = 10,
             Context = new ContextOptions()
         };
-        var writer = new SessionStoreWriter(fixture.Store, session.Id);
+        var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id);
         using var host = new ChatSessionHost(session, new ConversationContext(new ContextOptions()), options, client,
                                              new ToolRegistry(tools), "offline test prompt", events : sink,
+                                       permissions : new TinyHarness.Core.Services.Permissions.PermissionEngine(fixture.First),
+                                       approver : new AutoApproveProvider(),
                                              sessionWriter : writer);
         var approvals = new DesktopApprovalProvider(_ => ValueTask.CompletedTask, text => text);
         var runtime   = new DesktopSession(host, approvals);
@@ -534,7 +536,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                     {
                                         action();
                                         return ValueTask.CompletedTask;
-                                    }) { UseLegacyCatalogForTests = true };
+                                    });
         typeof(SessionViewModel).GetField("_runtime", BindingFlags.Instance | BindingFlags.NonPublic)!
                                 .SetValue(page, runtime);
 
@@ -573,7 +575,7 @@ public sealed partial class DesktopLiveFeedbackTests
         using var http    = new HttpClient(handler);
         using var client  = CreateRealSdkClient(http, api);
 
-        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, tools, clock);
         var page = harness.Page;
         page.IsSelected = true;
 
@@ -712,7 +714,7 @@ public sealed partial class DesktopLiveFeedbackTests
         using var http    = new HttpClient(handler);
         using var client  = CreateRealSdkClient(http, ChatApiKind.Responses);
 
-        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, tools, clock);
         var page = harness.Page;
         page.IsSelected = true;
 
@@ -831,7 +833,7 @@ public sealed partial class DesktopLiveFeedbackTests
         }
 
         var client = new CompactionDesktopModel(clock, stalled, resume);
-        await using var harness = CreateFullChainHarness(fixture, client, [], clock, context, contextOptions);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, [], clock, context, contextOptions);
         var page = harness.Page;
         page.IsSelected = true;
 
@@ -912,7 +914,7 @@ public sealed partial class DesktopLiveFeedbackTests
                          new ChatStreamEvent { Kind = ChatStreamEventKind.ContentDelta, ContentDelta = "retried answer" },
                          new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" })
         ]);
-        await using var harness = CreateFullChainHarness(fixture, client, [], clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, [], clock);
         var             page    = harness.Page;
         page.IsSelected = true;
 
@@ -976,7 +978,7 @@ public sealed partial class DesktopLiveFeedbackTests
 
         var client = new SequentialToolsDesktopModel(clock, gate1Reached, gate1Release, gate2Reached, gate2Release,
                                                      gate3Reached, gate3Release);
-        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, tools, clock);
         var             page    = harness.Page;
         page.IsSelected = true;
 
@@ -1111,7 +1113,7 @@ public sealed partial class DesktopLiveFeedbackTests
         var modelRequestToolActivities = 0;
         var uiDispatches               = 0;
         var sawFalseSilence            = false;
-        await using var harness = CreateFullChainHarness(fixture, client, tools, clock,
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, tools, clock,
             onEvent : update =>
             {
                 if (update is { Kind: "model-request", ModelRequest: { Phase: ModelRequestPhase.ReceivingTools, IsFinished: false } })
@@ -1205,7 +1207,7 @@ public sealed partial class DesktopLiveFeedbackTests
 
         var client = new PhasedRunBModel(clock, waitingGate, allowReasoning, reasoningGate, allowText, textGate,
                                          allowTool, toolGate, allowFinish);
-        await using var harness = CreateFullChainHarness(fixture, client, tools, clock, includeReasoning : true);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, tools, clock, includeReasoning : true);
         var             page    = harness.Page;
         page.IsSelected = true;
 
@@ -1337,7 +1339,7 @@ public sealed partial class DesktopLiveFeedbackTests
                                                   new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "stop" }))
                                       .ToArray();
         var client = new ScriptedInterruptModel(scripts);
-        await using var harness = CreateFullChainHarness(fixture, client, [], clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, [], clock);
         var             page    = harness.Page;
         page.IsSelected = true;
 
@@ -1441,7 +1443,7 @@ public sealed partial class DesktopLiveFeedbackTests
         var allowFinish     = Signal();
         var client          = new OverflowDesktopModel(clock, overflowReached, allowResume, resumedReached, allowFinish);
 
-        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, tools, clock);
         var             page    = harness.Page;
         page.IsSelected = true;
 
@@ -1501,7 +1503,7 @@ public sealed partial class DesktopLiveFeedbackTests
         var reached = Signal();
         var release = Signal();
         var client = new ManyPreviewModel(reached, release);
-        await using var harness = CreateFullChainHarness(fixture, client, [new WriteFileTool(new Workspace(fixture.First))], clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, [new WriteFileTool(new Workspace(fixture.First))], clock);
         var page = harness.Page;
         page.IsSelected = true;
         page.Draft = "write 70 files";
@@ -1555,7 +1557,7 @@ public sealed partial class DesktopLiveFeedbackTests
 
         var client = new DeferredFlushDesktopModel(clock, switched1, release1, req2Waiting, releaseReq2,
                                                    switchedCancel, neverRelease);
-        await using var harness = CreateFullChainHarness(fixture, client, tools, clock);
+        await using var harness = await CreateFullChainHarnessAsync(fixture, client, tools, clock);
         var             page    = harness.Page;
         page.IsSelected = true;
 
@@ -1660,7 +1662,7 @@ public sealed partial class DesktopLiveFeedbackTests
 #pragma warning restore OPENAI001
     }
 
-    private static FullChainHarness CreateFullChainHarness(
+    private static async Task<FullChainHarness> CreateFullChainHarnessAsync(
         Fixture fixture, IChatCompletionClient client, IReadOnlyList<ITool> tools, ManualProgressClock clock,
         ConversationContext? context = null, ContextOptions? contextOptions = null, bool includeReasoning = false,
         Action<DesktopEvent>? onEvent = null, Action? onDispatch = null)
@@ -1691,9 +1693,43 @@ public sealed partial class DesktopLiveFeedbackTests
             DefaultToolTimeoutSeconds = 15,
             Context                   = effectiveContextOptions
         };
-        var writer = new SessionStoreWriter(fixture.Store, session.Id);
+        var writer = await DesktopSessionHistory.TimelineWriterAsync(fixture.Store, session.Id);
+        if (context is not null)
+        {
+            var turn = new SessionTurn(Guid.NewGuid().ToString("N"), context.Messages[1].Content!);
+            var run = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
+            turn.AddRun(run);
+            session.AddTurn(turn);
+            var seed = new ConversationContext(effectiveContextOptions);
+            seed.Append(context.Messages[0]);
+            seed.Append(context.Messages[1]);
+            var recorder = writer.CreateRunRecorder(session.Id, turn.Id, run.Id,
+                                                    token => writer.CommitAsync(session, seed, token), null);
+            await recorder.StartAsync("offline test prompt", turn.UserInput, default);
+            for (var index = 2; index < context.Messages.Count; index += 2)
+            {
+                var assistant = context.Messages[index];
+                var call = assistant.ToolCalls!.Single();
+                var preparation = new ToolPreparation
+                {
+                    CallId = call.Id, ToolName = "probe", Capability = "filesystem.read",
+                    Summary = "probe", Arguments = new JsonObject()
+                };
+                await recorder.RecordAssistantAsync(assistant, default);
+                await recorder.RecordPreparedAsync(preparation, default);
+                await recorder.RecordPermissionAsync(preparation, PermissionDecision.Allow, "allowed", default);
+                await recorder.RecordResultAsync(preparation, new ToolResult
+                {
+                    Succeeded = true, Content = context.Messages[index + 1].Content!
+                }, default);
+            }
+            run.Finish(new AgentResult { Status = AgentStatus.Completed });
+            await writer.CommitAsync(session, context, default);
+        }
         var host = new ChatSessionHost(session, context ?? new ConversationContext(effectiveContextOptions), options,
                                        client, new ToolRegistry(tools), "offline test prompt", events : sink,
+                                       permissions : new TinyHarness.Core.Services.Permissions.PermissionEngine(fixture.First),
+                                       approver : new AutoApproveProvider(),
                                        sessionWriter : writer)
         {
             ModelRequestTimeProvider = clock
@@ -1703,7 +1739,6 @@ public sealed partial class DesktopLiveFeedbackTests
         page = new SessionViewModel(manager, fixture.Factory, fixture.First, session.Id, fixture.Store,
                                     dispatch : Dispatch)
         {
-            UseLegacyCatalogForTests = true,
             TestTimeProvider = clock
         };
         typeof(SessionViewModel).GetField("_runtime", BindingFlags.Instance | BindingFlags.NonPublic)!
