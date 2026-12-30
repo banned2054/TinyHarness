@@ -7,8 +7,10 @@ using TinyHarness.Core.Models.Project;
 using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -373,42 +375,63 @@ public class SessionStoreBusinessAuthorityTests
     [Test]
     public async Task Initializer_BusinessModeBindsPendingSessionsWithoutTouchingLogs()
     {
-        using var       store        = new TestTempDir();
-        using var       workspace    = new TestTempDir();
-        using var       legacyStoreA = new TestTempDir();
-        var             legacyLog    = NewId();
-        var       unboundLog  = await CommitLegacySessionAsync(store.Root, workspace.Root);
-        var       noProjectLog = await CommitLegacySessionAsync(store.Root, workspace.Root, null,
-                                                                SessionProjectAssignmentState.NoProject);
-        var       boundLog = await CommitLegacySessionAsync(store.Root, legacyStoreA.Root, legacyLog);
-        var       before   = ReadLogBytes(store.Root);
+        using var store       = await V3TestSessionStore.CreateAsync();
+        using var workspace   = new TestTempDir();
+        using var otherWs     = new TestTempDir();
+        var unboundLog   = await SeedV3SessionAsync(store, workspace.Root);
+        var noProjectLog = await SeedV3SessionAsync(store, workspace.Root);
+        var boundLog     = await SeedV3SessionAsync(store, otherWs.Root);
 
-        await CreateMigratedStoreAsync(store.Root);
-        var legacyProject = await CreateProjectAsync(store.Root, legacyStoreA.Root);
-        await SessionStorePlacementStore.SetProjectAsync(store.Root, boundLog, legacyProject.Id,
-                                                         CancellationToken.None);
-        await SessionStorePlacementStore.SetNoProjectAsync(store.Root, noProjectLog, CancellationToken.None);
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var legacyProject = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                         otherWs.Root, null,
+                                                                                         CancellationToken.None);
+        await SessionStoreRuntimeOrganization.TryInitializeProjectPlacementAsync(runtime.Database, boundLog,
+                                                                                 legacyProject.Id,
+                                                                                 CancellationToken.None);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, noProjectLog, null,
+                                                                CancellationToken.None);
 
         var result = await SessionProjectInitializer.InitializeAsync(store.Root);
         Assert.That(result.Cancelled, Is.False);
         Assert.That(result.HasMore, Is.False);
 
         var outcomes = result.Outcomes.ToDictionary(outcome => outcome.SessionId, StringComparer.Ordinal);
+        Assert.That(outcomes.Keys, Is.EquivalentTo(new[] { unboundLog }),
+                    "只有缺少归属行的未墓碑会话进入初始化管线。");
         Assert.That(outcomes[unboundLog].Status, Is.EqualTo(SessionProjectBindingStatus.Bound));
-        Assert.That(outcomes[noProjectLog].Status, Is.EqualTo(SessionProjectBindingStatus.NoProject));
-        Assert.That(outcomes[boundLog].Status, Is.EqualTo(SessionProjectBindingStatus.AlreadyBound));
-        Assert.That(outcomes[boundLog].ProjectId, Is.EqualTo(legacyProject.Id));
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, noProjectLog,
+                                                                            CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, boundLog,
+                                                                            CancellationToken.None)).ProjectId,
+                    Is.EqualTo(legacyProject.Id));
 
-        var binding = await SessionStorePlacementStore.GetAsync(store.Root, unboundLog, CancellationToken.None);
+        var binding = await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, unboundLog,
+                                                                              CancellationToken.None);
         Assert.That(binding.State, Is.EqualTo(SessionProjectAssignmentState.Project));
-        var projects = (await ProjectStore.LoadAsync(ProjectStore.FilePath(store.Root), CancellationToken.None))
-           .Projects;
-        var boundProject = projects.Single(project => project.Id == binding.ProjectId);
+        var boundProject = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                        workspace.Root, null,
+                                                                                        CancellationToken.None);
+        Assert.That(boundProject.Id, Is.EqualTo(binding.ProjectId));
         Assert.That(ProjectRoots.AreEqual(boundProject.PrimaryRoot, workspace.Root), Is.True);
+        store.AssertNoLegacyArtifacts();
+    }
 
-        AssertLogBytesUnchanged(before, store.Root);
-        Assert.That(File.Exists(ProjectStore.FilePath(store.Root)), Is.False,
-                    "Business mode must not recreate projects.json while initializing.");
+    private static async Task<string> SeedV3SessionAsync(V3TestSessionStore store, string workspaceRoot)
+    {
+        var sessionId = NewId();
+        await using var connection = await store.OpenConnectionAsync();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO session (
+                session_id, workspace_root, initial_model_id, created_utc, updated_utc, last_activity_utc
+            ) VALUES ($sid, $root, 'test-model', 1000, 1000, 1000);
+            """;
+        cmd.Parameters.AddWithValue("$sid", sessionId);
+        cmd.Parameters.AddWithValue("$root", workspaceRoot);
+        await cmd.ExecuteNonQueryAsync();
+        return sessionId;
     }
 
     [Test]
@@ -490,12 +513,8 @@ public class SessionStoreBusinessAuthorityTests
         Assert.That(restored!.ProjectAssignmentState,
                     Is.EqualTo(SessionProjectAssignmentState.PendingInitialization));
 
-        var opened = await SessionStoreWriter.TryOpenExistingAsync(store.Root, sessionId, null,
-                                                                   CancellationToken.None);
-        Assert.That(opened.Status, Is.EqualTo(SessionWriterOpenStatus.Opened));
         var session = new ChatSession(sessionId, restored.WorkspaceRoot, Model, null);
-        using (var writer = opened.Writer!)
-            await SessionProjectBinding.BindRestoredAsync(store.Root, session, writer, CancellationToken.None);
+        await SessionProjectBinding.BindRestoredAsync(store.Root, session, CancellationToken.None);
 
         var placement = await SessionStorePlacementStore.GetAsync(store.Root, sessionId, CancellationToken.None);
         Assert.That(placement.State, Is.EqualTo(SessionProjectAssignmentState.Project));
@@ -517,12 +536,8 @@ public class SessionStoreBusinessAuthorityTests
         // 恢复快照之后、绑定之前，后台初始化或另一进程已显式解绑：续聊不得把它覆盖回项目。
         await SessionStorePlacementStore.SetNoProjectAsync(store.Root, sessionId, CancellationToken.None);
 
-        var opened = await SessionStoreWriter.TryOpenExistingAsync(store.Root, sessionId, null,
-                                                                   CancellationToken.None);
-        Assert.That(opened.Status, Is.EqualTo(SessionWriterOpenStatus.Opened));
         var session = new ChatSession(sessionId, restored.WorkspaceRoot, Model, null);
-        using (var writer = opened.Writer!)
-            await SessionProjectBinding.BindRestoredAsync(store.Root, session, writer, CancellationToken.None);
+        await SessionProjectBinding.BindRestoredAsync(store.Root, session, CancellationToken.None);
 
         var placement = await SessionStorePlacementStore.GetAsync(store.Root, sessionId, CancellationToken.None);
         Assert.That(placement.State, Is.EqualTo(SessionProjectAssignmentState.NoProject),
@@ -530,6 +545,8 @@ public class SessionStoreBusinessAuthorityTests
         Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject),
                     "内存会话必须镜像最终的业务库归属。");
         Assert.That(session.ProjectId, Is.Null);
+        Assert.That(File.Exists(ProjectStore.FilePath(store.Root)), Is.False,
+                    "权威归属已存在时不应再创建或读取旧项目目录册。");
     }
 
     /// <summary>
@@ -578,6 +595,345 @@ public class SessionStoreBusinessAuthorityTests
                     "迁移后解绑不得追加 JSONL 归属记录。");
         Assert.That(await File.ReadAllTextAsync(logPath, CancellationToken.None), Does.Not.Contain("project-unassignment"));
     }
+
+    [Test]
+    public async Task HostUnassignment_V3Store_S7WritesPlacementWithoutLegacyArtifacts()
+    {
+        using var store     = await V3TestSessionStore.CreateAsync();
+        using var workspace = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                   workspace.Root, null,
+                                                                                   CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, sessionId, project.Id,
+                                                                CancellationToken.None);
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, project.Id,
+                                      SessionProjectAssignmentState.Project);
+        using var writer = store.CreateWriter(sessionId);
+        using var host = CreateV3Host(writer, session);
+
+        await host.UnassignProjectAsync(project.Id, CancellationToken.None);
+
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        store.AssertNoLegacyArtifacts();
+    }
+
+    [Test]
+    public async Task HostUnassignment_V3ProjectDeletionWithOpenSession_SyncsMemoryToAuthority()
+    {
+        using var store     = await V3TestSessionStore.CreateAsync();
+        using var workspace = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                   workspace.Root, null,
+                                                                                   CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, sessionId, project.Id,
+                                                                CancellationToken.None);
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, project.Id,
+                                      SessionProjectAssignmentState.Project);
+        using var writer = store.CreateWriter(sessionId);
+        using var host = CreateV3Host(writer, session);
+
+        // 删除事务先把库内归属置为无项目；打开中的宿主内存仍是原项目，随后由 gateway 调用宿主解绑同步内存。
+        var started = await SessionStoreRuntimeOrganization
+                            .BeginDeleteProjectAndUnassignAsync(runtime.Database, project.Id, project.Revision, null,
+                                                               CancellationToken.None);
+        Assert.That(started.UnassignedSessionIds, Is.EqualTo(new[] { sessionId }));
+        Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.Project));
+
+        await host.UnassignProjectAsync(project.Id, CancellationToken.None);
+
+        Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That(session.ProjectId, Is.Null);
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        await SessionStoreRuntimeOrganization.CompleteDeleteProjectAsync(runtime.Database, project.Id,
+                                                                        started.Project.Revision,
+                                                                        CancellationToken.None);
+        Assert.That((await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database,
+                                                                            CancellationToken.None)).Projects,
+                    Is.Empty);
+        store.AssertNoLegacyArtifacts();
+    }
+
+    [Test]
+    public async Task HostUnassignment_V3ConcurrentReassignmentToOtherProject_IsNotOverwritten()
+    {
+        using var store       = await V3TestSessionStore.CreateAsync();
+        using var workspace   = new TestTempDir();
+        using var workspaceB  = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var projectA = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                     workspace.Root, null,
+                                                                                     CancellationToken.None);
+        var projectB = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                     workspaceB.Root, null,
+                                                                                     CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, sessionId, projectA.Id,
+                                                                CancellationToken.None);
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, projectA.Id,
+                                      SessionProjectAssignmentState.Project);
+        using var writer = store.CreateWriter(sessionId);
+        using var host = CreateV3Host(writer, session);
+
+        // 在预检之后、条件解绑写事务开始前并发把归属改为项目 B，验证同一事务内的条件复核。
+        var fired = false;
+        var previous = SessionStoreRuntimeOrganization.BeforeWriteTransactionHook.Value;
+        SessionStoreRuntimeOrganization.BeforeWriteTransactionHook.Value = () =>
+        {
+            if (fired) return;
+            fired = true;
+            using var connection = store.OpenConnectionAsync().GetAwaiter().GetResult();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "UPDATE session_placement SET project_id = $p WHERE session_id = $sid;";
+            cmd.Parameters.AddWithValue("$p", projectB.Id);
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            cmd.ExecuteNonQuery();
+        };
+        try
+        {
+            await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                host.UnassignProjectAsync(projectA.Id, CancellationToken.None));
+        }
+        finally
+        {
+            SessionStoreRuntimeOrganization.BeforeWriteTransactionHook.Value = previous;
+        }
+
+        Assert.That(fired, Is.True, "前置：必须在写事务前触发并发改归属。");
+        var placement = await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                               CancellationToken.None);
+        Assert.That(placement.State, Is.EqualTo(SessionProjectAssignmentState.Project));
+        Assert.That(placement.ProjectId, Is.EqualTo(projectB.Id), "并发写入的项目 B 归属不得被覆盖。");
+        Assert.That(session.ProjectId, Is.EqualTo(projectA.Id), "拒绝时不得把内存归属改为 NoProject。");
+        Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.Project));
+        store.AssertNoLegacyArtifacts();
+    }
+
+    [Test]
+    public async Task HostUnassignment_V3MissingPlacementRow_WritesExplicitNoProjectAndPreventsRebinding()
+    {
+        using var store     = await V3TestSessionStore.CreateAsync();
+        using var workspace = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                   workspace.Root, null,
+                                                                                   CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.PendingInitialization));
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, project.Id,
+                                      SessionProjectAssignmentState.Project);
+        using var writer = store.CreateWriter(sessionId);
+        using var host = CreateV3Host(writer, session);
+
+        await host.UnassignProjectAsync(project.Id, CancellationToken.None);
+
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That(session.ProjectId, Is.Null);
+
+        var init = await SessionProjectInitializer.InitializeSessionsAsync(store.Root, [sessionId]);
+        Assert.That(init.Outcomes.Single().Status, Is.EqualTo(SessionProjectBindingStatus.NoProject));
+        Assert.That(init.Projects, Is.Empty, "显式无项目不得再被归属初始化重新绑定或建项。");
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        store.AssertNoLegacyArtifacts();
+    }
+
+    [Test]
+    public async Task HostUnassignment_V3AlreadyNoProject_IsIdempotentWithoutWrite()
+    {
+        using var store     = await V3TestSessionStore.CreateAsync();
+        using var workspace = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                   workspace.Root, null,
+                                                                                   CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, sessionId, null,
+                                                                CancellationToken.None);
+
+        async Task<string?> ReadWriteCountAsync()
+        {
+            await using var connection = await store.OpenConnectionAsync();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT value FROM store_meta WHERE key = 'post_cutover_write_count';";
+            return (string?)await cmd.ExecuteScalarAsync();
+        }
+
+        var countBefore = await ReadWriteCountAsync();
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, project.Id,
+                                      SessionProjectAssignmentState.Project);
+        using var writer = store.CreateWriter(sessionId);
+        using var host = CreateV3Host(writer, session);
+
+        await host.UnassignProjectAsync(project.Id, CancellationToken.None);
+
+        Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That(session.ProjectId, Is.Null);
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That(await ReadWriteCountAsync(), Is.EqualTo(countBefore), "幂等无变化不得产生新的写入计数。");
+        store.AssertNoLegacyArtifacts();
+    }
+
+    [Test]
+    public async Task PlacementStore_V2UnassignFromProjectIfCurrent_GuardsExpectedProjectAndMissingRow()
+    {
+        using var store     = new TestTempDir();
+        using var workspace = new TestTempDir();
+        using var otherWs   = new TestTempDir();
+        await CreateMigratedStoreAsync(store.Root);
+        var projectA = await CreateProjectAsync(store.Root, workspace.Root);
+        var projectB = await CreateProjectAsync(store.Root, otherWs.Root);
+
+        var matched = NewId();
+        await SessionStorePlacementStore.SetProjectAsync(store.Root, matched, projectA.Id, CancellationToken.None);
+        await SessionStorePlacementStore.UnassignFromProjectIfCurrentAsync(store.Root, matched, projectA.Id,
+                                                                          CancellationToken.None);
+        Assert.That((await SessionStorePlacementStore.GetAsync(store.Root, matched, CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+
+        var reassigned = NewId();
+        await SessionStorePlacementStore.SetProjectAsync(store.Root, reassigned, projectB.Id, CancellationToken.None);
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+            SessionStorePlacementStore.UnassignFromProjectIfCurrentAsync(store.Root, reassigned, projectA.Id,
+                                                                        CancellationToken.None));
+        Assert.That((await SessionStorePlacementStore.GetAsync(store.Root, reassigned, CancellationToken.None))
+                    .ProjectId, Is.EqualTo(projectB.Id), "v2 已改归项目 B 时不得被预期项目 A 的条件解绑覆盖。");
+
+        var missing = NewId();
+        Assert.That((await SessionStorePlacementStore.GetAsync(store.Root, missing, CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.PendingInitialization));
+        await SessionStorePlacementStore.UnassignFromProjectIfCurrentAsync(store.Root, missing, projectA.Id,
+                                                                          CancellationToken.None);
+        Assert.That((await SessionStorePlacementStore.GetAsync(store.Root, missing, CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject), "v2 缺行必须在事务内写为显式无项目。");
+
+        await SessionStorePlacementStore.UnassignFromProjectIfCurrentAsync(store.Root, matched, projectA.Id,
+                                                                          CancellationToken.None);
+        Assert.That((await SessionStorePlacementStore.GetAsync(store.Root, matched, CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject), "v2 已明确无项目时必须幂等成功。");
+    }
+
+    [Test]
+    public async Task HostUnassignment_V3Store_WriteFailure_KeepsPlacementAndMemoryState()
+    {
+        using var store     = await V3TestSessionStore.CreateAsync();
+        using var workspace = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                   workspace.Root, null,
+                                                                                   CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, sessionId, project.Id,
+                                                                CancellationToken.None);
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, project.Id,
+                                      SessionProjectAssignmentState.Project);
+        using var writer = store.CreateWriter(sessionId);
+        using var host = CreateV3Host(writer, session);
+        var previous = SessionStoreRuntimeOrganization.BeforeWriteTransactionHook.Value;
+        SessionStoreRuntimeOrganization.BeforeWriteTransactionHook.Value = () => throw new IOException("injected write failure");
+        try
+        {
+            await TestAssert.ThrowsAsync<IOException>(() =>
+                host.UnassignProjectAsync(project.Id, CancellationToken.None));
+        }
+        finally
+        {
+            SessionStoreRuntimeOrganization.BeforeWriteTransactionHook.Value = previous;
+        }
+
+        var placement = await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                               CancellationToken.None);
+        Assert.That(placement.ProjectId, Is.EqualTo(project.Id));
+        Assert.That(session.ProjectId, Is.EqualTo(project.Id));
+        Assert.That(session.ProjectAssignmentState, Is.EqualTo(SessionProjectAssignmentState.Project));
+    }
+
+    [Test]
+    public async Task HostUnassignment_V3Store_Tombstone_RefusesWriteAndKeepsPlacement()
+    {
+        using var store     = await V3TestSessionStore.CreateAsync();
+        using var workspace = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                   workspace.Root, null,
+                                                                                   CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, sessionId, project.Id,
+                                                                CancellationToken.None);
+        await using (var connection = await store.OpenConnectionAsync())
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO session_tombstone (session_id, state, requested_utc, updated_utc)
+                VALUES ($sid, 'pending', 1000, 1000);
+                """;
+            cmd.Parameters.AddWithValue("$sid", sessionId);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, project.Id,
+                                      SessionProjectAssignmentState.Project);
+        using var writer = store.CreateWriter(sessionId);
+        using var host = CreateV3Host(writer, session);
+
+        await TestAssert.ThrowsAsync<SessionContentStoreException>(() =>
+            host.UnassignProjectAsync(project.Id, CancellationToken.None));
+
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).ProjectId,
+                    Is.EqualTo(project.Id));
+        Assert.That(session.ProjectId, Is.EqualTo(project.Id));
+    }
+
+    [Test]
+    public async Task HostUnassignment_V3Store_ReadOnly_RefusesWriteAndKeepsPlacement()
+    {
+        using var store     = await V3TestSessionStore.CreateAsync();
+        using var workspace = new TestTempDir();
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, CancellationToken.None);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database,
+                                                                                   workspace.Root, null,
+                                                                                   CancellationToken.None);
+        var sessionId = await SeedV3SessionAsync(store, workspace.Root);
+        await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, sessionId, project.Id,
+                                                                CancellationToken.None);
+        var session = new ChatSession(sessionId, workspace.Root, Model, null, project.Id,
+                                      SessionProjectAssignmentState.Project);
+        var readOnlyDatabase = SessionContentDatabase.ForProductionReadOnlyS8(store.Root, runtime.StoreIdentity,
+                                                                             runtime.StoreEpoch);
+        using var readOnlyWriter = new SessionContentStoreWriter(
+            new SessionContentIncrementalStore(readOnlyDatabase), sessionId, ownsStore : true);
+        using var host = CreateV3Host(readOnlyWriter, session);
+
+        await TestAssert.ThrowsAsync<SessionContentStoreException>(() =>
+            host.UnassignProjectAsync(project.Id, CancellationToken.None));
+
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, sessionId,
+                                                                            CancellationToken.None)).ProjectId,
+                    Is.EqualTo(project.Id));
+        Assert.That(session.ProjectId, Is.EqualTo(project.Id));
+    }
+
+    private static ChatSessionHost CreateV3Host(ISessionStoreWriter writer, ChatSession session) =>
+        new(session, new ConversationContext(),
+            new AgentOptions { Model = Model.ModelId, MaxAgentSteps = 4, DefaultToolTimeoutSeconds = 30 },
+            null, new ToolRegistry([]), "system", sessionWriter : writer);
 
     [Test]
     public async Task Deletion_CleansPlacementAndOrganizationRowsInMigratedStore()
