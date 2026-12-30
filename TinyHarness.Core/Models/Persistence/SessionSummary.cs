@@ -3,20 +3,6 @@ using TinyHarness.Core.Models.Permissions;
 namespace TinyHarness.Core.Models.Persistence;
 
 /// <summary>
-///     <para>索引条目的建立状态：待建立、与来源一致、来源已变化或建立失败。</para>
-///     <para>
-///         An index entry's build state: pending, consistent with its source, source changed, or build failed.
-///     </para>
-/// </summary>
-public enum SessionIndexEntryState
-{
-    Pending,
-    Current,
-    Stale,
-    Failed
-}
-
-/// <summary>
 ///     <para>
 ///         会话列表摘要：只承载列表与会话行实际消费的轻量元数据，不携带对话正文、运行事实或可执行授权。
 ///     </para>
@@ -99,87 +85,22 @@ public sealed record SessionSummary
 }
 
 /// <summary>
-///     <para>索引行状态：摘要或失败标记加上来源标记、归档投影与错误说明，供后台对账比较。</para>
+///     <para>会话列表的一条轻量条目：摘要或该条目的失败原因；供列表读取与行投影复用。</para>
 ///     <para>
-///         An index row state: the summary or failure marker plus source markers, the archived projection, and an
-///         error note for background reconciliation.
+///         One lightweight session-list entry carrying either a summary or the entry's failure reason, shared by
+///         list reads and row projections.
 ///     </para>
 /// </summary>
-public sealed record SessionIndexRow
-{
-    public string Id { get; init; } = string.Empty;
-
-    public SessionIndexEntryState State { get; init; }
-
-    public SessionSummary? Summary { get; init; }
-
-    /// <summary>
-    ///     <para>建立摘要时观察到的日志长度；只是失效线索，不是完整性证明。</para>
-    ///     <para>The log length observed when the summary was built; a staleness hint, never integrity proof.</para>
-    /// </summary>
-    public long SourceLength { get; init; }
-
-    /// <summary>
-    ///     <para>建立摘要时观察到的日志修改时间；同样只是失效线索。</para>
-    ///     <para>The log modification time observed when the summary was built; equally just a staleness hint.</para>
-    /// </summary>
-    public DateTimeOffset? SourceModifiedUtc { get; init; }
-
-    /// <summary>
-    ///     <para>归档投影：true/false 来自归档来源，null 表示来源不可读或尚未建立，不以 false 冒充。</para>
-    ///     <para>
-    ///         The archived projection: true/false come from the archive source, null means unreadable or not built
-    ///         yet, never faked as false.
-    ///     </para>
-    /// </summary>
-    public bool? Archived { get; init; }
-
-    /// <summary>
-    ///     <para>建立失败时不含凭据的原因；条目健康时为 null。</para>
-    ///     <para>The credential-free failure reason; null while the entry is healthy.</para>
-    /// </summary>
-    public string? Error { get; init; }
-}
-
-/// <summary>
-///     <para>摘要查询：排序固定为活动时间降序加 ID 次键，归档与项目可选过滤，按游标有界返回。</para>
-///     <para>
-///         A summary query: fixed ordering by activity time descending with an id tie-break, optional archive and
-///         project filters, bounded return behind a cursor.
-///     </para>
-/// </summary>
-public sealed record SessionSummaryQuery
-{
-    /// <summary>
-    ///     <para>本页最大条数；必须为正。</para>
-    ///     <para>The page's maximum item count; strictly positive.</para>
-    /// </summary>
-    public int Limit { get; init; } = 200;
-
-    /// <summary>
-    ///     <para>续页游标的活动时间部分；null 从头开始。</para>
-    ///     <para>The continuation cursor's activity-time part; null starts from the head.</para>
-    /// </summary>
-    public long? AfterLastActivityUtcMs { get; init; }
-
-    /// <summary>
-    ///     <para>续页游标的 ID 部分；与活动时间一起构成稳定次键。</para>
-    ///     <para>The continuation cursor's id part; together with the activity time it forms the stable tie-break.</para>
-    /// </summary>
-    public string? AfterId { get; init; }
-
-    /// <summary>
-    ///     <para>按项目过滤；null 表示不过滤。</para>
-    ///     <para>The project filter; null disables it.</para>
-    /// </summary>
-    public string? ProjectId { get; init; }
-
-    /// <summary>
-    ///     <para>按归档投影过滤；null 表示不过滤，false 同时包含未知状态。</para>
-    ///     <para>
-    ///         The archive-projection filter; null disables it, and false includes unknown states so unknown entries
-    ///         are not hidden from the default view.
-    ///     </para>
-    /// </summary>
-    public bool? Archived { get; init; }
-}
+/// <param name="Id">
+///     <para>会话 ID（小写十六进制）。</para>
+///     <para>The session id (lowercase hexadecimal).</para>
+/// </param>
+/// <param name="Summary">
+///     <para>读取成功时的会话摘要；失败时为 null。</para>
+///     <para>The session summary on success; null on failure.</para>
+/// </param>
+/// <param name="Error">
+///     <para>失败时不含凭据的原因；成功时为 null。</para>
+///     <para>The credential-free failure reason; null on success.</para>
+/// </param>
+public sealed record SessionListScanEntry(string Id, SessionSummary? Summary, string? Error);

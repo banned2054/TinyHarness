@@ -374,8 +374,8 @@ internal static class SessionStoreRuntime
         {
             if (name.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ||
                 name.EndsWith(".images", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals(SessionIndexStore.DatabaseFileName, StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith(SessionIndexStore.DatabaseFileName + "-", StringComparison.OrdinalIgnoreCase))
+                name.Equals(SessionStorePaths.LegacyIndexDatabaseFileName, StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith(SessionStorePaths.LegacyIndexDatabaseFileName + "-", StringComparison.OrdinalIgnoreCase))
                 return true;
 
             foreach (var jsonName in RecognizedLegacyJsonNames)

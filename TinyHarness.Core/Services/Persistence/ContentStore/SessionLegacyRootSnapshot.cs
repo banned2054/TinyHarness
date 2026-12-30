@@ -100,9 +100,9 @@ internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, str
         return key.Equals(SessionStoreDatabase.DatabaseFileName + "-wal", StringComparison.OrdinalIgnoreCase)     ||
                key.Equals(SessionStoreDatabase.DatabaseFileName + "-shm", StringComparison.OrdinalIgnoreCase)     ||
                key.Equals(SessionStoreDatabase.DatabaseFileName + "-journal", StringComparison.OrdinalIgnoreCase) ||
-               key.Equals(SessionIndexStore.DatabaseFileName + "-wal", StringComparison.OrdinalIgnoreCase)        ||
-               key.Equals(SessionIndexStore.DatabaseFileName + "-shm", StringComparison.OrdinalIgnoreCase)        ||
-               key.Equals(SessionIndexStore.DatabaseFileName + "-journal", StringComparison.OrdinalIgnoreCase)    ||
+               key.Equals(SessionStorePaths.LegacyIndexDatabaseFileName + "-wal", StringComparison.OrdinalIgnoreCase)        ||
+               key.Equals(SessionStorePaths.LegacyIndexDatabaseFileName + "-shm", StringComparison.OrdinalIgnoreCase)        ||
+               key.Equals(SessionStorePaths.LegacyIndexDatabaseFileName + "-journal", StringComparison.OrdinalIgnoreCase)    ||
                key.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
     }
 

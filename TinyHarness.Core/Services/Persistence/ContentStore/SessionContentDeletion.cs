@@ -382,7 +382,7 @@ internal static class SessionContentDeletion
 
     private static async Task DeleteIndexResidueIfPresentAsync(string root, string sessionId, CancellationToken token)
     {
-        var indexPath = Resolve(root, SessionIndexStore.DatabaseFileName);
+        var indexPath = Resolve(root, SessionStorePaths.LegacyIndexDatabaseFileName);
         if (!File.Exists(indexPath)) return;
         SessionLegacyRootSnapshot.CheckPath(indexPath);
 

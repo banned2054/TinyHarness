@@ -261,7 +261,7 @@ internal static class SessionContentAccess
         if (access.IndexDisabled)
             throw new SessionContentStoreException(
                 Error.ReadOnly,
-                $"Standalone {SessionIndexStore.DatabaseFileName} is disabled in isolated {access.State}; query session table directly.");
+                $"Standalone {SessionStorePaths.LegacyIndexDatabaseFileName} is disabled in isolated {access.State}; query session table directly.");
     }
 
     /// <summary>

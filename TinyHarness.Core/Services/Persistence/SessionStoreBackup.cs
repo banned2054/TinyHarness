@@ -1174,7 +1174,7 @@ public static class SessionStoreBackup
     /// </summary>
     private static void DeleteDerivedIndexFiles(string storePath)
     {
-        var indexPath = Path.Combine(storePath, SessionIndexStore.DatabaseFileName);
+        var indexPath = Path.Combine(storePath, SessionStorePaths.LegacyIndexDatabaseFileName);
         TryDeleteSiblingFiles(indexPath, indexPath + "-wal", indexPath + "-shm");
     }
 

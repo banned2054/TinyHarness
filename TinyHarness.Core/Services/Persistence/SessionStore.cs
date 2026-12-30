@@ -35,6 +35,15 @@ public static class SessionStorePaths
     public const string DirectoryOverrideVariable = "TINYHARNESS_SESSION_STORE_DIR";
 
     /// <summary>
+    ///     <para>已退役的独立列表索引数据库文件名；仅用于旧文件识别、残留清理与防复活保护，不再创建。</para>
+    ///     <para>
+    ///         Retired standalone list-index database file name; used only for legacy-file detection, residue cleanup,
+    ///         and anti-resurrection protection, never created.
+    ///     </para>
+    /// </summary>
+    public const string LegacyIndexDatabaseFileName = "session-index.db";
+
+    /// <summary>
     ///     <para>按环境覆盖与平台约定选择默认会话存储目录。</para>
     ///     <para>
     ///         Selects the default session-store directory
