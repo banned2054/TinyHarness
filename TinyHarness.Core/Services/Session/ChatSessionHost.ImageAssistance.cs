@@ -38,7 +38,7 @@ public sealed partial class ChatSessionHost
         var active = isAmendment ? Volatile.Read(ref _activeControl) : null;
         if (active?.ImageAvailability is { } availability) return availability;
         if (isAmendment) return new(ImageInputRoute.Unavailable, "No active run can accept image amendments.");
-        if (_sessionWriter is not SessionStoreWriter and not IIncrementalSessionStoreWriter)
+        if (_sessionWriter is not IIncrementalSessionStoreWriter)
             return new(ImageInputRoute.Unavailable, "Image input requires a persistent session.");
         if (SupportsImageInput) return new(ImageInputRoute.Native, "Images are read by the current model.");
         return ResolveImageAssistance(Volatile.Read(ref _imageAssistance), out _);
@@ -146,7 +146,7 @@ public sealed partial class ChatSessionHost
         SessionRun run, SessionRunControl control, RunBudget budget, RunEventCorrelator? events,
         Func<string, bool>? containsRelatedCredential)
     {
-        if (binding is null || _sessionWriter is not (SessionStoreWriter or IIncrementalSessionStoreWriter))
+        if (binding is null || _sessionWriter is not IIncrementalSessionStoreWriter)
             return null;
 
         var (profile, model, key, route, timeouts, credentials, confirm, registerScopedSecret) = binding;
@@ -177,7 +177,6 @@ public sealed partial class ChatSessionHost
             if (BeforeImageReadForTests is { } beforeRead) await beforeRead(image, token).ConfigureAwait(false);
             return _sessionWriter switch
             {
-                SessionStoreWriter legacyWriter => await legacyWriter.ReadImageAsync(image, token).ConfigureAwait(false),
                 IIncrementalSessionStoreWriter incWriter => await incWriter.ReadImageAsync(image, token).ConfigureAwait(false),
                 _ => throw new InvalidOperationException("Image input requires a persistent session.")
             };
@@ -185,14 +184,9 @@ public sealed partial class ChatSessionHost
 
         async Task SaveAsync(SessionImageObservation observation, bool notify, CancellationToken token)
         {
-            if (_sessionWriter is SessionStoreWriter legacyWriter)
-            {
-                await legacyWriter.CommitControlAsync(Session, CompleteContextSnapshot(), [observation.ToRecord()], token)
-                                  .ConfigureAwait(false);
-            }
             // 派发前已持久化 Unknown。超时或取消时只更新上下文并通知，避免重复提交同一状态。
-            else if (_sessionWriter is IIncrementalSessionStoreWriter incWriter &&
-                     !(notify && observation.Status == ImageObservationStatus.Unknown))
+            if (_sessionWriter is IIncrementalSessionStoreWriter incWriter &&
+                !(notify && observation.Status == ImageObservationStatus.Unknown))
             {
                 await incWriter.CommitHostMcpObservationAsync(
                     run.Id, RunMcpImageObservation.ToContentObservationFact(observation), token)
@@ -224,7 +218,6 @@ public sealed partial class ChatSessionHost
             if (BeforeImageReadForTests is { } beforeRead) await beforeRead(selected.Attachment, token).ConfigureAwait(false);
             return _sessionWriter switch
             {
-                SessionStoreWriter legacyWriter => await legacyWriter.ReadImageAsync(selected.Attachment, token).ConfigureAwait(false),
                 IIncrementalSessionStoreWriter incWriter => await incWriter.ReadImageAsync(selected.Attachment, token).ConfigureAwait(false),
                 _ => throw new InvalidOperationException("Image input requires a persistent session.")
             };
@@ -256,11 +249,7 @@ public sealed partial class ChatSessionHost
         async Task SaveAsync(SessionImageObservation observation, bool notify, CancellationToken token)
         {
             // 工具状态由执行检查点和终态日志维护，此处只追加观察，避免回写旧快照。
-            if (_sessionWriter is SessionStoreWriter legacyWriter)
-            {
-                await legacyWriter.AppendRecordsAsync([observation.ToRecord()], token).ConfigureAwait(false);
-            }
-            else if (_sessionWriter is IIncrementalSessionStoreWriter incWriter)
+            if (_sessionWriter is IIncrementalSessionStoreWriter incWriter)
             {
                 await incWriter.CommitHostMcpObservationAsync(
                     run.Id, RunMcpImageObservation.ToContentObservationFact(observation), token)

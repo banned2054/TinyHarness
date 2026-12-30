@@ -57,6 +57,7 @@ internal sealed class SessionContentLockedWriter : IIncrementalSessionStoreWrite
     public string SessionId { get; }
     public string SnapshotPath => _inner.SnapshotPath;
     public string StoreDirectory => _inner.StoreDirectory;
+    internal SessionContentDatabase Database => ((SessionContentStoreWriter)_inner).Database;
     public long CommitSequence => _inner.CommitSequence;
     public int PersistedModelSelectionCount => _inner.PersistedModelSelectionCount;
 

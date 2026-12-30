@@ -547,39 +547,33 @@ public class SessionCommandTests
     }
 
     [Test]
-    public async Task RestoredBindingUsesOriginalWriterAndKeepsBoundIdWithoutCatalog()
+    public async Task RestoredBindingUsesV3PlacementAndKeepsBoundIdWithoutLegacyCatalog()
     {
         using var fixture = new SessionCliFixture();
-        var identity =
-            new SessionModelIdentity("test-model", "https://example.invalid/v1", ChatApiKind.ChatCompletions);
-        var session = new ChatSession(Guid.NewGuid().ToString("N"), fixture.Workspace, identity);
-        var context = new ConversationContext(new ContextOptions());
-        context.Append(ChatMessage.System("sys"));
-        using (var writer = new SessionStoreWriter(fixture.StoreDirectory, session.Id))
-        {
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
+        var stored = await CommitStoredSessionAsync(fixture.StoreDirectory, "q", "a", fixture.Workspace);
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(fixture.StoreDirectory, CancellationToken.None);
 
-        using (var writer =
-               await SessionStoreWriter.OpenExistingAsync(fixture.StoreDirectory, session.Id, null,
-                                                          CancellationToken.None))
-        {
-            var restored = SessionResume.Restore(writer.LoadedSnapshot!, fixture.Workspace,
-                                                 "sys", new ContextOptions());
-            await SessionProjectBinding.BindRestoredAsync(fixture.StoreDirectory, restored.Session, writer,
-                                                          CancellationToken.None);
-            var sequence = writer.CommitSequence;
-            Assert.That(restored.Session.ProjectId, Is.Not.Null);
-            await File.WriteAllTextAsync(ProjectStore.FilePath(fixture.StoreDirectory), "damaged");
-            await SessionProjectBinding.BindRestoredAsync(fixture.StoreDirectory, restored.Session, writer,
-                                                          CancellationToken.None);
-            Assert.That(writer.CommitSequence, Is.EqualTo(sequence));
-            await writer.CommitAsync(restored.Session, restored.Context, CancellationToken.None);
-        }
+        var restored = SessionResume.Restore(stored, fixture.Workspace, "sys", new ContextOptions());
+        await SessionStoreRuntimeOrganization.BindRestoredAsync(runtime.Database, restored.Session,
+                                                                CancellationToken.None);
+        var boundId = restored.Session.ProjectId;
+        Assert.That(boundId, Is.Not.Null);
 
-        var saved = await SessionStoreReader.ReadAsync(fixture.StoreDirectory, session.Id, CancellationToken.None);
-        Assert.That(saved!.ProjectId, Is.Not.Null);
-        Assert.That(saved.WorkspaceRoot, Is.EqualTo(fixture.Workspace));
+        await File.WriteAllTextAsync(ProjectStore.FilePath(fixture.StoreDirectory), "damaged");
+        var reRestored = SessionResume.Restore(stored, fixture.Workspace, "sys", new ContextOptions());
+        await SessionStoreRuntimeOrganization.BindRestoredAsync(runtime.Database, reRestored.Session,
+                                                                CancellationToken.None);
+
+        Assert.That(reRestored.Session.ProjectId, Is.EqualTo(boundId));
+        Assert.That((await SessionStoreRuntimeOrganization.GetPlacementAsync(runtime.Database, stored.Id,
+                                                                            CancellationToken.None)).ProjectId,
+                    Is.EqualTo(boundId));
+        await using var connection = await runtime.Database.OpenVerifiedV3ConnectionAsync(CancellationToken.None);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM project;";
+        Assert.That(Convert.ToInt32(await command.ExecuteScalarAsync(CancellationToken.None)), Is.EqualTo(1));
+        Assert.That(File.Exists(Path.Combine(fixture.StoreDirectory, stored.Id + SessionStoreWriter.LogFileSuffix)),
+                    Is.False);
     }
 
     private static CliOptions Options(string subcommand, string? primary = null) => new()

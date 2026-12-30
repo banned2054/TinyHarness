@@ -1,7 +1,6 @@
-using System.Text.Json;
 using TinyHarness.Core.Models.Persistence;
-using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Core.Services.Session;
 
@@ -9,13 +8,17 @@ public sealed partial class ChatSessionHost
 {
     /// <summary>
     ///     <para>
-    ///         可靠解除项目归属后把内存会话转为无项目；迁移完成后归属只写业务库，不再追加 JSONL 归属记录。
-    ///         不改动执行目录、历史或运行权限。
+    ///         可靠解除项目归属后把内存会话转为无项目；归属只写业务库，不追加 JSONL 归属记录，也不同步独立索引。
+    ///         在同一写事务内复核权威归属与存储状态：仅当仍属预期项目或缺行时写入显式无项目，已批量解绑时幂等成功，
+    ///         并发改归其他项目则拒绝且不改动归属与内存；不改动执行目录、历史或运行权限。
     ///     </para>
     ///     <para>
-    ///         Durably removes project ownership and then changes the in-memory session to no-project; after migration the
-    ///         ownership lives only in the business database and no JSONL ownership record is appended. The workspace
-    ///         root, history, and execution permissions are unchanged.
+    ///         Durably removes project ownership and then changes the in-memory session to no-project; ownership is
+    ///         written only to the business database, with no JSONL ownership record or standalone index sync. Placement and
+    ///         store state are checked inside the same write transaction: explicit no-project is written only when the session
+    ///         is still assigned to the expected project or unplaced, an already-unassigned session succeeds idempotently, and
+    ///         a concurrent reassignment to another project is refused without changing stored or in-memory ownership. The
+    ///         workspace root, history, and execution permissions are unchanged.
     ///     </para>
     /// </summary>
     /// <param name="projectId">
@@ -37,29 +40,29 @@ public sealed partial class ChatSessionHost
         if (_sessionWriter is null)
             throw new InvalidOperationException($"Session '{Session.Id}' has no persistent journal writer.");
 
-        var storeDirectory = _sessionWriter.StoreDirectory;
-        // 迁移完成后归属以业务库为准：writer 会拒绝旧的归属记录，运行中宿主必须直接改写业务库归属行，
-        // 否则项目删除会卡在"标记已写、解绑失败"。业务库写入失败时内存归属保持不变。
-        if (await SessionStoreAuthority.IsMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false))
+        // v3 与 v2 均在同一写事务内按预期项目条件解绑；事务成功后才同步内存。
+        // Both v3 and v2 conditionally unassign in one write transaction and update memory only after commit.
+        var v3Database = _sessionWriter switch
         {
-            await SessionStorePlacementStore.SetNoProjectAsync(storeDirectory, Session.Id, cancellationToken)
-                                            .ConfigureAwait(false);
-            Session.UnassignProject(projectId);
-            await SessionPlacementOverlay.SyncIndexQuietlyAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
-            return;
+            SessionContentStoreWriter v3Writer => v3Writer.Database,
+            SessionContentLockedWriter v3LockedWriter => v3LockedWriter.Database,
+            _ => null
+        };
+        if (v3Database is not null)
+        {
+            await SessionStoreRuntimeOrganization
+                 .UnassignFromProjectIfCurrentAsync(v3Database, Session.Id, projectId, cancellationToken)
+                 .ConfigureAwait(false);
+        }
+        else
+        {
+            var storeDirectory = _sessionWriter.StoreDirectory;
+            await SessionStoreAuthority.RequireMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
+            await SessionStorePlacementStore
+                 .UnassignFromProjectIfCurrentAsync(storeDirectory, Session.Id, projectId, cancellationToken)
+                 .ConfigureAwait(false);
         }
 
-        await _sessionWriter.AppendRecordsAsync(
-                                                [
-                                                    new SessionLogRecord(string.Empty, "project-unassignment",
-                                                                         JsonSerializer.SerializeToElement(
-                                                                          new SessionLogProjectUnassignment(
-                                                                           SessionLogProjectUnassignment
-                                                                              .SchemaName, projectId),
-                                                                          SessionLogJsonContext.Default
-                                                                             .SessionLogProjectUnassignment))
-                                                ],
-                                                cancellationToken).ConfigureAwait(false);
         Session.UnassignProject(projectId);
     }
 }

@@ -408,9 +408,9 @@ public class ChatSessionTests
         using var    dir    = await V3TestSessionStore.CreateAsync();
         const string secret = "sk-test-secret-value";
         var          client = new FakeChatClient();
-        client.Enqueue(FakeChatClient.ToolCall("slow", "{}"));
+        client.Enqueue(FakeChatClient.ToolCall("slow", $"{{\"token\":\"{secret}\"}}"));
         client.Enqueue(FakeChatClient.Text("done"));
-        var tool = new FakeTool("slow", summary : $"patch({secret})");
+        var tool = new FakeTool("slow", summary : $"patch({secret})") { ResultContent = secret };
         var host = new ChatSessionHost(ws.Root,
                                        new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                                 ChatApiKind.ChatCompletions),
@@ -430,13 +430,19 @@ public class ChatSessionTests
 
         var snapshot = await dir.ReadAsync(host.Session.Id, CancellationToken.None);
         var stored   = TestAssert.Single(snapshot!.Turns.Single().Runs.Single().ToolCalls!);
-        // 本地执行事实与协议历史都保留原文。
-        Assert.That(stored.Summary, Is.EqualTo($"patch({secret})"));
+        // 执行记录摘要按设计契约脱敏，但工具参数、结果和协议消息保留原文。
+        Assert.That(stored.Summary, Is.EqualTo("patch([REDACTED])"));
         Assert.That(Enum.Parse<ToolCallExecutionState>(stored.State),
                     Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
         Assert.That(snapshot.Turns.Single().Runs.Single().NeedsInspection, Is.False);
         TestAssert.Contains(secret, snapshot.Conversation!.Messages.Single(m => m.Role == "User").Content,
                             StringComparison.Ordinal);
+        TestAssert.Contains(secret,
+                            snapshot.Conversation.Messages.SelectMany(m => m.ToolCalls ?? [])
+                                   .Single().Arguments,
+                            StringComparison.Ordinal);
+        Assert.That(snapshot.Conversation.Messages.Single(m => m.Role == "Tool").Content,
+                    Is.EqualTo($"{secret}#1"));
 
         host.Dispose();
         using var reopened = await dir.ResumeAsync(host.Session.Id);

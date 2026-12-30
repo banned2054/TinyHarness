@@ -55,7 +55,7 @@ public sealed partial class ChatSessionHost
         var control = Volatile.Read(ref _activeControl)
                    ?? throw new InvalidOperationException("No active run; submit a new turn.");
         var amendmentId = Guid.NewGuid().ToString("N");
-        var supportsImages = _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter;
+        var supportsImages = _sessionWriter is IIncrementalSessionStoreWriter;
         SessionImageInputFact? imageInput = null;
         if (images is not null)
         {
@@ -90,14 +90,9 @@ public sealed partial class ChatSessionHost
                     if (images is not null && imageInput is not null)
                     {
                         EnsureImageInputIsNew(images.Input.Id);
-                        newOriginals = _sessionWriter switch
-                        {
-                            SessionStoreWriter legacyImageWriter =>
-                                await legacyImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
-                            IIncrementalSessionStoreWriter incrementalImageWriter =>
-                                await incrementalImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
-                            _ => throw new InvalidOperationException("The active run cannot accept images.")
-                        };
+                        newOriginals = _sessionWriter is IIncrementalSessionStoreWriter incrementalImageWriter
+                            ? await incrementalImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false)
+                            : throw new InvalidOperationException("The active run cannot accept images.");
                         records.Add(imageInput.ToRecord());
                     }
                     records.Add(AmendmentRecord(amendment));
@@ -107,9 +102,7 @@ public sealed partial class ChatSessionHost
                 }
                 catch (Exception ex) when (supportsImages && newOriginals.Count > 0)
                 {
-                    if (_sessionWriter is SessionStoreWriter legacyImageWriter)
-                        await legacyImageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
-                    else if (_sessionWriter is IIncrementalSessionStoreWriter incrementalImageWriter)
+                    if (_sessionWriter is IIncrementalSessionStoreWriter incrementalImageWriter)
                         await incrementalImageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
                     throw;
                 }
@@ -124,7 +117,7 @@ public sealed partial class ChatSessionHost
 
     private SessionRunControl CreateRunControl(SessionRun run, CancellationToken cancellationToken) =>
         new(run, ApplyAmendmentAsync, cancellationToken,
-            deferAmendmentHistory : _sessionWriter is (SessionStoreWriter or IIncrementalSessionStoreWriter) && _recorderFactory is null,
+            deferAmendmentHistory : _sessionWriter is IIncrementalSessionStoreWriter && _recorderFactory is null,
             persistenceFailure : GetRunPersistenceFailure);
 
     private string? GetRunPersistenceFailure()

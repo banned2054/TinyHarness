@@ -124,6 +124,54 @@ public static class SessionStorePlacementStore
     }
 
     /// <summary>
+    ///     <para>
+    ///         业务库同一立即写事务内的条件解绑：当前归属等于预期项目或缺行时写入显式无项目，已是明确无项目则幂等成功；
+    ///         若已改归其他项目则抛 <see cref="InvalidOperationException" />，不覆盖新归属。
+    ///     </para>
+    ///     <para>
+    ///         Conditional unassignment in one immediate business-database write transaction: writes explicit no-project when the
+    ///         current placement equals the expected project or is missing, succeeds idempotently when already no-project, and throws
+    ///         <see cref="InvalidOperationException" /> without overwriting when reassigned to another project.
+    ///     </para>
+    /// </summary>
+    public static async Task UnassignFromProjectIfCurrentAsync(
+        string storeDirectory, string sessionId, string expectedProjectId, CancellationToken cancellationToken)
+    {
+        ValidateSessionId(sessionId);
+        ValidateProjectId(expectedProjectId);
+        await using var connection = await SessionStoreBusinessConnection.OpenVerifiedAsync(storeDirectory,
+                                                                  cancellationToken).ConfigureAwait(false);
+        await using var transaction = connection.BeginTransaction(IsolationLevel.Serializable, false);
+        var current = await GetCoreAsync(connection, transaction, sessionId, cancellationToken).ConfigureAwait(false);
+        if (current.State == SessionProjectAssignmentState.NoProject)
+        {
+            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (current.State == SessionProjectAssignmentState.Project && current.ProjectId != expectedProjectId)
+        {
+            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            throw new InvalidOperationException(
+                                                $"Session '{sessionId}' is now assigned to a different project; its placement was not overwritten.");
+        }
+
+        var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO session_placement (session_id, project_id, updated_utc)
+            VALUES ($session_id, NULL, $updated_utc)
+            ON CONFLICT(session_id) DO UPDATE SET
+                project_id  = excluded.project_id,
+                updated_utc = excluded.updated_utc;
+            """;
+        command.Parameters.AddWithValue("$session_id", sessionId);
+        command.Parameters.AddWithValue("$updated_utc", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
     ///     <para>把仍归属于指定项目的会话显式改为无项目；返回处理的会话数，用于项目删除解绑。</para>
     ///     <para>Explicitly turns sessions still assigned to the project into no-project; returns the affected count for project-deletion unassignment.</para>
     /// </summary>

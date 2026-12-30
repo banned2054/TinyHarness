@@ -468,6 +468,61 @@ internal static class SessionStoreRuntimeOrganization
     }
 
     /// <summary>
+    ///     <para>
+    ///         仅在当前归属仍为预期项目或缺行时原子写入显式无项目：已是明确无项目则幂等成功，已改归其他项目则抛
+    ///         <see cref="InvalidOperationException" /> 且不改动归属。写事务内复核墓碑并保留 S7、只读与生产写入记录门控。
+    ///     </para>
+    ///     <para>
+    ///         Atomically writes explicit no-project only when the current placement is still the expected project or missing;
+    ///         idempotent when already no-project, and throws <see cref="InvalidOperationException" /> without modifying the row
+    ///         when concurrently reassigned to another project. Re-checks tombstones in the write transaction and retains S7,
+    ///         read-only, and production-write recording gates.
+    ///     </para>
+    /// </summary>
+    internal static async Task UnassignFromProjectIfCurrentAsync(
+        SessionContentDatabase database, string sessionId, string expectedProjectId,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(database);
+        SessionStorePlacementStore.ValidateSessionId(sessionId);
+        SessionStorePlacementStore.ValidateProjectId(expectedProjectId);
+        var normalized = sessionId.ToLowerInvariant();
+
+        await database.EnsureProductionWritableAsync(cancellationToken, normalized).ConfigureAwait(false);
+        BeforeWriteTransactionHook.Value?.Invoke();
+        await using var connection = await database.OpenExistingV3Async(cancellationToken).ConfigureAwait(false);
+        using var tx = database.BeginVerifiedV3WriteTransaction(connection, cancellationToken : cancellationToken);
+        EnsureSessionNotTombstonedInTransaction(connection, tx, normalized);
+        var current = await SessionStorePlacementStore
+                             .GetCoreAsync(connection, tx, normalized, cancellationToken).ConfigureAwait(false);
+        if (current.State == SessionProjectAssignmentState.NoProject)
+        {
+            tx.Rollback();
+            return;
+        }
+
+        if (current.State == SessionProjectAssignmentState.Project && current.ProjectId != expectedProjectId)
+        {
+            tx.Rollback();
+            throw new InvalidOperationException(
+                                                $"Session '{normalized}' is now assigned to a different project; its placement was not overwritten.");
+        }
+
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO session_placement (session_id, project_id, updated_utc)
+            VALUES ($session_id, NULL, $updated_utc)
+            ON CONFLICT(session_id) DO UPDATE SET project_id = NULL, updated_utc = excluded.updated_utc;
+            """;
+        cmd.Parameters.AddWithValue("$session_id", normalized);
+        cmd.Parameters.AddWithValue("$updated_utc", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        database.RecordProductionWriteInTransaction(connection, tx);
+        tx.Commit();
+    }
+
+    /// <summary>
     ///     <para>读取单个会话在 v3 权威库中的项目归属状态（S7/S8 只读）。</para>
     ///     <para>Reads a single session's project placement from the authoritative v3 store (S7/S8 read-only).</para>
     /// </summary>

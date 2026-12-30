@@ -563,7 +563,7 @@ public sealed partial class ChatSessionHost : IDisposable
         RestoreUndispatchedImageExclusions();
         var turnId = NewId();
         var run = new SessionRun(NewId(), Session.Id, turnId, modelSelection: Session.ModelSelection);
-        var initialProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter
+        var initialProjection = SupportsImageInput && _sessionWriter is IIncrementalSessionStoreWriter
             ? CreateImageProjection(_sessionWriter, run.ModelSelection!.ContinuationEpoch)
             : null;
         var assistance = Volatile.Read(ref _imageAssistance);
@@ -575,13 +575,13 @@ public sealed partial class ChatSessionHost : IDisposable
         IReadOnlyList<Guid> newOriginals = [];
         try
         {
-            if (initialProjection is null && _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter)
+            if (initialProjection is null && _sessionWriter is IIncrementalSessionStoreWriter)
                 imageAvailability = ResolveImageAssistance(assistance, out visionTarget);
             if (images is not null)
             {
                 if (!imageAvailability.IsAvailable)
                     throw new InvalidOperationException(imageAvailability.Message);
-                if (_sessionWriter is not SessionStoreWriter and not IIncrementalSessionStoreWriter)
+                if (_sessionWriter is not IIncrementalSessionStoreWriter incrementalImageWriter)
                     throw new InvalidOperationException("图片输入需要持久化会话。");
                 EnsureImageInputIsNew(images.Input.Id);
                 imageInput = new SessionImageInputFact(SessionImageInputFact.SchemaName, turnId, null,
@@ -594,14 +594,8 @@ public sealed partial class ChatSessionHost : IDisposable
                                                     ComposeRunTools(run, null).Values.Select(tool => tool.Definition).ToArray(),
                                                     AgentLoop.BuildPermissionNotice(_permissions, RecordedApprovalMode()));
                 }
-                newOriginals = _sessionWriter switch
-                {
-                    SessionStoreWriter legacyImageWriter =>
-                        await legacyImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
-                    IIncrementalSessionStoreWriter incrementalImageWriter =>
-                        await incrementalImageWriter.SaveImagesAsync(images, cancellationToken).ConfigureAwait(false),
-                    _ => throw new InvalidOperationException("图片输入需要持久化会话。")
-                };
+                newOriginals = await incrementalImageWriter.SaveImagesAsync(images, cancellationToken)
+                                                           .ConfigureAwait(false);
             }
         }
         catch
@@ -670,12 +664,7 @@ public sealed partial class ChatSessionHost : IDisposable
         catch (Exception ex) when (imageInput is not null && !initialCommitConfirmed)
         {
             lock (_runLifecycleGate) Session.RemoveUncommittedTurn(turn);
-            if (_sessionWriter is SessionStoreWriter imageWriter)
-            {
-                if (!imageWriter.IsHealthy) PersistenceWarning = ex.Message;
-                await imageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
-            }
-            else if (_sessionWriter is IIncrementalSessionStoreWriter incrementalImageWriter)
+            if (_sessionWriter is IIncrementalSessionStoreWriter incrementalImageWriter)
             {
                 if (!incrementalImageWriter.IsHealthy) PersistenceWarning = ex.Message;
                 await incrementalImageWriter.RollbackNewImagesAsync(newOriginals, ex).ConfigureAwait(false);
@@ -851,7 +840,6 @@ public sealed partial class ChatSessionHost : IDisposable
                 await beforeRead(image, cancellationToken).ConfigureAwait(false);
             return writer switch
             {
-                SessionStoreWriter legacyWriter => await legacyWriter.ReadImageAsync(image, cancellationToken).ConfigureAwait(false),
                 IIncrementalSessionStoreWriter incWriter => await incWriter.ReadImageAsync(image, cancellationToken).ConfigureAwait(false),
                 _ => throw new InvalidOperationException("Image input requires a persistent session.")
             };
@@ -891,34 +879,7 @@ public sealed partial class ChatSessionHost : IDisposable
         try
         {
             var acknowledgedUtc = DateTimeOffset.UtcNow;
-            if (_sessionWriter is SessionStoreWriter legacyWriter)
-            {
-                if (!legacyWriter.IsHealthy)
-                {
-                    PersistenceWarning = legacyWriter.WriteFailure ??
-                                         "The session journal is poisoned after an earlier write failure.";
-                    throw new InvalidOperationException(
-                        "Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.");
-                }
-
-                try
-                {
-                    await legacyWriter.CommitSessionStateWithPendingOverrideAsync(
-                        Session, _context, pendingInspectionReason : null,
-                        pendingInspectionAcknowledgedUtc : acknowledgedUtc, CancellationToken.None).ConfigureAwait(false);
-                    PersistenceWarning = null;
-                }
-                catch (Exception ex)
-                {
-                    PersistenceWarning = ex.Message;
-                    throw new InvalidOperationException(
-                        "Inspection acknowledgement was not reliably saved; non-read-only actions remain blocked.", ex);
-                }
-
-                Session.InspectionAcknowledgedUtc = acknowledgedUtc;
-                Session.PendingInspectionReason   = null;
-            }
-            else if (_sessionWriter is IIncrementalSessionStoreWriter incrementalWriter)
+            if (_sessionWriter is IIncrementalSessionStoreWriter incrementalWriter)
             {
                 if (!incrementalWriter.IsHealthy)
                 {
@@ -1021,24 +982,15 @@ public sealed partial class ChatSessionHost : IDisposable
             return;
         }
 
-        // 旧 JSONL 与自定义写入端路径：通过只读叠加视图或隔离待写投影提交，await 期间不修改活动 SessionRun 或 Session；
+        // 自定义写入端路径：通过隔离待写投影提交，await 期间不修改活动 SessionRun 或 Session；
         // 仅在提交确认返回后才将本轮增量按声明顺序应用到活动 SessionRun。
         var safeContext    = CompleteContextSnapshot();
         var pendingOverlay = run.CreatePendingExecutionOverlay(delta.RoundRecords, delta.RoundStartOrder);
         try
         {
-            if (_sessionWriter is SessionStoreWriter legacyWriter)
-            {
-                await legacyWriter.CommitExecutionIntentWithPendingStateAsync(
-                    Session, safeContext, run, pendingOverlay, pendingReason,
-                    pendingInspectionAcknowledgedUtc : null, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                var pendingSession = BuildPendingIntentSessionProjection(Session, run, pendingOverlay, pendingReason);
-                await _sessionWriter.CommitExecutionIntentAsync(pendingSession, safeContext, cancellationToken)
-                                    .ConfigureAwait(false);
-            }
+            var pendingSession = BuildPendingIntentSessionProjection(Session, run, pendingOverlay, pendingReason);
+            await _sessionWriter.CommitExecutionIntentAsync(pendingSession, safeContext, cancellationToken)
+                                .ConfigureAwait(false);
 
             run.ApplyConfirmedExecutionDeltas(delta.RoundRecords, delta.RoundStartOrder);
             PersistenceWarning = null;
@@ -1226,7 +1178,6 @@ public sealed partial class ChatSessionHost : IDisposable
                                                          token => _sessionWriter.CommitAsync(Session, _context, token),
                                                          PublishHistoryItemAsync);
         _activeRecorder = recorder;
-        if (recorder is SessionLogRunRecorder logRecorder) logRecorder.InitialImageInput = imageInput?.Input;
         if (recorder is SessionContentRunRecorder contentRecorder)
             contentRecorder.AttachRuntimeContext(Session, _context, imageInput?.Input);
         var permissions = _permissions;
@@ -1274,7 +1225,7 @@ public sealed partial class ChatSessionHost : IDisposable
             PublishImageInspection     = exposeInspect,
             ContainsImageReplayCredential = externalToolSet is McpRunToolSet credentialTools
                 ? credentialTools.ContainsCredential : _eventRedactor is { } knownSecrets ? knownSecrets.ContainsKnownSecret : null,
-            ImageProjection = SupportsImageInput && _sessionWriter is SessionStoreWriter or IIncrementalSessionStoreWriter
+            ImageProjection = SupportsImageInput && _sessionWriter is IIncrementalSessionStoreWriter
                 ? CreateImageProjection(_sessionWriter, run.ModelSelection!.ContinuationEpoch, run)
                 : null,
 #if DEBUG
