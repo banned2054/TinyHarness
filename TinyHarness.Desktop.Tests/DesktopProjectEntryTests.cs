@@ -57,17 +57,21 @@ public sealed class DesktopProjectEntryTests
             }
         };
         await File.WriteAllTextAsync(sidebarPath, JsonSerializer.Serialize(legacy), CancellationToken.None);
-
-        await using (var model = fixture.Window(legacy : true))
+        await SessionStoreMigration.MigrateAsync(new SessionStoreMigrationOptions(fixture.Store)
+        {
+            SidebarPreferencesPath = sidebarPath
+        }, default);
+        Assert.That((await SessionStorePinStore.LoadAsync(fixture.Store, default)).LegacySidebarPinsImported, Is.True);
+        await DesktopSessionHistory.MigrateAsync(fixture.Store);
+        await using (var model = fixture.Window())
         {
             await model.InitializeAsync();
 
             Assert.That(model.Projects.Single(group => group.Project?.Id == project.Id).IsPinned, Is.True);
             Assert.That(model.Sessions.Single(row => row.Id              == session.Id).IsPinned, Is.True);
-            var pins = await SessionStorePinStore.LoadAsync(fixture.Store, CancellationToken.None);
+            var pins = await SessionStoreRuntimeOrganization.LoadPinsAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), default);
             Assert.That(pins.PinnedProjectIds, Is.EqualTo(new[] { project.Id }));
             Assert.That(pins.PinnedSessionIds, Is.EqualTo(new[] { session.Id }));
-            Assert.That(pins.LegacySidebarPinsImported, Is.True);
         }
 
         using var document   = JsonDocument.Parse(await File.ReadAllTextAsync(sidebarPath, CancellationToken.None));
@@ -83,18 +87,18 @@ public sealed class DesktopProjectEntryTests
         for (var index = 0; index < 101; index++)
         {
             var       session = new ChatSession(index.ToString("x32"), fixture.First, Fixture.Identity);
-            using var writer  = new SessionStoreWriter(fixture.Store, session.Id);
+            using var writer  = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id);
             await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
         }
 
-        await using var model = fixture.Window(legacy : true);
+        await using var model = fixture.Window();
         await model.InitializeProjectsAsync();
-        var first = await SessionStoreReader.ListAsync(fixture.Store, CancellationToken.None);
-        Assert.That(first.Count(entry => entry.Session!.ProjectId is not null), Is.EqualTo(100));
-        Assert.That(model.Notice, Does.Contain("仍有日志"));
+        var first = await MainWindowViewModel.ReadContentRowsAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), 100, default);
+        Assert.That(first.Count(entry => entry.Summary!.ProjectId is not null), Is.EqualTo(100));
+        Assert.That(model.Notice, Does.Contain("仍有会话"));
         await model.InitializeProjectsAsync();
-        var second = await SessionStoreReader.ListAsync(fixture.Store, CancellationToken.None);
-        Assert.That(second.All(entry => entry.Session!.ProjectId is not null), Is.True);
+        var second = await MainWindowViewModel.ReadContentRowsAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), 100, default);
+        Assert.That(second.All(entry => entry.Summary!.ProjectId is not null), Is.True);
         Assert.That(model.Notice, Does.Contain("1 已绑定"));
         Assert.That(fixture.Models, Is.Zero);
     }
@@ -215,37 +219,38 @@ public sealed class DesktopProjectEntryTests
         var session = new ChatSession(Guid.NewGuid().ToString("N"), fixture.First, Fixture.Identity);
         var context = new ConversationContext(new ContextOptions());
         context.Append(ChatMessage.System("history"));
-        using (var writer = new SessionStoreWriter(fixture.Store, session.Id))
+        using (var writer = await DesktopSessionHistory.WriterAsync(fixture.Store, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var             path     = Path.Combine(fixture.Store, session.Id + SessionStoreWriter.LogFileSuffix);
-        var             original = await File.ReadAllBytesAsync(path);
-        await using var model    = fixture.Window(legacy : true);
+        var db = await DesktopSessionHistory.DatabaseAsync(fixture.Store);
+        var original = await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default);
+        await using var model    = fixture.Window();
         await model.InitializeAsync();
         var page = model.Sessions.Single(item => item.Id == session.Id);
         model.SelectedSession = page;
         await page.EnsureHistoryLoadedAsync();
-        Assert.That(await File.ReadAllBytesAsync(path), Is.EqualTo(original));
+        Assert.That((await SessionStoreRuntimeOrganization.LoadProjectsAsync(db, default)).Projects, Is.Empty);
         Assert.That(File.Exists(ProjectStore.FilePath(fixture.Store)), Is.False);
         Assert.That(page.ProjectId, Is.Null);
         await model.InitializeProjectsAsync();
         Assert.That(page.ProjectId, Is.Not.Null);
         Assert.That(model.Sessions.Single(item => item.Id == session.Id), Is.SameAs(page));
-        Assert.That((await File.ReadAllBytesAsync(path)).Take(original.Length), Is.EqualTo(original));
+        var after = await DesktopSessionHistory.ReadAsync(fixture.Store, session.Id, default);
+        Assert.That(after.Conversation!.Messages.Select(item => item.Content), Is.EqualTo(original.Conversation!.Messages.Select(item => item.Content)));
         Assert.That(fixture.Credentials.Reads, Is.Zero);
         Assert.That(fixture.Models, Is.Zero);
-        var bound = await File.ReadAllBytesAsync(path);
+        var bound = await SessionStoreRuntimeOrganization.GetPlacementAsync(db, session.Id, default);
         await model.InitializeProjectsAsync();
-        Assert.That(await File.ReadAllBytesAsync(path), Is.EqualTo(bound));
+        Assert.That(await SessionStoreRuntimeOrganization.GetPlacementAsync(db, session.Id, default), Is.EqualTo(bound));
     }
 
     [Test]
     public async Task DamagedCatalogPreservesDraftAndMissingProjectHistoryRemainsReadable()
     {
         var fixture = await Fixture.CreateAsync();
-        await using (var model = fixture.Window(legacy : true))
+        await using (var model = fixture.Window())
         {
             await model.OpenProjectAsync(fixture.First);
             var page = model.SelectedSession!;
@@ -254,8 +259,12 @@ public sealed class DesktopProjectEntryTests
             await page.Completion;
         }
 
-        await File.WriteAllTextAsync(ProjectStore.FilePath(fixture.Store), "damaged");
-        await using var restarted = fixture.Window(legacy : true);
+        await using var connection = await (await DesktopSessionHistory.DatabaseAsync(fixture.Store)).OpenVerifiedV3ConnectionAsync(default);
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE project SET name = $name";
+        command.Parameters.AddWithValue("$name", " damaged ");
+        Assert.That(await command.ExecuteNonQueryAsync(), Is.EqualTo(1));
+        await using var restarted = fixture.Window();
         await restarted.InitializeAsync();
         var historical = restarted.Sessions.Single(page => page.Id is not null);
         await historical.EnsureHistoryLoadedAsync();
@@ -264,7 +273,8 @@ public sealed class DesktopProjectEntryTests
         restarted.SelectedSession!.Draft = "keep";
         await Assert.ThrowsAsync<ProjectStoreException>(() => restarted.OpenProjectAsync(fixture.Second));
         Assert.That(restarted.SelectedSession.Draft, Is.EqualTo("keep"));
-        Assert.That(await File.ReadAllTextAsync(ProjectStore.FilePath(fixture.Store)), Is.EqualTo("damaged"));
+        command.CommandText = "SELECT name FROM project";
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(" damaged "));
     }
 
     [Test]
@@ -320,7 +330,7 @@ public sealed class DesktopProjectEntryTests
     {
         var             fixture   = await Fixture.CreateAsync();
         var             sessionId = await CommitLegacySessionWithHistoryAsync(fixture.Store, fixture.First);
-        await using var model     = fixture.Window(legacy : true);
+        await using var model     = fixture.Window();
         await model.InitializeAsync();
         var page     = model.Sessions.Single(item => item.Id == sessionId);
         var activity = page.LastActivityUtc;
@@ -333,14 +343,13 @@ public sealed class DesktopProjectEntryTests
         Assert.That(model.Projects.Any(group => group.Key == PendingKey(fixture.Store, fixture.First)),
                     Is.True);
 
-        var initialized = await SessionProjectInitializer.InitializeAsync(fixture.Store, maxSessions : 100,
-                                                                          cancellationToken : CancellationToken.None);
-        var outcome = initialized.Outcomes.Single(item => item.SessionId == sessionId);
-        Assert.That(outcome.Status, Is.EqualTo(SessionProjectBindingStatus.Bound));
+        var db = await DesktopSessionHistory.DatabaseAsync(fixture.Store);
+        var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(db, fixture.First, null, default);
+        Assert.That(await SessionStoreRuntimeOrganization.TryInitializeProjectPlacementAsync(db, sessionId, project.Id, default), Is.True);
         await model.InitializeAsync();
 
         Assert.That(model.Sessions.Single(item => item.Id == sessionId), Is.SameAs(page));
-        Assert.That(page.ProjectId, Is.EqualTo(outcome.ProjectId));
+        Assert.That(page.ProjectId, Is.EqualTo(project.Id));
         Assert.That(page.Draft, Is.EqualTo("draft survives refresh"));
         Assert.That(page.Items.Count, Is.EqualTo(history));
         Assert.That(page.LastActivityUtc, Is.EqualTo(activity));
@@ -436,10 +445,10 @@ public sealed class DesktopProjectEntryTests
         context.Append(ChatMessage.System("system"));
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(store, session.Id))
+        using (var writer = await DesktopSessionHistory.TimelineWriterAsync(store, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
-            await writer.AppendRecordsAsync(
+            await writer.AppendTimelineAsync(
             [
                 new SessionLogRecord(string.Empty, "history",
                                      JsonSerializer.SerializeToElement(new SessionHistoryItem
@@ -458,6 +467,7 @@ public sealed class DesktopProjectEntryTests
                                          Sequence  = 0,
                                          SessionId = session.Id,
                                          TurnId    = session.Id,
+                                         RunId     = session.Id,
                                          Kind      = SessionHistoryKind.Final,
                                          Text      = "answer"
                                      }, SessionHistoryJsonContext.Default.SessionHistoryItem))
@@ -478,19 +488,17 @@ public sealed class DesktopProjectEntryTests
         public          TaskCompletionSource? Entered     { get; set; }
         public          TaskCompletionSource? Release     { get; set; }
 
-        public DesktopSessionFactory Factory => CreateFactory(false);
-
-        private DesktopSessionFactory CreateFactory(bool legacy) => new((_, _) =>
+        public DesktopSessionFactory Factory => new((_, _) =>
         {
             Models++;
             return new Model(Entered, Release);
-        }, Credentials, Config) { UseLegacyStoreForTests = legacy };
+        }, Credentials, Config);
 
-        public MainWindowViewModel Window(bool legacy = false) => new(CreateFactory(legacy), Config, action =>
+        public MainWindowViewModel Window() => new(Factory, Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        }) { UseLegacyStoreForTests = legacy };
+        });
 
         public static async Task<Fixture> CreateAsync()
         {

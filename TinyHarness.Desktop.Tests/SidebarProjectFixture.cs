@@ -29,17 +29,15 @@ internal sealed class SidebarProjectFixture
     public required string SecondProjectId { get; init; }
     public required string ThirdProjectId  { get; init; }
 
-    private bool Legacy { get; init; }
-
     private DesktopSessionFactory Factory => new((_, _) => new QueuedChatClient(), new Credentials(), Config);
 
     public MainWindowViewModel Window() => new(Factory, Config, action =>
     {
         action();
         return ValueTask.CompletedTask;
-    }) { UseLegacyStoreForTests = Legacy };
+    });
 
-    public static async Task<SidebarProjectFixture> CreateAsync(string prefix, bool legacy = false)
+    public static async Task<SidebarProjectFixture> CreateAsync(string prefix)
     {
         var root = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
         var store = Path.Combine(root, "sessions");
@@ -52,18 +50,15 @@ internal sealed class SidebarProjectFixture
         Directory.CreateDirectory(second);
         Directory.CreateDirectory(third);
         Directory.CreateDirectory(scratch);
-        var database = legacy ? null : await DesktopSessionHistory.DatabaseAsync(store);
+        var database = await DesktopSessionHistory.DatabaseAsync(store);
         async Task<string> CreateProjectAsync(string rootPath)
         {
-            var project = database is null
-                ? await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(store), rootPath, null, CancellationToken.None)
-                : await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(database, rootPath, null, CancellationToken.None);
+            var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(database, rootPath, null, CancellationToken.None);
             return project.Id;
         }
 
         var fixture = new SidebarProjectFixture
         {
-            Legacy          = legacy,
             First           = first,
             Second          = second,
             Third           = third,
@@ -79,10 +74,10 @@ internal sealed class SidebarProjectFixture
     }
 
     internal async Task<string> SeedAsync(string root, string project, int index, CancellationToken token) =>
-        await WriteSessionAsync(Store, root, project, "sidebar invariants harness", "input " + index, token, Legacy);
+        await WriteSessionAsync(Store, root, project, "sidebar invariants harness", "input " + index, token);
 
     internal static async Task<string> WriteSessionAsync(
-        string store, string workspaceRoot, string? projectId, string prompt, string input, CancellationToken cancellationToken, bool legacy = false)
+        string store, string workspaceRoot, string? projectId, string prompt, string input, CancellationToken cancellationToken)
     {
         var session = new ChatSession(Guid.NewGuid().ToString("N"), workspaceRoot, Identity, null, projectId,
                                       projectId is null
@@ -90,10 +85,7 @@ internal sealed class SidebarProjectFixture
                                           : SessionProjectAssignmentState.Project);
         var client = new QueuedChatClient();
         client.EnqueueText("offline answer");
-        if (legacy)
-            await DesktopSessionHistory.SubmitAsync(store, session, client, prompt, input, cancellationToken);
-        else
-            await DesktopSessionHistory.SubmitV3Async(store, session, client, prompt, input, cancellationToken);
+        await DesktopSessionHistory.SubmitV3Async(store, session, client, prompt, input, cancellationToken);
         return session.Id;
     }
 

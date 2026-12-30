@@ -299,8 +299,8 @@ public sealed class DesktopBlankConversationTests
     {
         using var root = new TestTempDir();
         var fixture = await Fixture.CreateAsync(root.Root, supportsImageInput: supportsImages);
-        var id = await CommitSessionAsync(fixture.Store, fixture.First, namedSelection, legacy : !namedSelection);
-        await using var model = fixture.Window(legacy : !namedSelection);
+        var id = await CommitSessionAsync(fixture.Store, fixture.First, namedSelection);
+        await using var model = fixture.Window();
         await model.InitializeAsync();
         var page = model.Sessions.Single(session => session.Id == id);
         await page.EnsureHistoryLoadedAsync();
@@ -819,7 +819,7 @@ public sealed class DesktopBlankConversationTests
         await model.OpenProjectAsync(fixture.First);
         var oldGroup = model.Projects.Single(group => group.CanEdit);
         var newStore = Path.Combine(Path.GetDirectoryName(fixture.Store)!, "sessions-2");
-        var currentProject = await SessionProjectBinding.GetProjectAsync(newStore, fixture.First,
+        var currentProject = await TinyHarness.Core.Services.Persistence.ContentStore.SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(await DesktopSessionHistory.DatabaseAsync(newStore), fixture.First, null,
                                                                          CancellationToken.None);
         await fixture.UseStoreAsync(newStore);
         await model.InitializeAsync();
@@ -844,7 +844,7 @@ public sealed class DesktopBlankConversationTests
         await model.OpenProjectAsync(fixture.First);
         var blank    = model.SelectedSession!;
         var newStore = Path.Combine(Path.GetDirectoryName(fixture.Store)!, "sessions-2");
-        var newSecond = await SessionProjectBinding.GetProjectAsync(newStore, fixture.Second,
+        var newSecond = await TinyHarness.Core.Services.Persistence.ContentStore.SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(await DesktopSessionHistory.DatabaseAsync(newStore), fixture.Second, null,
                                                                     CancellationToken.None);
         await fixture.UseStoreAsync(newStore);
         var       entered       = Signal();
@@ -1255,7 +1255,7 @@ public sealed class DesktopBlankConversationTests
         return image;
     }
 
-    private static async Task<string> CommitSessionAsync(string store, string root, bool namedSelection = false, bool legacy = false)
+    private static async Task<string> CommitSessionAsync(string store, string root, bool namedSelection = false)
     {
         var session = new ChatSession(Guid.NewGuid().ToString("N"), root, Fixture.Identity);
         if (namedSelection)
@@ -1269,12 +1269,6 @@ public sealed class DesktopBlankConversationTests
                 ReasoningMappingVersion = ReasoningEffortMappings.CurrentVersion,
                 ProjectionVersion       = SessionModelSelection.CurrentProjectionVersion
             });
-        if (legacy)
-        {
-            using var writer = new SessionStoreWriter(store, session.Id);
-            await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
-        }
-        else
             await DesktopSessionHistory.CommitAsync(store, session);
         return session.Id;
     }
@@ -1302,11 +1296,11 @@ public sealed class DesktopBlankConversationTests
 
         public DesktopSessionFactory Factory => new(ClientFactory ?? DefaultClient, Credentials, Config);
 
-        public MainWindowViewModel Window(bool legacy = false) => new(Factory, Config, action =>
+        public MainWindowViewModel Window() => new(Factory, Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        }) { UseLegacyStoreForTests = legacy };
+        });
 
         public static async Task<Fixture> CreateAsync(string? parentDirectory = null, bool supportsImageInput = false)
         {

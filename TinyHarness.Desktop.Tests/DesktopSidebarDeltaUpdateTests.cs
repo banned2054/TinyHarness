@@ -88,15 +88,13 @@ public sealed class DesktopSidebarDeltaUpdateTests
     ///         converges the name and reuses the group instance.
     ///     </para>
     /// </summary>
-    [TestCase(true)]
-    [TestCase(false)]
-    public async Task IndexLoopLightRefresh_AppliesSessionRowsWithoutCatalogReload(bool legacy)
+    [Test]
+    public async Task LightRefresh_AppliesSessionRowsWithoutCatalogReload()
     {
-        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-delta-", legacy);
+        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-delta-");
         await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 0,
                                                    CancellationToken.None);
 
-        if (legacy) await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -107,19 +105,12 @@ public sealed class DesktopSidebarDeltaUpdateTests
         // 索引 bump：新增一份绑定日志并对账，只重建新增条目。
         var newId = await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 1,
                                                                CancellationToken.None);
-        if (legacy)
-        {
-            var round = await new SessionIndexReconciler(new SessionIndexStore(fixture.Store))
-               .ReconcileAsync(CancellationToken.None);
-            Assert.That(round.Rebuilt, Is.EqualTo(1), "前置：对账只重建新增条目。");
-        }
-        else
             Assert.That(await DesktopSessionHistory.SessionIdsAsync(fixture.Store),
                         Is.EquivalentTo(model.Sessions.Select(row => row.Id).Append(newId)));
 
         // 目录册改名只落文件：不经 monitor 应用，轻路径也不重读目录册。
         var renamed = await RenameProjectAsync(fixture.Store, fixture.FirstProjectId, "差量改名项目",
-                                               CancellationToken.None, legacy);
+                                               CancellationToken.None);
 
         await model.RefreshSessionListAsync(fixture.Store);
 
@@ -193,16 +184,8 @@ public sealed class DesktopSidebarDeltaUpdateTests
 
     /// <summary>以外部写者身份重读目录册并按当前修订号改名。</summary>
     private static async Task<Project> RenameProjectAsync(
-        string store, string projectId, string newName, CancellationToken cancellationToken, bool legacy)
+        string store, string projectId, string newName, CancellationToken cancellationToken)
     {
-        if (legacy)
-        {
-            var legacyPath    = ProjectStore.FilePath(store);
-            var legacyCatalog = await ProjectStore.LoadAsync(legacyPath, cancellationToken);
-            var legacyProject = legacyCatalog.Projects.Single(item => item.Id == projectId);
-            return await ProjectStore.RenameAsync(legacyPath, projectId, newName, legacyProject.Revision, null, cancellationToken);
-        }
-
         var path = await DesktopSessionHistory.DatabaseAsync(store);
         var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(path, cancellationToken);
         var project = catalog.Projects.Single(item => item.Id == projectId);

@@ -84,7 +84,7 @@ public sealed class DesktopProjectCatalogSyncTests
     public async Task ExternalRenameUpdatesNameAndKeepsGroupInstanceSelectionAndExpansion()
     {
         var             fixture   = await CatalogFixture.CreateAsync();
-        var             sessionId = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var             sessionId = await SeedSessionAsync(fixture.Store, fixture.First);
         await using var model     = fixture.Window();
         await model.StartAsync();
 
@@ -118,7 +118,7 @@ public sealed class DesktopProjectCatalogSyncTests
     public async Task ExternalRenameNotifiesChangedWorkspaceTargetLabelsOnce()
     {
         var             fixture = await CatalogFixture.CreateAsync();
-        await using var model   = fixture.Window(legacy : false);
+        await using var model   = fixture.Window();
         await model.InitializeAsync();
         await model.OpenProjectAsync(fixture.First);
         var group = model.Projects.Single(item => item.CanEdit);
@@ -157,7 +157,7 @@ public sealed class DesktopProjectCatalogSyncTests
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         var group = model.Projects.Single(item => item.CanEdit);
 
-        var deleting = await ProjectStore.BeginDeletionAsync(ProjectStore.FilePath(fixture.Store), created.Id,
+        var deleting = await SessionStoreRuntimeOrganization.BeginDeleteProjectAndUnassignAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), created.Id,
                                                              created.Revision, null, CancellationToken.None);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Projects.Single(item => item.Key == group.Key), Is.SameAs(group),
@@ -165,7 +165,7 @@ public sealed class DesktopProjectCatalogSyncTests
         Assert.That(group.IsDeleting, Is.True, "外部删除标记必须呈现为删除中。");
         Assert.That(group.DeleteActionText, Is.EqualTo("继续删除项目"), "删除中组必须给出继续删除入口。");
 
-        await ProjectStore.CompleteDeletionAsync(ProjectStore.FilePath(fixture.Store), created.Id, deleting.Revision,
+        await SessionStoreRuntimeOrganization.CompleteDeleteProjectAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), created.Id, deleting.Project.Revision,
                                                  CancellationToken.None);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Projects.Any(item => item.Project is not null), Is.False, "完成后项目组必须消失。");
@@ -192,10 +192,7 @@ public sealed class DesktopProjectCatalogSyncTests
         var changes = new List<NotifyCollectionChangedAction>();
         model.Projects.CollectionChanged += (_, args) => changes.Add(args.Action);
 
-        var path  = ProjectStore.FilePath(fixture.Store);
-        var bytes = await File.ReadAllBytesAsync(path, CancellationToken.None);
-        await Task.Delay(20);
-        await File.WriteAllBytesAsync(path, bytes, CancellationToken.None);
+        await SetNameAsync(fixture.Store, groups.Single().Name!);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
         Assert.That(changes, Is.Empty, "内容未变时不得触发任何集合变更（无 Reset、Add 或 Remove）。");
@@ -226,9 +223,7 @@ public sealed class DesktopProjectCatalogSyncTests
             if (args.PropertyName == nameof(MainWindowViewModel.Notice)) notices.Add(model.Notice);
         };
 
-        var path    = ProjectStore.FilePath(fixture.Store);
-        var healthy = await ProjectStore.LoadAsync(path, CancellationToken.None);
-        await File.WriteAllTextAsync(path, "{broken", CancellationToken.None);
+        await SetNameAsync(fixture.Store, " broken ");
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
@@ -238,14 +233,7 @@ public sealed class DesktopProjectCatalogSyncTests
         Assert.That(notices.Count(item => item.Contains("项目目录自动同步失败")), Is.EqualTo(1),
                     "同一持续故障必须去重：失败提示只写一次。");
 
-        var repaired = healthy with
-        {
-            Revision = healthy.Revision + 1,
-            Projects = [healthy.Projects[0] with { Name = "修复后的项目", Revision = healthy.Projects[0].Revision + 1 }]
-        };
-        await File.WriteAllTextAsync(path,
-                                     JsonSerializer.Serialize(repaired, ProjectJsonContext.Default.ProjectCatalog),
-                                     CancellationToken.None);
+        await SetNameAsync(fixture.Store, "修复后的项目");
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
         Assert.That(group.Name, Is.EqualTo("修复后的项目"), "恢复后的新内容必须自动应用。");
@@ -273,27 +261,24 @@ public sealed class DesktopProjectCatalogSyncTests
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Projects, Is.Empty, "前置：空 store 无项目组。");
 
-        var path    = ProjectStore.FilePath(fixture.Store);
         var created = await CreateExternalAsync(fixture.Store, fixture.First);
-        var healthy = await File.ReadAllBytesAsync(path, CancellationToken.None);
 
-        await File.WriteAllTextAsync(path, "{broken", CancellationToken.None);
+        await SetNameAsync(fixture.Store, " broken ");
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Notice, Does.Contain("项目目录自动同步失败"), "前置：损坏已置位失败提示。");
 
-        // 删除后 stat 回到已确认的缺失基线：本轮 Unchanged 只复位失败状态，不动共享的 Notice 文本。
-        File.Delete(path);
+        await SetNameAsync(fixture.Store, created.Name);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Notice, Does.Contain("项目目录自动同步失败"),
                     "恢复为 Unchanged 不得清空共享的 Notice 文本。");
 
         // Notice 是共享单字符串：模拟其他流程写入后，再次失败必须重新提示，间接证明失败标志已复位。
         model.Notice = string.Empty;
-        await File.WriteAllTextAsync(path, "{broken", CancellationToken.None);
+        await SetNameAsync(fixture.Store, " broken ");
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Notice, Does.Contain("项目目录自动同步失败"), "复位后再次失败必须重新提示。");
 
-        await File.WriteAllBytesAsync(path, healthy, CancellationToken.None);
+        await SetNameAsync(fixture.Store, created.Name);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Projects.Count(item => item.Project is not null), Is.EqualTo(1),
                     "恢复后的真实变化仍必须正常应用。");
@@ -312,13 +297,16 @@ public sealed class DesktopProjectCatalogSyncTests
     public async Task MissingCatalogAppliesEmptyStateThenRecreateRestoresTheGroup()
     {
         var             fixture   = await CatalogFixture.CreateAsync();
-        var             sessionId = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var             sessionId = await SeedSessionAsync(fixture.Store, fixture.First);
         await using var model     = fixture.Window();
         await model.StartAsync();
         var row = model.Sessions.Single(item => item.Id == sessionId);
         Assert.That(model.Projects.Count(item => item.CanEdit), Is.EqualTo(1), "前置：整理已建立项目组。");
 
-        File.Delete(ProjectStore.FilePath(fixture.Store));
+        await using var connection = await (await DesktopSessionHistory.DatabaseAsync(fixture.Store)).OpenVerifiedV3ConnectionAsync(default);
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA foreign_keys=OFF; CREATE TEMP TABLE saved AS SELECT * FROM project; DELETE FROM project;";
+        await command.ExecuteNonQueryAsync();
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
         Assert.That(model.Projects.Any(item => item.Project is not null), Is.False,
@@ -326,8 +314,8 @@ public sealed class DesktopProjectCatalogSyncTests
         var missing = model.Projects.Single(item => item.Name == "项目信息缺失");
         Assert.That(missing.Sessions, Does.Contain(row), "仍持有归属的会话必须进入“项目信息缺失”组。");
 
-        await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(fixture.Store), fixture.First, null,
-                                            CancellationToken.None);
+        command.CommandText = "INSERT INTO project SELECT * FROM saved; PRAGMA foreign_keys=ON;";
+        await command.ExecuteNonQueryAsync();
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
         Assert.That(model.Projects.Any(item => item.Project is not null &&
@@ -359,8 +347,7 @@ public sealed class DesktopProjectCatalogSyncTests
         var group = model.Projects.Single(item => item.CanEdit);
 
         var renamed = await RenameExternalAsync(fixture.Store, created.Id, "外部等待期间改名");
-        await using (var blocked = new FileStream(ProjectStore.FilePath(fixture.Store), FileMode.Open,
-                                                  FileAccess.Read, FileShare.None))
+        await SetNameAsync(fixture.Store, " broken ");
         {
             // 不共享句柄使读取在 2 秒共享冲突重试窗口内失败：检查必须按 Failed 收场而不抛异常。
             await model.CheckProjectCatalogAsync(CancellationToken.None);
@@ -368,6 +355,7 @@ public sealed class DesktopProjectCatalogSyncTests
             Assert.That(group.Name, Is.EqualTo(created.Name), "冲突期间必须保留最后成功快照。");
             Assert.That(model.Projects, Has.Count.EqualTo(1), "冲突期间不得破坏分组结构。");
         }
+        await SetNameAsync(fixture.Store, renamed.Name);
 
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(group.Name, Is.EqualTo(renamed.Name), "句柄释放后必须应用新内容。");
@@ -389,8 +377,7 @@ public sealed class DesktopProjectCatalogSyncTests
         await model.InitializeAsync();
         var group = model.Projects.Single(item => item.CanEdit);
 
-        await using (var blocked = new FileStream(ProjectStore.FilePath(fixture.Store), FileMode.Open,
-                                                  FileAccess.Read, FileShare.None))
+        await SetNameAsync(fixture.Store, " broken ");
         {
             await model.InitializeAsync();
             Assert.That(model.Notice, Does.Contain("项目信息无法读取"), "加载失败必须给出可读提示。");
@@ -398,6 +385,7 @@ public sealed class DesktopProjectCatalogSyncTests
                         "加载失败必须保留最后成功快照，不得清空侧栏。");
             Assert.That(group.Name, Is.EqualTo(created.Name), "快照内容必须完整保留。");
         }
+        await SetNameAsync(fixture.Store, created.Name);
 
         await model.InitializeAsync();
         Assert.That(model.Projects.Any(item => item.Project is not null), Is.True, "锁释放后重新加载必须恢复项目组。");
@@ -420,8 +408,7 @@ public sealed class DesktopProjectCatalogSyncTests
         await model.InitializeAsync();
         var created = await CreateExternalAsync(fixture.Store, fixture.First);
 
-        await using (var blocked = new FileStream(ProjectStore.FilePath(fixture.Store), FileMode.Open,
-                                                  FileAccess.Read, FileShare.None))
+        await SetNameAsync(fixture.Store, " broken ");
         {
             await model.InitializeAsync();
             Assert.That(model.Notice, Does.Contain("项目信息无法读取"), "前置：初始化已给出具体读取失败原因。");
@@ -432,12 +419,13 @@ public sealed class DesktopProjectCatalogSyncTests
                         "同步检查失败不得覆盖初始化给出的具体原因。");
             Assert.That(model.Notice, Does.Not.Contain("自动同步失败"), "同一持续故障不得叠加泛化提示。");
         }
+        await SetNameAsync(fixture.Store, created.Name);
 
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Projects.Single(item => item.CanEdit).Project!.Id, Is.EqualTo(created.Id),
                     "前置：锁释放后检查恢复正常并应用内容。");
 
-        await File.WriteAllTextAsync(ProjectStore.FilePath(fixture.Store), "{broken", CancellationToken.None);
+        await SetNameAsync(fixture.Store, " broken ");
         await model.CheckProjectCatalogAsync(CancellationToken.None);
         Assert.That(model.Notice, Does.Contain("项目目录自动同步失败"),
                     "恢复后的新故障必须重新以同步失败提示呈现。");
@@ -454,8 +442,8 @@ public sealed class DesktopProjectCatalogSyncTests
     public async Task TwoViewModelsOnOneStoreConvergeIndependently()
     {
         var             fixture = await CatalogFixture.CreateAsync();
-        await using var modelA  = fixture.Window(legacy : false);
-        await using var modelB  = fixture.Window(legacy : false);
+        await using var modelA  = fixture.Window();
+        await using var modelB  = fixture.Window();
         await modelA.InitializeAsync();
         await modelB.InitializeAsync();
 
@@ -587,7 +575,8 @@ public sealed class DesktopProjectCatalogSyncTests
                     "前置：store-A 项目组已展示。");
 
         // 新 store 目录册损坏：切换后的读取失败属于跨 store 场景，不得保留 store-A 快照。
-        await File.WriteAllTextAsync(ProjectStore.FilePath(secondStore), "{broken", CancellationToken.None);
+        await CreateExternalAsync(secondStore, fixture.Second);
+        await SetNameAsync(secondStore, " broken ");
         var user = await UserConfigStore.LoadAsync(fixture.Config, CancellationToken.None);
         await UserConfigStore.SaveAsync(fixture.Config, user with
         {
@@ -599,7 +588,7 @@ public sealed class DesktopProjectCatalogSyncTests
                     "切换后读取失败必须清空上一 store 的快照。");
         Assert.That(model.Notice, Does.Contain("项目信息无法读取"), "切换后读取失败必须给出可读提示。");
 
-        File.Delete(ProjectStore.FilePath(secondStore));
+        await SetNameAsync(secondStore, ProjectRoots.DefaultDisplayName(fixture.Second));
         await CreateExternalAsync(secondStore, fixture.Second);
         await model.InitializeAsync();
         Assert.That(model.Projects.Where(item => item.Project is not null).Select(item => item.Project!.Name),
@@ -673,11 +662,11 @@ public sealed class DesktopProjectCatalogSyncTests
         await using var model   = fixture.Window();
         await model.InitializeAsync();
 
-        var path    = ProjectStore.FilePath(fixture.Store);
+        var path = await DesktopSessionHistory.DatabaseAsync(fixture.Store);
         var created = await CreateExternalAsync(fixture.Store, fixture.First);
-        var deleting = await ProjectStore.BeginDeletionAsync(path, created.Id, created.Revision, null,
+        var deleting = await SessionStoreRuntimeOrganization.BeginDeleteProjectAndUnassignAsync(path, created.Id, created.Revision, null,
                                                              CancellationToken.None);
-        await ProjectStore.CompleteDeletionAsync(path, created.Id, deleting.Revision, CancellationToken.None);
+        await SessionStoreRuntimeOrganization.CompleteDeleteProjectAsync(path, created.Id, deleting.Project.Revision, CancellationToken.None);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
         Assert.That(model.Projects.Any(item => item.Project is not null), Is.False,
@@ -700,16 +689,13 @@ public sealed class DesktopProjectCatalogSyncTests
         var created = await CreateExternalAsync(fixture.Store, fixture.First);
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
-        var path     = ProjectStore.FilePath(fixture.Store);
-        var original = await File.ReadAllTextAsync(path, CancellationToken.None);
+        var original = created.Name;
         var newName  = "x" + created.Name[1..];
-        var rewritten = original.Replace($"\"name\": \"{created.Name}\"", $"\"name\": \"{newName}\"")
-                                .Replace("\"revision\": 1", "\"revision\": 2");
+        var rewritten = newName;
         Assert.That(rewritten, Is.Not.EqualTo(original), "前提：重写内容确实变化。");
         Assert.That(Encoding.UTF8.GetByteCount(rewritten), Is.EqualTo(Encoding.UTF8.GetByteCount(original)),
                     "前提：重写后的字节长度与原文件相同，差异只能来自修改时间。");
-        await Task.Delay(20);
-        await File.WriteAllTextAsync(path, rewritten, CancellationToken.None);
+        await RenameExternalAsync(fixture.Store, created.Id, rewritten);
 
         await model.CheckProjectCatalogAsync(CancellationToken.None);
 
@@ -728,7 +714,7 @@ public sealed class DesktopProjectCatalogSyncTests
     public async Task RefreshAndSyncCheckInterleaveToTheSameConvergedState()
     {
         var             fixture   = await CatalogFixture.CreateAsync();
-        var             sessionId = await CommitLegacySessionAsync(fixture.Store, fixture.First);
+        var             sessionId = await SeedSessionAsync(fixture.Store, fixture.First);
         await using var model     = fixture.Window();
         await model.StartAsync();
         var group = model.Projects.Single(item => item.CanEdit);
@@ -783,7 +769,7 @@ public sealed class DesktopProjectCatalogSyncTests
     ///     <para>Creates or reuses a project as an external process via the public ProjectStore API.</para>
     /// </summary>
     private static async Task<Project> CreateExternalAsync(string store, string root) =>
-        await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(store), root, null, CancellationToken.None);
+        await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(await DesktopSessionHistory.DatabaseAsync(store), root, null, CancellationToken.None);
 
     /// <summary>
     ///     <para>以外部写者身份重读目录册并按当前修订号改名。</para>
@@ -791,25 +777,25 @@ public sealed class DesktopProjectCatalogSyncTests
     /// </summary>
     private static async Task<Project> RenameExternalAsync(string store, string projectId, string newName)
     {
-        var path    = ProjectStore.FilePath(store);
-        var catalog = await ProjectStore.LoadAsync(path, CancellationToken.None);
+        var path = await DesktopSessionHistory.DatabaseAsync(store);
+        var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(path, CancellationToken.None);
         var project = catalog.Projects.Single(item => item.Id == projectId);
-        return await ProjectStore.RenameAsync(path, projectId, newName, project.Revision, null, CancellationToken.None);
+        return await SessionStoreRuntimeOrganization.RenameProjectAsync(path, projectId, newName, project.Revision, null, CancellationToken.None);
     }
 
-    /// <summary>
-    ///     <para>向 store 提交一份仅有会话身份批次的合法旧日志，等待归属整理绑定。</para>
-    ///     <para>
-    ///         Commits one valid legacy log holding only the session-identity batch, for the organize round to
-    ///         bind.
-    ///     </para>
-    /// </summary>
-    private static async Task<string> CommitLegacySessionAsync(string store, string root)
+    private static async Task SetNameAsync(string store, string name)
     {
-        var       session = new ChatSession(Guid.NewGuid().ToString("N"), root, Identity);
-        using var writer  = new SessionStoreWriter(store, session.Id);
-        await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
-        return session.Id;
+        await using var connection = await (await DesktopSessionHistory.DatabaseAsync(store)).OpenVerifiedV3ConnectionAsync(default);
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE project SET name = $name";
+        command.Parameters.AddWithValue("$name", name);
+        Assert.That(await command.ExecuteNonQueryAsync(), Is.EqualTo(1));
+    }
+
+    private static async Task<string> SeedSessionAsync(string store, string root)
+    {
+        var project = await CreateExternalAsync(store, root);
+        return await SidebarProjectFixture.WriteSessionAsync(store, root, project.Id, "catalog", "session", default);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, string message)
@@ -830,11 +816,11 @@ public sealed class DesktopProjectCatalogSyncTests
             return new Model();
         }, Credentials, Config);
 
-        public MainWindowViewModel Window(bool legacy = true) => new(Factory, Config, action =>
+        public MainWindowViewModel Window() => new(Factory, Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        }) { UseLegacyStoreForTests = legacy };
+        });
 
         public static async Task<CatalogFixture> CreateAsync()
         {

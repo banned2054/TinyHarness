@@ -42,7 +42,7 @@ namespace TinyHarness.IndexProbe;
 ///         <c>hold-lock &lt;store&gt; &lt;ms&gt;</c> 独占锁住索引数据库指定时长；
 ///         <c>hold-lock-until-release &lt;store&gt; &lt;ms&gt;</c> 等待标准输入的 release 行，超时失败；
 ///         <c>corrupt-index &lt;store&gt;</c> 把索引数据库文件覆写为垃圾字节；
-///         <c>catalog-create &lt;store&gt; &lt;workspaceRoot&gt;</c> 经 ProjectStore 创建或复用项目并打印项目 ID 与修订号；
+///         <c>catalog-create &lt;store&gt; &lt;workspaceRoot&gt;</c> 经 SessionStoreRuntimeOrganization 创建或复用项目并打印项目 ID 与修订号；
 ///         <c>catalog-rename &lt;store&gt; &lt;projectId&gt; &lt;newName&gt;</c> 读取目录册当前修订号后改名并打印新修订号。
 ///     </para>
 ///     <para>
@@ -57,7 +57,7 @@ namespace TinyHarness.IndexProbe;
 ///         <c>hold-lock &lt;store&gt; &lt;ms&gt;</c> holds an exclusive lock on the index database for the given
 ///         duration; <c>hold-lock-until-release &lt;store&gt; &lt;ms&gt;</c> waits for a release line on stdin
 ///         and fails on timeout; <c>corrupt-index &lt;store&gt;</c> overwrites the index database file with garbage bytes;
-///         <c>catalog-create &lt;store&gt; &lt;workspaceRoot&gt;</c> creates or reuses a project through ProjectStore and
+///         <c>catalog-create &lt;store&gt; &lt;workspaceRoot&gt;</c> creates or reuses a project through SessionStoreRuntimeOrganization and
 ///         prints the project ID and revision;
 ///         <c>catalog-rename &lt;store&gt; &lt;projectId&gt; &lt;newName&gt;</c> renames after reading the catalog's
 ///         current revision and prints the new revision.
@@ -410,16 +410,17 @@ internal static partial class Program
     }
 
     /// <summary>
-    ///     <para>经 ProjectStore 公开 API 为给定执行目录创建或复用项目，只写调用方给定的目录册。</para>
+    ///     <para>经 SessionStoreRuntimeOrganization 公开 API 为给定执行目录创建或复用项目，只写调用方给定的目录册。</para>
     ///     <para>
-    ///         Creates or reuses the project for the given execution root through the public ProjectStore API,
+    ///         Creates or reuses the project for the given execution root through the public SessionStoreRuntimeOrganization API,
     ///         writing only the caller-supplied catalog.
     ///     </para>
     /// </summary>
     private static async Task<int> CatalogCreateAsync(string store, string workspaceRoot)
     {
-        var project = await ProjectStore
-                           .GetOrCreateAsync(ProjectStore.FilePath(store), workspaceRoot, null, CancellationToken.None)
+        var database = (await SessionStoreRuntime.OpenOrInitializeAsync(store, CancellationToken.None)).Database;
+        var project = await SessionStoreRuntimeOrganization
+                           .GetOrCreateProjectAsync(database, workspaceRoot, null, CancellationToken.None)
                            .ConfigureAwait(false);
         Console.Out.WriteLine($"created={project.Id} revision={project.Revision}");
         return 0;
@@ -434,12 +435,12 @@ internal static partial class Program
     /// </summary>
     private static async Task<int> CatalogRenameAsync(string store, string projectId, string newName)
     {
-        var catalogPath = ProjectStore.FilePath(store);
-        var catalog     = await ProjectStore.LoadAsync(catalogPath, CancellationToken.None).ConfigureAwait(false);
+        var database = (await SessionStoreRuntime.OpenExistingAsync(store, CancellationToken.None)).Database;
+        var catalog     = await SessionStoreRuntimeOrganization.LoadProjectsAsync(database, CancellationToken.None).ConfigureAwait(false);
         var project = catalog.Projects.FirstOrDefault(item => item.Id == projectId) ??
                       throw new
-                          ArgumentException($"Project '{projectId}' was not found in the catalog '{catalogPath}'.");
-        var renamed = await ProjectStore.RenameAsync(catalogPath, projectId, newName, project.Revision, null,
+                          ArgumentException($"Project '{projectId}' was not found in the catalog '{store}'.");
+        var renamed = await SessionStoreRuntimeOrganization.RenameProjectAsync(database, projectId, newName, project.Revision, null,
                                                      CancellationToken.None).ConfigureAwait(false);
         Console.Out.WriteLine($"renamed={renamed.Id} revision={renamed.Revision}");
         return 0;

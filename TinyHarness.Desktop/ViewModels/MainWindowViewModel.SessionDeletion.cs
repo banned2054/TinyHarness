@@ -14,6 +14,7 @@ public sealed partial class MainWindowViewModel
 
     private SessionViewModel? _sessionDeletionTarget;
 
+    internal Action<string>? DeletionCutForTests { get; set; }
     internal Func<string, string, string, CancellationToken, Task>? DeleteSessionLogOverride { get; set; }
 
     public RelayCommand<SessionViewModel> OpenSessionDeletionCommand    { get; }
@@ -116,12 +117,9 @@ public sealed partial class MainWindowViewModel
 
             // 历史加载只服务 UI 投影：删除、资源释放与并发保护都不依赖它，选中与续聊路径会按需加载。
             await session.ReleaseRuntimeForDeletionAsync();
-            IReadOnlyList<SessionStoreCleanupIssue> coreCleanupIssues;
             if (DeleteSessionLogOverride is { } deleteSessionLog)
             {
                 await deleteSessionLog(protectedStoreDirectory, workspaceRoot, sessionId, _lifetime.Token);
-                coreCleanupIssues =
-                    await _storeOperations.CleanupDeletedSessionProjectionsAsync(protectedStoreDirectory, sessionId);
             }
             else if (DatabaseForStore(protectedStoreDirectory) is { } v3Db)
             {
@@ -134,8 +132,7 @@ public sealed partial class MainWindowViewModel
                 {
                     await SessionContentDeletion.DeleteProductionAsync(
                         v3Db, sessionId.ToLowerInvariant(),
-                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), _lifetime.Token);
-                    coreCleanupIssues = [];
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), _lifetime.Token, DeletionCutForTests);
                     await PreparePinStateAsync(protectedStoreDirectory, CancellationToken.None);
                     await PrepareArchiveStateAsync(protectedStoreDirectory, CancellationToken.None);
                     await PrepareStoreOrganizationAsync(protectedStoreDirectory, CancellationToken.None);
@@ -149,39 +146,14 @@ public sealed partial class MainWindowViewModel
                     return;
                 }
             }
-            else if (!UseLegacyStoreForTests || IsStoreBlockedForWrite(protectedStoreDirectory))
+            else
             {
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.InconsistentMigrationState,
                     "会话存储需要完成迁移或恢复后才能删除会话。");
             }
-            else
-            {
-                try
-                {
-                    coreCleanupIssues = await _storeOperations.DeleteSessionPermanentlyAsync(protectedStoreDirectory,
-                        workspaceRoot, sessionId, _lifetime.Token);
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    if (!await IsSessionDeletionRecordedAsync(protectedStoreDirectory, sessionId)) throw;
-                    RemoveDeletedSessionRow(session);
-                    if (_sessionDeletionDialogVersion == dialogVersion) CloseSessionDeletion();
-                    Notice = $"会话已从列表移除，删除收尾未完成：{_factory.Redact(exception.Message)}";
-                    return;
-                }
-            }
-
-            // 旧侧栏偏好清理留在桌面资产内；失败并入清理提示，顺序保持在 Core 投影之后。
-            var cleanupIssues = new List<SessionStoreCleanupIssue>(coreCleanupIssues);
-            var legacyIssue = UseLegacyStoreForTests
-                ? await RemoveDeletedSessionLegacyPreferencesAsync(protectedStoreDirectory, sessionId)
-                : null;
-            if (legacyIssue is not null) cleanupIssues.Add(legacyIssue);
             RemoveDeletedSessionRow(session);
 
-            if (cleanupIssues.Count > 0)
-                Notice = $"会话记录已删除；部分侧栏投影清理失败：{DescribeSessionCleanupIssues(cleanupIssues)}";
             if (_sessionDeletionDialogVersion == dialogVersion) CloseSessionDeletion();
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
@@ -221,9 +193,7 @@ public sealed partial class MainWindowViewModel
                 return await cmd.ExecuteScalarAsync(_lifetime.Token) is not null;
             }
 
-            var withdrawn =
-                await SessionStoreTombstoneStore.TryLoadForReadsAsync(storeDirectory, _lifetime.Token);
-            return withdrawn?.Contains(sessionId.ToLowerInvariant()) == true;
+            return false;
         }
         catch (Exception exception) when (exception is SessionContentStoreException or SessionStoreMigrationException
                                            or SessionStoreException or IOException or UnauthorizedAccessException)
@@ -250,45 +220,10 @@ public sealed partial class MainWindowViewModel
         {
             SessionStoreCleanupArea.ArchiveState     => "归档状态",
             SessionStoreCleanupArea.PinState         => "置顶状态",
-            SessionStoreCleanupArea.SessionIndex     => "索引",
             SessionStoreCleanupArea.SessionPlacement => "会话归属",
             SessionStoreCleanupArea.SessionDeletion  => "删除收尾",
             _                                        => "旧侧栏顺序"
         }));
-
-    /// <summary>
-    ///     <para>清理桌面侧栏偏好中已删除会话的旧顺序与旧置顶引用；失败返回清理问题而不抛出。</para>
-    ///     <para>
-    ///         Clears the deleted session's legacy order and pin references from desktop preferences; a failure
-    ///         returns a cleanup issue instead of throwing.
-    ///     </para>
-    /// </summary>
-    private async Task<SessionStoreCleanupIssue?> RemoveDeletedSessionLegacyPreferencesAsync(
-        string storeDirectory, string sessionId)
-    {
-        try
-        {
-            await EnsureSidebarPreferencesLoadedAsync(CancellationToken.None);
-            if (!_sidebarPreferencesSaveAllowed)
-                throw new InvalidOperationException("The sidebar preferences are unavailable.");
-
-            UpdateStoreSidebarPreferences(storeDirectory, preferences => preferences with
-            {
-                ManualSessionOrder = preferences.ManualSessionOrder
-                                                .Where(id => id != sessionId).ToArray(),
-                LegacyPinnedSessionIds = preferences.LegacyPinnedSessionIds
-                                                    .Where(id => id != sessionId).ToArray()
-            });
-            QueueSidebarPreferencesSave(true);
-            await FlushSidebarPreferencesAsync();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            Trace.TraceError("Legacy sidebar cleanup for '{0}' failed: {1}", storeDirectory, exception.Message);
-            return new SessionStoreCleanupIssue(SessionStoreCleanupArea.LegacySidebarOrder, exception.Message);
-        }
-    }
 
     private void CancelSessionDeletion()
     {

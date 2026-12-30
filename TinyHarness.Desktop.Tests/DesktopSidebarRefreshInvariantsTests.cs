@@ -219,16 +219,14 @@ public sealed class DesktopSidebarRefreshInvariantsTests
     ///         view for the archive view, and neither the index column nor summaries can overturn that.
     ///     </para>
     /// </summary>
-    [TestCase(true)]
-    [TestCase(false)]
-    public async Task Refresh_KeepsArchiveAuthoritativeFromSnapshot(bool legacy)
+    [Test]
+    public async Task Refresh_KeepsArchiveAuthoritativeFromSnapshot()
     {
-        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-invariants-", legacy);
+        var fixture = await SidebarProjectFixture.CreateAsync("tinyharness-sidebar-invariants-");
         var firstId = await fixture.SeedAsync(fixture.First, fixture.FirstProjectId, 0,
                                                     CancellationToken.None);
         await fixture.SeedAsync(fixture.Second, fixture.SecondProjectId, 1,
                                       CancellationToken.None);
-        if (legacy) await new SessionIndexReconciler(new SessionIndexStore(fixture.Store)).ReconcileAsync(CancellationToken.None);
 
         await using var model = fixture.Window();
         await model.InitializeAsync();
@@ -238,9 +236,6 @@ public sealed class DesktopSidebarRefreshInvariantsTests
         Assert.That(group.Sessions, Does.Contain(archivedRow), "前置：归档前会话属于项目分组。");
 
         // 直接写归档状态文件（权威来源），经 InitializeAsync 的归档状态装载进入内存快照。
-        if (legacy)
-            await SessionStoreArchiveStore.SetArchivedAsync(fixture.Store, firstId, true, CancellationToken.None);
-        else
             await SessionStoreRuntimeOrganization.SetSessionArchivedAsync(
                 await DesktopSessionHistory.DatabaseAsync(fixture.Store), firstId, true, CancellationToken.None);
         await model.InitializeAsync();
@@ -255,17 +250,6 @@ public sealed class DesktopSidebarRefreshInvariantsTests
                     "归档视图必须恰好展示归档行一次。");
         model.ToggleArchiveViewCommand.Execute(null);
 
-        if (legacy)
-        {
-            // 把索引归档投影置 0 并重写摘要：SQLite 投影不是归档权威，行必须保持归档态。
-            var index = new SessionIndexStore(fixture.Store);
-            await index.SyncArchiveProjectionAsync(new HashSet<string>(StringComparer.Ordinal), CancellationToken.None);
-            var source = await index.GetRowAsync(firstId, CancellationToken.None);
-            Assert.That(source!.Archived, Is.False, "前置：索引归档投影已置 0。");
-            await index.WriteSummaryAsync(source.Summary!, source.SourceLength, source.SourceModifiedUtc,
-                                          CancellationToken.None);
-        }
-        else
             await SidebarProjectFixture.ShiftActivityAsync(fixture.Store, firstId, 1);
 
         await model.InitializeAsync();

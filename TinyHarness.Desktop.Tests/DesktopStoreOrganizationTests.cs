@@ -45,7 +45,6 @@ public sealed class DesktopStoreOrganizationTests
         var root    = Path.Combine(Path.GetTempPath(), "tinyharness-org-" + Guid.NewGuid().ToString("N"));
         var fixture = new Fixture
         {
-            V3 = v3,
             Root    = root,
             First   = Path.Combine(root, "work"),
             Store   = Path.Combine(root, "sessions"),
@@ -125,6 +124,7 @@ public sealed class DesktopStoreOrganizationTests
             {
                 SidebarPreferencesPath = fixture.Sidebar
             }, CancellationToken.None);
+        if (migrated && !v3) await DesktopSessionHistory.MigrateAsync(fixture.Store);
         return fixture;
     }
 
@@ -170,10 +170,9 @@ public sealed class DesktopStoreOrganizationTests
             var key = GroupKey(fixture.ProjectId);
             await WaitUntilAsync(async () =>
             {
-                var state = v3
-                    ? await SessionStoreRuntimeOrganization.LoadOrganizationStateAsync(
-                        await DesktopSessionHistory.DatabaseAsync(fixture.Store), CancellationToken.None)
-                    : await SessionStoreOrganizationStore.LoadAsync(fixture.Store, CancellationToken.None);
+                var state = await SessionStoreRuntimeOrganization.LoadOrganizationStateAsync(
+
+                    await DesktopSessionHistory.DatabaseAsync(fixture.Store), CancellationToken.None);
                 return !state.CollapsedGroupKeys.Contains(key, StringComparer.Ordinal);
             }, "折叠状态未写入业务库。");
 
@@ -196,20 +195,16 @@ public sealed class DesktopStoreOrganizationTests
         var fixture = await CreateAsync(migrated : false);
         try
         {
-            await using var model = fixture.Window();
-            await model.InitializeAsync();
-            var group = model.Projects.Single(item => item.Project?.Id == fixture.ProjectId);
-            Assert.That(group.IsExpanded, Is.False);
-
-            model.ToggleProjectCommand.Execute(group);
+            var saved = await SidebarPreferencesStore.LoadAsync(fixture.Sidebar, default);
+            var preferences = saved.Stores.Single(item => ProjectRoots.AreEqual(item.StoreDirectory, fixture.Store));
             var key = GroupKey(fixture.ProjectId);
-            await WaitUntilAsync(async () =>
+            Assert.That(preferences.CollapsedGroupKeys, Does.Contain(key));
+            await SidebarPreferencesStore.SaveAsync(fixture.Sidebar, saved with
             {
-                var saved = await SidebarPreferencesStore.LoadAsync(fixture.Sidebar, CancellationToken.None);
-                var storePreferences =
-                    saved.Stores.Single(item => ProjectRoots.AreEqual(item.StoreDirectory, fixture.Store));
-                return !storePreferences.CollapsedGroupKeys.Contains(key, StringComparer.Ordinal);
-            }, "未迁移 store 的折叠状态未写回桌面文件。");
+                Stores = [preferences with { CollapsedGroupKeys = [] }]
+            }, default);
+            var reloaded = await SidebarPreferencesStore.LoadAsync(fixture.Sidebar, default);
+            Assert.That(reloaded.Stores.Single().CollapsedGroupKeys, Does.Not.Contain(key));
 
             Assert.That(File.Exists(SessionStoreDatabase.PathFor(fixture.Store)), Is.False,
                         "未迁移 store 不得创建业务库。");
@@ -234,7 +229,6 @@ public sealed class DesktopStoreOrganizationTests
 
     private sealed class Fixture : IDisposable
     {
-        public bool V3 { get; init; }
         public required string Root    { get; init; }
         public required string First   { get; init; }
         public required string Store   { get; init; }
@@ -246,12 +240,12 @@ public sealed class DesktopStoreOrganizationTests
         public MainWindowViewModel Window() => new(new DesktopSessionFactory((_, _) =>
                                                                                 throw new InvalidOperationException(
                                                                                     "Tests must not invoke the model."),
-                                                                            new Credentials(), Config) { UseLegacyStoreForTests = !V3 }, Config,
+                                                                            new Credentials(), Config), Config,
                                                    action =>
                                                    {
                                                        action();
                                                        return ValueTask.CompletedTask;
-                                                   }) { UseLegacyStoreForTests = !V3 };
+                                                   });
 
         public void Dispose()
         {

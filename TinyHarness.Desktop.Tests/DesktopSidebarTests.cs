@@ -193,18 +193,18 @@ public sealed class DesktopSidebarTests
     public async Task ProjectRenameInFlightSuccessDoesNotCloseOrClearAnotherProjectsPopup()
     {
         var             fixture = await SidebarFixture.CreateAsync();
-        await using var model   = fixture.Window(legacy : true);
+        await using var model   = fixture.Window();
         await model.OpenProjectAsync(fixture.First);
         await model.OpenProjectAsync(fixture.Second);
         var firstGroup = model.Projects.Single(group => group.Project is not null &&
                                                         ProjectRoots.AreEqual(group.Root, fixture.First));
         var secondGroup = model.Projects.Single(group => group.Project is not null &&
                                                          ProjectRoots.AreEqual(group.Root, fixture.Second));
-        var catalogPath = ProjectStore.FilePath(fixture.Store);
+        var catalogPath = await DesktopSessionHistory.DatabaseAsync(fixture.Store);
 
         // 测试独占持有目录册保存锁：A 的确认保存在锁上有界等待，取消并打开 B 的弹窗后再放行。
-        await using (var gate = new FileStream(catalogPath + ProjectStore.SaveLockSuffix, FileMode.OpenOrCreate,
-                                               FileAccess.ReadWrite, FileShare.None))
+        await using (var connection = await catalogPath.OpenVerifiedV3ConnectionAsync(default))
+        using (var gate = catalogPath.BeginVerifiedV3WriteTransaction(connection))
         {
             model.OpenProjectRenameCommand.Execute(firstGroup);
             model.ProjectRenameDraftText = "renamed a";
@@ -227,7 +227,7 @@ public sealed class DesktopSidebarTests
 
         model.ConfirmProjectRenameCommand.Execute(null);
         await WaitUntilAsync(() => !model.IsProjectRenameOpen);
-        var saved = await ProjectStore.LoadAsync(catalogPath, CancellationToken.None);
+        var saved = await SessionStoreRuntimeOrganization.LoadProjectsAsync(catalogPath, CancellationToken.None);
         Assert.That(saved.Projects.Single(project => project.Id == firstGroup.Project!.Id).Name,
                     Is.EqualTo("renamed a"));
         Assert.That(saved.Projects.Single(project => project.Id == secondGroup.Project!.Id).Name,
@@ -238,21 +238,21 @@ public sealed class DesktopSidebarTests
     public async Task ProjectRenameInFlightFailureDoesNotWriteErrorIntoAnotherProjectsPopup()
     {
         var             fixture = await SidebarFixture.CreateAsync();
-        await using var model   = fixture.Window(legacy : true);
+        await using var model   = fixture.Window();
         await model.OpenProjectAsync(fixture.First);
         await model.OpenProjectAsync(fixture.Second);
         var firstGroup = model.Projects.Single(group => group.Project is not null &&
                                                         ProjectRoots.AreEqual(group.Root, fixture.First));
         var secondGroup = model.Projects.Single(group => group.Project is not null &&
                                                          ProjectRoots.AreEqual(group.Root, fixture.Second));
-        var catalogPath = ProjectStore.FilePath(fixture.Store);
+        var catalogPath = await DesktopSessionHistory.DatabaseAsync(fixture.Store);
 
         // 先直接在盘上推进 A 的修订号且不刷新视图：A 的确认保存将以过期基线确定性失败。
-        await ProjectStore.RenameAsync(catalogPath, firstGroup.Project!.Id, "external bump",
-                                       firstGroup.Project.Revision, cancellationToken : CancellationToken.None);
+        await SessionStoreRuntimeOrganization.RenameProjectAsync(catalogPath, firstGroup.Project!.Id, "external bump",
+                                       firstGroup.Project.Revision, null, cancellationToken : CancellationToken.None);
 
-        await using (var gate = new FileStream(catalogPath + ProjectStore.SaveLockSuffix, FileMode.OpenOrCreate,
-                                               FileAccess.ReadWrite, FileShare.None))
+        await using (var connection = await catalogPath.OpenVerifiedV3ConnectionAsync(default))
+        using (var gate = catalogPath.BeginVerifiedV3WriteTransaction(connection))
         {
             model.OpenProjectRenameCommand.Execute(firstGroup);
             model.ProjectRenameDraftText = "doomed a";
@@ -267,7 +267,7 @@ public sealed class DesktopSidebarTests
             Assert.That(model.IsProjectRenameOpen, Is.True);
         }
 
-        await WaitUntilAsync(() => model.Notice.Length > 0);
+        await WaitUntilAsync(() => model.Notice.Length > 0 && model.CanConfirmProjectRename);
         Assert.That(model.IsProjectRenameOpen, Is.True, "A 保存失败不得关闭 B 的重命名弹窗。");
         Assert.That(model.ProjectRenameDraftText, Is.EqualTo("still b"), "A 保存失败不得清空 B 的草稿。");
         Assert.That(model.HasProjectRenameError, Is.False, "A 的失败错误不得写入 B 的弹窗。");
@@ -275,7 +275,7 @@ public sealed class DesktopSidebarTests
 
         model.ConfirmProjectRenameCommand.Execute(null);
         await WaitUntilAsync(() => !model.IsProjectRenameOpen);
-        var saved = await ProjectStore.LoadAsync(catalogPath, CancellationToken.None);
+        var saved = await SessionStoreRuntimeOrganization.LoadProjectsAsync(catalogPath, CancellationToken.None);
         Assert.That(saved.Projects.Single(project => project.Id == secondGroup.Project!.Id).Name,
                     Is.EqualTo("still b"));
     }
@@ -296,19 +296,17 @@ public sealed class DesktopSidebarTests
         public          Credentials Credentials { get; } = new();
         public          int         Models      { get; private set; }
 
-        public DesktopSessionFactory Factory => CreateFactory(false);
-
-        private DesktopSessionFactory CreateFactory(bool legacy) => new((_, _) =>
+        public DesktopSessionFactory Factory => new((_, _) =>
         {
             Models++;
             return new Model();
-        }, Credentials, Config) { UseLegacyStoreForTests = legacy };
+        }, Credentials, Config);
 
-        public MainWindowViewModel Window(bool legacy = false) => new(CreateFactory(legacy), Config, action =>
+        public MainWindowViewModel Window() => new(Factory, Config, action =>
         {
             action();
             return ValueTask.CompletedTask;
-        }) { UseLegacyStoreForTests = legacy };
+        });
 
         public static async Task<SidebarFixture> CreateAsync()
         {
