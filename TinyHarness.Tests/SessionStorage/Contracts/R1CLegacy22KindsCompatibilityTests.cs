@@ -94,10 +94,10 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var context   = new ConversationContext(DefaultContextOptions());
         context.Append(ChatMessage.System(SystemPrompt));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var unknownBatch = new SessionLogBatch
         {
             Format     = SessionLogFormat.FormatName,
@@ -269,7 +269,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         };
 
         // 阶段一：写入 project-binding 及核心记录后关闭，独立验证 project-binding 中间状态！
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             await writer.CommitControlAsync(session, context, [
@@ -326,7 +326,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         Assert.That(midLegacy.ProjectId, Is.EqualTo(projectId));
 
         // 阶段二：重开追加 project-unassignment、audit 与 history
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None))
         {
             await reopened.AppendRecordsAsync([
                 new SessionLogRecord(string.Empty, "project-unassignment",
@@ -369,7 +369,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         // 最终态双后端观察与深度对照
         var legacySnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var rawSource   = RawJournalSourceLoader.LoadFromFile(journalPath, sessionId);
         var targetMapped = TargetContractMappingParticipant.MapFromRawSource(
             rawSource, dir.Root, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
@@ -505,15 +505,15 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         context.Append(ChatMessage.User("u1"));
         context.Append(ChatMessage.Assistant("ok"));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
-        var basePath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var basePath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
 
         // 1. 磁盘真实篡改：第 2 批 sessionId 为其他 GUID -> 双端严格拒绝
         using (var d1 = new TestTempDir())
         {
-            var p1 = Path.Combine(d1.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p1 = Path.Combine(d1.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(basePath, p1);
             var otherSid = Guid.NewGuid().ToString("N");
             var badBatch = new SessionLogBatch
@@ -547,7 +547,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         // 2. 磁盘真实篡改：无换行尾部截断 -> 生产 Reader 严格拒绝，RawJournalSourceLoader 标 HasTrailingPartialLine 且严格映射拒绝
         using (var d2 = new TestTempDir())
         {
-            var p2 = Path.Combine(d2.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p2 = Path.Combine(d2.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(basePath, p2);
             File.AppendAllText(p2, "{\"format\":\"tinyharness.session-log/1\",\"sessionId\":\"" + sessionId + "\"");
 
@@ -568,7 +568,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         // 3. 跨 Turn 重用同一 RunId -> 目标映射器明确拒绝 IdentityOrOwnershipConflict（不覆盖已有 Run）
         using (var d3 = new TestTempDir())
         {
-            var p3 = Path.Combine(d3.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p3 = Path.Combine(d3.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(basePath, p3);
             var t2 = new SessionLogTurn("turn-2", "u2", DateTimeOffset.UtcNow);
             var dupRun = new SessionLogRun("turn-2", new PersistedRun { Id = "run-shared", StartedUtc = DateTimeOffset.UtcNow });
@@ -614,7 +614,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var context   = new ConversationContext(DefaultContextOptions());
         context.Append(ChatMessage.System(SystemPrompt));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
         var legacySnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
@@ -668,7 +668,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             [new ImageObservationReference(inputId, attachId, 1, pngSha)],
             "What is in the image?", null, imgText, ImageObservationStatus.Completed, "A 1x1 PNG pixel.");
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             await writer.CommitControlAsync(session, context, [obs.ToRecord()], CancellationToken.None);
@@ -686,7 +686,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
 
         var legacySnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var mapped = TargetContractMappingParticipant.MapFromRawSource(
             RawJournalSourceLoader.LoadFromFile(journalPath, sessionId),
             dir.Root, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
@@ -722,7 +722,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         };
         using (var badDir = new TestTempDir())
         {
-            var badPath = Path.Combine(badDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var badPath = Path.Combine(badDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(journalPath, badPath);
             File.AppendAllText(badPath, JsonSerializer.Serialize(badObsBatch, SessionLogJsonContext.Default.SessionLogBatch) + "\n");
 
@@ -743,7 +743,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
 
         // 异常路径 2：user-input 未紧邻位于 turn 之前（孤立 user-input），双后端严格拒绝
         using var nonAdjDir = new TestTempDir();
-        var nonAdjPath = Path.Combine(nonAdjDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var nonAdjPath = Path.Combine(nonAdjDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         File.Copy(journalPath, nonAdjPath);
         var orphanInput = imgFact with { Input = imgInput with { Id = Guid.NewGuid() } };
         var orphanBatch = new SessionLogBatch
@@ -811,7 +811,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             "Describe image", null, imgText, ImageObservationStatus.Unknown, "pre-read pending");
 
         // 1. 无工具未知，仅预读 image-observation(ToolCallId=null, Status=Unknown) -> 双端必须阻断
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             await writer.CommitControlAsync(session, context, [obs1Unknown.ToRecord()], CancellationToken.None);
@@ -830,7 +830,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
 
         // 2. 用户确认（ackUtc > run1.StartedUtc）-> 双端均解除旧预读阻断
         var ackUtc = now.AddSeconds(10);
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, ModelIdentity,
                                                  SystemPrompt, DefaultContextOptions());
@@ -860,7 +860,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
             [new ImageObservationReference(inputId, attachId, 1, pngSha)],
             "Describe image again", null, imgText, ImageObservationStatus.Unknown, "pre-read 2 pending");
 
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, ModelIdentity,
                                                  SystemPrompt, DefaultContextOptions());
@@ -888,7 +888,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
 
         // 4. 该新预读推进至 Completed 终态（且不携带未解除的 PendingInspectionReason）-> 双端均不误阻断
         var obs2Completed = obs2Unknown with { Status = ImageObservationStatus.Completed, Output = "Completed observation." };
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, ModelIdentity,
                                                  SystemPrompt, DefaultContextOptions());
@@ -919,10 +919,10 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         var context   = new ConversationContext(DefaultContextOptions());
         context.Append(ChatMessage.System(SystemPrompt));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var legacyCheckpointPayload = JsonDocument.Parse(
             """{"goal":"g","progress":"p","decisions":"d","constraints":"c","nextSteps":"n","files":"f","openQuestions":"q"}""")
             .RootElement.Clone();
@@ -971,14 +971,14 @@ public sealed class R1CLegacy22KindsCompatibilityTests
         context.Append(ChatMessage.Assistant("hello"));
         context.Append(ChatMessage.User("amend without accept"));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
 
         using (var badAmendDir = new TestTempDir())
         {
-            var p = Path.Combine(badAmendDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p = Path.Combine(badAmendDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(journalPath, p);
             var unaccepted = new RunAmendment
             {
@@ -1021,7 +1021,7 @@ public sealed class R1CLegacy22KindsCompatibilityTests
 
         using (var badSelDir = new TestTempDir())
         {
-            var p = Path.Combine(badSelDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p = Path.Combine(badSelDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(journalPath, p);
             var gapSel = new SessionModelSelection
             {

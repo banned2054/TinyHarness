@@ -179,8 +179,8 @@ public sealed class SessionJournalFaultTests
             await host.AcknowledgeInspectionAsync(CancellationToken.None);
         }
 
-        var resumedWriter = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
-                                                                       CancellationToken.None);
+        var resumedWriter = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
+                                                                       CancellationToken.None, enableRunRecorder: true);
         var firstRestoration =
             SessionResume.Restore(resumedWriter.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(firstRestoration.NeedsInspection, Is.Null);
@@ -200,7 +200,7 @@ public sealed class SessionJournalFaultTests
             Assert.That(resumedHost.InspectionPending, Is.True);
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         Assert.That(reopened.LoadedSnapshot!.InspectionAcknowledgedUtc, Is.Null);
         var finalRestoration = SessionResume.Restore(reopened.LoadedSnapshot, workspace.Root, Model, SystemPrompt);
@@ -240,7 +240,7 @@ public sealed class SessionJournalFaultTests
         };
         string sessionId;
         using (var host = NewHost(workspace.Root, directory.Root, client, [tool], id =>
-                                      new SessionStoreWriter(directory.Root, id, secrets)))
+                                      new LegacyJsonlFixture(directory.Root, id, secrets, enableRunRecorder: true)))
         {
             var run = await host.SubmitTurnAsync("run two calls", CancellationToken.None);
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -251,7 +251,7 @@ public sealed class SessionJournalFaultTests
         if (legacyRedacted)
         {
             // 模拟旧 writer 已经脱敏的本地记录，协议消息保持原样；读取不能猜回旧 CallId。
-            var path  = Path.Combine(directory.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var path  = Path.Combine(directory.Root, sessionId + SessionLogFormat.LogFileSuffix);
             var lines = await File.ReadAllLinesAsync(path);
             for (var i = 0; i < lines.Length; i++)
             {
@@ -279,7 +279,7 @@ public sealed class SessionJournalFaultTests
         Assert.That(history.Select(item => item.CallId),
                     Is.EqualTo(legacyRedacted ? new[] { "[REDACTED]", "[REDACTED]" } : [firstCallId, secondCallId]));
         Assert.That(history.Select(item => item.InvocationId), Is.EqualTo(["call-00000001", "call-00000002"]));
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, secrets,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Null);
@@ -315,7 +315,7 @@ public sealed class SessionJournalFaultTests
             sessionId = host.Session.Id;
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Null);
@@ -393,7 +393,7 @@ public sealed class SessionJournalFaultTests
         Assert.That(history.PatchChanges, Has.Count.EqualTo(1));
         Assert.That(history.PatchChanges![0].Path, Is.EqualTo("first.txt"));
         Assert.That(history.PatchChanges[0].State, Is.EqualTo(PatchChange.ConfirmedState));
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Null);
@@ -452,7 +452,7 @@ public sealed class SessionJournalFaultTests
             sessionId = host.Session.Id;
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Null);
@@ -503,7 +503,7 @@ public sealed class SessionJournalFaultTests
             if (capturedTemp is not null && File.Exists(capturedTemp)) File.Delete(capturedTemp);
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Not.Null);
@@ -573,7 +573,7 @@ public sealed class SessionJournalFaultTests
             ApplyPatchTool.BeforeReplaceHookForTesting = null;
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Null);
@@ -663,7 +663,7 @@ public sealed class SessionJournalFaultTests
             if (capturedTemp is not null && File.Exists(capturedTemp)) File.Delete(capturedTemp);
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Not.Null);
@@ -719,7 +719,8 @@ public sealed class SessionJournalFaultTests
         using var host = new ChatSessionHost(workspace.Root, Model, Options, client,
                                              new ToolRegistry([editTool, laterTool]), SystemPrompt,
                                              permissions, approver,
-                                             sessionWriterFactory : id => new SessionStoreWriter(directory.Root, id));
+                                             sessionWriterFactory : id => new LegacyJsonlFixture(
+                                                 directory.Root, id, enableRunRecorder: true));
 
         var firstTurn = await host.SubmitTurnAsync("try later first", CancellationToken.None);
         Assert.That(firstTurn.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -838,7 +839,7 @@ public sealed class SessionJournalFaultTests
             ApplyPatchTool.ReplaceFileHookForTesting = null;
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Not.Null);
@@ -903,7 +904,8 @@ public sealed class SessionJournalFaultTests
         using (var host = new ChatSessionHost(workspace.Root, Model, budgetOptions, client,
                                               new ToolRegistry([readTool, editTool, laterTool]), SystemPrompt,
                                               permissions, approver,
-                                              sessionWriterFactory : id => new SessionStoreWriter(directory.Root, id)))
+                                              sessionWriterFactory : id => new LegacyJsonlFixture(
+                                                  directory.Root, id, enableRunRecorder: true)))
         {
             var first = await host.SubmitTurnAsync("try later first", CancellationToken.None);
             Assert.That(first.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -922,7 +924,7 @@ public sealed class SessionJournalFaultTests
             sessionId = host.Session.Id;
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Null);
@@ -968,7 +970,7 @@ public sealed class SessionJournalFaultTests
             sessionId = host.Session.Id;
         }
 
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(restored.NeedsInspection, Is.Null);
@@ -1186,16 +1188,8 @@ public sealed class SessionJournalFaultTests
         var client = new FakeChatClient();
         client.Enqueue(FakeChatClient.ToolCall("read_file", "{\"path\":\"input.txt\"}"));
         client.Enqueue(FakeChatClient.Text("done"));
-        var    intentWrites = 0;
         string sessionId;
-        using (var host = NewHost(workspace.Root, directory.Root, client, [new ReadFileTool(workspace.Workspace)], id =>
-                                      new SessionStoreWriter(directory.Root, id)
-                                      {
-                                          InjectWriteFault = (batch, phase) =>
-                                          {
-                                              if (phase == "before-write" && HasExecutionIntent(batch)) intentWrites++;
-                                          }
-                                      }))
+        using (var host = NewHost(workspace.Root, directory.Root, client, [new ReadFileTool(workspace.Workspace)]))
         {
             var run = await host.SubmitTurnAsync("read input", CancellationToken.None);
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -1203,8 +1197,19 @@ public sealed class SessionJournalFaultTests
             sessionId = host.Session.Id;
         }
 
-        Assert.That(intentWrites, Is.Zero);
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        // 直接核验落盘日志不含任何 executionIntent=true 会话状态批次（只读调用不写副作用意图）。
+        var logPath          = Path.Combine(directory.Root, sessionId + SessionLogFormat.LogFileSuffix);
+        var intentBatchCount = 0;
+        foreach (var line in await File.ReadAllLinesAsync(logPath, CancellationToken.None))
+        {
+            if (!string.IsNullOrWhiteSpace(line) &&
+                JsonSerializer.Deserialize(line, SessionLogJsonContext.Default.SessionLogBatch) is { } batch &&
+                HasExecutionIntent(batch))
+                intentBatchCount++;
+        }
+
+        Assert.That(intentBatchCount, Is.Zero);
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         var call     = restored.Session.Turns.Single().Runs.Single().Result!.ToolCalls!.Single();
@@ -1280,7 +1285,7 @@ public sealed class SessionJournalFaultTests
         var page = await new SessionHistoryReader().ReadPageAsync(directory.Root, sessionId, 200, null,
                                                                   CancellationToken.None);
         var item = page.Items.Single(entry => entry.Kind == SessionHistoryKind.Tool);
-        using var writer = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
+        using var writer = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                       CancellationToken.None);
         var appended = await writer.AppendRecordsAsync([
             new SessionLogRecord(string.Empty, "history",
@@ -1316,7 +1321,7 @@ public sealed class SessionJournalFaultTests
     /// </summary>
     private static async Task RewriteLogAsync(string directory, string sessionId, Action<JsonObject> rewrite)
     {
-        var path  = Path.Combine(directory, sessionId + SessionStoreWriter.LogFileSuffix);
+        var path  = Path.Combine(directory, sessionId + SessionLogFormat.LogFileSuffix);
         var lines = await File.ReadAllLinesAsync(path);
         for (var index = 0; index < lines.Length; index++)
         {
@@ -1332,7 +1337,8 @@ public sealed class SessionJournalFaultTests
                                            IReadOnlyList<ITool> tools,
                                            Func<string, ISessionStoreWriter>? writerFactory = null) =>
         new(workspace, Model, Options, client, new ToolRegistry(tools), SystemPrompt,
-            sessionWriterFactory : writerFactory ?? (id => new SessionStoreWriter(directory, id)));
+            sessionWriterFactory : writerFactory ?? (id => new LegacyJsonlFixture(
+                                                       directory, id, enableRunRecorder: true)));
 
     private static bool HasExecutionIntent(SessionLogBatch batch) => batch.Records.Any(record =>
                  record.Kind == "session-state" && record.Payload.TryGetProperty("executionIntent", out var value) &&

@@ -297,7 +297,7 @@ public sealed class R1ARound2RegressionTests
         }
 
         // 解析磁盘上真实 JSONL 批次：验证第一笔意图含 session-state(executionIntent=true)，第二笔意图因去重省略 session-state。
-        var logPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var logPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var lines   = await File.ReadAllLinesAsync(logPath);
         var batches = lines.Where(l => !string.IsNullOrWhiteSpace(l))
                            .Select(l => JsonSerializer.Deserialize(l, SessionLogJsonContext.Default.SessionLogBatch)!)

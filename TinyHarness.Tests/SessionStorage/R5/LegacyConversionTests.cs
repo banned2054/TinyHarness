@@ -172,7 +172,7 @@ public class LegacyConversionTests
             UpdatedUtc             = now.AddSeconds(7)
         };
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             await writer.CommitControlAsync(session, context, [
@@ -215,7 +215,7 @@ public class LegacyConversionTests
             session.InspectionAcknowledgedUtc = now.AddSeconds(12);
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None))
         {
             await reopened.AppendRecordsAsync([
                 new SessionLogRecord(string.Empty, "project-unassignment",
@@ -484,7 +484,7 @@ public class LegacyConversionTests
             new SessionLogSessionState(null, "side-effect", true), Json.SessionLogSessionState));
         var patchHistory = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 3, 2), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 3, 2), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "p1", InvocationId = "inv-patch-1",
             ToolName = "apply_patch", Capability = "filesystem.write", Summary = "patch two files",
             State = "UnknownResult", Succeeded = null, Text = "partial output",
@@ -497,12 +497,12 @@ public class LegacyConversionTests
         };
         var standaloneProcess = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Process, Text = "standalone process body", Reasoning = "visible thought"
         };
         var standaloneFinal = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Final, Text = "standalone final body"
         };
 
@@ -514,8 +514,8 @@ public class LegacyConversionTests
 
         await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
 
-        var procId = SessionStoreWriter.RecordId(Store, 4, 0);
-        var finalId = SessionStoreWriter.RecordId(Store, 4, 1);
+        var procId = SessionLogFormat.RecordId(Store, 4, 0);
+        var finalId = SessionLogFormat.RecordId(Store, 4, 1);
         Assert.That(Sql(dir.Root, "SELECT count(*) FROM tool_patch_file WHERE invocation_id='inv-patch-1'"), Is.EqualTo(2));
         Assert.That(Sql(dir.Root, "SELECT patch_state FROM tool_patch_file WHERE target_path='b.cs'"), Is.EqualTo("Unknown").IgnoreCase);
         Assert.That(Sql(dir.Root, "SELECT output_incomplete FROM tool_call WHERE invocation_id='inv-patch-1'"), Is.EqualTo(1));
@@ -578,13 +578,13 @@ public class LegacyConversionTests
         var realPrefixed = Read("legacy-call:x") with { CallId = "y" };
         var h1 = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 3, 1), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 3, 1), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "x", InvocationId = null, ToolName = "read_file",
             Capability = "filesystem.read", Summary = "read", State = "ConfirmedResult", Succeeded = true, Text = "body-x"
         };
         var h2 = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "y", InvocationId = "legacy-call:x", ToolName = "read_file",
             Capability = "filesystem.read", Summary = "read", State = "ConfirmedResult", Succeeded = true, Text = "body-y"
         };

@@ -49,9 +49,9 @@ public sealed class SessionHistoryCatalogTests
 
         var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token);
         TestAssert.NotNull(catalog);
-        var catalogPage = await catalog!.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, token);
+        var catalogPage = await catalog!.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, token);
         var legacyPage  = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-            SessionHistoryReader.MaxPageItems, null, token);
+            SessionHistoryPagingLimits.MaxPageItems, null, token);
 
         Assert.That(Serialize(catalogPage.Items), Is.EqualTo(Serialize(legacyPage.Items)));
         Assert.That(catalogPage.UpperSequence, Is.EqualTo(legacyPage.UpperSequence));
@@ -143,13 +143,13 @@ public sealed class SessionHistoryCatalogTests
         session.AddTurn(turn);
         var context = new ConversationContext();
         var token   = TestContext.CurrentContext.CancellationToken;
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.SaveImagesAsync(prepared, token);
             await writer.CommitAsync(session, context, token);
         }
 
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, token))
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, token))
         {
             await writer.AppendRecordsAsync(
                 [HistoryRecord(HistoryItem(sessionId, turnId, runId, SessionHistoryKind.Process, "picture noted"))],
@@ -161,9 +161,9 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(catalog!.FullScanCount, Is.GreaterThanOrEqualTo(2).And.LessThanOrEqualTo(3),
                     "图片对账与兼容恢复在同一前缀内至多追加两次扫描。");
 
-        var catalogPage = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, token);
+        var catalogPage = await catalog.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, token);
         var legacyPage  = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-            SessionHistoryReader.MaxPageItems, null, token);
+            SessionHistoryPagingLimits.MaxPageItems, null, token);
         Assert.That(Serialize(catalogPage.Items), Is.EqualTo(Serialize(legacyPage.Items)));
         Assert.That(catalogPage.Items.Select(item => item.ImageInput?.Id),
                     Is.EqualTo(legacyPage.Items.Select(item => item.ImageInput?.Id)));
@@ -220,7 +220,7 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(replaced.Items.Single().Text, Is.EqualTo("aefore"), "替换后重建必须呈现新内容。");
         Assert.That(catalog.FullScanCount, Is.GreaterThan(scansAfterLoad), "同长度替换必须废弃目录并重建。");
 
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, token))
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, token))
         {
             await AppendHistoryAsync(writer, sessionId,
                                      [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Final, "answer")]);
@@ -297,7 +297,7 @@ public sealed class SessionHistoryCatalogTests
         TestAssert.NotNull(catalog);
 
         // 追加写入完整批次再加半行，模拟崩溃中的尾部。
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, token))
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, token))
         {
             await AppendHistoryAsync(writer, sessionId,
                                      [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Final, "answer")]);
@@ -315,7 +315,7 @@ public sealed class SessionHistoryCatalogTests
         var bytes = await File.ReadAllBytesAsync(path, token);
         var tail  = Encoding.UTF8.GetBytes("{\"format\":\"tinyharness.session-log/1\"}");
         await File.WriteAllBytesAsync(path, bytes[..^tail.Length], token);
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, token))
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, token))
         {
             await AppendHistoryAsync(writer, sessionId,
                                      [HistoryItem(sessionId, "t-2", "r-2", SessionHistoryKind.User, "next")]);
@@ -395,7 +395,7 @@ public sealed class SessionHistoryCatalogTests
         // Simulates the interrupted legacy-deletion state: the log moved aside without cleanup, so readers must refuse.
         var pending = Path.Combine(dir.Root, ".pending-session-deletions");
         Directory.CreateDirectory(pending);
-        File.Move(path, Path.Combine(pending, sessionId + SessionStoreWriter.LogFileSuffix));
+        File.Move(path, Path.Combine(pending, sessionId + SessionLogFormat.LogFileSuffix));
         Assert.That(async () => await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, token),
                     Throws.TypeOf<SessionStoreException>(), "墓碑后的目录建立必须拒绝，不得复活会话。");
         Assert.That(async () => await catalog!.ReadPageAsync(10, null, token),
@@ -484,7 +484,7 @@ public sealed class SessionHistoryCatalogTests
         var guard   = 0;
         while (guard++ < 10)
         {
-            var page = await catalog!.ReadPageAsync(SessionHistoryReader.MaxPageItems, cursor, token);
+            var page = await catalog!.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, cursor, token);
             texts.AddRange(page.Items.Select(item => item.Text!));
             if (page.Warning is not null && page.Warning.Contains("budget", StringComparison.Ordinal))
                 budgetWarnings++;
@@ -506,7 +506,7 @@ public sealed class SessionHistoryCatalogTests
         guard = 0;
         while (guard++ < 10)
         {
-            var page = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, cursor, token);
+            var page = await catalog.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, cursor, token);
             if (page.Items.Any(item => item.Text == large)) sawLarge = true;
             cursor = page.NextCursor;
             if (cursor is null) break;
@@ -858,7 +858,7 @@ public sealed class SessionHistoryCatalogTests
         var catalog = await SessionHistoryCatalog.OpenContentAsync(store.Database, sessionId, token);
         store.AssertNoLegacyArtifacts();
         TestAssert.NotNull(catalog);
-        var maxBytes = SessionHistoryReader.MaxPageBytes;
+        var maxBytes = SessionHistoryPagingLimits.MaxPageBytes;
 
         Assert.That(() => catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 0, maxBytes), token),
                     Throws.TypeOf<ArgumentOutOfRangeException>());
@@ -907,7 +907,7 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(retainedIds.SetEquals(legacy.TakeLast(8).Select(item => item.Id)), "保留的是最新八条。");
 
         var tail = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200,
-                                                                          SessionHistoryReader.MaxPageBytes), token);
+                                                                          SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(tail.Items.Select(item => item.Text), Is.EqualTo(legacy.TakeLast(8).Select(item => item.Text)));
         Assert.That(tail.HasEarlier, Is.False, "被丢弃的更早记录不在目录中，不再报告为可加载。");
         var page = await catalog.ReadPageAsync(200, null, token);
@@ -922,7 +922,7 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(catalog.TruncationNotice, Is.Not.Null.And.Contain($"{44 - catalog.EntryCount}"),
                     "说明累计重建与合并丢弃的记录数。");
         var merged = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200,
-                                                                            SessionHistoryReader.MaxPageBytes), token);
+                                                                            SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(merged.Items.Select(item => item.Text),
                     Is.EqualTo(Enumerable.Range(44 - catalog.EntryCount, catalog.EntryCount).Select(index => $"note {index}")),
                     "合并后仍保留最新记录。");
@@ -974,7 +974,7 @@ public sealed class SessionHistoryCatalogTests
         // 反向遍历（尾部 -> 12,501/12,500 分段缝 -> 第 1 条）。
         var reverseSeen = new HashSet<string>(StringComparer.Ordinal);
         var window = await catalog.ReadSegmentedWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(window.HasLater, Is.False);
         Assert.That(window.HasEarlier, Is.True);
         Assert.That(window.Items[^1].Id, Is.EqualTo(expectedIds[^1]));
@@ -985,7 +985,7 @@ public sealed class SessionHistoryCatalogTests
         while (window.HasEarlier && steps++ < 400)
         {
             window = await catalog.ReadSegmentedWindowAsync(
-                new HistoryWindowRequest(HistoryWindowDirection.Earlier, prevFirst, 200, SessionHistoryReader.MaxPageBytes),
+                new HistoryWindowRequest(HistoryWindowDirection.Earlier, prevFirst, 200, SessionHistoryPagingLimits.MaxPageBytes),
                 token);
             Assert.That(window.Items, Is.Not.Empty);
             for (var i = 1; i < window.DisplayPositions.Count; i++)
@@ -1011,7 +1011,7 @@ public sealed class SessionHistoryCatalogTests
         while (window.HasLater && steps++ < 400)
         {
             window = await catalog.ReadSegmentedWindowAsync(
-                new HistoryWindowRequest(HistoryWindowDirection.Later, prevLast, 200, SessionHistoryReader.MaxPageBytes),
+                new HistoryWindowRequest(HistoryWindowDirection.Later, prevLast, 200, SessionHistoryPagingLimits.MaxPageBytes),
                 token);
             Assert.That(window.Items, Is.Not.Empty);
             for (var i = 1; i < window.DisplayPositions.Count; i++)
@@ -1041,14 +1041,14 @@ public sealed class SessionHistoryCatalogTests
                     Is.EqualTo((false, true)), "第 1 条位置不得误报仍有更早记录。");
 
         var aroundEarliest = await catalog.ReadRunWindowAroundAsync("r-1", expectedIds[0], 10,
-                                                                    SessionHistoryReader.MaxPageBytes, token);
+                                                                    SessionHistoryPagingLimits.MaxPageBytes, token);
         Assert.That(aroundEarliest, Is.Not.Null);
         Assert.That(aroundEarliest!.Items.Any(i => i.Id == expectedIds[0]), Is.True);
         Assert.That(aroundEarliest.HasEarlier, Is.False);
         Assert.That(aroundEarliest.HasLater, Is.True);
 
         var aroundSeam = await catalog.ReadRunWindowAroundAsync("r-1", expectedIds[12_499], 10,
-                                                                SessionHistoryReader.MaxPageBytes, token);
+                                                                SessionHistoryPagingLimits.MaxPageBytes, token);
         Assert.That(aroundSeam, Is.Not.Null);
         Assert.That(aroundSeam!.Items.Any(i => i.Id == expectedIds[12_499]), Is.True);
         Assert.That(aroundSeam.Items.Any(i => i.Id == expectedIds[12_500]), Is.True, "跨分段缝按键定位应同时包含 12,500 与 12,501。");
@@ -1056,12 +1056,12 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(aroundSeam.HasLater, Is.True);
 
         var runTail = await catalog.ReadRunWindowAsync(
-            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, SessionHistoryReader.MaxPageBytes), token);
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 200, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(runTail.Items[^1].Id, Is.EqualTo(expectedIds[^1]));
         Assert.That(runTail.HasLater, Is.False);
         Assert.That(runTail.HasEarlier, Is.True);
         var runEarlier = await catalog.ReadRunWindowAsync(
-            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Earlier, earliestPos, 10, SessionHistoryReader.MaxPageBytes), token);
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Earlier, earliestPos, 10, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(runEarlier.Items, Is.Empty, "最早行之前不应再读出更早记录。");
         Assert.That(runEarlier.HasEarlier, Is.False);
 
@@ -1092,7 +1092,7 @@ public sealed class SessionHistoryCatalogTests
         var sessionId = Guid.NewGuid().ToString("N");
         var expectedIds = new List<string>(totalEntries);
         var expectedLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             var session = new ChatSession(sessionId, dir.Root,
                                           new SessionModelIdentity("test-model", "https://example.invalid/v1",
@@ -1176,7 +1176,7 @@ public sealed class SessionHistoryCatalogTests
         // 从尾部反遍历到最早，再正遍历回尾部。
         var reverseIds = new HashSet<string>(StringComparer.Ordinal);
         var window = await catalog.ReadRunWindowAsync(
-            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 25, SessionHistoryReader.MaxPageBytes), token);
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 25, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(window.HasLater, Is.False);
         foreach (var item in window.Items) reverseIds.Add(item.Id);
         Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap));
@@ -1187,7 +1187,7 @@ public sealed class SessionHistoryCatalogTests
             window = await catalog.ReadRunWindowAsync(
                 "r-1",
                 new HistoryWindowRequest(HistoryWindowDirection.Earlier, window.DisplayPositions[0], 25,
-                                         SessionHistoryReader.MaxPageBytes),
+                                         SessionHistoryPagingLimits.MaxPageBytes),
                 token);
             Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap), "反向穿过合并段时单块缓存不得突破 cap。");
             foreach (var item in window.Items) Assert.That(reverseIds.Add(item.Id), Is.True);
@@ -1206,7 +1206,7 @@ public sealed class SessionHistoryCatalogTests
             window = await catalog.ReadRunWindowAsync(
                 "r-1",
                 new HistoryWindowRequest(HistoryWindowDirection.Later, window.DisplayPositions[^1], 25,
-                                         SessionHistoryReader.MaxPageBytes),
+                                         SessionHistoryPagingLimits.MaxPageBytes),
                 token);
             Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap), "正向穿过合并段时单块缓存不得突破 cap。");
             foreach (var item in window.Items) Assert.That(forwardIds.Add(item.Id), Is.True);
@@ -1219,7 +1219,7 @@ public sealed class SessionHistoryCatalogTests
 
         // 验证合并最老段内最早条目与跨段工具键可精确重定位。
         var earliestTool = await catalog.ReadRunWindowAroundAsync("r-1", "r-1:inv-1", 10,
-                                                                  SessionHistoryReader.MaxPageBytes, token);
+                                                                  SessionHistoryPagingLimits.MaxPageBytes, token);
         Assert.That(earliestTool, Is.Not.Null);
         Assert.That(earliestTool!.Items.Any(i => i.InvocationId == "inv-1"), Is.True);
         Assert.That(catalog.CachedSegmentEntryCount, Is.LessThanOrEqualTo(cap));
@@ -1246,7 +1246,7 @@ public sealed class SessionHistoryCatalogTests
         using var dir = new TestTempDir();
         var sessionId = Guid.NewGuid().ToString("N");
         var allRunIds = Enumerable.Range(1, runCount).Select(i => $"run-{i:D2}").ToArray();
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             var session = new ChatSession(sessionId, dir.Root,
                                           new SessionModelIdentity("test-model", "https://example.invalid/v1",
@@ -1336,7 +1336,7 @@ public sealed class SessionHistoryCatalogTests
 
         string formalAmend1Id;
         string formalAmend2Id;
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.SaveImagesAsync(prepared, token);
             await writer.CommitAsync(session, new ConversationContext(), token);
@@ -1390,7 +1390,7 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(entries[3].HistorySequence, Is.Null, "未写正式 history 的补充不得绑定历史位置。");
 
         var window = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20,
-                                                                            SessionHistoryReader.MaxPageBytes), token);
+                                                                            SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(window.Items, Has.Count.EqualTo(4));
         Assert.That(window.Items[0].IsProjectedInput, Is.False, "已绑定正式历史并补回图片的记录不是未绑定投影。");
         Assert.That(window.Items[0].Id, Is.EqualTo($"{sessionId}:image-input:{prepared.Input.Id:N}"));
@@ -1401,9 +1401,9 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(window.Items[3].IsProjectedInput, Is.True, "真正缺少正式历史的输入投影必须保持 IsProjectedInput = true。");
         Assert.That(window.Items[3].Text, Is.EqualTo("待落盘补充"));
 
-        var catalogPage = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, token);
+        var catalogPage = await catalog.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, token);
         var legacyPage  = await new SessionHistoryReader().ReadPageAsync(dir.Root, sessionId,
-            SessionHistoryReader.MaxPageItems, null, token);
+            SessionHistoryPagingLimits.MaxPageItems, null, token);
         Assert.That(Serialize(catalogPage.Items), Is.EqualTo(Serialize(legacyPage.Items)),
                     "目录分页与旧读取的序列化输出必须保持逐字段一致。");
         Assert.That(catalogPage.Items.Select(item => item.IsProjectedInput),
@@ -1444,7 +1444,7 @@ public sealed class SessionHistoryCatalogTests
         session.AddTurn(turn1);
         var token = TestContext.CurrentContext.CancellationToken;
 
-        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        using var writer = new LegacyJsonlFixture(dir.Root, sessionId);
         await writer.SaveImagesAsync(prepared, token);
         await writer.CommitAsync(session, new ConversationContext(), token);
 
@@ -1467,7 +1467,7 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(catalog!.FullScanCount, Is.EqualTo(3));
 
         var beforeWindow = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(beforeWindow.Items, Has.Count.EqualTo(4));
         Assert.That(beforeWindow.Items.All(item => item.IsProjectedInput), Is.True);
 
@@ -1492,7 +1492,7 @@ public sealed class SessionHistoryCatalogTests
         await catalog.EnsureFreshAsync(token);
 
         var afterWindow = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(afterWindow.Items, Has.Count.EqualTo(4),
                     "增量刷新后必须收敛为 4 条（首发图片 + 两条正式同正文补充 + 1 条真实缺史补充），不得把旧未绑定投影与正式历史并存。");
         Assert.That(afterWindow.Items[0].Id, Is.EqualTo($"{sessionId}:image-input:{prepared.Input.Id:N}"));
@@ -1522,7 +1522,7 @@ public sealed class SessionHistoryCatalogTests
         Assert.That(catalog.FullScanCount, Is.EqualTo(scansAfterReconcile),
                     "其他轮次与正常回复追加必须走增量后缀扫描，即使较早轮次仍有永久缺史项也不得反复全扫。");
         var finalWindow = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(finalWindow.Items, Has.Count.EqualTo(7));
     }
 
@@ -1565,7 +1565,7 @@ public sealed class SessionHistoryCatalogTests
         session.AddTurn(turn1);
         var token = TestContext.CurrentContext.CancellationToken;
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             // Turn 1 缺少正式 User history，触发全局恢复路径。
             await writer.SaveImagesAsync(imgTurn1, token);
@@ -1627,7 +1627,7 @@ public sealed class SessionHistoryCatalogTests
 
         // 验证窗口返回一致的 DisplayPositions 坐标，同时保留正式 history.Sequence 不被篡改。
         var tail = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 1, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 1, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(tail.Items, Has.Count.EqualTo(1));
         Assert.That(tail.DisplayPositions, Has.Count.EqualTo(1));
         var lastEntry = entries[^1];
@@ -1646,7 +1646,7 @@ public sealed class SessionHistoryCatalogTests
         for (var step = 0; step < 10 && hasEarlier; step++)
         {
             var prev = await catalog.ReadWindowAsync(
-                new HistoryWindowRequest(HistoryWindowDirection.Earlier, cursor, 1, SessionHistoryReader.MaxPageBytes), token);
+                new HistoryWindowRequest(HistoryWindowDirection.Earlier, cursor, 1, SessionHistoryPagingLimits.MaxPageBytes), token);
             Assert.That(prev.Items, Has.Count.EqualTo(1));
             backwardsIds.Add(prev.Items[0].Id);
             cursor     = prev.DisplayPositions[0];
@@ -1664,7 +1664,7 @@ public sealed class SessionHistoryCatalogTests
         for (var step = 0; step < 10 && hasLater; step++)
         {
             var next = await catalog.ReadWindowAsync(
-                new HistoryWindowRequest(HistoryWindowDirection.Later, cursor, 1, SessionHistoryReader.MaxPageBytes), token);
+                new HistoryWindowRequest(HistoryWindowDirection.Later, cursor, 1, SessionHistoryPagingLimits.MaxPageBytes), token);
             Assert.That(next.Items, Has.Count.EqualTo(1));
             forwardsIds.Add(next.Items[0].Id);
             cursor   = next.DisplayPositions[^1];
@@ -1713,7 +1713,7 @@ public sealed class SessionHistoryCatalogTests
         turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
         session.AddTurn(turn1);
 
-        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        using var writer = new LegacyJsonlFixture(dir.Root, sessionId);
         await writer.SaveImagesAsync(img1, token);
         await writer.CommitAsync(session, new ConversationContext(), token);
         if (!earlierTurnMissingHistory)
@@ -1794,7 +1794,7 @@ public sealed class SessionHistoryCatalogTests
                     "纯文本轮次补写正式 history 后增量刷新不得触发额外全量扫描。");
 
         var afterT2 = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes), token);
         var t2Users = afterT2.Items.Where(i => i.TurnId == turn2Id && i.Kind == SessionHistoryKind.User).ToArray();
         Assert.That(t2Users.Select(i => i.Id),
                     Is.EqualTo(new[] { formalBatch[0].Id, formalBatch[1].Id, formalBatch[2].Id, formalBatch[3].Id }));
@@ -1840,7 +1840,7 @@ public sealed class SessionHistoryCatalogTests
         await catalog.EnsureFreshAsync(token);
         Assert.That(catalog.FullScanCount, Is.GreaterThan(baselineScans), "同 Run 后续出现未绑定图片补充时必须进入恢复路径。");
         var afterT3 = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 30, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 30, SessionHistoryPagingLimits.MaxPageBytes), token);
         var t3Users = afterT3.Items.Where(i => i.TurnId == turn3Id && i.Kind == SessionHistoryKind.User).ToArray();
         Assert.That(t3Users.Select(i => i.Text),
                     Is.EqualTo(new[] { "t3-plain-start", "t3-early-text-amend", fact3.ValidateAndGetText() }));
@@ -1888,7 +1888,7 @@ public sealed class SessionHistoryCatalogTests
         turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
         session.AddTurn(turn1);
 
-        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        using var writer = new LegacyJsonlFixture(dir.Root, sessionId);
         // 1. T1 含图且真实缺失正式 User history -> 建立目录进入 RequiresRecovery 恢复路径。
         await writer.SaveImagesAsync(img1, token);
         await writer.CommitAsync(session, new ConversationContext(), token);
@@ -1981,7 +1981,7 @@ public sealed class SessionHistoryCatalogTests
         turn1.AddRun(new SessionRun(run1Id, sessionId, turn1Id));
         session.AddTurn(turn1);
 
-        using var writer = new SessionStoreWriter(dir.Root, sessionId);
+        using var writer = new LegacyJsonlFixture(dir.Root, sessionId);
         // 1. T1 完整含图首条 + 图片补充 + 两条同批同正文纯文本补充 + Process + Final（初始 RequiresRecovery = false）。
         await writer.SaveImagesAsync(img1, token);
         await writer.CommitAsync(session, new ConversationContext(), token);
@@ -2095,7 +2095,7 @@ public sealed class SessionHistoryCatalogTests
         writer.Dispose();
         var pending = Path.Combine(dir.Root, ".pending-session-deletions");
         Directory.CreateDirectory(pending);
-        File.Move(logPath, Path.Combine(pending, sessionId + SessionStoreWriter.LogFileSuffix));
+        File.Move(logPath, Path.Combine(pending, sessionId + SessionLogFormat.LogFileSuffix));
         Assert.That(async () => await catalog.ReadPageAsync(1, savedCursors[0].Cursor, token),
                     Throws.TypeOf<SessionStoreException>());
     }
@@ -2104,12 +2104,12 @@ public sealed class SessionHistoryCatalogTests
         new(string.Empty, "run-amendment",
             JsonSerializer.SerializeToElement(amendment, SessionLogJsonContext.Default.RunAmendment));
 
-    private static async Task<SessionStoreWriter> CreateWriterAsync(string directory, string sessionId)
+    private static async Task<LegacyJsonlFixture> CreateWriterAsync(string directory, string sessionId)
     {
         var session = new ChatSession(sessionId, directory,
                                       new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                                ChatApiKind.ChatCompletions));
-        var writer = new SessionStoreWriter(directory, sessionId);
+        var writer = new LegacyJsonlFixture(directory, sessionId);
         await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         return writer;
     }
@@ -2125,10 +2125,10 @@ public sealed class SessionHistoryCatalogTests
     };
 
     /// <summary>
-    ///     <para>通过生产 writer 追加指定历史条目。</para>
-    ///     <para>Appends the supplied history items through the production writer.</para>
+    ///     <para>通过测试造数夹具追加指定历史条目。</para>
+    ///     <para>Appends the supplied history items through the test fixture.</para>
     /// </summary>
-    private static async Task AppendHistoryAsync(SessionStoreWriter writer, string sessionId,
+    private static async Task AppendHistoryAsync(LegacyJsonlFixture writer, string sessionId,
                                                  IReadOnlyList<SessionHistoryItem> items)
     {
         var records = items.Select(HistoryRecord).ToArray();

@@ -61,7 +61,7 @@ public sealed class R1CHistoryQueryParityTests
         turn2.AddRun(run2);
         run2.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = $"Short run item #{secondRunItemCount}" });
 
-        using var writer = new SessionStoreWriter(storeDir, sessionId);
+        using var writer = new LegacyJsonlFixture(storeDir, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
         await writer.CommitControlAsync(session, context, [
             new SessionLogRecord(string.Empty, "session-title",
@@ -146,10 +146,10 @@ public sealed class R1CHistoryQueryParityTests
 
         // 1. 真实 JSONL 生产路径：SessionHistoryReader 完整正向分页（跨 200 项页界）
         var reader = new SessionHistoryReader();
-        var page1  = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
-        Assert.That(page1.Items.Count, Is.EqualTo(SessionHistoryReader.MaxPageItems));
+        var page1  = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
+        Assert.That(page1.Items.Count, Is.EqualTo(SessionHistoryPagingLimits.MaxPageItems));
         Assert.That(page1.NextCursor, Is.Not.Null);
-        var page2 = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryReader.MaxPageItems, page1.NextCursor, CancellationToken.None);
+        var page2 = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryPagingLimits.MaxPageItems, page1.NextCursor, CancellationToken.None);
         Assert.That(page2.Items.Count, Is.EqualTo(26));
         Assert.That(page2.NextCursor, Is.Null);
         var legacyAll = page1.Items.Concat(page2.Items).ToArray();
@@ -161,25 +161,25 @@ public sealed class R1CHistoryQueryParityTests
         Assert.That(catalog!.EntryCount, Is.EqualTo(226));
 
         var legacyTail = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes),
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
         Assert.That(legacyTail.Items.Count, Is.EqualTo(20));
         Assert.That(legacyTail.HasEarlier, Is.True);
         Assert.That(legacyTail.HasLater, Is.False);
 
         var legacyEarlier = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Earlier, legacyTail.DisplayPositions[0], 20, SessionHistoryReader.MaxPageBytes),
+            new HistoryWindowRequest(HistoryWindowDirection.Earlier, legacyTail.DisplayPositions[0], 20, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
         Assert.That(legacyEarlier.Items.Count, Is.EqualTo(20));
         Assert.That(legacyEarlier.HasLater, Is.True);
 
         var legacyLater = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Later, legacyEarlier.DisplayPositions[^1], 20, SessionHistoryReader.MaxPageBytes),
+            new HistoryWindowRequest(HistoryWindowDirection.Later, legacyEarlier.DisplayPositions[^1], 20, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
         Assert.That(legacyLater.Items.Select(i => i.Id), Is.EqualTo(legacyTail.Items.Select(i => i.Id)));
 
         // 3. 独立目标契约映射（直接从磁盘原始 JSONL 批次映射）
-        var journalPath  = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath  = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var rawSource    = RawJournalSourceLoader.LoadFromFile(journalPath, sessionId);
         var targetMapped = TargetContractMappingParticipant.MapFromRawSource(
             rawSource, dir.Root, ws.Root, ModelIdentity, SystemPrompt);
@@ -204,25 +204,25 @@ public sealed class R1CHistoryQueryParityTests
 
         // 5. 完整正向页 226 条逐行对照（ReadPageAsync 全量 == TimelineWindowContractStore 全量正向序列）
         var targetAll = new List<TimelineEntryRecord>();
-        var scanWin = timeline.SelectTail(TimelineWindowScope.Main, 100, SessionHistoryReader.MaxPageBytes);
+        var scanWin = timeline.SelectTail(TimelineWindowScope.Main, 100, SessionHistoryPagingLimits.MaxPageBytes);
         targetAll.InsertRange(0, scanWin.Items);
         while (scanWin.HasEarlier)
         {
-            scanWin = timeline.ReadEarlier(scanWin.EarlierCursor!, 100, SessionHistoryReader.MaxPageBytes);
+            scanWin = timeline.ReadEarlier(scanWin.EarlierCursor!, 100, SessionHistoryPagingLimits.MaxPageBytes);
             targetAll.InsertRange(0, scanWin.Items);
         }
         AssertWindowMatchesLegacy(legacyAll, targetAll);
 
         // 6. 尾窗、更早、更晚逐行对照
-        var targetTail = timeline.SelectTail(TimelineWindowScope.Main, 20, SessionHistoryReader.MaxPageBytes);
+        var targetTail = timeline.SelectTail(TimelineWindowScope.Main, 20, SessionHistoryPagingLimits.MaxPageBytes);
         AssertWindowMatchesLegacy(legacyTail.Items, targetTail.Items);
         Assert.That(targetTail.HasEarlier, Is.EqualTo(legacyTail.HasEarlier));
         Assert.That(targetTail.HasLater, Is.EqualTo(legacyTail.HasLater));
 
-        var targetEarlier = timeline.ReadEarlier(targetTail.EarlierCursor!, 20, SessionHistoryReader.MaxPageBytes);
+        var targetEarlier = timeline.ReadEarlier(targetTail.EarlierCursor!, 20, SessionHistoryPagingLimits.MaxPageBytes);
         AssertWindowMatchesLegacy(legacyEarlier.Items, targetEarlier.Items);
 
-        var targetLater = timeline.ReadLater(targetEarlier.LaterCursor!, 20, SessionHistoryReader.MaxPageBytes);
+        var targetLater = timeline.ReadLater(targetEarlier.LaterCursor!, 20, SessionHistoryPagingLimits.MaxPageBytes);
         AssertWindowMatchesLegacy(legacyLater.Items, targetLater.Items);
 
         // 7. 实际观测差异断言（旧 Catalog 仅支持主时间线 Tail/Earlier/Later，无原生 ReadAroundKey 或 Run 独立窗口；
@@ -239,13 +239,13 @@ public sealed class R1CHistoryQueryParityTests
 
         var runSegments = timeline.DescribeRunSegments("run-long", segmentSize : 50);
         Assert.That(runSegments.Count, Is.EqualTo(5));
-        var runTail = timeline.SelectTail(TimelineWindowScope.ForRun("run-long"), 15, SessionHistoryReader.MaxPageBytes);
+        var runTail = timeline.SelectTail(TimelineWindowScope.ForRun("run-long"), 15, SessionHistoryPagingLimits.MaxPageBytes);
         Assert.That(runTail.Items.All(i => i.RunId == "run-long"), Is.True,
                     "Target run-internal window returns strictly entries belonging to the requested run.");
         var expectedRunLongAll = legacyAll.Where(i => i.RunId == "run-long").ToArray();
         Assert.That(expectedRunLongAll.Length, Is.EqualTo(216));
         AssertWindowMatchesLegacy(expectedRunLongAll.TakeLast(15).ToArray(), runTail.Items);
-        var runEarlier = timeline.ReadEarlier(runTail.EarlierCursor!, 15, SessionHistoryReader.MaxPageBytes);
+        var runEarlier = timeline.ReadEarlier(runTail.EarlierCursor!, 15, SessionHistoryPagingLimits.MaxPageBytes);
         AssertWindowMatchesLegacy(expectedRunLongAll.Skip(216 - 30).Take(15).ToArray(), runEarlier.Items);
 
         // 8. 整轮复制精确预期字符串断言（含未落盘回复、排除纯思考与工具、取消返回 null、超 8 MiB BudgetExceeded）
@@ -293,27 +293,27 @@ public sealed class R1CHistoryQueryParityTests
 
         var sqlForward = new List<SessionContentTimelineEntry>();
         var sqlTail = SessionContentQueryStore.SelectTail(
-            sqliteConn, null, sessionId, SessionContentWindowScope.Main, 40, SessionHistoryReader.MaxPageBytes);
+            sqliteConn, null, sessionId, SessionContentWindowScope.Main, 40, SessionHistoryPagingLimits.MaxPageBytes);
         sqlForward.AddRange(sqlTail.Items);
         while (sqlTail.HasEarlier)
         {
             sqlTail = SessionContentQueryStore.ReadEarlier(
-                sqliteConn, null, sqlTail.EarlierCursor!, 40, SessionHistoryReader.MaxPageBytes);
+                sqliteConn, null, sqlTail.EarlierCursor!, 40, SessionHistoryPagingLimits.MaxPageBytes);
             sqlForward.InsertRange(0, sqlTail.Items);
         }
         AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyAll, sqlForward);
 
         var sqlLegacyTail = SessionContentQueryStore.SelectTail(
-            sqliteConn, null, sessionId, SessionContentWindowScope.Main, 20, SessionHistoryReader.MaxPageBytes);
+            sqliteConn, null, sessionId, SessionContentWindowScope.Main, 20, SessionHistoryPagingLimits.MaxPageBytes);
         AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyTail.Items, sqlLegacyTail.Items);
         Assert.That(sqlLegacyTail.HasEarlier, Is.True);
         Assert.That(sqlLegacyTail.HasLater, Is.False);
 
         var sqlEarlier = SessionContentQueryStore.ReadEarlier(
-            sqliteConn, null, sqlLegacyTail.EarlierCursor!, 20, SessionHistoryReader.MaxPageBytes);
+            sqliteConn, null, sqlLegacyTail.EarlierCursor!, 20, SessionHistoryPagingLimits.MaxPageBytes);
         Assert.That(sqlEarlier.HasLater, Is.True);
         var sqlLater = SessionContentQueryStore.ReadLater(
-            sqliteConn, null, sqlEarlier.LaterCursor!, 20, SessionHistoryReader.MaxPageBytes);
+            sqliteConn, null, sqlEarlier.LaterCursor!, 20, SessionHistoryPagingLimits.MaxPageBytes);
         Assert.That(sqlLater.Items.Select(i => i.DisplayEntryId), Is.EqualTo(sqlLegacyTail.Items.Select(i => i.DisplayEntryId)));
 
         var sqlAround = SessionContentQueryStore.ReadAroundKey(
@@ -329,10 +329,10 @@ public sealed class R1CHistoryQueryParityTests
         var expectedRunLongNonUser = legacyAll.Where(i => i.RunId == "run-long" && i.Kind != SessionHistoryKind.User).ToArray();
         Assert.That(expectedRunLongNonUser.Length, Is.EqualTo(215));
         var sqlRunTail = SessionContentQueryStore.SelectTail(
-            sqliteConn, null, sessionId, SessionContentWindowScope.ForRun("run-long"), 15, SessionHistoryReader.MaxPageBytes);
+            sqliteConn, null, sessionId, SessionContentWindowScope.ForRun("run-long"), 15, SessionHistoryPagingLimits.MaxPageBytes);
         AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, expectedRunLongNonUser.TakeLast(15).ToArray(), sqlRunTail.Items);
         var sqlRunEarlier = SessionContentQueryStore.ReadEarlier(
-            sqliteConn, null, sqlRunTail.EarlierCursor!, 15, SessionHistoryReader.MaxPageBytes);
+            sqliteConn, null, sqlRunTail.EarlierCursor!, 15, SessionHistoryPagingLimits.MaxPageBytes);
         AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, expectedRunLongNonUser.Skip(215 - 30).Take(15).ToArray(), sqlRunEarlier.Items);
 
         var sqlUpper = SessionContentQueryStore.ListSessions(sqliteConn, limit: 50).Items.Single(s => s.SessionId == sessionId).LastCommitPosition;
@@ -373,7 +373,7 @@ public sealed class R1CHistoryQueryParityTests
         context.Append(ChatMessage.User(turn.UserInput));
 
         var bigUnicodeBody = string.Concat(Enumerable.Repeat("中🚀", 1_000));
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             await writer.AppendRecordsAsync([
@@ -397,7 +397,7 @@ public sealed class R1CHistoryQueryParityTests
         Assert.That(legacyWin.Items[0].Text, Is.EqualTo("small tail"));
         Assert.That(legacyWin.Overflow.Count, Is.EqualTo(1));
 
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var timeline = TargetContractMappingParticipant.MapFromRawSource(
             RawJournalSourceLoader.LoadFromFile(journalPath, sessionId), dir.Root, ws.Root, ModelIdentity, SystemPrompt).TimelineStore;
 
@@ -476,8 +476,8 @@ public sealed class R1CHistoryQueryParityTests
         // 以下为生产契约常数核对；真实行为证据由 R0 规模测试提供（不将常数检查冒充行为验证）：
         // - Catalog 50,000 硬上限及丢弃最旧 25% 行为：见 R0 SessionStorageBaselineBenchmarkTests.CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange
         // - Desktop 单组 400 项 / 4 MiB 截断行为：见 R0 DesktopLongRunReachabilityBaselineTests（399/400/401、4 MiB ± 1 与 874 项生命周期）
-        Assert.That(SessionHistoryReader.MaxPageItems, Is.EqualTo(200));
-        Assert.That(SessionHistoryReader.MaxPageBytes, Is.EqualTo(8 * 1024 * 1024));
+        Assert.That(SessionHistoryPagingLimits.MaxPageItems, Is.EqualTo(200));
+        Assert.That(SessionHistoryPagingLimits.MaxPageBytes, Is.EqualTo(8 * 1024 * 1024));
         Assert.That(SessionHistoryCatalog.MaxCatalogEntries, Is.EqualTo(50_000));
         Assert.That(TimelineWindowContractStore.MaxTurnCopyBytes, Is.EqualTo(8 * 1024 * 1024));
 
@@ -525,7 +525,7 @@ public sealed class R1CHistoryQueryParityTests
 
         var ids = sqlite.Select(i => i.DisplayEntryId).ToArray();
         var reasoning = SessionContentQueryStore.ReadReasoningBatch(
-            sqliteConn, null, sessionId, ids, SessionHistoryReader.MaxPageBytes);
+            sqliteConn, null, sessionId, ids, SessionHistoryPagingLimits.MaxPageBytes);
         Assert.That(reasoning.OversizedItems, Is.Empty);
         for (var i = 0; i < legacy.Count; i++)
         {

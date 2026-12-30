@@ -86,7 +86,7 @@ public class CutoverTests
         Assert.That(File.Exists(legacyJsonPath), Is.True);
 
         var archiveRoot = SessionLegacyArchive.ArchiveRootFor(dir.Root, marker.ContentMigrationId);
-        Assert.That(File.Exists(Path.Combine(archiveRoot, Store + SessionStoreWriter.LogFileSuffix)), Is.True);
+        Assert.That(File.Exists(Path.Combine(archiveRoot, Store + SessionLogFormat.LogFileSuffix)), Is.True);
         Assert.That(File.Exists(Path.Combine(archiveRoot, "images", Store + ".images", Path.GetFileName(imgPath))), Is.True);
 
         var probe = await SessionContentMigrationProbe.InspectAsync(dir.Root, 0, default);
@@ -260,7 +260,7 @@ public class CutoverTests
         Assert.That(File.Exists(Path.Combine(dir.Root, SessionStorePaths.LegacyIndexDatabaseFileName)), Is.False);
 
         // 3. G0 重建日志 / 图片 / 修改旧 JSON 均触发 S8：新库只读 + 报警 + 阻断写，不自动清理。
-        var recreatedLog = Path.Combine(dir.Root, Store + SessionStoreWriter.LogFileSuffix);
+        var recreatedLog = Path.Combine(dir.Root, Store + SessionLogFormat.LogFileSuffix);
         File.WriteAllText(recreatedLog, "g0-log");
         await AssertDriftS8Async();
         File.Delete(recreatedLog);
@@ -380,7 +380,7 @@ public class CutoverTests
             },
             "remap-path" => manifest with
             {
-                Entries = manifest.Entries.Select(e => e.SourceRelativePath.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase)
+                Entries = manifest.Entries.Select(e => e.SourceRelativePath.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase)
                     ? e with { ArchiveRelativePath = "other.session.jsonl" }
                     : e).ToArray()
             },
@@ -405,7 +405,7 @@ public class CutoverTests
         await ImportAndSwitchAsync(dir.Root);
 
         // F5：G0 新建另一会话日志且无对应 .lock 文件触发 S8，只读备份必须成功且不得新建 .lock。
-        File.WriteAllText(Path.Combine(dir.Root, extraSession + SessionStoreWriter.LogFileSuffix), "g0-extra");
+        File.WriteAllText(Path.Combine(dir.Root, extraSession + SessionLogFormat.LogFileSuffix), "g0-extra");
         var missingLock = Path.Combine(dir.Root, extraSession + ".lock");
         Assert.That(File.Exists(missingLock), Is.False);
 

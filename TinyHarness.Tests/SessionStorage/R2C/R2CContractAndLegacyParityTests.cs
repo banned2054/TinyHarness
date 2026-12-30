@@ -59,7 +59,7 @@ public sealed class R2CContractAndLegacyParityTests
         run.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "real answer" });
         session.Title = new SessionTitle { Name = SessionTitle.Normalize("Real 22-kind mapping"), Pending = false };
 
-        using (var writer = new SessionStoreWriter(dir.Root, sid))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sid))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             await writer.CommitControlAsync(session, context, [
@@ -344,7 +344,7 @@ public sealed class R2CContractAndLegacyParityTests
         context.Append(ChatMessage.Assistant("calling", [new ChatToolCall("c1", "read_file", "{}"), new ChatToolCall("c2", "read_file", "{}")]));
         context.Append(ChatMessage.Tool("read_file", "c1", "ok"));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sid))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sid))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
         var participant = new SqliteContractStorageParticipant();

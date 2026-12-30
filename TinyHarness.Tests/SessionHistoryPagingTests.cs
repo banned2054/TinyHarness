@@ -46,7 +46,7 @@ public sealed class SessionHistoryPagingTests
         await writer.CommitRecorderBatchAsync(facts, 1, null, token);
 
         await using var db = await store.OpenConnectionAsync(token);
-        const int bytes = SessionHistoryReader.MaxPageBytes;
+        const int bytes = SessionHistoryPagingLimits.MaxPageBytes;
         var page = SessionContentQueryStore.SelectTail(db, null, sessionId, SessionContentWindowScope.Main, 100, bytes);
         Assert.That(page.Items, Has.Count.EqualTo(100));
         Assert.That(page.SnapshotUpperCommitPosition, Is.EqualTo(2));
@@ -121,7 +121,7 @@ public sealed class SessionHistoryPagingTests
         var run = new SessionRun(Guid.NewGuid().ToString("N"), session.Id, turn.Id);
         turn.AddRun(run);
         session.AddTurn(turn);
-        using var writer = new SessionStoreWriter(store.Root, session.Id);
+        using var writer = new LegacyJsonlFixture(store.Root, session.Id);
         await writer.CommitAsync(session, new ConversationContext(), token);
 
         var supplemental = new RunAmendment
@@ -192,7 +192,7 @@ public sealed class SessionHistoryPagingTests
         turn.AddRun(new SessionRun(runId, sessionId, turnId));
         session.AddTurn(turn);
         var context = new ConversationContext();
-        using var writer = new SessionStoreWriter(store.Root, sessionId);
+        using var writer = new LegacyJsonlFixture(store.Root, sessionId);
         await writer.SaveImagesAsync(prepared, token);
         await writer.CommitAsync(session, context, token);
 
@@ -362,7 +362,7 @@ public sealed class SessionHistoryPagingTests
     {
         using var dir       = new TestTempDir();
         var       sessionId = Guid.NewGuid().ToString("N");
-        var       path      = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var       path      = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         await File.WriteAllTextAsync(path, "{\"format\":\"partial");
 
         var error =
@@ -461,7 +461,7 @@ public sealed class SessionHistoryPagingTests
         Assert.That(first.Items, Has.Count.EqualTo(1));
         Assert.That(JsonSerializer
                    .SerializeToUtf8Bytes(first.Items[0], SessionHistoryJsonContext.Default.SessionHistoryItem).Length,
-                    Is.LessThanOrEqualTo(SessionHistoryReader.MaxPageBytes));
+                    Is.LessThanOrEqualTo(SessionHistoryPagingLimits.MaxPageBytes));
         TestAssert.NotNull(first.NextCursor);
         TestAssert.NotNull(first.Warning);
         var second = await reader.ReadPageAsync(dir.Root, sessionId, 20, first.NextCursor, CancellationToken.None);
@@ -517,7 +517,7 @@ public sealed class SessionHistoryPagingTests
             var before = new FileInfo(writer.SnapshotPath).Length;
             await AppendHistoryAsync(writer, sessionId, [text]);
             Assert.That(new FileInfo(writer.SnapshotPath).Length - before,
-                        Is.LessThan(SessionStoreWriter.MaxSnapshotBytes));
+                        Is.LessThan(SessionLogFormat.MaxSnapshotBytes));
         }
 
         var reader = new SessionHistoryReader();
@@ -540,7 +540,7 @@ public sealed class SessionHistoryPagingTests
                                               .SerializeToUtf8Bytes(item,
                                                                     SessionHistoryJsonContext.Default
                                                                        .SessionHistoryItem).Length),
-                        Is.LessThanOrEqualTo(SessionHistoryReader.MaxPageBytes));
+                        Is.LessThanOrEqualTo(SessionHistoryPagingLimits.MaxPageBytes));
             collected.AddRange(page.Items);
             pageCounts.Add(page.Items.Count);
             cursor = page.NextCursor;
@@ -553,8 +553,8 @@ public sealed class SessionHistoryPagingTests
     }
 
     /// <summary>
-    ///     <para>创建仅用于确定性日志测试的真实追加 writer 并提交身份批次。</para>
-    ///     <para>Creates a real append writer for deterministic log tests and commits its identity batch.</para>
+    ///     <para>创建仅用于确定性日志测试的造数夹具并提交身份批次。</para>
+    ///     <para>Creates a seeding fixture for deterministic log tests and commits its identity batch.</para>
     /// </summary>
     /// <param name="directory">
     ///     <para>临时日志目录。</para>
@@ -568,19 +568,19 @@ public sealed class SessionHistoryPagingTests
     ///     <para>已写入身份批次的 writer。</para>
     ///     <para>The writer with its identity batch committed.</para>
     /// </returns>
-    private static async Task<SessionStoreWriter> CreateWriterAsync(string directory, string sessionId)
+    private static async Task<LegacyJsonlFixture> CreateWriterAsync(string directory, string sessionId)
     {
         var session = new ChatSession(sessionId, directory,
                                       new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                                ChatApiKind.ChatCompletions));
-        var writer = new SessionStoreWriter(directory, sessionId);
+        var writer = new LegacyJsonlFixture(directory, sessionId);
         await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         return writer;
     }
 
     /// <summary>
-    ///     <para>通过生产 writer 追加指定文本的历史条目。</para>
-    ///     <para>Appends history items with the supplied text through the production writer.</para>
+    ///     <para>通过测试造数夹具追加指定文本的历史条目。</para>
+    ///     <para>Appends history items with the supplied text through the test fixture.</para>
     /// </summary>
     /// <param name="writer">
     ///     <para>目标 writer。</para>
@@ -598,7 +598,7 @@ public sealed class SessionHistoryPagingTests
     ///     <para>完成追加后返回。</para>
     ///     <para>Completes after the append.</para>
     /// </returns>
-    private static async Task AppendHistoryAsync(SessionStoreWriter    writer, string sessionId,
+    private static async Task AppendHistoryAsync(LegacyJsonlFixture    writer, string sessionId,
                                                  IReadOnlyList<string> texts)
     {
         var records = texts.Select(text => new SessionLogRecord("", "history",

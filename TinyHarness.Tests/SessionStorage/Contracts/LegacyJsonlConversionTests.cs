@@ -256,7 +256,7 @@ public sealed class LegacyJsonlConversionTests
         };
 
         // 1. 真实旧 JSONL 后端锚点：SessionStoreReader.ApplyHistory 跳过身份与意图复核，实际放行。
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             var perm = new SessionLogRecord(string.Empty, "permission-selection",
                 JsonSerializer.SerializeToElement(new SessionPermissionSelectionV2

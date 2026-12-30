@@ -98,7 +98,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
             NotStartedReason = "Cancelled after intent before dispatch (D2)."
         };
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             run1.RecordExecutionIntent([call1Intent]);
             session.PendingInspectionReason = $"run '{run1.Id}' may have started side-effect tools.";
@@ -245,7 +245,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
 
         var legacySnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var mapped = TargetContractMappingParticipant.MapFromRawSource(
             RawJournalSourceLoader.LoadFromFile(journalPath, sessionId),
             dir.Root, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
@@ -338,7 +338,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
             State        = ToolCallExecutionState.UnknownResult
         };
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             run1.RecordExecutionIntent([unk1]);
             session.PendingInspectionReason = "unknown 1";
@@ -352,7 +352,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
 
         // 构造后续批次重复出现同一未变化的旧 run-1 快照（仍含已确认的 unk1）：
         // 目标契约基于增量事实（重复快照发射 0 工具事件），已确认的旧风险绝不复活！
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var rawBefore = RawJournalSourceLoader.LoadFromFile(journalPath, sessionId);
         var repeatSeq = rawBefore.Batches.Count + 1;
         var repeatRunPayload = new SessionLogRun("turn-1", new PersistedRun
@@ -385,7 +385,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
 
         using (var repeatDir = new TestTempDir())
         {
-            var p = Path.Combine(repeatDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p = Path.Combine(repeatDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(journalPath, p);
             File.AppendAllText(p, JsonSerializer.Serialize(repeatBatch, SessionLogJsonContext.Default.SessionLogBatch) + "\n");
 
@@ -407,7 +407,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
         }
 
         // 在原目录追加新的未知风险（run-2 / inv-2）：旧确认必须失效并重新阻断，双端完全一致
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, ModelIdentity,
                                                  SystemPrompt, DefaultContextOptions());
@@ -460,7 +460,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
         ]));
         context.Append(ChatMessage.Tool("read_file", "c1", "ok"));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
         var legacySnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
@@ -481,8 +481,8 @@ public sealed class R1CToolMatrixAndFaultContractTests
 
         // 中段损坏（不完整工具组后继续追加新 User 消息）：双后端严格拒绝
         using var midDir = new TestTempDir();
-        var midPath = Path.Combine(midDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
-        var srcPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var midPath = Path.Combine(midDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
+        var srcPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         File.Copy(srcPath, midPath);
         var extraUser = new SessionLogMessage(new PersistedMessage { Role = nameof(ChatRole.User), Content = "mid corruption" });
         var badBatch = new SessionLogBatch
@@ -531,15 +531,15 @@ public sealed class R1CToolMatrixAndFaultContractTests
         session.AddTurn(t2);
         context.Append(ChatMessage.User("u1"));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
             await writer.CommitAsync(session, context, CancellationToken.None);
 
-        var srcPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var srcPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
 
         // 1. 同一批次包含两个未结束 Run 且携带 executionIntent=true -> 禁止跨 Run 广播意图！
         using (var d1 = new TestTempDir())
         {
-            var p1 = Path.Combine(d1.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p1 = Path.Combine(d1.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(srcPath, p1);
             var crossIntentBatch = new SessionLogBatch
             {
@@ -579,7 +579,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
         // 2. 未知工具执行状态字符串（"BogusState"）-> 双端严格拒绝
         using (var d2 = new TestTempDir())
         {
-            var p2 = Path.Combine(d2.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+            var p2 = Path.Combine(d2.Root, sessionId + SessionLogFormat.LogFileSuffix);
             File.Copy(srcPath, p2);
             var badStateRun = new SessionLogRun("t1", new PersistedRun
             {
@@ -724,7 +724,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
             State = ToolCallExecutionState.ConfirmedResult
         };
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             run.Finish(new AgentResult { Status = AgentStatus.Completed, ToolCalls = [legacyNoInv, modernWithInv] });
             await writer.CommitAsync(session, context, CancellationToken.None);
@@ -750,7 +750,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
             ], CancellationToken.None);
         }
 
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var mapped = TargetContractMappingParticipant.MapFromRawSource(
             RawJournalSourceLoader.LoadFromFile(journalPath, sessionId),
             dir.Root, ws.Root, ModelIdentity, SystemPrompt, DefaultContextOptions());
@@ -832,7 +832,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
             State = ToolCallExecutionState.UnknownResult
         };
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             run1.RecordExecutionIntent([unk1]);
             session.PendingInspectionReason = "unknown 1";
@@ -857,7 +857,7 @@ public sealed class R1CToolMatrixAndFaultContractTests
 
         // 2. 后续非意图提交显式设置 InspectionAcknowledgedUtc=null 且携带新的 PendingInspectionReason：
         // 旧确认不得吞掉新阻断，双端均必须重新阻断！
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, ModelIdentity,
                                                  SystemPrompt, DefaultContextOptions());

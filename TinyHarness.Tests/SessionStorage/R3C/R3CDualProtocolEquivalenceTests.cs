@@ -92,7 +92,7 @@ public sealed class R3CDualProtocolEquivalenceTests
         var clientB1 = CreateScriptedTurnClient(compacted, includeNextTurn : false);
         using (var hostB1 = new ChatSessionHost(
                    workDir, identity, opts, clientB1, new ToolRegistry([new EchoReadTool()]), SystemPrompt,
-                   sessionWriterFactory : sid => new SessionStoreWriter(legacyDir, sid)))
+                   sessionWriterFactory : sid => new LegacyJsonlFixture(legacyDir, sid, enableRunRecorder: true)))
         {
             legacySessionId = hostB1.Session.Id;
             await hostB1.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, CancellationToken.None);
@@ -101,7 +101,8 @@ public sealed class R3CDualProtocolEquivalenceTests
 
         var clientB2 = new FakeChatClient();
         clientB2.Enqueue(FakeChatClient.Text("Next turn complete."));
-        using (var reopenedLegacy = await SessionStoreWriter.OpenExistingAsync(legacyDir, legacySessionId, null, CancellationToken.None))
+        using (var reopenedLegacy = await LegacyJsonlFixture.OpenExistingAsync(
+                   legacyDir, legacySessionId, CancellationToken.None, enableRunRecorder: true))
         {
             var legacyConv = reopenedLegacy.LoadedSnapshot!.Conversation!;
             Assert.That(legacyConv.HasState, Is.EqualTo(compacted));
@@ -200,7 +201,7 @@ public sealed class R3CDualProtocolEquivalenceTests
         using (var hostB1 = new ChatSessionHost(
                    workDir, identity, opts, CreateScriptedTurnClient(compacted, includeNextTurn : false),
                    new ToolRegistry([new EchoReadTool()]), SystemPrompt,
-                   sessionWriterFactory : sid => new SessionStoreWriter(legacyDir, sid)))
+                   sessionWriterFactory : sid => new LegacyJsonlFixture(legacyDir, sid, enableRunRecorder: true)))
         {
             legacySessionId = hostB1.Session.Id;
             await hostB1.ChangeApprovalModeAsync(SessionApprovalMode.HumanApproval, CancellationToken.None);
@@ -208,7 +209,8 @@ public sealed class R3CDualProtocolEquivalenceTests
         }
 
         PersistedConversation? legacyConvHttp = null;
-        using (var reopenedLegacy = await SessionStoreWriter.OpenExistingAsync(legacyDir, legacySessionId, null, CancellationToken.None))
+        using (var reopenedLegacy = await LegacyJsonlFixture.OpenExistingAsync(
+                   legacyDir, legacySessionId, CancellationToken.None, enableRunRecorder: true))
         {
             legacyConvHttp = reopenedLegacy.LoadedSnapshot!.Conversation!;
             Assert.That(legacyConvHttp.HasState, Is.EqualTo(compacted));

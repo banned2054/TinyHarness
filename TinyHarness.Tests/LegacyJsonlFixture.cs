@@ -27,6 +27,8 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
     private readonly string _directory;
     private readonly string _sessionId;
     private readonly SecretRedactor _redactor;
+    private readonly IReadOnlyDictionary<string, string>? _knownSecrets;
+    private readonly bool _enableRunRecorder;
     private long _sequence;
     private int _persistedModelSelectionCount;
     private int _persistedTurnCount;
@@ -39,16 +41,19 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
     private string? _checkpointFingerprint;
     private SessionLogSessionState? _lastSessionState;
 
-    internal LegacyJsonlFixture(string directory, string sessionId, IReadOnlyDictionary<string, string>? knownSecrets = null)
+    internal LegacyJsonlFixture(string directory, string sessionId, IReadOnlyDictionary<string, string>? knownSecrets = null,
+                                bool enableRunRecorder = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         if (!SessionStorePaths.IsValidSessionId(sessionId))
             throw new ArgumentException("A session id must contain exactly 32 hexadecimal characters.",
                                         nameof(sessionId));
-        _directory = Path.GetFullPath(directory);
-        _sessionId = sessionId.ToLowerInvariant();
-        _redactor  = new SecretRedactor(knownSecrets);
+        _directory         = Path.GetFullPath(directory);
+        _sessionId         = sessionId.ToLowerInvariant();
+        _redactor          = new SecretRedactor(knownSecrets);
+        _knownSecrets      = knownSecrets;
+        _enableRunRecorder = enableRunRecorder;
         Directory.CreateDirectory(_directory);
         var lockPath = Path.Combine(_directory, _sessionId + ".lock");
         SessionStorePaths.EnsureStoreLeaf(_directory, lockPath);
@@ -65,6 +70,42 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
 
     public void Dispose()
     {
+    }
+
+    /// <summary>
+    ///     <para>仅在显式开启时提供生产旧 JSONL 记录器；默认返回 null 供纯批次造数使用。</para>
+    ///     <para>
+    ///         Provides the production legacy JSONL run recorder only when opted in; returns null by default for batch-only seeding.
+    ///     </para>
+    /// </summary>
+    public IRunRecorder? CreateRunRecorder(
+        string sessionId, string turnId, string runId, Func<CancellationToken, Task> commitInitialContext,
+        Func<SessionHistoryItem, CancellationToken, ValueTask>? historyItemCommitted) =>
+        _enableRunRecorder
+            ? new SessionLogRunRecorder(this, sessionId, turnId, runId, commitInitialContext, _knownSecrets,
+                                        historyItemCommitted)
+            : null;
+
+    /// <summary>
+    ///     <para>将已准备的图片原件写入会话图片目录；不写日志批次或持有写入锁。</para>
+    ///     <para>
+    ///         Writes prepared image originals to the session image directory without writing journal batches or holding a writer lock.
+    ///     </para>
+    /// </summary>
+    internal async Task<IReadOnlyList<Guid>> SaveImagesAsync(
+        PreparedUserImageInput input, CancellationToken cancellationToken)
+    {
+        var created = new List<Guid>();
+        foreach (var attachment in input.Input.Attachments)
+        {
+            if (!input.Originals.TryGetValue(attachment.Id, out var bytes) || bytes.IsDefaultOrEmpty)
+                throw new InvalidDataException($"The original for {attachment.Label} was not prepared.");
+            if (await SessionImageFiles.SaveAsync(_directory, SessionId, attachment, bytes.AsMemory(),
+                                                  cancellationToken).ConfigureAwait(false))
+                created.Add(attachment.Id);
+        }
+
+        return created;
     }
 
     public Task CommitAsync(ChatSession session, ConversationContext context, CancellationToken cancellationToken) =>
@@ -125,12 +166,12 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
     ///     <para>Reads an existing valid legacy log and continues from its snapshot cursors.</para>
     /// </summary>
     internal static async Task<LegacyJsonlFixture> OpenExistingAsync(
-        string directory, string sessionId, CancellationToken cancellationToken)
+        string directory, string sessionId, CancellationToken cancellationToken, bool enableRunRecorder = false)
     {
         var snapshot = await SessionStoreReader.ReadAsync(directory, sessionId.ToLowerInvariant(), cancellationToken)
                                         .ConfigureAwait(false)
                     ?? throw new SessionStoreException($"No JSONL session log exists for '{sessionId}'.");
-        var fixture = new LegacyJsonlFixture(directory, sessionId);
+        var fixture = new LegacyJsonlFixture(directory, sessionId, enableRunRecorder: enableRunRecorder);
         fixture.Seed(snapshot);
         return fixture;
     }

@@ -115,10 +115,10 @@ public static class RawJournalSourceLoader
         var fileName = System.IO.Path.GetFileName(journalPath);
         if (expectedSessionId is null)
         {
-            if (!fileName.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase))
+            if (!fileName.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase))
                 throw new StorageContractException(StorageErrorCategory.IdentityOrOwnershipConflict,
-                                                   $"Journal file '{fileName}' does not end with '{SessionStoreWriter.LogFileSuffix}'.");
-            expectedSessionId = fileName[..^SessionStoreWriter.LogFileSuffix.Length].ToLowerInvariant();
+                                                   $"Journal file '{fileName}' does not end with '{SessionLogFormat.LogFileSuffix}'.");
+            expectedSessionId = fileName[..^SessionLogFormat.LogFileSuffix.Length].ToLowerInvariant();
         }
         else
         {
@@ -404,11 +404,11 @@ public sealed record ObservedHistoryRow(
 /// <summary>
 ///     <para>
 ///         参与者 1：真实 JSONL 生产观察器。严格经由 <see cref="SessionStoreReader.ReadAsync" />、
-///         <see cref="SessionStoreWriter.OpenExistingAsync" />、<see cref="SessionResume.Restore" />、
+///         <see cref="SessionResume.Restore" />、
 ///         <see cref="SessionHistoryReader.ReadPageAsync" /> 与 <see cref="SessionHistoryCatalog.LoadAsync" /> 观察。
 ///     </para>
 ///     <para>
-///         Participant 1: real legacy JSONL production observer strictly using production Reader, Writer, Resume,
+///         Participant 1: real legacy JSONL production observer strictly using production Reader, Resume,
 ///         HistoryReader, and HistoryCatalog.
 ///     </para>
 /// </summary>
@@ -432,10 +432,9 @@ internal sealed class LegacyJsonlReferenceParticipant : IContractStorageParticip
         try
         {
             readSnapshot = await SessionStoreReader.ReadAsync(storeDirectory, sessionId, cancellationToken)
-                                                   .ConfigureAwait(false);
-            using var reopened = await SessionStoreWriter.OpenExistingAsync(storeDirectory, sessionId, null, cancellationToken)
-                                                         .ConfigureAwait(false);
-            strictResume = SessionResume.Restore(reopened.LoadedSnapshot!, workspaceRoot, expectedModel,
+                                                   .ConfigureAwait(false)
+                        ?? throw new SessionStoreException($"No JSONL session log exists for '{sessionId}'.");
+            strictResume = SessionResume.Restore(readSnapshot, workspaceRoot, expectedModel,
                                                  systemPrompt, contextOptions);
         }
         catch (Exception ex)
@@ -459,7 +458,7 @@ internal sealed class LegacyJsonlReferenceParticipant : IContractStorageParticip
             SessionHistoryCursor? cursor = null;
             do
             {
-                var page = await reader.ReadPageAsync(storeDirectory, sessionId, SessionHistoryReader.MaxPageItems,
+                var page = await reader.ReadPageAsync(storeDirectory, sessionId, SessionHistoryPagingLimits.MaxPageItems,
                                                       cursor, cancellationToken).ConfigureAwait(false);
                 pagedItems.AddRange(page.Items);
                 pagingWarning ??= page.Warning;
@@ -476,7 +475,7 @@ internal sealed class LegacyJsonlReferenceParticipant : IContractStorageParticip
                 catalogTruncation = catalog.TruncationNotice;
                 var tail = await catalog.ReadWindowAsync(
                     new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                             SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes),
+                                             SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
                     cancellationToken).ConfigureAwait(false);
                 catalogTail = tail.Items;
             }

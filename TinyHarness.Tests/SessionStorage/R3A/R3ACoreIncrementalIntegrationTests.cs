@@ -563,6 +563,7 @@ public sealed class R3ACoreIncrementalIntegrationTests
         PersistedRun? capturedIntentRun = null;
 
         string sessionId;
+        SessionRun run;
         using (var host = new ChatSessionHost(
                    workDir,
                    TestModel,
@@ -572,42 +573,41 @@ public sealed class R3ACoreIncrementalIntegrationTests
                    "You are a test assistant.",
                    permissions : permissions,
                    approver : approver,
-                   sessionWriterFactory : sid => new SessionStoreWriter(
-                       storeDir,
-                       sid,
-                       batchCommitted : (batch, _, _) =>
-                       {
-                           if (capturedIntentRun is null &&
-                               batch.Records.Any(r => r.Kind == "session-state" &&
-                                                      r.Payload.TryGetProperty("executionIntent", out var prop) &&
-                                                      prop.GetBoolean()))
-                           {
-                               var runRecord = batch.Records.First(r => r.Kind == "run");
-                               var logRun    = runRecord.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogRun);
-                               capturedIntentRun = logRun?.Run;
-                           }
-
-                           return ValueTask.CompletedTask;
-                       })))
+                   sessionWriterFactory : sid => new LegacyJsonlFixture(storeDir, sid, enableRunRecorder: true)))
         {
             sessionId = host.Session.Id;
-            var run = await host.SubmitTurnAsync("Approve first, deny second.", CancellationToken.None);
-
-            Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed));
-            Assert.That(seTool.ExecuteCount, Is.EqualTo(1));
-            Assert.That(capturedIntentRun, Is.Not.Null);
-            Assert.That(capturedIntentRun!.ToolCalls, Has.Count.EqualTo(2));
-            Assert.That(capturedIntentRun.ToolCalls![0].CallId, Is.EqualTo("call_first"));
-            Assert.That(capturedIntentRun.ToolCalls[0].InvocationId, Is.EqualTo("call-00000001"));
-            Assert.That(capturedIntentRun.ToolCalls[0].State, Is.EqualTo(nameof(ToolCallExecutionState.UnknownResult)));
-            Assert.That(capturedIntentRun.ToolCalls[1].CallId, Is.EqualTo("call_second"));
-            Assert.That(capturedIntentRun.ToolCalls[1].InvocationId, Is.EqualTo("call-00000002"));
-            Assert.That(capturedIntentRun.ToolCalls[1].State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
-
-            Assert.That(run.ExecutionRecords, Has.Count.EqualTo(2));
-            Assert.That(run.ExecutionRecords![0].CallId, Is.EqualTo("call_first"));
-            Assert.That(run.ExecutionRecords[1].CallId, Is.EqualTo("call_second"));
+            run = await host.SubmitTurnAsync("Approve first, deny second.", CancellationToken.None);
         }
+
+        Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed));
+        Assert.That(seTool.ExecuteCount, Is.EqualTo(1));
+
+        // 从落盘 JSONL 定位首笔 executionIntent=true 批次，核对意图批次内工具声明序。
+        var logPath = Path.Combine(storeDir, sessionId + SessionLogFormat.LogFileSuffix);
+        foreach (var line in await File.ReadAllLinesAsync(logPath, CancellationToken.None))
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var batch = JsonSerializer.Deserialize(line, SessionLogJsonContext.Default.SessionLogBatch)!;
+            if (!batch.Records.Any(r => r.Kind == "session-state" &&
+                                        r.Payload.TryGetProperty("executionIntent", out var prop) &&
+                                        prop.GetBoolean())) continue;
+            var runRecord = batch.Records.First(r => r.Kind == "run");
+            capturedIntentRun = runRecord.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogRun)?.Run;
+            break;
+        }
+
+        Assert.That(capturedIntentRun, Is.Not.Null);
+        Assert.That(capturedIntentRun!.ToolCalls, Has.Count.EqualTo(2));
+        Assert.That(capturedIntentRun.ToolCalls![0].CallId, Is.EqualTo("call_first"));
+        Assert.That(capturedIntentRun.ToolCalls[0].InvocationId, Is.EqualTo("call-00000001"));
+        Assert.That(capturedIntentRun.ToolCalls[0].State, Is.EqualTo(nameof(ToolCallExecutionState.UnknownResult)));
+        Assert.That(capturedIntentRun.ToolCalls[1].CallId, Is.EqualTo("call_second"));
+        Assert.That(capturedIntentRun.ToolCalls[1].InvocationId, Is.EqualTo("call-00000002"));
+        Assert.That(capturedIntentRun.ToolCalls[1].State, Is.EqualTo(nameof(ToolCallExecutionState.KnownNotStarted)));
+
+        Assert.That(run.ExecutionRecords, Has.Count.EqualTo(2));
+        Assert.That(run.ExecutionRecords![0].CallId, Is.EqualTo("call_first"));
+        Assert.That(run.ExecutionRecords[1].CallId, Is.EqualTo("call_second"));
 
         // 重读旧 JSONL 确认无声明序倒置或对账拒绝。
         var restored = await SessionStoreReader.ReadAsync(storeDir, sessionId, CancellationToken.None);

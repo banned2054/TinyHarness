@@ -74,17 +74,18 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         var (sessionB, contextB) = SessionResumeProtocolBaselineTests.BuildSessionAndContext(
             ws.Root, identity, messagesB, stateB, compacted, foldStartB, foldEndB, permission);
         var sessionId = sessionB.Id;
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await SessionResumeProtocolBaselineTests.CommitPermissionSelectionAsync(writer, sessionB, contextB, permission);
         }
 
         using var targetCopyDir = new TestTempDir();
-        var srcJournal = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
-        var cJournal   = Path.Combine(targetCopyDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var srcJournal = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
+        var cJournal   = Path.Combine(targetCopyDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         File.Copy(srcJournal, cJournal);
 
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(
+                   dir.Root, sessionId, CancellationToken.None, enableRunRecorder: true))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity,
                                                  SessionResumeProtocolBaselineTests.SystemPrompt,
@@ -187,7 +188,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
             ws.Root, identity, messages, state, compacted, foldStart, foldEnd, permission);
         var sessionId = session.Id;
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await SessionResumeProtocolBaselineTests.CommitPermissionSelectionAsync(writer, session, context, permission);
         }
@@ -208,7 +209,8 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         var clientSqlite = new FakeChatClient();
         clientSqlite.Enqueue(FakeChatClient.Text("continued"));
 
-        using (var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None))
+        using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(
+                   dir.Root, sessionId, CancellationToken.None, enableRunRecorder: true))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity,
                                                  SessionResumeProtocolBaselineTests.SystemPrompt,
@@ -302,7 +304,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
             RetainedUserMessages = [new RetainedUserMessage(4, "u2")]
         };
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await SessionResumeProtocolBaselineTests.CommitPermissionSelectionAsync(
                 writer, session, context, SessionResumeProtocolBaselineTests.DefaultPermissionSelection());
@@ -328,7 +330,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         // 双端按有效模型 modelV2（非初始 modelV1）恢复并逐字段比对
         var legacySnap = await new LegacyJsonlReferenceParticipant().ObserveAsync(
             dir.Root, sessionId, ws.Root, modelV2, SessionResumeProtocolBaselineTests.SystemPrompt, optsV1);
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var mapped = TargetContractMappingParticipant.MapFromRawSource(
             RawJournalSourceLoader.LoadFromFile(journalPath, sessionId),
             dir.Root, ws.Root, modelV2, SessionResumeProtocolBaselineTests.SystemPrompt, optsV1);
@@ -343,7 +345,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         Assert.That(mapped.Snapshot.ProjectInstructions.Count, Is.EqualTo(1));
 
         // 路径 B vs 路径 C（经 RebuildRuntimeFromTargetMapped 重建）：构造下一请求视图必须完全一致（含项目规则、最新检查点与模型绑定）
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None);
+        using var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, sessionId, CancellationToken.None);
         var restoredB = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, modelV2,
                                               SessionResumeProtocolBaselineTests.SystemPrompt, optsV1);
         var (_, contextC) = RebuildRuntimeFromTargetMapped(mapped.Snapshot, optsV1);
@@ -365,7 +367,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
 
         // 损坏检查点反例：引用未知 ModelSelectionRevision (99) -> 双端严格拒绝
         using var badDir = new TestTempDir();
-        var badPath = Path.Combine(badDir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var badPath = Path.Combine(badDir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         File.Copy(journalPath, badPath);
         var badCp = new SessionLogCheckpoint(cp2State, true, 1, 6, ModelSelectionRevision : 99);
         var nextSeq = RawJournalSourceLoader.LoadFromFile(badPath, sessionId).Batches.Count + 1;
@@ -468,7 +470,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         context.Append(ChatMessage.User(turn.UserInput));
         context.Append(ChatMessage.Assistant("done"));
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
 
@@ -512,7 +514,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
             ], CancellationToken.None);
         }
 
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var mapped = TargetContractMappingParticipant.MapFromRawSource(
             RawJournalSourceLoader.LoadFromFile(journalPath, sessionId), dir.Root, ws.Root, identity,
             SessionResumeProtocolBaselineTests.SystemPrompt);

@@ -118,7 +118,7 @@ internal static class R2DDatasets
         var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
         var context = new ConversationContext();
         context.Append(ChatMessage.System("R0 benchmark system prompt."));
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = new LegacyJsonlFixture(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None).ConfigureAwait(false);
         var idx = 0;
         for (var r = 0; r < runs; r++)
@@ -478,7 +478,7 @@ internal static class R2DDatasets
         var records = new List<ToolCallRecord>(totalCalls);
         var group = new List<R2DGroupItem>(totalGroup);
 
-        using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+        using (var writer = new LegacyJsonlFixture(storeRoot, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None).ConfigureAwait(false);
 
@@ -661,8 +661,8 @@ internal static class R2DDatasets
             Assert.That(writer.CommitSequence, Is.EqualTo(exactTargetBatches > 0 ? (long)exactTargetBatches : writer.CommitSequence));
         }
 
-        var stats = await InspectJsonlAsync(Path.Combine(storeRoot, sessionId + SessionStoreWriter.LogFileSuffix), sessionId);
-        var finalLogPath = Path.Combine(storeRoot, sessionId + SessionStoreWriter.LogFileSuffix);
+        var stats = await InspectJsonlAsync(Path.Combine(storeRoot, sessionId + SessionLogFormat.LogFileSuffix), sessionId);
+        var finalLogPath = Path.Combine(storeRoot, sessionId + SessionLogFormat.LogFileSuffix);
         var finalBytes = new FileInfo(finalLogPath).Length;
         if (exactTargetFileBytes is { } exactBytes)
             Assert.That(Math.Abs(finalBytes - exactBytes), Is.LessThanOrEqualTo(64),
@@ -675,7 +675,7 @@ internal static class R2DDatasets
     }
 
     private static async Task AppendAuditBatchAsync(
-        SessionStoreWriter writer, string sessionId, string runId, string kind, string summary, CancellationToken ct)
+        LegacyJsonlFixture writer, string sessionId, string runId, string kind, string summary, CancellationToken ct)
     {
         var audit = new AuditRecord
         {
