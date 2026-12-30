@@ -31,10 +31,8 @@ namespace TinyHarness.Desktop.ViewModels;
 /// </summary>
 public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
-    private const int OrganizeBatchSize      = 100;
     private const int ListRowBatchSize       = 200;
-    private const int IndexRefreshIntervalMs = 15000;
-    private const int ProjectSyncIntervalMs  = IndexRefreshIntervalMs;
+    private const int ProjectSyncIntervalMs = 15000;
 
     private static readonly SidebarCategoryViewModel PinnedCategory        = new("pinned", "置顶");
     private static readonly SidebarCategoryViewModel ProjectsCategory      = new("projects", "项目");
@@ -55,13 +53,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private static readonly StringComparer StoreKeyComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    private readonly ProjectCatalogMonitor _catalogMonitor = new();
 
     private readonly Func<Action, ValueTask>?        _dispatch;
     private readonly DesktopSessionFactory           _factory;
     private readonly List<SessionViewModel>          _failedDrafts       = [];
     private readonly CancellationTokenSource         _lifetime           = new();
-    private readonly object                          _listProjectionGate = new();
     private readonly DesktopSessionManager           _manager            = new();
     private readonly ConcurrentQueue<SessionSummary> _pendingSummaryRows = new();
 
@@ -116,11 +112,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     // 上次下发的项目菜单数组：内容逐引用相同时复用实例，让 SessionViewModel.ProjectOptions 的引用相等短路跳过整条菜单重建链。
     private IReadOnlyList<ProjectViewModel>?                  _cachedProjectOptions;
     private bool                                              _closing;
-    private TaskCompletionSource?                             _indexRefreshFinished;
-    private int                                               _indexRefreshGeneration;
-    private CancellationTokenSource?                          _indexRefreshSource;
     private string?                                           _initializationCursor;
-    private (SessionListProjection Projection, string Store)? _listProjection;
 
     private bool                          _loadingCatalog;
     private bool                          _loadingHistory;
@@ -128,7 +120,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private SessionViewModel?             _newConversation;
     private string                        _notice = string.Empty;
     private TaskCompletionSource?         _organizeFinished;
-    private int                           _organizeGeneration;
     private IReadOnlyList<OrganizeIssue>? _organizeIssues;
     private string?                       _organizeIssuesStore;
     private string                        _organizeNotice = string.Empty;
@@ -977,12 +968,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     internal Func<string, CancellationToken, Task<string>>? ResolveDirectoryOverride { get; set; }
 
     /// <summary>
-    ///     <para>测试用批次完成回调；在真实整理批次结束后、下一批开始前等待，并传递本轮取消令牌。</para>
-    ///     <para>Test callback awaited after a real organize batch and before the next, with the round's cancellation token.</para>
-    /// </summary>
-    internal Func<CancellationToken, Task>? OrganizeBatchCompletedOverride { get; set; }
-
-    /// <summary>
     ///     <para>目录册同步循环的完成观察缝；未启动时为 null，供测试等待循环退出。</para>
     ///     <para>
     ///         Observation seam for the catalog sync loop's completion; null when never started, letting tests
@@ -990,15 +975,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     ///     </para>
     /// </summary>
     internal Task? ProjectSyncLoopCompletion => _projectSyncFinished?.Task;
-
-    /// <summary>
-    ///     <para>当前或最近一轮后台整理的完成观察缝；未启动时为 null，供测试等待整轮结束。</para>
-    ///     <para>
-    ///         Observation seam for the current or latest background organize round's completion; null when never
-    ///         started, letting tests await round exit.
-    ///     </para>
-    /// </summary>
-    internal Task? OrganizeRoundCompletion => _organizeFinished?.Task;
 
     /// <summary>
     ///     <para>
@@ -1047,16 +1023,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         try
         {
             await _lifetime.CancelAsync();
-        }
-        catch (Exception exception)
-        {
-            errors.Add(exception);
-        }
-
-        try
-        {
-            _indexRefreshSource?.Cancel();
-            if (_indexRefreshFinished is { } refreshFinished) await refreshFinished.Task;
         }
         catch (Exception exception)
         {
@@ -1223,11 +1189,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             ReloadCatalogForUnknownProjectsAfterLoad();
         }
 
-        // 锁外协调：先等被取消的旧轮退出，再按“store 真正变化”触发新一轮；本轮结束后的刷新不会再次进入这里。
         if (changed)
         {
             await StopOrganizeMigrationAsync();
-            _ = StartOrganizeRound(store);
         }
 
         // 成功与失败路径都到达：目录册损坏时同步循环仍建立，修复后的内容恢复能被发现。
@@ -1327,12 +1291,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         LoadingHistory = true;
         try
         {
-            var (store, _) = await InitializeLightAsync();
+            await InitializeLightAsync();
             await StopOrganizeMigrationAsync();
             // 首屏先行：列表不等待整理本体；在途整轮已合并时列表同样已就绪，直接结束启动。
             await InitializeAsync();
-            var round = StartOrganizeRound(store);
-            if (round is not null) await round;
         }
         catch (Exception exception)
         {
@@ -1351,8 +1313,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public async Task RefreshAsync()
     {
         await InitializeAsync();
-        // 整轮自行管理异常与取消；这里只负责触发，不等待其完成。
-        _ = StartOrganizeRound(_storeDirectory);
     }
 
     /// <summary>
@@ -1384,60 +1344,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
     }
 
-    /// <summary>
-    ///     <para>
-    ///         按 store 取共享列表投影；生效目录变化时在门内整体重建，并发调用不会读到半更新状态，
-    ///         投影本身不持有可变状态以外的锁。
-    ///     </para>
-    ///     <para>
-    ///         Returns the shared list projection for a store, rebuilt as a whole under a gate when the effective
-    ///         directory changes, so concurrent callers never observe a half-updated binding; the projection holds no
-    ///         mutable state beyond its own gate.
-    ///     </para>
-    /// </summary>
-    private SessionListProjection ProjectionFor(string storeDirectory)
-    {
-        lock (_listProjectionGate)
-        {
-            if (_listProjection is { } current && ProjectRoots.AreEqual(current.Store, storeDirectory))
-                return current.Projection;
-            var projection = new SessionListProjection(storeDirectory);
-            _listProjection = (projection, storeDirectory);
-            return projection;
-        }
-    }
-
-    /// <summary>
-    ///     <para>
-    ///         加载当前 store 的会话行：索引可用时查询摘要与失败行；索引缺失或不可用时降级为不落库的
-    ///         严格摘要扫描，保持列表轻量呈现且不阻塞首屏。
-    ///     </para>
-    ///     <para>
-    ///         Loads the session rows for the current store: summary and failed-row queries while the index is
-    ///         available; a degraded, non-persisted strict summary scan when it is missing or unusable, keeping the
-    ///         list lightweight and the first screen unblocked.
-    ///     </para>
-    /// </summary>
-    /// <remarks>
-    ///     <para>
-    ///         调用方持有刷新门；本方法不触发迁移，也不改写索引与权威来源。Sqlite 的异步 API 仍是同步阻塞，
-    ///         索引查询与降级扫描放工作线程执行，仅结果应用回到调用方上下文。
-    ///     </para>
-    ///     <para>
-    ///         The caller holds the refresh gate; this never organizes and never rewrites the index or sources.
-    ///         Sqlite's async APIs still block synchronously, so index queries and the degraded scan run on a worker
-    ///         thread and only the result application returns to the caller's context.
-    ///     </para>
-    /// </remarks>
-    internal bool UseLegacyStoreForTests { get; init; }
-
     internal Action? BeforeRuntimeOpenForTests { get; init; }
     internal Action? LegacyOrganizationAccessForTests { get; init; }
-
-    private void RequireLegacyStoreForTests()
-    {
-        if (!UseLegacyStoreForTests) throw new SessionStoreException("会话存储不可用。");
-    }
 
     internal SessionContentDatabase? IsolatedDatabase { get; init; }
     internal Func<string, Func<DesktopEvent, ValueTask>, Func<DesktopApproval?, ValueTask>, CancellationToken, Task<DesktopSession>>?
@@ -1535,18 +1443,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             return;
         }
 
-        if (UseLegacyStoreForTests)
-        {
-            var projection = ProjectionFor(store);
-            var (entries, degradedReason) = await Task.Run(() => LoadSessionEntriesAsync(projection), _lifetime.Token)
-                                                      .ConfigureAwait(true);
-            if (_closing) return;
-            if (degradedReason is not null)
-                Notice = $"会话索引不可用，已按摘要直接读取：{degradedReason}";
-            await ApplySessionSummariesAsync(store, entries).ConfigureAwait(true);
-            return;
-        }
-
         if (RuntimeForStore(store) is { } runtime)
         {
             var rows = await ReadContentRowsAsync(runtime.Database, ListRowBatchSize, _lifetime.Token);
@@ -1556,42 +1452,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
         // 未打开合法 v3 存储（S1/S2 待迁移或 S3～S6/S9/损坏受阻）时停止旧索引与 JSONL 扫描。
         if (!_closing) await ApplySessionSummariesAsync(store, []);
-    }
-
-    /// <summary>
-    ///     <para>在工作线程解析列表条目：按索引可用性走查询或降级摘要扫描，并带回不可用原因。</para>
-    ///     <para>
-    ///         Resolves list entries on a worker thread: index queries or the degraded scan by availability, carrying
-    ///         the unusable reason back to the caller.
-    ///     </para>
-    /// </summary>
-    private async Task<(IReadOnlyList<SessionListScanEntry> Entries, string? DegradedReason)>
-        LoadSessionEntriesAsync(SessionListProjection projection)
-    {
-        var availability = await projection.GetAvailabilityAsync(_lifetime.Token).ConfigureAwait(false);
-        switch (availability.Status)
-        {
-            case SessionIndexAvailabilityStatus.Available :
-                var summaries = await projection.ListSummariesAsync(new SessionSummaryQuery(), _lifetime.Token)
-                                                .ConfigureAwait(false);
-                var rows = await projection.ListRowsAsync(_lifetime.Token).ConfigureAwait(false);
-                var entries = summaries.Select(summary => new SessionListScanEntry(summary.Id, summary, null))
-                                       .Concat(rows.Where(row => row.State == SessionIndexEntryState.Failed)
-                                                   .Select(row => new SessionListScanEntry(row.Id, null, row.Error)))
-                                       .ToArray();
-                return (entries, null);
-            case SessionIndexAvailabilityStatus.Missing :
-            case SessionIndexAvailabilityStatus.NeedsSchema :
-            case SessionIndexAvailabilityStatus.NeedsRebuild :
-                // 索引尚未建立或为旧版本：严格摘要扫描直接呈现，后台对账建库或重建后自动切换查询路径。
-                // The index does not exist yet or is an older version: render from the strict summary scan, and
-                // switch to queries once background reconciliation builds or rebuilds the database.
-                return (await projection.ScanSummariesAsync(_lifetime.Token).ConfigureAwait(false), null);
-            default :
-                // 索引不可用：降级摘要扫描保持列表可见，原因带回 UI 层呈现，不清空或降级索引文件。
-                return (await projection.ScanSummariesAsync(_lifetime.Token).ConfigureAwait(false),
-                        availability.Detail ?? availability.Status.ToString());
-        }
     }
 
     /// <summary>
@@ -1662,7 +1522,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                                        summary.Title, _dispatch, summary.ProjectId, summary.LastActivityUtc,
                                        summary.ProjectAssignmentState)
         {
-            UseLegacyCatalogForTests = UseLegacyStoreForTests,
             IsolatedDatabase    = IsolatedDatabase,
             IsolatedRuntimeFactory = IsolatedRuntimeFactory is { } factory
                 ? (events, approvals, token) => factory(summary.Id, events, approvals, token)
@@ -1867,204 +1726,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     /// <summary>
-    ///     <para>为归属整理执行一轮索引对账；失败给出可见原因并返回 false，回退整轮扫描。</para>
-    ///     <para>
-    ///         Runs one reconciliation round for organizing; failures surface with a visible reason and return false
-    ///         to fall back to the full organize scan.
-    ///     </para>
-    /// </summary>
-    private async Task<bool> ReconcileForOrganizeAsync(string store, int generation, CancellationToken token)
-    {
-        try
-        {
-            var report = await RunIndexReconcileAsync(store, token).ConfigureAwait(true);
-            return report.Availability.Status == SessionIndexAvailabilityStatus.Available;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (exception is SessionIndexException or IOException
-                                           or UnauthorizedAccessException)
-        {
-            // 索引故障不阻断归属维护：回退整轮扫描，缺口由下一轮对账追平。
-            if (IsCurrentStore(store, generation))
-                OrganizeNotice = $"会话索引维护未完成，已回退完整整理：{_factory.Redact(exception.Message)}";
-            return false;
-        }
-    }
-
-    /// <summary>
-    ///     <para>
-    ///         对当前 store 执行一轮带渐进回调的索引对账；I/O 在工作线程执行，不依赖调用方上下文。
-    ///     </para>
-    ///     <para>
-    ///         Runs one index reconciliation round with the progressive callback for the given store; I/O stays on a
-    ///         worker thread regardless of the caller's context.
-    ///     </para>
-    /// </summary>
-    private Task<SessionIndexReconcileReport> RunIndexReconcileAsync(string store, CancellationToken token)
-    {
-        // 生产路径已切换 SQLite v3 权威库，停止创建、更新或对账独立 session-index.db。
-        if (UseLegacyStoreForTests)
-        {
-            var projection = ProjectionFor(store);
-            // Sqlite 的异步 API 仍是同步阻塞：对账放工作线程，UI 调用链不承担索引与日志 I/O。
-            return Task.Run(() => projection.ReconcileAsync(new SessionIndexReconcileOptions
-            {
-                SummaryCommitted = (summary, _) =>
-                {
-                    EnqueueSummaryRow(summary);
-                    return Task.CompletedTask;
-                }
-            }, token), token);
-        }
-
-        return Task.FromResult(new SessionIndexReconcileReport(
-            new SessionIndexAvailability(SessionIndexAvailabilityStatus.Missing, "Disabled on SQLite v3 store."),
-            0, 0, 0, 0, 0, false, []));
-    }
-
-    /// <summary>
-    ///     <para>
-    ///         从索引挑出确需归属整理的会话 ID；行读取失败时返回 null，调用方回退既有整轮扫描。
-    ///     </para>
-    ///     <para>
-    ///         Picks the session ids that still need organizing from the index; a row-read failure returns null and
-    ///         the caller falls back to the full organize scan.
-    ///     </para>
-    /// </summary>
-    private async Task<IReadOnlyList<string>?> CollectPendingSessionIdsAsync(string store, CancellationToken token)
-    {
-        try
-        {
-            // 行读取含同步 Sqlite 查询：放工作线程，不依赖整理轮的执行上下文。
-            var rows = await Task.Run(() => ProjectionFor(store).ListRowsAsync(token), token).ConfigureAwait(true);
-            return rows.Where(row => row is
-                        {
-                            State                         : SessionIndexEntryState.Current,
-                            Summary.ProjectAssignmentState: SessionProjectAssignmentState.PendingInitialization
-                        })
-                       .Select(row => row.Id)
-                       .OrderBy(id => id, StringComparer.Ordinal)
-                       .ToArray();
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (exception is SessionIndexException or IOException
-                                           or UnauthorizedAccessException)
-        {
-            Trace.TraceError("Session index pending collection for '{0}' failed: {1}", store, exception.Message);
-            return null;
-        }
-    }
-
-    /// <summary>
-    ///     <para>尽力把已提交来源事实追平到索引；失败只留诊断，不改变调用方结果。</para>
-    ///     <para>
-    ///         Best-effort catch-up of committed source facts into the index; failures stay diagnostic and never
-    ///         change the caller's outcome.
-    ///     </para>
-    /// </summary>
-    private async Task TryReconcileIndexAsync(string storeDirectory)
-    {
-        try
-        {
-            await RunIndexReconcileAsync(storeDirectory, _lifetime.Token).ConfigureAwait(true);
-        }
-        catch (OperationCanceledException)
-        {
-            // 关闭取消：已提交事实由下次启动的对账追平。
-        }
-        catch (Exception exception) when (exception is SessionIndexException or IOException
-                                           or UnauthorizedAccessException)
-        {
-            Trace.TraceError("Session index reconciliation for '{0}' failed: {1}", storeDirectory,
-                             exception.Message);
-        }
-    }
-
-    /// <summary>
-    ///     <para>启动索引刷新循环：周期对账加 data_version 提示，发现变化后重查列表；旧循环先停。</para>
-    ///     <para>
-    ///         Starts the index refresh loop: periodic reconciliation plus the data_version hint requeries the list on
-    ///         change; a previous loop stops first.
-    ///     </para>
-    /// </summary>
-    private void StartIndexRefreshLoop(string store)
-    {
-        // 生产路径已切换 SQLite v3 权威库，不再启动独立 session-index.db 刷新循环。
-        _indexRefreshSource?.Cancel();
-        _indexRefreshSource   = null;
-        _indexRefreshFinished = null;
-        _indexRefreshGeneration++;
-    }
-
-    /// <summary>
-    ///     <para>
-    ///         刷新循环体：常驻监测连接读取 data_version，周期对账覆盖“来源已提交、索引未更新”窗口；
-    ///         发现变化后在 UI 上下文走轻量路径重读当前 store 的列表（store 已切换时回退完整初始化），
-    ///         索引失效即停循环，由手动刷新或新一轮重启。
-    ///     </para>
-    ///     <para>
-    ///         The loop body: a standing monitor connection reads data_version while periodic reconciliation covers
-    ///         the committed-source-but-unindexed window; changes apply the lightweight list refresh for the
-    ///         current store on the UI context (falling back to full initialization when the store has switched),
-    ///         and an unusable index stops the loop until manual refresh or a new round restarts it.
-    ///     </para>
-    /// </summary>
-    private async Task RunIndexRefreshLoopAsync(
-        string store, int generation, CancellationTokenSource source, TaskCompletionSource finished)
-    {
-        try
-        {
-            var             projection  = ProjectionFor(store);
-            await using var watcher     = await projection.OpenVersionWatcherAsync(source.Token).ConfigureAwait(false);
-            var             lastVersion = await watcher.ReadAsync(source.Token).ConfigureAwait(false);
-            while (!_closing && IsCurrentIndexRefresh(store, generation))
-            {
-                await Task.Delay(IndexRefreshIntervalMs, source.Token).ConfigureAwait(false);
-                var report = await projection.ReconcileAsync(SessionIndexReconcileOptions.Default, source.Token)
-                                             .ConfigureAwait(false);
-                var version = await watcher.ReadAsync(source.Token).ConfigureAwait(false);
-                var changed = version             != lastVersion || report.Rebuilt > 0 || report.Removed > 0 ||
-                              report.MarkedFailed > 0;
-                lastVersion = version;
-                // 变化只在 UI 上下文做轻量应用：不重读配置与目录册，重读仅限置顶、归档与会话行。
-                if (!changed || _closing || !IsCurrentIndexRefresh(store, generation)) continue;
-                await InvokeOnUiAsync(() => RefreshSessionListAsync(store)).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // 关闭或 store 切换的取消不构成错误。
-        }
-        catch (Exception exception) when (exception is SessionIndexException or IOException
-                                           or UnauthorizedAccessException)
-        {
-            // 索引失效即停循环：避免每周期空转，手动刷新或下一轮启动会重启。
-            Trace.TraceError("Session index refresh loop for '{0}' stopped: {1}", store, exception.Message);
-        }
-        finally
-        {
-            if (ReferenceEquals(_indexRefreshSource, source))
-            {
-                _indexRefreshSource   = null;
-                _indexRefreshFinished = null;
-            }
-
-            finished.TrySetResult();
-        }
-    }
-
-    /// <summary>刷新循环迟到防护：结果只在代次仍是最新且 store 未变化时应用。</summary>
-    private bool IsCurrentIndexRefresh(string store, int generation) =>
-        generation == _indexRefreshGeneration && _storeDirectory is { } current &&
-        ProjectRoots.AreEqual(current, store);
-
-    /// <summary>
     ///     <para>启动项目目录册跨进程同步循环：常驻单例、幂等启动，随窗口关闭或生命周期取消。</para>
     ///     <para>
     ///         Starts the cross-process project-catalog sync loop: a single resident loop that is idempotent to
@@ -2180,8 +1841,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 result = new ProjectCatalogCheckResult(ProjectCatalogCheckStatus.Failed, null, default);
             }
         }
-        else if (UseLegacyStoreForTests)
-            result = await _catalogMonitor.CheckAsync(store, cancellationToken).ConfigureAwait(false);
         else
             return;
 
@@ -2240,12 +1899,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (unchanged)
         {
             // 内容未变（本地手改回写、元数据抖动、重复事件）：只确认基线，不重建侧栏。
-            _catalogMonitor.Confirm(result.FileState);
             return;
         }
 
         _projects = catalog.Projects;
-        _catalogMonitor.Confirm(result.FileState);
         RebuildProjects();
     }
 
@@ -2343,7 +2000,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             // 切换 store：取消在途迁移（调用方锁外等待退出），清空上一 store 的整理展示残留并作废目录册同步基线。
             _organizeSource?.Cancel();
             ResetOrganizeDisplay();
-            _catalogMonitor.Reset();
             // 上一 store 的失败提示随切换作废：新 store 的首个故障须重新提示。
             ResetProjectSyncFailureState();
         }
@@ -2352,32 +2008,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _storeDirectory = directory;
         revision        = _storeRevision;
         var storeKey = SessionStoreOperations.StoreKey(directory);
-        if (UseLegacyStoreForTests)
-        {
-            try
-            {
-                var catalog = await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token);
-                if (revision != _storeRevision) return (_storeDirectory!, false);
-                _projects = catalog.Projects;
-            }
-            catch (Exception exception) when (exception is ProjectStoreException or IOException
-                                               or UnauthorizedAccessException)
-            {
-                // 同 store 瞬时读取失败保留最后成功快照；本轮已切换 store 时旧快照属于上一 store，仍清空避免跨 store 展示。
-                if (revision != _storeRevision) return (_storeDirectory!, false);
-                if (changed) _projects = [];
-                Notice                     = $"项目信息无法读取：{exception.Message}";
-                // 具体原因已提示：置位同步失败标志，同一持续故障不被循环改写成泛化的同步失败提示。
-                _projectSyncFailureNoticed = true;
-            }
-
-            await PreparePinStateAsync(directory, _lifetime.Token);
-            await PrepareArchiveStateAsync(directory, _lifetime.Token);
-            await PrepareStoreOrganizationAsync(directory, _lifetime.Token);
-
-            return (directory, changed);
-        }
-
         if (IsolatedDatabase is { } isolated && ProjectRoots.AreEqual(isolated.StoreDirectory, directory))
         {
             try
@@ -2414,9 +2044,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     SessionStoreMode.Migrated, SessionStoreMigrationStatus.Completed, null);
             }
 
-            var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, _lifetime.Token);
-            if (revision != _storeRevision) return (_storeDirectory!, false);
-            _projects = catalog.Projects;
+            try
+            {
+                var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, _lifetime.Token);
+                if (revision != _storeRevision) return (_storeDirectory!, false);
+                _projects = catalog.Projects;
+            }
+            catch (ProjectStoreException exception)
+            {
+                if (revision != _storeRevision) return (_storeDirectory!, false);
+                if (changed) _projects = [];
+                Notice = $"项目信息无法读取：{_factory.Redact(exception.Message)}";
+                _projectSyncFailureNoticed = true;
+            }
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -2472,41 +2112,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
             return;
         }
-
-        if (!UseLegacyStoreForTests) return;
-        LegacyOrganizationAccessForTests?.Invoke();
-        // Core 解析成功前使用传入 store 的旧列表；解析结果不一致时入口先拒绝，旧列表不会被使用。
-        var storeKey      = SessionStoreOperations.StoreKey(storeDirectory);
-        var legacy        = StoreSidebarPreferences(storeKey);
-        var legacyProject = legacy.LegacyPinnedProjectOrder;
-        var legacySession = legacy.LegacyPinnedSessionIds;
-        try
-        {
-            var preparation =
-                await _storeOperations.PreparePinStateAsync(storeDirectory,
-                                                            token =>
-                                                                ResolveProtectedDirectoryAsync(SelectedSession
-                                                                      ?.WorkspaceRoot ??
-                                                                    Environment.CurrentDirectory, token),
-                                                            legacyProject, legacySession, cancellationToken);
-            if (!preparation.LegacyPinsPresent) return;
-
-            UpdateStoreSidebarPreferences(storeKey, preferences => preferences with
-            {
-                LegacyPinnedProjectOrder = [],
-                LegacyPinnedSessionIds = []
-            });
-            QueueSidebarPreferencesSave();
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception) when (exception is SessionStorePinException or SessionStoreException
-                                           or IOException or UnauthorizedAccessException)
-        {
-            Notice = $"置顶信息无法读取或迁移：{exception.Message}";
-        }
     }
 
     private async Task PrepareArchiveStateAsync(string storeDirectory, CancellationToken cancellationToken)
@@ -2533,31 +2138,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             }
 
             return;
-        }
-
-        if (!UseLegacyStoreForTests) return;
-        LegacyOrganizationAccessForTests?.Invoke();
-        try
-        {
-            var archives =
-                await _storeOperations.PrepareArchiveStateAsync(storeDirectory,
-                                                                token =>
-                                                                    ResolveProtectedDirectoryAsync(SelectedSession
-                                                                          ?.WorkspaceRoot ??
-                                                                        Environment.CurrentDirectory, token),
-                                                                cancellationToken);
-            foreach (var session in Sessions.Where(session => session.StoreDirectory is { } source &&
-                                                              ProjectRoots.AreEqual(source, storeDirectory)))
-                session.SetArchived(archives.ArchivedSessionIds.Contains(session.Id, StringComparer.Ordinal));
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception) when (exception is SessionStoreArchiveException or SessionStoreException
-                                           or IOException or UnauthorizedAccessException)
-        {
-            Notice = $"归档信息无法读取，会话归档状态未知：{exception.Message}";
         }
     }
 
@@ -2593,6 +2173,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     ? new SessionStoreModeResolution(SessionStoreMode.Blocked, SessionStoreMigrationStatus.InProgress,
                                                      SessionContentAccess.LegacyDriftWarning)
                     : new SessionStoreModeResolution(SessionStoreMode.Migrated, SessionStoreMigrationStatus.Completed, null);
+                if (!v3Db.IsReadOnly && _sidebarPreferences.Stores.Any(store =>
+                        ProjectRoots.AreEqual(store.StoreDirectory, storeDirectory) &&
+                        (store.ManualProjectOrder.Count > 0 || store.ManualSessionOrder.Count > 0 ||
+                         store.CollapsedGroupKeys.Count > 0 || store.LegacyPinnedProjectOrder.Count > 0 ||
+                         store.LegacyPinnedSessionIds.Count > 0)))
+                    await SaveSidebarPreferencesAsync();
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -2605,72 +2191,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             }
 
             return;
-        }
-
-        if (!UseLegacyStoreForTests) return;
-        LegacyOrganizationAccessForTests?.Invoke();
-        try
-        {
-            var resolution = await SessionStoreAuthority.ResolveAsync(storeDirectory, cancellationToken);
-            _storeModes[storeKey] = resolution;
-            if (resolution.Mode == SessionStoreMode.Blocked)
-            {
-                Notice = $"会话存储需要完成迁移或恢复后才能读写：{resolution.Status}" +
-                         (resolution.Detail is { Length: > 0 } detail ? $"（{detail}）" : "");
-                return;
-            }
-
-            // 旧库暂存日志与迁移库墓碑均可续作，收尾前重新校验配置指向同一受保护目录。
-            try
-            {
-                var workspaceRoot = SelectedSession?.WorkspaceRoot ?? Environment.CurrentDirectory;
-                var protectedStore =
-                    await SessionStoreOperations.ResolveProtectedStoreDirectoryAsync(workspaceRoot, UserConfigPath,
-                                                                                    cancellationToken);
-                if (!SameSidebarStore(protectedStore, storeDirectory))
-                    throw new SessionStoreException("会话存储位置已变更，请刷新后重试删除收尾。");
-                var issues = await _storeOperations.RecoverPendingSessionDeletionsAsync(protectedStore, cancellationToken);
-                if (issues.Count > 0)
-                    Notice = $"部分已删除会话的收尾未完成：{DescribeSessionCleanupIssues(issues)}";
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception exception) when (exception is SessionStoreMigrationException or SessionStoreException
-                                               or IOException or UnauthorizedAccessException)
-            {
-                Notice = $"已删除会话的收尾未能继续：{exception.Message}";
-            }
-
-            if (resolution.Mode == SessionStoreMode.Legacy)
-            {
-                _storeOrganizationSnapshots.Remove(storeKey);
-                return;
-            }
-
-            var snapshot = await SessionStoreOrganizationStore.LoadAsync(storeDirectory, cancellationToken);
-            _storeOrganizationSnapshots[storeKey] = snapshot;
-            _storeOrganizationPendingNoticed.Remove(storeKey);
-
-            // 导入后的旧文件副本不再权威：下一次保存把该 store 的组织字段投影为空，避免两份组织状态漂移。
-            var stored = _sidebarPreferences.Stores.FirstOrDefault(item =>
-                                                                       ProjectRoots.AreEqual(item.StoreDirectory,
-                                                                           storeDirectory));
-            if (stored is not null &&
-                (stored.ManualProjectOrder.Count     > 0 || stored.ManualSessionOrder.Count       > 0 ||
-                 stored.CollapsedGroupKeys.Count     > 0 || stored.LegacyPinnedProjectOrder.Count > 0 ||
-                 stored.LegacyPinnedSessionIds.Count > 0))
-                QueueSidebarPreferencesSave(true);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception) when (exception is SessionStoreMigrationException or IOException
-                                           or UnauthorizedAccessException)
-        {
-            Notice = $"侧栏组织状态无法读取：{exception.Message}";
         }
     }
 
@@ -2775,19 +2295,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 }, _lifetime.Token);
                 return;
             }
-
-            if (!UseLegacyStoreForTests) return;
-            LegacyOrganizationAccessForTests?.Invoke();
-            if (!before.ManualProjectOrder.SequenceEqual(after.ManualProjectOrder, StringComparer.Ordinal))
-                await SessionStoreOrganizationStore.SetManualProjectOrderAsync(storeDirectory, after.ManualProjectOrder,
-                                                                               _lifetime.Token);
-            if (!before.ManualSessionOrder.SequenceEqual(after.ManualSessionOrder, StringComparer.Ordinal))
-                await SessionStoreOrganizationStore.SetManualSessionOrderAsync(storeDirectory, after.ManualSessionOrder,
-                                                                               _lifetime.Token);
-            foreach (var key in after.CollapsedGroupKeys.Except(before.CollapsedGroupKeys, StringComparer.Ordinal))
-                await SessionStoreOrganizationStore.SetGroupCollapsedAsync(storeDirectory, key, true, _lifetime.Token);
-            foreach (var key in before.CollapsedGroupKeys.Except(after.CollapsedGroupKeys, StringComparer.Ordinal))
-                await SessionStoreOrganizationStore.SetGroupCollapsedAsync(storeDirectory, key, false, _lifetime.Token);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -3587,11 +3094,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 return;
             }
 
-            RequireLegacyStoreForTests();
-            var applied = await _storeOperations.SetProjectPinnedAsync(storeDirectory, projectId, isPinned,
-                                                                       () => IsProjectDeletionRunning,
-                                                                       _lifetime.Token);
-            if (applied) RebuildProjects();
+            throw new SessionStoreException("会话存储不可用。");
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -3629,9 +3132,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 return;
             }
 
-            RequireLegacyStoreForTests();
-            await _storeOperations.SetSessionPinnedAsync(storeDirectory, sessionId, isPinned, _lifetime.Token);
-            RebuildSidebarRows();
+            throw new SessionStoreException("会话存储不可用。");
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -3666,14 +3167,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     _storeOperations.MutationGate.Release();
                 }
             }
-            else
-            {
-                RequireLegacyStoreForTests();
-                await _storeOperations.SetSessionArchivedAsync(storeDirectory,
-                                                               token =>
-                                                                   ResolveProtectedDirectoryAsync(workspaceRoot, token),
-                                                               sessionId, isArchived, _lifetime.Token);
-            }
+            else throw new SessionStoreException("会话存储不可用。");
             await InvokeOnUiAsync(() =>
             {
                 foreach (var row in Sessions.Where(row => row.Id == sessionId              &&
@@ -3727,12 +3221,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 return;
             }
 
-            RequireLegacyStoreForTests();
-            var applied = await _storeOperations.MovePinnedProjectAsync(storeDirectory, sourceProjectId,
-                                                                        targetProjectId, insertAfter,
-                                                                        () => IsProjectDeletionRunning,
-                                                                        _lifetime.Token);
-            if (applied) RebuildProjects();
+            throw new SessionStoreException("会话存储不可用。");
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
         {
@@ -4493,27 +3982,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             var directory = await ResolveProtectedDirectoryAsync(root, _lifetime.Token);
             if (!CanApplyTarget(draft, revision) ||
                 (storeRevision != _storeRevision && !IsApplicableStore(directory, storeRevision))) return;
-            var runtime = UseLegacyStoreForTests ? null : await SessionStoreRuntime.OpenOrInitializeAsync(directory, _lifetime.Token);
-            if (runtime?.IsReadOnly == true)
+            var runtime = await SessionStoreRuntime.OpenOrInitializeAsync(directory, _lifetime.Token);
+            if (runtime.IsReadOnly)
                 throw new SessionContentStoreException(
                     SessionContentErrorCategory.ReadOnly,
                     $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止创建项目。");
-            var project = runtime is null
-                ? await SessionProjectBinding.GetProjectAsync(directory, root, _lifetime.Token)
-                : await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database, root, null, _lifetime.Token);
+            // 目录损坏时在创建项目之前拒绝写入，避免刷新失败却留下新项目。
+            await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, _lifetime.Token);
+            var project = await SessionStoreRuntimeOrganization.GetOrCreateProjectAsync(runtime.Database, root, null, _lifetime.Token);
             if (!CanApplyTarget(draft, revision) ||
                 (storeRevision != _storeRevision && !IsApplicableStore(directory, storeRevision))) return;
-            var catalog = runtime is null
-                ? await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token)
-                : await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, _lifetime.Token);
+            var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(runtime.Database, _lifetime.Token);
             if (!CanApplyTarget(draft, revision) ||
                 (storeRevision != _storeRevision && !IsApplicableStore(directory, storeRevision))) return;
-            if (runtime is not null)
-            {
                 _storeRuntimes[SessionStoreOperations.StoreKey(directory)] = runtime;
                 _storeModes[SessionStoreOperations.StoreKey(directory)] = new SessionStoreModeResolution(
                     SessionStoreMode.Migrated, SessionStoreMigrationStatus.Completed, null);
-            }
 
             var changed = _storeDirectory is not null && !ProjectRoots.AreEqual(_storeDirectory, directory);
             if (changed)
@@ -4521,7 +4005,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 _organizeSource?.Cancel();
                 _initializationCursor = null;
                 ResetOrganizeDisplay();
-                _catalogMonitor.Reset();
                 // 上一 store 的失败提示随切换作废：新 store 的首个故障须重新提示。
                 ResetProjectSyncFailureState();
             }
@@ -4543,7 +4026,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             if (changed)
             {
                 await RebindUnboundDraftsAsync(directory, draftTargets);
-                if (IsApplicableStore(directory, storeRevision)) _ = StartOrganizeRound(directory);
             }
 
             // 不经 InitializeAsync 的 store 重绑路径也确保目录册同步在运行；循环幂等。
@@ -4588,11 +4070,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         var directory     = await ResolveProtectedDirectoryAsync(root, _lifetime.Token);
         if (!CanApplyTarget(page, revision) || !IsApplicableStore(directory, storeRevision)) return null;
         // 菜单和组头只读取当前 store 的目录册，不能复制旧 store 分组的项目 ID，也不预创建项目。
-        var v3Db = DatabaseForStore(directory);
-        if (v3Db is null) RequireLegacyStoreForTests();
-        var catalog = v3Db is not null
-            ? await SessionStoreRuntimeOrganization.LoadProjectsAsync(v3Db, _lifetime.Token)
-            : await ProjectStore.LoadAsync(ProjectStore.FilePath(directory), _lifetime.Token);
+        var v3Db = DatabaseForStore(directory) ?? throw new SessionStoreException("会话存储不可用。");
+        var catalog = await SessionStoreRuntimeOrganization.LoadProjectsAsync(v3Db, _lifetime.Token);
         if (!CanApplyTarget(page, revision) || !IsApplicableStore(directory, storeRevision)) return null;
         var project = catalog.Projects.FirstOrDefault(item =>
                                                           item.Roots.Any(projectRoot =>
@@ -4611,12 +4090,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (_closing || IsProjectDeletionRunning || group.Project is not { } project) return;
         if (project.IsDeleting) throw new InvalidOperationException("项目正在删除，不能重命名。");
         var directory = await ResolveProtectedDirectoryAsync(project.PrimaryRoot, _lifetime.Token);
-        if (DatabaseForStore(directory) is null) RequireLegacyStoreForTests();
-        var renamed = DatabaseForStore(directory) is { } v3Db
-            ? await SessionStoreRuntimeOrganization.RenameProjectAsync(
-                v3Db, project.Id, group.EditedName, project.Revision, null, _lifetime.Token)
-            : await ProjectStore.RenameAsync(ProjectStore.FilePath(directory), project.Id, group.EditedName,
-                                             project.Revision, cancellationToken : _lifetime.Token);
+        var v3Db = DatabaseForStore(directory) ?? throw new SessionStoreException("会话存储不可用。");
+        var renamed = await SessionStoreRuntimeOrganization.RenameProjectAsync(
+                v3Db, project.Id, group.EditedName, project.Revision, null, _lifetime.Token);
         // 改名改变组名：按标签值差集通知相关页面；值未变的页面不刷新。
         var labels = CaptureWorkspaceTargetLabels();
         _projects = _projects.Select(item => item.Id == renamed.Id ? renamed : item).ToArray();
@@ -4699,9 +4175,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             if (DatabaseForStore(protectedStoreDirectory) is { } v3Db)
                 await DeleteV3ProjectAsync(v3Db, protectedStoreDirectory, project.Id, project.Revision, gateway,
                                            _lifetime.Token);
-            else if (UseLegacyStoreForTests)
-                await _storeOperations.DeleteProjectAsync(protectedStoreDirectory, project.Id, project.Revision,
-                                                          gateway, _lifetime.Token);
             else throw new SessionStoreException("会话存储不可用。");
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
@@ -4819,12 +4292,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                         CollapsedGroupKeys = state.CollapsedGroupKeys.Where(key => key != expansionKey).ToArray()
                     }, cancellationToken);
                 }
-                else
-                {
-                    RequireLegacyStoreForTests();
-                    await SessionStoreOrganizationStore.RemoveProjectAsync(storeDirectory, projectId, [expansionKey],
-                                                                           cancellationToken);
-                }
+                else throw new SessionStoreException("会话存储不可用。");
 
                 await PrepareStoreOrganizationAsync(storeDirectory, cancellationToken);
             }
@@ -5008,56 +4476,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         await gateway.CompletedAsync(started.Project, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task InitializeLegacyProjectsForTestsAsync()
-    {
-        if (!TryBeginMigration(out var source, out var finished)) return;
-        SessionProjectInitializationResult result;
-        string                             directory;
-        try
-        {
-            directory =
-                await ResolveProtectedDirectoryAsync(SelectedSession?.WorkspaceRoot ?? Environment.CurrentDirectory,
-                                                     source.Token);
-            if (!Directory.Exists(directory)) return;
-            if (_storeDirectory is null || !ProjectRoots.AreEqual(_storeDirectory, directory))
-                _initializationCursor = null;
-            // 目录册基线与同步失败提示随生效 store 变化作废，与 PrepareAsync/OpenProjectAsync 的切换写点一致。
-            if (_storeDirectory is not null && !ProjectRoots.AreEqual(_storeDirectory, directory))
-            {
-                _catalogMonitor.Reset();
-                ResetProjectSyncFailureState();
-            }
-
-            _storeDirectory = directory;
-            result = await SessionProjectInitializer.InitializeAsync(directory, _initializationCursor, 100,
-                                                                     cancellationToken : source.Token);
-            _initializationCursor = result.HasMore ? result.NextCursor : null;
-        }
-        finally
-        {
-            EndMigration(source, finished);
-        }
-
-        // 显式归属写入未接索引更新器：先对账把已提交事实追平，再按索引刷新列表。
-        await TryReconcileIndexAsync(directory);
-        // 单批入口保留逐批全库刷新；整轮编排不使用该路径，避免每批重读整个 store。
-        await InitializeAsync();
-        Notice = $"项目初始化：{result.Outcomes.Count(item => item.Status == SessionProjectBindingStatus.Bound)} 已绑定，"   +
-                 $"{result.Outcomes.Count(item => item.Status       == SessionProjectBindingStatus.Pending)} 待处理，" +
-                 $"{result.Outcomes.Count(item => item.Status       == SessionProjectBindingStatus.Failed)} 失败；"   +
-                 (result.Cancelled ? "已取消，可继续。" : result.HasMore ? "仍有日志，可继续。" : "本轮扫描完成，可重试待处理项。")                +
-                 string.Join("", result.Outcomes.Where(item => item.Detail is not null)
-                                       .Select(item => $"\n{item.SessionId}: {item.Detail}"));
-    }
-
     public async Task InitializeProjectsAsync()
     {
-        if (UseLegacyStoreForTests)
-        {
-            await InitializeLegacyProjectsForTestsAsync();
-            return;
-        }
-
         if (IsolatedDatabase is not null)
         {
             await InitializeAsync();
@@ -5086,7 +4506,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 _initializationCursor = null;
             if (_storeDirectory is not null && !ProjectRoots.AreEqual(_storeDirectory, directory))
             {
-                _catalogMonitor.Reset();
                 ResetProjectSyncFailureState();
             }
 
@@ -5227,265 +4646,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         source.Cancel();
         if (_organizeFinished is { } finished) await finished.Task;
     }
-
-    /// <summary>
-    ///     <para>启动一轮后台自动整理；已有迁移在途或无生效 store 时返回 null（合并或放弃）。</para>
-    ///     <para>
-    ///         Starts one background organize round; returns null when a migration is already running or no effective
-    ///         store is known.
-    ///     </para>
-    /// </summary>
-    private Task? StartOrganizeRound(string? store)
-    {
-        // 生产 SQLite v3 权威库及 S1/S2/S8/受阻态不再运行旧 JSONL 整理任务与 session-index.db 对账。
-        if (!UseLegacyStoreForTests || store is null) return null;
-        LegacyOrganizationAccessForTests?.Invoke();
-        if (IsolatedDatabase is not null || RuntimeForStore(store) is not null) return null;
-        if (_storeModes.TryGetValue(SessionStoreOperations.StoreKey(store), out var resolution) &&
-            resolution.Mode == SessionStoreMode.Blocked)
-            return null;
-        if (!TryBeginMigration(out var source, out var finished)) return null;
-        _organizeGeneration++;
-        var round = RunOrganizeRoundAsync(source, store, _organizeGeneration, finished);
-        // 整轮可能在同步前缀内直接结束（如存储目录缺失）；仅当槽位仍由本轮占用时记录并返回任务。
-        if (!ReferenceEquals(_organizeSource, source)) return null;
-        return round;
-    }
-
-    /// <summary>
-    ///     <para>
-    ///         一轮后台维护：先对账（有效索引下未变日志零正文扫描、首次建库渐进上屏），再定向整理索引标记的
-    ///         待初始化日志（索引不可用时回退整轮游标扫描），整理后再对账追平并启动刷新循环；
-    ///         所有异常都在本任务内观察转换，调用方持有的返回值只用于等待结束。
-    ///     </para>
-    ///     <para>
-    ///         One background maintenance round: reconcile first (zero body scans for unchanged logs under a valid
-    ///         index, progressive first builds), then organize only the indexed pending logs (falling back to the
-    ///         full cursor scan without an index), reconcile again to catch up, and start the refresh loop; every
-    ///         exception is observed and converted inside this task.
-    ///     </para>
-    /// </summary>
-    private async Task RunOrganizeRoundAsync(
-        CancellationTokenSource source, string store, int generation, TaskCompletionSource finished)
-    {
-        string? failureSummary = null;
-        var     merged         = new Dictionary<string, SessionProjectBindingOutcome>(StringComparer.Ordinal);
-        try
-        {
-            // 写入前复用与显式入口一致的完整保护校验：轻量准备只解析路径，不构成创建目录册或追加归属的授权；
-            // 沙箱附加写根等边界只有这里与显式入口检查，Core 仅校验各日志自己的执行根。
-            var protectedStore =
-                await ResolveProtectedDirectoryAsync(SelectedSession?.WorkspaceRoot ?? Environment.CurrentDirectory,
-                                                     source.Token);
-            if (!ProjectRoots.AreEqual(protectedStore, store))
-            {
-                // 配置在本轮启动后变化（含 trim 后与轻量解析不一致）：不写捕获的 store，按未完成报告而非静默成功；
-                // 迟到防护保证只有最新代次且 store 未变的轮次才更新共享展示，不覆盖新轮的结果。
-                if (IsCurrentStore(store, generation))
-                    OrganizeNotice = "历史整理未完成：会话存储解析结果与生效目录不一致，本轮未写入。";
-            }
-            // 空 store／缺失目录正常结束：不为扫描创建目录、项目、日志、锁文件或索引数据库。
-            else if (Directory.Exists(store))
-            {
-                // 先对账：有效索引下未变日志零正文扫描，首次建库在此完成并渐进上屏。
-                var indexReady = await ReconcileForOrganizeAsync(store, generation, source.Token)
-                   .ConfigureAwait(true);
-                var pending = indexReady
-                    ? await CollectPendingSessionIdsAsync(store, source.Token).ConfigureAwait(true)
-                    : null;
-                if (pending is not null)
-                {
-                    // 定向整理：只处理索引标记为待初始化的日志；批内扫描与归属追加放工作线程，
-                    // 不占用 UI 线程。占用与失败按既有事实合并，取消即停。
-                    foreach (var chunk in pending.Chunk(OrganizeBatchSize))
-                    {
-                        var result = await Task.Run(() => SessionProjectInitializer.InitializeSessionsAsync(
-                                                     store, chunk, null, source.Token),
-                                                    source.Token).ConfigureAwait(true);
-                        foreach (var outcome in result.Outcomes) merged[outcome.SessionId] = outcome;
-                        if (result.Cancelled) break;
-                        if (OrganizeBatchCompletedOverride is { } batchCompleted)
-                            await batchCompleted(source.Token).ConfigureAwait(true);
-                    }
-                }
-                else
-                {
-                    // 索引不可用时的整轮回退：逐批游标扫描全部日志，行为与旧路径一致。
-                    var cursor = (string?)null;
-                    while (!_closing)
-                    {
-                        var result = await Task.Run(() => SessionProjectInitializer.InitializeAsync(
-                                                     store, cursor, OrganizeBatchSize,
-                                                     cancellationToken : source.Token),
-                                                    source.Token).ConfigureAwait(true);
-                        // 迟到防护：store 已切换的批次不再推进共享游标。
-                        if (IsCurrentStore(store, generation))
-                            _initializationCursor = result.HasMore ? result.NextCursor : null;
-                        foreach (var outcome in result.Outcomes) merged[outcome.SessionId] = outcome;
-                        // 取消必须先于停滞防御判定：Core 取消且本批无事实时 NextCursor 保持原值，
-                        // 正常取消不是停滞也不产生诊断（成功静默，取消不是异常）。
-                        if (result.Cancelled) break;
-
-                        // 防御：仍有后续但游标未推进时终止，避免无限循环。
-                        if (result.HasMore && string.Equals(result.NextCursor, cursor, StringComparison.Ordinal))
-                        {
-                            if (IsCurrentStore(store, generation)) OrganizeNotice = "历史整理已停止：扫描游标未推进。";
-                            break;
-                        }
-
-                        if (!result.HasMore) break;
-                        if (OrganizeBatchCompletedOverride is { } batchCompleted)
-                            await batchCompleted(source.Token).ConfigureAwait(true);
-                        cursor = result.NextCursor;
-                    }
-                }
-
-                if (IsCurrentStore(store, generation)) PublishOrganizeOutcome(merged.Values);
-                if (indexReady && IsCurrentStore(store, generation))
-                    try
-                    {
-                        // 归属追加与解绑经旧 writer 边界写入，未接索引更新器：整理后对账把已提交事实追平。
-                        await RunIndexReconcileAsync(store, source.Token).ConfigureAwait(true);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (Exception exception) when (exception is SessionIndexException or IOException
-                                                       or UnauthorizedAccessException)
-                    {
-                        Trace.TraceError("Post-organize index reconciliation for '{0}' failed: {1}", store,
-                                         exception.Message);
-                    }
-
-                if (indexReady && !_closing && IsCurrentStore(store, generation)) StartIndexRefreshLoop(store);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // 取消只影响写入；尾部统一加载照常执行，无需记录状态。
-        }
-        catch (Exception exception)
-        {
-            // 整轮异常只进独立摘要通道，不覆盖其他操作的错误；结束后仍按当前状态统一加载一次。
-            if (IsCurrentStore(store, generation))
-            {
-                failureSummary       = _factory.Redact(exception.Message);
-                OrganizeNotice       = $"历史整理未完成：{failureSummary}";
-                // 异常轮按已观测事实结算明细：先清掉本 store 上一轮残留，已见批次的待处理／失败照常按目录汇总；
-                // 未扫到的目录取不到按目录事实，统一加载后由下方 failureSummary 分支用摘要补标。
-                _organizeIssues      = BuildOrganizeIssues(merged.Values);
-                _organizeIssuesStore = _storeDirectory;
-            }
-        }
-        finally
-        {
-            // 先释放单飞并发出结束信号，再做尾部统一加载；关闭因此不必等待刷新即可继续清理。
-            EndMigration(source, finished);
-        }
-
-        // 取消只停止本轮写入：统一只读加载仍是整理后的必经步骤，否则侧栏停在空态；迟到防护由 _closing 与代次保持。
-        if (!_closing && IsCurrentStore(store, generation))
-            try
-            {
-                await InitializeAsync();
-                if (failureSummary is not null && IsCurrentStore(store, generation))
-                    MarkUnboundOrganizeIssues(store, failureSummary);
-            }
-            catch (OperationCanceledException)
-            {
-                // 关闭竞态中的取消不构成错误。
-            }
-    }
-
-    /// <summary>迟到防护：整轮结果只在其代次仍是最新且 store 未变化时进入共享展示状态。</summary>
-    private bool IsCurrentStore(string store, int generation) =>
-        generation == _organizeGeneration && _storeDirectory is { } current &&
-        ProjectRoots.AreEqual(current, store);
-
-    /// <summary>汇总本轮仍未绑定的事实：成功静默；待处理与失败给出简短摘要及按目录可定位的明细。</summary>
-    private void PublishOrganizeOutcome(IEnumerable<SessionProjectBindingOutcome> outcomes)
-    {
-        var stuck = outcomes.Where(outcome => outcome.Status is SessionProjectBindingStatus.Pending
-                                                             or SessionProjectBindingStatus.Failed).ToArray();
-        if (stuck.Length == 0)
-        {
-            ResetOrganizeDisplay();
-            return;
-        }
-
-        var pending = stuck.Count(item => item.Status == SessionProjectBindingStatus.Pending);
-        OrganizeNotice       = $"历史整理未完成：{pending} 项待处理、{stuck.Length - pending} 项失败。";
-        _organizeIssues      = BuildOrganizeIssues(outcomes);
-        _organizeIssuesStore = _storeDirectory;
-    }
-
-    /// <summary>
-    ///     <para>把仍待处理或失败的事实按目录归并为侧栏「整理未完成」明细；无法定位目录的事实只进摘要。</para>
-    ///     <para>
-    ///         Groups pending or failed facts into per-directory unfinished details; facts without a locatable root stay in
-    ///         the summary only.
-    ///     </para>
-    /// </summary>
-    private IReadOnlyList<OrganizeIssue> BuildOrganizeIssues(IEnumerable<SessionProjectBindingOutcome> outcomes)
-    {
-        var groups = new List<(string Root, List<string> Lines)>();
-        foreach (var item in outcomes)
-        {
-            if (item.Status is not (SessionProjectBindingStatus.Pending or SessionProjectBindingStatus.Failed))
-                continue;
-            // 读取失败等无法定位目录的事实只进摘要，不挂到任何目录组。
-            if (string.IsNullOrWhiteSpace(item.WorkspaceRoot)) continue;
-            var normalized = ProjectRoots.Normalize(item.WorkspaceRoot);
-            var index      = groups.FindIndex(group => ProjectRoots.AreEqual(group.Root, normalized));
-            if (index < 0)
-            {
-                groups.Add((normalized, []));
-                index = groups.Count - 1;
-            }
-
-            var lines = groups[index].Lines;
-            if (lines.Count >= 4)
-            {
-                if (lines[^1] != "…") lines.Add("…");
-                continue;
-            }
-
-            lines.Add($"{(item.Status == SessionProjectBindingStatus.Pending ? "待处理" : "失败")}：" +
-                      TruncateDetail(_factory.Redact(item.Detail ?? item.Status.ToString())));
-        }
-
-        return groups.Select(group => new OrganizeIssue(group.Root, string.Join('\n', group.Lines))).ToArray();
-    }
-
-    /// <summary>
-    ///     <para>异常轮统一补标：为本轮 store 内统一加载后仍未绑定且尚无明细的旧日志目录追加本轮异常摘要作为原因。</para>
-    ///     <para>
-    ///         Shared marking after an exceptional round: appends the round's failure summary to this round's store's
-    ///         legacy directories still unbound and without per-directory facts.
-    ///     </para>
-    /// </summary>
-    private void MarkUnboundOrganizeIssues(string store, string detail)
-    {
-        var issues = _organizeIssues is { } existing ? new List<OrganizeIssue>(existing) : [];
-        // 只补标本轮 store 的行：切换 store 后旧页面保留原 store 绑定，旧 store 的未绑定组不归本轮解释。
-        foreach (var session in Sessions.Where(session => session.Id is not null            &&
-                                                          session.ProjectId is null         &&
-                                                          session.StoreDirectory is { } row &&
-                                                          ProjectRoots.AreEqual(row, store)))
-        {
-            var normalized = ProjectRoots.Normalize(session.WorkspaceRoot);
-            if (issues.Any(issue => ProjectRoots.AreEqual(issue.Root, normalized))) continue;
-            issues.Add(new OrganizeIssue(normalized, detail));
-        }
-
-        _organizeIssues      = issues.ToArray();
-        _organizeIssuesStore = _storeDirectory;
-        RebuildProjects();
-    }
-
-    private static string TruncateDetail(string detail) =>
-        detail.Length <= 200 ? detail : detail[..200] + "…";
 
     private static async Task LoadSelectedHistoryAsync(SessionViewModel session)
     {
