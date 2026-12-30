@@ -313,7 +313,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
         {
             var direction = anchor is null ? HistoryWindowDirection.Tail : HistoryWindowDirection.Earlier;
             var page = await catalog.ReadWindowAsync(new HistoryWindowRequest(direction, anchor, 200,
-                SessionHistoryReader.MaxPageBytes), CancellationToken.None);
+                SessionHistoryPagingLimits.MaxPageBytes), CancellationToken.None);
             items.InsertRange(0, page.Items.Where(item => item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool));
             if (!page.HasEarlier) return items;
             anchor = (page.Items[0].Sequence, page.RecordIndexes[0]);
@@ -783,7 +783,7 @@ public sealed class DesktopLongRunReachabilityBaselineTests
             {
                 Assert.That(initialWindowed, Is.True);
                 Assert.That(initialHasEarlier, Is.True);
-                Assert.That(initialMountedCount, Is.LessThanOrEqualTo(SessionHistoryReader.MaxPageItems));
+                Assert.That(initialMountedCount, Is.LessThanOrEqualTo(SessionHistoryPagingLimits.MaxPageItems));
             }
         }
         finally

@@ -325,7 +325,7 @@ public class StoreRuntimeBootstrapTests
         if (createS2)
             PreflightTests.CreateDatabase(dir.Root, v3 : false, extra : "");
 
-        File.WriteAllText(Path.Combine(dir.Root, Store + SessionStoreWriter.LogFileSuffix), "{\"stub\":true}\n");
+        File.WriteAllText(Path.Combine(dir.Root, Store + SessionLogFormat.LogFileSuffix), "{\"stub\":true}\n");
         File.WriteAllText(Path.Combine(dir.Root, "projects.json"), "{}");
         var before = SnapshotDirectory(dir.Root);
 

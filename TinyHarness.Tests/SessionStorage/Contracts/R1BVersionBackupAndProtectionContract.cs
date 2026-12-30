@@ -716,7 +716,7 @@ public static class LegacyClientProtectionContract
         // 1. 移动任何文件前，先对整个已迁移集合执行完整 JSONL + .images 指纹预检（缺失预期指纹一律拒绝）。
         foreach (var sid in migratedSessionIds)
         {
-            var jsonlName = $"{sid}{SessionStoreWriter.LogFileSuffix}";
+            var jsonlName = $"{sid}{SessionLogFormat.LogFileSuffix}";
             if (!expectedSourceFingerprints.TryGetValue(jsonlName, out var expectedJsonlFp))
                 throw new StorageContractException(
                     StorageErrorCategory.DataCorruption,
@@ -774,7 +774,7 @@ public static class LegacyClientProtectionContract
         {
             injectArchiveFailureForSession?.Invoke(sid);
 
-            var jsonlName = $"{sid}{SessionStoreWriter.LogFileSuffix}";
+            var jsonlName = $"{sid}{SessionLogFormat.LogFileSuffix}";
             var liveJsonl = AttachmentPathGuard.ResolveContainedRelativePath(storeDirectory, jsonlName);
             var archJsonl = Path.Combine(archiveDir, jsonlName);
             if (File.Exists(liveJsonl))
@@ -805,7 +805,7 @@ public static class LegacyClientProtectionContract
     public static LegacyRootSnapshot CaptureLegacyRootSnapshot(string storeDirectory)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(storeDirectory, "*" + SessionStoreWriter.LogFileSuffix))
+        foreach (var file in Directory.EnumerateFiles(storeDirectory, "*" + SessionLogFormat.LogFileSuffix))
         {
             AttachmentPathGuard.EnsureContainedAndNotReparse(storeDirectory, file);
             map[Path.GetFileName(file)] = ComputeFileSha256(file);

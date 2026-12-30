@@ -468,7 +468,7 @@ public sealed partial class R1BVersionBackupErrorAndProtectionTests
         try
         {
             // 1. 在测试目录放置具有代表性的旧会话 JSONL 与旧 .images 目录，并用真实生产代码建立 S2 组织迁移状态。
-            var legacyJsonl  = Path.Combine(storeDir, $"{SessionId1}{SessionStoreWriter.LogFileSuffix}");
+            var legacyJsonl  = Path.Combine(storeDir, $"{SessionId1}{SessionLogFormat.LogFileSuffix}");
             var legacyImgDir = Path.Combine(storeDir, $"{SessionId1}.images");
             Directory.CreateDirectory(legacyImgDir);
             await File.WriteAllTextAsync(legacyJsonl, "{\"kind\":\"identity\",\"sessionId\":\"" + SessionId1 + "\"}\n");
@@ -484,7 +484,7 @@ public sealed partial class R1BVersionBackupErrorAndProtectionTests
             Assert.That(manifest.BackupKind, Is.EqualTo(BackupKind.OrganizationOnly.ToString()));
             Assert.That(manifest.OrganizationMigrationId, Is.EqualTo(orgMig.MigrationId));
             Assert.That(manifest.ContentMigrationId, Is.Null);
-            Assert.That(File.Exists(Path.Combine(backupDir, $"{SessionId1}{SessionStoreWriter.LogFileSuffix}")), Is.False);
+            Assert.That(File.Exists(Path.Combine(backupDir, $"{SessionId1}{SessionLogFormat.LogFileSuffix}")), Is.False);
 
             // 3. 组织数据库及真实生产 v1 标记自身通过显式 OrganizationOnly 用途校验。
             var orgVerified = CompleteBackupV2Contract.VerifyForPurpose(backupDir, orgMig.StoreIdentity, BackupKind.OrganizationOnly, verifyDir);

@@ -1,4 +1,4 @@
-﻿global using NUnit.Framework;
+global using NUnit.Framework;
 using System.Diagnostics;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Services.Persistence;
@@ -162,7 +162,7 @@ public sealed class DesktopR4AcceptanceMeasurements
             var sw = Stopwatch.StartNew();
             var catalog = await SessionHistoryCatalog.LoadAsync(store, ShortId, default);
             var request = new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                                   SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes);
+                                                   SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes);
             var jsonTail = await catalog!.ReadWindowAsync(request, default);
             var jsonFirst = sw.Elapsed.TotalMilliseconds;
             sw.Restart();

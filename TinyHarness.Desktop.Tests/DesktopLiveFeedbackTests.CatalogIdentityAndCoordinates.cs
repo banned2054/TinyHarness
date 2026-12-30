@@ -466,7 +466,7 @@ public sealed partial class DesktopLiveFeedbackTests
 
         // 5. Run 结束后直接从同一目录实例再次读取窗口并应用，以及再次淘汰并重新加载，均不得重新冒出未绑定重复气泡！
         var postRunWindow = await activeCatalog.ReadSegmentedWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes),
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
         Assert.That(postRunWindow.Items.Count(item => item.Kind == SessionHistoryKind.User), Is.EqualTo(3),
                     "同一目录实例在 EnsureFreshAsync 后不得同时保留未绑定来源投影和正式历史记录。");
@@ -524,7 +524,7 @@ public sealed partial class DesktopLiveFeedbackTests
         // 1. 捕获正式 history 落盘前的旧目录窗口快照（UpperSequence 停留在 run-amendment 批次）。
         var staleCatalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), sessionId, token))!;
         var staleWindow  = await staleCatalog.ReadSegmentedWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(staleWindow.Items.Count(i => i.Kind == SessionHistoryKind.User && !i.IsProjectedInput), Is.EqualTo(2));
         var original = staleWindow.Items;
         staleWindow = staleWindow with { Items = original.Select(item => item with { IsProjectedInput = true }).ToArray() };

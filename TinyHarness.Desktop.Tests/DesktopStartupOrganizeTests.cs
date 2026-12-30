@@ -73,7 +73,7 @@ public sealed class DesktopStartupOrganizeTests
         var third = await SessionProjectInitializer.InitializeAsync(fixture.Store);
         Assert.That(third.Outcomes, Is.Empty);
         Assert.That(third.Projects, Is.Empty);
-        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty);
+        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionLogFormat.LogFileSuffix), Is.Empty);
         Assert.That(File.Exists(ProjectStore.FilePath(fixture.Store)), Is.False);
         Assert.That(fixture.Models, Is.Zero);
         Assert.That(fixture.Credentials.Reads, Is.Zero);
@@ -87,7 +87,7 @@ public sealed class DesktopStartupOrganizeTests
         await model.StartAsync();
         Assert.That(File.Exists(ProjectStore.FilePath(fixture.Store)), Is.False, "空 store 不得生成项目目录册。");
         if (Directory.Exists(fixture.Store))
-            Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty);
+            Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionLogFormat.LogFileSuffix), Is.Empty);
         Assert.That(model.Projects, Is.Empty);
         Assert.That(model.SidebarRows, Is.Empty, "空白新对话页不出现在侧栏投影中。");
         Assert.That(model.SelectedSession, Is.Not.Null.And.Property(nameof(SessionViewModel.Id)).Null);
@@ -306,9 +306,9 @@ public sealed class DesktopStartupOrganizeTests
 
     private static async Task<string> CommitLegacySessionAsync(string store, string root)
     {
-        var       session = new ChatSession(Guid.NewGuid().ToString("N"), root, Fixture.Identity);
-        using var writer  = new SessionStoreWriter(store, session.Id);
-        await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
+        var session = new ChatSession(Guid.NewGuid().ToString("N"), root, Fixture.Identity);
+        await new LegacyJsonlFixture(store, session.Id)
+            .CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
         return session.Id;
     }
 

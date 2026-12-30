@@ -118,7 +118,7 @@ public sealed partial class DesktopLiveFeedbackTests
 
         // 再次加载相同目录窗口，不得产生重复。
         var repeatedWindow = await catalog.ReadSegmentedWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes), token);
         page.ApplyHistoryBatch(repeatedWindow.Items);
         Assert.That(page.Items.OfType<MessageItemViewModel>().Where(m => m.IsUserMessage).Select(m => m.Id),
                     Is.EqualTo(expectedIds), "重复加载相同目录不得产生重复消息。");
@@ -312,7 +312,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(catalog, Is.Not.Null);
         Assert.That(catalog!.FullScanCount, Is.Zero);
         var window = await catalog.ReadSegmentedWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes), token);
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes), token);
         Assert.That(window.Items, Has.Count.EqualTo(3));
         Assert.That(window.Items.All(item => item.Kind == SessionHistoryKind.User && !item.IsProjectedInput), Is.True);
         // 重放未绑定输入，以独立覆盖旧投影与待确认消息的协调。
@@ -450,7 +450,7 @@ public sealed partial class DesktopLiveFeedbackTests
         Assert.That(page.Items.OfType<MessageItemViewModel>().Any(m => m.Id == formalA.Id), Is.False, "A 已被第二次淘汰。");
         var snapshotBeforeB = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(page.StoreDirectory!), page.Id!, CancellationToken.None))!;
         var windowWithOnlyA = await snapshotBeforeB.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes),
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
         Assert.That(windowWithOnlyA.Items.Any(item => item.Id == formalA.Id), Is.True, "快照必须包含已确认的 A。");
         Assert.That(windowWithOnlyA.Items.Count(item => item.Kind == SessionHistoryKind.User && item.Text == "继续"),

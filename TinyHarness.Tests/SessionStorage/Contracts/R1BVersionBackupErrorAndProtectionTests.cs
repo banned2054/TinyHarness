@@ -397,8 +397,8 @@ public sealed partial class R1BVersionBackupErrorAndProtectionTests
             Assert.That(g1Resolution.Mode, Is.EqualTo(SessionStoreMode.Blocked));
 
             // 准备两个已迁移会话（含旧 JSONL 与旧 .images 目录）以及一个未列入迁移集合的会话。
-            var s1Jsonl = Path.Combine(dir, $"{SessionId1}{SessionStoreWriter.LogFileSuffix}");
-            var s2Jsonl = Path.Combine(dir, $"{SessionId2}{SessionStoreWriter.LogFileSuffix}");
+            var s1Jsonl = Path.Combine(dir, $"{SessionId1}{SessionLogFormat.LogFileSuffix}");
+            var s2Jsonl = Path.Combine(dir, $"{SessionId2}{SessionLogFormat.LogFileSuffix}");
             var s1ImgDir = Path.Combine(dir, $"{SessionId1}.images");
             var s2ImgDir = Path.Combine(dir, $"{SessionId2}.images");
             Directory.CreateDirectory(s1ImgDir);
@@ -410,8 +410,8 @@ public sealed partial class R1BVersionBackupErrorAndProtectionTests
 
             var expectedFps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                [$"{SessionId1}{SessionStoreWriter.LogFileSuffix}"] = LegacyClientProtectionContract.ComputeFileSha256(s1Jsonl),
-                [$"{SessionId2}{SessionStoreWriter.LogFileSuffix}"] = LegacyClientProtectionContract.ComputeFileSha256(s2Jsonl),
+                [$"{SessionId1}{SessionLogFormat.LogFileSuffix}"] = LegacyClientProtectionContract.ComputeFileSha256(s1Jsonl),
+                [$"{SessionId2}{SessionLogFormat.LogFileSuffix}"] = LegacyClientProtectionContract.ComputeFileSha256(s2Jsonl),
                 [$"{SessionId1}.images/{AttId1}.original"]          = LegacyClientProtectionContract.ComputeFileSha256(Path.Combine(s1ImgDir, $"{AttId1}.original")),
                 [$"{SessionId2}.images/{AttId2}.original"]          = LegacyClientProtectionContract.ComputeFileSha256(Path.Combine(s2ImgDir, $"{AttId2}.original"))
             };
@@ -427,7 +427,7 @@ public sealed partial class R1BVersionBackupErrorAndProtectionTests
                 LegacyClientProtectionContract.QuarantineMigratedSourcesAndCaptureSnapshot(
                     dir, "mig-001", [SessionId1], new Dictionary<string, string>
                     {
-                        [$"{SessionId1}{SessionStoreWriter.LogFileSuffix}"] = expectedFps[$"{SessionId1}{SessionStoreWriter.LogFileSuffix}"]
+                        [$"{SessionId1}{SessionLogFormat.LogFileSuffix}"] = expectedFps[$"{SessionId1}{SessionLogFormat.LogFileSuffix}"]
                     }));
 
             // Round-2 P1-04: 归档前修改/新增图片 -> 预检拒绝且不移动任何文件！
@@ -466,7 +466,7 @@ public sealed partial class R1BVersionBackupErrorAndProtectionTests
             Assert.That(File.Exists(s2Jsonl), Is.True);
 
             var archivedS1 = Path.Combine(dir, LegacyClientProtectionContract.LegacyArchiveDirName, "mig-001",
-                                          $"{SessionId1}{SessionStoreWriter.LogFileSuffix}");
+                                          $"{SessionId1}{SessionLogFormat.LogFileSuffix}");
             await File.WriteAllTextAsync(archivedS1, "{\"tampered\":true}\n");
             Assert.Throws<StorageContractException>(() =>
                 LegacyClientProtectionContract.QuarantineMigratedSourcesAndCaptureSnapshot(

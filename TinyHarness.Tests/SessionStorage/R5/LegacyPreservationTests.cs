@@ -12,7 +12,7 @@ public class LegacyPreservationTests
         if (organization) PreflightTests.CreateDatabase(root, false, "");
         else File.WriteAllText(Path.Combine(root, SessionStoreMigration.LeaseFileName), "");
         File.WriteAllText(Path.Combine(root, Store + ".lock"), "");
-        File.WriteAllBytes(Path.Combine(root, Store + SessionStoreWriter.LogFileSuffix), [13, 10, 0, 255]);
+        File.WriteAllBytes(Path.Combine(root, Store + SessionLogFormat.LogFileSuffix), [13, 10, 0, 255]);
         File.WriteAllText(Path.Combine(root, "projects.json"), "组织");
         var images = Directory.CreateDirectory(Path.Combine(root, Store + ".images"));
         images.CreateSubdirectory("empty");

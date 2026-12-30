@@ -11,6 +11,7 @@ using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 using TinyHarness.Desktop.Models;
@@ -333,7 +334,8 @@ public sealed partial class DesktopLiveFeedbackTests
             Model = "offline", MaxAgentSteps = 4, DefaultToolTimeoutSeconds = 10,
             Context = new ContextOptions()
         };
-        var writer = new SessionStoreWriter(fixture.Store, session.Id);
+        await using var contentStore = new SessionContentIncrementalStore(await DesktopSessionHistory.DatabaseAsync(fixture.Store));
+        using var writer = SessionContentIsolatedRuntime.CreateLockedWriter(contentStore, session.Id);
         using var host = new ChatSessionHost(session, new ConversationContext(new ContextOptions()), options, client,
                                              new ToolRegistry([tool]), "offline test prompt", events : sink,
                                              sessionWriter : writer);

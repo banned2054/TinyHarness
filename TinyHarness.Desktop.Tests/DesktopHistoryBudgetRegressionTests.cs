@@ -85,7 +85,7 @@ public sealed class DesktopHistoryBudgetRegressionTests
             var catalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(root), sessionId, CancellationToken.None);
             Assert.That(catalog, Is.Not.Null);
             var window = await catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                200, SessionHistoryReader.MaxPageBytes), CancellationToken.None);
+                200, SessionHistoryPagingLimits.MaxPageBytes), CancellationToken.None);
             var notes = window.Items.Where(item => item.Kind == SessionHistoryKind.Process).ToArray();
             Assert.That(notes, Has.Length.EqualTo(4));
             var page = new SessionViewModel(null!, null!, root);
@@ -150,7 +150,7 @@ public sealed class DesktopHistoryBudgetRegressionTests
 
             var catalog = (await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(root), sessionId, CancellationToken.None))!;
             var window = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                200, SessionHistoryReader.MaxPageBytes), CancellationToken.None);
+                200, SessionHistoryPagingLimits.MaxPageBytes), CancellationToken.None);
             var live = window.Items.Where(item => item.Text?.StartsWith("live ", StringComparison.Ordinal) == true).ToArray();
             Assert.That(live, Has.Length.EqualTo(30));
             await using var manager = new DesktopSessionManager();

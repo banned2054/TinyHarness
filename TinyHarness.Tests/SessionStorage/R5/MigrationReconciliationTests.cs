@@ -116,7 +116,7 @@ public class MigrationReconciliationTests
         var initialModel = new SessionModelIdentity("legacy-model", "https://legacy-provider.invalid/v1", protocol);
         PreflightTests.CreateDatabase(dir.Root, false, "");
         File.WriteAllText(Path.Combine(dir.Root, Store + ".lock"), "");
-        var path = Path.Combine(dir.Root, Store + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, Store + SessionLogFormat.LogFileSuffix);
         var identity = new SessionLogIdentity(Store, ws.Root, initialModel, Now);
         File.WriteAllText(
             path,
@@ -204,7 +204,7 @@ public class MigrationReconciliationTests
         // 将会话模型端点指向本地零请求陷阱，并写入真实 write_file 协议调用与哨兵路径参数，验证迁移与对账绝不触发 HTTP 或工具执行。
         PreflightTests.CreateDatabase(dir.Root, false, "");
         File.WriteAllText(Path.Combine(dir.Root, Store + ".lock"), "");
-        var path = Path.Combine(dir.Root, Store + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, Store + SessionLogFormat.LogFileSuffix);
         var sentinelFile = Path.Combine(sentinelDir.Root, "should-not-exist.txt");
         var argsJson = JsonSerializer.Serialize(new Dictionary<string, string>
         {
@@ -284,7 +284,7 @@ public class MigrationReconciliationTests
             new SessionLogSessionState(null, "risk", true), Json.SessionLogSessionState));
         var patchHistory = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "p1", InvocationId = "inv-p1",
             ToolName = "apply_patch", Capability = "filesystem.write", Summary = "patch",
             State = "ConfirmedResult", Succeeded = true, Text = "ok",
@@ -292,7 +292,7 @@ public class MigrationReconciliationTests
         };
         var extraDisplay = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Process, Text = "extra display"
         };
         File.AppendAllText(path, Line(Batch(3, LegacyConversionTests.Run(patchCall), intent)));
@@ -303,7 +303,7 @@ public class MigrationReconciliationTests
         await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
 
         // 人为删掉一条独立展示行，验证独立对账器真正捕获并拒绝（不依赖循环重放）。
-        var extraId = SessionStoreWriter.RecordId(Store, 4, 1);
+        var extraId = SessionLogFormat.RecordId(Store, 4, 1);
         Sql(dir.Root, $"DELETE FROM timeline_entry WHERE display_entry_id='{extraId}'");
         await Assert.ThrowsAsync<SessionContentStoreException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default));
     }
@@ -319,19 +319,19 @@ public class MigrationReconciliationTests
         var call = LegacyConversionTests.Read("inv-1") with { CallId = "c1", State = "ConfirmedResult" };
         var histTool = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 3, 1), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 3, 1), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "c1", InvocationId = "inv-1", ToolName = "read_file",
             Capability = "filesystem.read", Summary = "read", State = "ConfirmedResult", Succeeded = true,
             Text = "tool-ui-body", Stdout = "out-1", ExitCode = 0
         };
         var histProc1 = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Process, Text = "proc-1"
         };
         var histProc2 = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Final, Text = "final-2"
         };
         var cp = new SessionLogCheckpoint(new Core.Models.Context.CompactionState
@@ -355,8 +355,8 @@ public class MigrationReconciliationTests
                 Sql(dir.Root, $"INSERT INTO timeline_entry(session_id,display_entry_id,first_commit_position,first_event_index,last_settled_commit_position,row_version,turn_id,run_id,entry_kind) VALUES('{Store}','extra-rogue',1,99,1,1,'turn','run','process')");
                 break;
             case "swap-timeline-order":
-                var id1 = SessionStoreWriter.RecordId(Store, 4, 0);
-                var id2 = SessionStoreWriter.RecordId(Store, 4, 1);
+                var id1 = SessionLogFormat.RecordId(Store, 4, 0);
+                var id2 = SessionLogFormat.RecordId(Store, 4, 1);
                 Sql(dir.Root, $"DELETE FROM timeline_entry WHERE display_entry_id IN ('{id1}','{id2}'); " +
                               $"INSERT INTO timeline_entry(session_id,display_entry_id,first_commit_position,first_event_index,last_settled_commit_position,row_version,turn_id,run_id,entry_kind) VALUES('{Store}','{id2}',4,10,4,1,'turn','run','final'),('{Store}','{id1}',4,11,4,1,'turn','run','process')");
                 break;
@@ -397,13 +397,13 @@ public class MigrationReconciliationTests
             new SessionLogSessionState(null, "risk", true), Json.SessionLogSessionState));
         var okHist = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 3, 2), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 3, 2), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "c-ok", InvocationId = "inv-ok", ToolName = "read_file",
             Capability = "filesystem.read", Summary = "read", State = "ConfirmedResult", Succeeded = true, Text = "ok", ExitCode = 0
         };
         var unkHist = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 3, 3), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 3, 3), Sequence = 3, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "c-unk", InvocationId = "inv-unk", ToolName = "write_file",
             Capability = "filesystem.write", Summary = "write", State = "UnknownResult", Succeeded = null,
             Text = "partial", OutputIncomplete = true, OutputWarning = "interrupted"

@@ -37,7 +37,7 @@ public class RollbackDrillTests
         var result = await SessionContentRollbackDrill.AbortImportAsync(
             dir.Root, preservation.Root, restored.Root, default, orgBackup.Root);
         Assert.That(result.PostCutoverWriteCount, Is.Zero);
-        Assert.That(File.Exists(Path.Combine(restored.Root, Store + SessionStoreWriter.LogFileSuffix)), Is.True);
+        Assert.That(File.Exists(Path.Combine(restored.Root, Store + SessionLogFormat.LogFileSuffix)), Is.True);
         Assert.That(File.Exists(Path.Combine(restored.Root, SessionStoreDatabase.DatabaseFileName)), Is.True);
         var reopened = await SessionContentMigrationProbe.InspectAsync(restored.Root, 0, default);
         Assert.That(reopened.Authority.State, Is.EqualTo(MigrationState.S2));
@@ -157,7 +157,7 @@ public class RollbackDrillTests
         Assert.That(result.SourceState, Is.EqualTo(MigrationState.S7));
         Assert.That(result.PostCutoverWriteCount, Is.EqualTo(writeCount));
         Assert.That(result.PotentiallyLostDeltaSummary, Does.Contain($"postCutoverWriteCount={writeCount}"));
-        Assert.That(File.Exists(Path.Combine(restored.Root, Store + SessionStoreWriter.LogFileSuffix)), Is.True);
+        Assert.That(File.Exists(Path.Combine(restored.Root, Store + SessionLogFormat.LogFileSuffix)), Is.True);
         Assert.That(File.Exists(Path.Combine(restored.Root, SessionStoreDatabase.DatabaseFileName)), Is.True);
         var restoredProbe = await SessionContentMigrationProbe.InspectAsync(restored.Root, 0, default);
         Assert.That(restoredProbe.Authority.State, Is.EqualTo(MigrationState.S2));
@@ -230,7 +230,7 @@ public class RollbackDrillTests
         foreach (var file in Directory.EnumerateFiles(dir.Root))
         {
             var name = Path.GetFileName(file);
-            if (name.EndsWith(SessionStoreWriter.LogFileSuffix, StringComparison.OrdinalIgnoreCase) || name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && name != SessionStoreMigration.MarkerFileName)
+            if (name.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) || name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && name != SessionStoreMigration.MarkerFileName)
                 File.Copy(file, Path.Combine(s1Mirror.Root, name), overwrite: true);
         }
         var s1ImgDir = Directory.GetDirectories(s1Mirror.Root, "*.images").Single();

@@ -70,7 +70,7 @@ internal sealed partial class TargetContractMappingParticipant : IContractStorag
         CancellationToken    cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var path = Path.Combine(storeDirectory, sessionId.ToLowerInvariant() + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(storeDirectory, sessionId.ToLowerInvariant() + SessionLogFormat.LogFileSuffix);
         var raw = RawJournalSourceLoader.LoadFromFile(path, sessionId);
         var mapped = MapFromRawSource(raw, storeDirectory, workspaceRoot, expectedModel, systemPrompt,
                                       contextOptions, allowTrailingPartialLine : false);

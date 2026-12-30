@@ -257,7 +257,7 @@ public class RestoreDrillTests
         // 非 S8（如 S2）缺失传统会话锁时仍必须阻断普通备份且不得创建缺失锁。
         using var s2Source = new TestTempDir();
         Seed(s2Source.Root, 2);
-        s2Source.WriteFile(Store + SessionStoreWriter.LogFileSuffix, "legacy");
+        s2Source.WriteFile(Store + SessionLogFormat.LogFileSuffix, "legacy");
         await Assert.ThrowsAsync<MigrationFailure>(() => CreateAsync(s2Source.Root, target, default));
         Assert.That(File.Exists(Path.Combine(s2Source.Root, Store + ".lock")), Is.False);
         Assert.That(Directory.GetFileSystemEntries(dir.Root), Is.Empty);

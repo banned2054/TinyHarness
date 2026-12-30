@@ -168,7 +168,7 @@ public class GrantEventAuditTests
                                                                             PermissionPersistenceJsonContext
                                                                                .Default
                                                                                .PermissionGrantEventRecord));
-        Assert.DoesNotThrow(() => SessionStoreWriter.ValidateControlRecord(record));
+        Assert.DoesNotThrow(() => SessionLogFormat.ValidateControlRecord(record));
     }
 
     [TestCase("""{"schema":"tinyharness.permission-grant-event/1","grantId":"g","event":"exploded","scope":"turn","capability":"filesystem.write","targets":[],"policyIdentityRevision":"x","utc":"2026-11-08T01:02:03+00:00"}""")]
@@ -179,7 +179,7 @@ public class GrantEventAuditTests
         var record = new SessionLogRecord(string.Empty, "permission-grant-event",
                                           JsonDocument.Parse(payload).RootElement);
 
-        Assert.Throws<InvalidDataException>(() => SessionStoreWriter.ValidateControlRecord(record));
+        Assert.Throws<InvalidDataException>(() => SessionLogFormat.ValidateControlRecord(record));
     }
 
     [Test]
@@ -189,7 +189,7 @@ public class GrantEventAuditTests
                                           JsonDocument.Parse("{}").RootElement);
 
         // 旧程序不认识新 kind 时走同一条 default fail-closed 路径（必需记录语义）。
-        var error = Assert.Throws<SessionStoreException>(() => SessionStoreWriter.ValidateControlRecord(record));
+        var error = Assert.Throws<SessionStoreException>(() => SessionLogFormat.ValidateControlRecord(record));
         Assert.That(error!.Message, Does.Contain("Unknown control record kind"));
     }
 

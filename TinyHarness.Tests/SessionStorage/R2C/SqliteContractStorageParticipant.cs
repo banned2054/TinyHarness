@@ -57,7 +57,7 @@ internal sealed class SqliteContractStorageParticipant : IContractStoragePartici
         CancellationToken    cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var journalPath = Path.Combine(storeDirectory, $"{sessionId}{SessionStoreWriter.LogFileSuffix}");
+        var journalPath = Path.Combine(storeDirectory, $"{sessionId}{SessionLogFormat.LogFileSuffix}");
         RawJournalSource rawSource;
         try
         {
@@ -142,7 +142,7 @@ internal sealed class SqliteContractStorageParticipant : IContractStoragePartici
         string storeDirectory, string sessionId, ContextOptions? contextOptions, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var journalPath = Path.Combine(storeDirectory, $"{sessionId}{SessionStoreWriter.LogFileSuffix}");
+        var journalPath = Path.Combine(storeDirectory, $"{sessionId}{SessionLogFormat.LogFileSuffix}");
         RawJournalSource rawSource;
         try
         {

@@ -380,7 +380,7 @@ public sealed class R3DIsolatedDesktopTests
             context.Append(ChatMessage.User("question"));
             using var writer = new SessionContentStoreWriter(store, id);
             var jsonDirectory = Path.Combine(root, "jsonl");
-            using var jsonWriter = new SessionStoreWriter(jsonDirectory, id);
+            var jsonWriter = new LegacyJsonlFixture(jsonDirectory, id);
             await writer.CommitAsync(session, context, default);
             await jsonWriter.CommitAsync(session, context, default);
             var first = new SessionWorkItem
@@ -415,7 +415,6 @@ public sealed class R3DIsolatedDesktopTests
             var before = db.StrictResumeReadCount;
             var rows = await MainWindowViewModel.ReadContentRowsAsync(db, 10, default);
             var catalog = await SessionHistoryCatalog.OpenContentAsync(db, id, default);
-            jsonWriter.Dispose();
             await DesktopSessionHistory.MigrateAsync(jsonDirectory);
             var jsonCatalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(jsonDirectory), id, default);
             Assert.That(db.StrictResumeReadCount, Is.EqualTo(before));
@@ -507,7 +506,7 @@ public sealed class R3DIsolatedDesktopTests
             var database = await SessionContentIsolatedRuntime.OpenOrCreateDatabaseAsync(Path.Combine(root, "store"), default);
             await using var store = new SessionContentIncrementalStore(database);
             using var contentWriter = new SessionContentStoreWriter(store, id);
-            using var jsonWriter = new SessionStoreWriter(jsonDirectory, id);
+            var jsonWriter = new LegacyJsonlFixture(jsonDirectory, id);
             var sourceContext = new ConversationContext();
             sourceContext.Append(context.Messages[0]);
             sourceContext.Append(context.Messages[1]);
@@ -565,7 +564,6 @@ public sealed class R3DIsolatedDesktopTests
 
             var strictReadsBefore = database.StrictResumeReadCount;
             var catalog = await SessionHistoryCatalog.OpenContentAsync(database, id, default);
-            jsonWriter.Dispose();
             await DesktopSessionHistory.MigrateAsync(jsonDirectory);
             var jsonCatalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(jsonDirectory), id, default);
             Assert.That(jsonCatalog, Is.Not.Null);
@@ -1930,13 +1928,13 @@ public sealed class R3DIsolatedDesktopTests
             var legacyContext = new ConversationContext();
             legacyContext.Append(ChatMessage.System(SystemPrompt));
             legacyContext.Append(ChatMessage.User("question"));
-            using (var source = new SessionStoreWriter(legacyStore, legacy.Id))
-            {
-                await source.CommitAsync(legacy, legacyContext, default);
-                legacyContext.Append(ChatMessage.Assistant("reply"));
-                legacyRun.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "reply" });
-                await source.CommitAsync(legacy, legacyContext, default);
-            }
+            var source = new LegacyJsonlFixture(legacyStore, legacy.Id);
+            await source.CommitAsync(legacy, legacyContext, default);
+            legacyContext.Append(ChatMessage.Assistant("reply"));
+            legacyRun.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "reply" });
+            await source.CommitAsync(legacy, legacyContext, default);
+            var legacyProjection = await SessionStoreReader.ReadLogProjectionAsync(legacyStore, legacy.Id, default);
+            Assert.That(legacyProjection!.Conversation!.Messages.Last().Content, Is.EqualTo("reply"));
             await DesktopSessionHistory.MigrateAsync(legacyStore);
             var jsonPage = new SessionViewModel(manager, factory, root, legacy.Id, legacyStore);
             await jsonPage.LoadHistoryAsync();

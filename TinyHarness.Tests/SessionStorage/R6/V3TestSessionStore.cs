@@ -139,7 +139,7 @@ internal sealed class V3TestSessionStore : IDisposable
         var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, sessionId, cancellationToken)
                                                  .ConfigureAwait(false);
         var request = new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                               SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes);
+                                               SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes);
         var window = await catalog.ReadWindowAsync(request, cancellationToken).ConfigureAwait(false);
         Assert.That(window.HasEarlier, Is.False);
         Assert.That(window.Overflow, Is.Empty);
@@ -150,7 +150,7 @@ internal sealed class V3TestSessionStore : IDisposable
             if (current.Kind == SessionHistoryKind.Tool && current.ArgumentsJson is null)
             {
                 var args = await catalog
-                                .ReadContentToolArgumentsAsync(current.Id, SessionHistoryReader.MaxPageBytes,
+                                .ReadContentToolArgumentsAsync(current.Id, SessionHistoryPagingLimits.MaxPageBytes,
                                                                cancellationToken)
                                 .ConfigureAwait(false);
                 if (args is not null) current = current with { ArgumentsJson = args };
@@ -159,7 +159,7 @@ internal sealed class V3TestSessionStore : IDisposable
             if (current.ContentRow is { HasReasoning: true } && current.Reasoning is null)
             {
                 var reasoning = await catalog
-                                     .ReadContentReasoningAsync(current.Id, SessionHistoryReader.MaxPageBytes,
+                                     .ReadContentReasoningAsync(current.Id, SessionHistoryPagingLimits.MaxPageBytes,
                                                                 cancellationToken)
                                      .ConfigureAwait(false);
                 if (reasoning is not null) current = current with { Reasoning = reasoning };

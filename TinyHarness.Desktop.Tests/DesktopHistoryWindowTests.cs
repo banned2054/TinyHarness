@@ -499,16 +499,16 @@ public sealed class DesktopHistoryWindowTests
         var catalog = await SessionHistoryCatalog.OpenContentAsync(await DesktopSessionHistory.DatabaseAsync(fixture.Store), id, CancellationToken.None);
         Assert.That(catalog, Is.Not.Null);
         var window = await catalog!.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                                                            SessionHistoryReader.MaxPageItems,
-                                                                            SessionHistoryReader.MaxPageBytes),
+                                                                            SessionHistoryPagingLimits.MaxPageItems,
+                                                                            SessionHistoryPagingLimits.MaxPageBytes),
                                                     CancellationToken.None);
         var replies = window.Items.Where(item => item.Kind == SessionHistoryKind.Final).ToList();
         while (window.HasEarlier && window.Items.Count > 0)
         {
             var anchor = (window.Items[0].Sequence, window.RecordIndexes[0]);
             window = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Earlier, anchor,
-                                                                            SessionHistoryReader.MaxPageItems,
-                                                                            SessionHistoryReader.MaxPageBytes),
+                                                                            SessionHistoryPagingLimits.MaxPageItems,
+                                                                            SessionHistoryPagingLimits.MaxPageBytes),
                                                    CancellationToken.None);
             replies.InsertRange(0, window.Items.Where(item => item.Kind == SessionHistoryKind.Final));
         }

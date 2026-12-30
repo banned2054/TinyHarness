@@ -106,7 +106,7 @@ public class SessionCommandTests
     {
         using var fixture = new SessionCliFixture();
         Directory.CreateDirectory(fixture.StoreDirectory);
-        var logPath = Path.Combine(fixture.StoreDirectory, $"{new string('f', 32)}{SessionStoreWriter.LogFileSuffix}");
+        var logPath = Path.Combine(fixture.StoreDirectory, $"{new string('f', 32)}{SessionLogFormat.LogFileSuffix}");
         await File.WriteAllTextAsync(logPath, "not json");
 
         var exit = await SessionCommand.ExecuteAsync(fixture.CreateContext(), Options("list"), CancellationToken.None);
@@ -173,7 +173,7 @@ public class SessionCommandTests
             var run = await host.SubmitTurnAsync("question", CancellationToken.None);
             Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Completed), run.Result?.Error);
             Assert.That(host.PersistenceWarning, Is.Null);
-            for (var i = 0; i <= SessionHistoryReader.MaxPageItems / 2; i++)
+            for (var i = 0; i <= SessionHistoryPagingLimits.MaxPageItems / 2; i++)
             {
                 model.Enqueue(FakeChatClient.Text($"last-answer-{i}"));
                 var next = await host.SubmitTurnAsync($"follow-up-{i}", CancellationToken.None);
@@ -183,7 +183,7 @@ public class SessionCommandTests
 
         var large = oversized
             ? new string('a', SessionContentQueryStore.BodySliceChunkBytes - 1) + "🌍" +
-              new string('b', SessionHistoryReader.MaxPageBytes)
+              new string('b', SessionHistoryPagingLimits.MaxPageBytes)
             : string.Empty;
         var args = oversized ? "{\"text\":\"" + large + "\"}" : "{}";
         if (oversized)
@@ -226,7 +226,7 @@ public class SessionCommandTests
         TestAssert.Contains("history (SQLite v3):", fixture.Io.Output, StringComparison.Ordinal);
         var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, sessionId, CancellationToken.None);
         var tail = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-            SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes), CancellationToken.None);
+            SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes), CancellationToken.None);
         Assert.That(tail.HasEarlier, Is.True);
         var output = fixture.Io.Output;
         var displayLines = output.Split(Environment.NewLine);
@@ -247,7 +247,7 @@ public class SessionCommandTests
         var shown = displayLines.Where(line => line.Contains("> seq ", StringComparison.Ordinal))
                                 .Select(line => line[(line.IndexOf('<') + 1)..line.IndexOf('>')]);
         Assert.That(shown, Is.EqualTo(ids));
-        var expected = Enumerable.Range(0, SessionHistoryReader.MaxPageItems / 2 + 1)
+        var expected = Enumerable.Range(0, SessionHistoryPagingLimits.MaxPageItems / 2 + 1)
             .SelectMany(i => new[] { oversized && i == 2 ? large : $"follow-up-{i}", $"last-answer-{i}" });
         var actual = displayLines
             .Where(line => line.StartsWith("    text       : ", StringComparison.Ordinal))
@@ -255,7 +255,7 @@ public class SessionCommandTests
             .SkipWhile(value => value != "follow-up-0");
         Assert.That(actual, Is.EqualTo(expected));
         Assert.That(fixture.Io.MaxWriteLength, Is.LessThan(128 * 1024));
-        var end = $"last-answer-{SessionHistoryReader.MaxPageItems / 2}";
+        var end = $"last-answer-{SessionHistoryPagingLimits.MaxPageItems / 2}";
         Assert.That(output, Does.Contain("question").And.Contain(end));
         Assert.That(output.IndexOf("question", StringComparison.Ordinal),
                     Is.LessThan(output.IndexOf(end, StringComparison.Ordinal)));
@@ -572,7 +572,7 @@ public class SessionCommandTests
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM project;";
         Assert.That(Convert.ToInt32(await command.ExecuteScalarAsync(CancellationToken.None)), Is.EqualTo(1));
-        Assert.That(File.Exists(Path.Combine(fixture.StoreDirectory, stored.Id + SessionStoreWriter.LogFileSuffix)),
+        Assert.That(File.Exists(Path.Combine(fixture.StoreDirectory, stored.Id + SessionLogFormat.LogFileSuffix)),
                     Is.False);
     }
 

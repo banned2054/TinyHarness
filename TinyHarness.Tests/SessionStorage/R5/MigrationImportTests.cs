@@ -20,8 +20,8 @@ public class MigrationImportTests
     internal static SessionLogBatch Batch(long seq, params (string Kind, JsonElement Payload)[] entries) => new()
     {
         Format = SessionLogFormat.FormatName, SessionId = Store, WrittenUtc = Now, Sequence = seq,
-        BatchId = SessionStoreWriter.BatchId(Store, seq),
-        Records = entries.Select((e, i) => new SessionLogRecord(SessionStoreWriter.RecordId(Store, seq, i),
+        BatchId = SessionLogFormat.BatchId(Store, seq),
+        Records = entries.Select((e, i) => new SessionLogRecord(SessionLogFormat.RecordId(Store, seq, i),
             e.Kind, e.Payload)).ToArray()
     };
 
@@ -31,7 +31,7 @@ public class MigrationImportTests
         if (organization) PreflightTests.CreateDatabase(root, false, extra);
         else File.WriteAllText(Path.Combine(root, SessionStoreMigration.LeaseFileName), "");
         File.WriteAllText(Path.Combine(root, Store + ".lock"), "");
-        var path = Path.Combine(root, Store + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(root, Store + SessionLogFormat.LogFileSuffix);
         var identity = new SessionLogIdentity(Store, root, new("test", "https://offline.invalid", protocol), Now);
         File.WriteAllText(path, Line(Batch(1, ("identity", JsonSerializer.SerializeToElement(identity, Json.SessionLogIdentity)))) +
             Line(Batch(2, ("turn", JsonSerializer.SerializeToElement(new SessionLogTurn("turn", "hello", Now), Json.SessionLogTurn)),
@@ -118,7 +118,7 @@ public class MigrationImportTests
         Seed(dir.Root);
         await Assert.ThrowsAsync<SessionContentStoreException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default, cut: p =>
         {
-            if (p == "before") File.WriteAllText(Path.Combine(dir.Root, Org + SessionStoreWriter.LogFileSuffix), "changed");
+            if (p == "before") File.WriteAllText(Path.Combine(dir.Root, Org + SessionLogFormat.LogFileSuffix), "changed");
         }));
         Assert.That(Sql(dir.Root, "SELECT count(*) FROM session"), Is.EqualTo(0));
     }
@@ -147,7 +147,7 @@ public class MigrationImportTests
         var readCall = LegacyConversionTests.Read("inv-late-1") with { State = "ConfirmedResult" };
         var lateHistory = new SessionHistoryItem
         {
-            Id = SessionStoreWriter.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Id = SessionLogFormat.RecordId(Store, 4, 0), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
             Kind = SessionHistoryKind.Tool, CallId = "call", InvocationId = "inv-late-1",
             ToolName = "read_file", Capability = "filesystem.read", Summary = "read",
             State = "ConfirmedResult", Succeeded = true, Text = "late body"

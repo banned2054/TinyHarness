@@ -662,12 +662,12 @@ public class SessionRunControlTests
         if (fault == "recorder") expected.Add(secondAmendment.Input.Id);
         var reader = await SessionHistoryCatalog.OpenContentAsync(store.Database, id, token);
         var first = await reader.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 1,
-                                                                         SessionHistoryReader.MaxPageBytes), token);
+                                                                         SessionHistoryPagingLimits.MaxPageBytes), token);
         for (var index = 1; index < expected.Count; index++)
         {
             Assert.That(first.HasEarlier, Is.True);
             var previous = new HistoryWindowRequest(HistoryWindowDirection.Earlier, first.DisplayPositions.Single(),
-                                                    1, SessionHistoryReader.MaxPageBytes);
+                                                    1, SessionHistoryPagingLimits.MaxPageBytes);
             first = await reader.ReadWindowAsync(previous, token);
         }
         Assert.That(first.HasEarlier, Is.False);
@@ -679,7 +679,7 @@ public class SessionRunControlTests
         {
             Assert.That(cursor, Is.Not.Null);
             var page = await reader.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Later, cursor, 1,
-                                                                              SessionHistoryReader.MaxPageBytes), token);
+                                                                              SessionHistoryPagingLimits.MaxPageBytes), token);
             paged.Add(page.Items.Single());
             cursor = page.HasLater ? page.DisplayPositions.Single() : null;
         }

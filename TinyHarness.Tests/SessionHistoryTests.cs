@@ -283,7 +283,7 @@ public sealed class SessionHistoryTests
         Assert.That(item.Succeeded, Is.Null);
         Assert.That(item.ExitCode, Is.Null);
         var catalog = await SessionHistoryCatalog.OpenContentAsync(dir.Database, sessionId, default);
-        Assert.That(await catalog.ReadContentToolArgumentsAsync(item.Id, SessionHistoryReader.MaxPageBytes, default),
+        Assert.That(await catalog.ReadContentToolArgumentsAsync(item.Id, SessionHistoryPagingLimits.MaxPageBytes, default),
                     Is.EqualTo("{\"token\":\"hidden\"}"));
     }
 
@@ -373,7 +373,7 @@ public sealed class SessionHistoryTests
             Assert.That(projected.TargetPaths, Is.EqualTo(live.TargetPaths));
             Assert.That(projected.ExitCode, Is.EqualTo(live.ExitCode));
             var saved = projected.Kind == SessionHistoryKind.Tool
-                ? await catalog.ReadContentToolDetailsAsync(projected, SessionHistoryReader.MaxPageBytes, default)
+                ? await catalog.ReadContentToolDetailsAsync(projected, SessionHistoryPagingLimits.MaxPageBytes, default)
                 : projected;
             var liveJson = JsonSerializer.SerializeToElement(live, SessionHistoryJsonContext.Default.SessionHistoryItem);
             var savedJson = JsonSerializer.SerializeToElement(saved, SessionHistoryJsonContext.Default.SessionHistoryItem);
@@ -530,7 +530,7 @@ public sealed class SessionHistoryTests
         Assert.That(tools[0].OutputWarning,
                     Is.EqualTo("tool execution is incomplete; retained output does not confirm overall completion"));
         var catalog = await SessionHistoryCatalog.OpenContentAsync(dir.Database, sessionId, default);
-        var detail = await catalog.ReadContentToolDetailsAsync(tools[0], SessionHistoryReader.MaxPageBytes, default);
+        var detail = await catalog.ReadContentToolDetailsAsync(tools[0], SessionHistoryPagingLimits.MaxPageBytes, default);
         Assert.That(detail.PatchChanges, Has.Count.EqualTo(1));
         Assert.That(detail.PatchChanges![0].State, Is.EqualTo(PatchChange.ConfirmedState));
         Assert.That(detail.PatchChanges![0].Diff, Is.EqualTo("confirmed first-file diff"));
@@ -689,7 +689,7 @@ public sealed class SessionHistoryTests
         store.AssertNoLegacyArtifacts();
         var catalog = await SessionHistoryCatalog.OpenContentAsync(store.Database, sessionId, default);
         var window = await catalog.ReadWindowAsync(new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                                    SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes), default);
+                                                    SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes), default);
         Assert.That(window.Overflow, Is.Empty);
         return window;
     }

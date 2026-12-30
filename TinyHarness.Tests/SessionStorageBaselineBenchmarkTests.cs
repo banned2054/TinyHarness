@@ -185,10 +185,10 @@ public sealed class SessionStorageBaselineBenchmarkTests
         TestAssert.NotNull(catalog);
         Assert.That(catalog!.EntryCount, Is.EqualTo(manifest.Entries.Count));
 
-        var forwardPage = await catalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
+        var forwardPage = await catalog.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
         var tailWindow = await catalog.ReadWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                     SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes),
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
 
         AssertForwardPageAndTailWindow(manifest, forwardPage, tailWindow);
@@ -356,13 +356,13 @@ public sealed class SessionStorageBaselineBenchmarkTests
             var sessionId = "00000000000000000000000000000874";
             var manifest  = await GenerateLongRunAsync(storeRoot, sessionId, 402, 472, 3, 38, 8, 401);
             var tailReq   = new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                                     SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes);
+                                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes);
 
             // 预热并逐 ID 校验正向第一页与真实尾窗契约（确认非空、有序、归属一致且完全不相交）。
             var verifyCatalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
             TestAssert.NotNull(verifyCatalog);
             Assert.That(verifyCatalog!.EntryCount, Is.EqualTo(874));
-            var verifyForward = await verifyCatalog.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
+            var verifyForward = await verifyCatalog.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
             var verifyTail    = await verifyCatalog.ReadWindowAsync(tailReq, CancellationToken.None);
             AssertForwardPageAndTailWindow(manifest, verifyForward, verifyTail);
             var forwardIds = verifyForward.Items.Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
@@ -382,7 +382,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
                 // B: 在全新加载的目录上测量首次读取正向第一页（不把 LoadAsync 计入 B）。
                 var catForForward = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
                 var b0 = Stopwatch.GetTimestamp();
-                var fwd = await catForForward!.ReadPageAsync(SessionHistoryReader.MaxPageItems, null, CancellationToken.None);
+                var fwd = await catForForward!.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
                 firstForwardSamples.Add(Stopwatch.GetElapsedTime(b0).TotalMilliseconds);
                 Assert.That(fwd.Items.Count, Is.EqualTo(200));
                 Assert.That(fwd.Items[0].Id, Is.EqualTo(manifest.Entries[0].Id));
@@ -440,7 +440,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         SessionHistoryPage      forwardPage,
         HistoryWindow           tailWindow)
     {
-        var expectedPageCount = Math.Min(SessionHistoryReader.MaxPageItems, manifest.Entries.Count);
+        var expectedPageCount = Math.Min(SessionHistoryPagingLimits.MaxPageItems, manifest.Entries.Count);
         Assert.That(forwardPage.Items.Count, Is.EqualTo(expectedPageCount), "Forward page 1 item count mismatch.");
         Assert.That(tailWindow.Items.Count, Is.EqualTo(expectedPageCount), "Tail window item count mismatch.");
         Assert.That(tailWindow.Overflow.Count, Is.EqualTo(0), "Tail window must not have overflow items.");
@@ -533,7 +533,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
             ("RealLongRun874", "catalog-tail", async (root, id) =>
             {
                 var manifest = await GenerateLongRunAsync(root, id, 402, 472, 3, 38, 8, 401);
-                var tailSlice = manifest.Entries.Skip(manifest.Entries.Count - SessionHistoryReader.MaxPageItems).ToArray();
+                var tailSlice = manifest.Entries.Skip(manifest.Entries.Count - SessionHistoryPagingLimits.MaxPageItems).ToArray();
                 return new ColdDatasetExpectation(
                     id,
                     ExpectedTurns: 1,
@@ -541,7 +541,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
                     ExpectedCalls: 472,
                     ExpectedEntryCount: 874,
                     ExpectedCommitSequence: manifest.CommitSequence,
-                    ExpectedTailCount: SessionHistoryReader.MaxPageItems,
+                    ExpectedTailCount: SessionHistoryPagingLimits.MaxPageItems,
                     ExpectedFirstTailId: tailSlice[0].Id,
                     ExpectedLastTailId: tailSlice[^1].Id,
                     ExpectedTailHasEarlier: true,
@@ -867,7 +867,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         var (_, entries) = catalog!.SnapshotEntries();
         var tailWindow = await catalog.ReadWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                     SessionHistoryReader.MaxPageItems, SessionHistoryReader.MaxPageBytes),
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
 
         var dropped = totalEntries - catalog.EntryCount;
@@ -883,7 +883,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
             $"tailCount={tailWindow.Items.Count}, tailLastIdMatches={(tailWindow.Items[^1].Id == expectedIds[^1])}, " +
             $"loadMs={loadMs:F2}, notice=\"{catalog.TruncationNotice ?? "(none)"}\"");
 
-        Assert.That(tailWindow.Items.Count, Is.EqualTo(SessionHistoryReader.MaxPageItems));
+        Assert.That(tailWindow.Items.Count, Is.EqualTo(SessionHistoryPagingLimits.MaxPageItems));
         Assert.That(tailWindow.Items[^1].Id, Is.EqualTo(expectedIds[^1]));
         Assert.That(tailWindow.HasLater, Is.False);
         Assert.That(tailWindow.HasEarlier, Is.True);

@@ -34,10 +34,8 @@ public sealed class DesktopProjectEntryTests
         var project = await ProjectStore.GetOrCreateAsync(ProjectStore.FilePath(fixture.Store), fixture.First,
                                                           DateTimeOffset.UtcNow, CancellationToken.None);
         var session = new ChatSession(new string('a', 32), fixture.First, Fixture.Identity);
-        using (var writer = new SessionStoreWriter(fixture.Store, session.Id))
-        {
-            await writer.CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
-        }
+        await new LegacyJsonlFixture(fixture.Store, session.Id)
+            .CommitAsync(session, new ConversationContext(new ContextOptions()), CancellationToken.None);
 
         var sidebarPath = Path.Combine(Path.GetDirectoryName(fixture.Config)!, "desktop-sidebar.json");
         var legacy = new
@@ -388,7 +386,7 @@ public sealed class DesktopProjectEntryTests
         await blank.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.That(blank.Id, Is.Not.Null);
         Assert.That((await DesktopSessionHistory.SessionIdsAsync(secondStore)).Length, Is.EqualTo(1));
-        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty,
+        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionLogFormat.LogFileSuffix), Is.Empty,
                     "旧 store 不得落新会话日志。");
         var stored = await DesktopSessionHistory.ReadAsync(secondStore, blank.Id!, CancellationToken.None);
         Assert.That(stored!.ProjectId, Is.Null, "首发不得重新建立旧 store 的项目归属。");

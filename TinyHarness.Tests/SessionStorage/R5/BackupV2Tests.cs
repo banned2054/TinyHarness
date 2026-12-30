@@ -232,7 +232,7 @@ public class BackupV2Tests
         using var source = new TestTempDir();
         using var backup = new TestTempDir();
         PreflightTests.CreateDatabase(source.Root, false, "");
-        File.WriteAllText(Path.Combine(source.Root, Store + SessionStoreWriter.LogFileSuffix), "private");
+        File.WriteAllText(Path.Combine(source.Root, Store + SessionLogFormat.LogFileSuffix), "private");
         File.WriteAllText(Path.Combine(source.Root, Store + ".lock"), "");
         Directory.CreateDirectory(Path.Combine(source.Root, Store + ".images"));
         var path = Path.Combine(source.Root, Database);

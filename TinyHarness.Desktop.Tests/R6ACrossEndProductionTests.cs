@@ -210,7 +210,7 @@ public sealed class R6ACrossEndProductionTests
 
         var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, expectedIds[^1], CancellationToken.None);
         var window = await catalog.ReadWindowAsync(
-            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryReader.MaxPageBytes),
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
         Assert.That(window.Items, Is.Not.Empty);
     }
@@ -295,7 +295,7 @@ public sealed class R6ACrossEndProductionTests
     {
         using var fixture = new CrossEndFixture();
         Directory.CreateDirectory(fixture.Store);
-        var fakeLog = Path.Combine(fixture.Store, $"{Guid.NewGuid():N}{SessionStoreWriter.LogFileSuffix}");
+        var fakeLog = Path.Combine(fixture.Store, $"{Guid.NewGuid():N}{SessionLogFormat.LogFileSuffix}");
         await File.WriteAllTextAsync(fakeLog, "{\"format\":\"legacy\"}\n");
         await File.WriteAllTextAsync(Path.Combine(fixture.Store, "projects.json"), "{\"schema\":1,\"projects\":[]}");
         var before = SnapshotDirectory(fixture.Store);
@@ -644,17 +644,8 @@ public sealed class R6ACrossEndProductionTests
         legacyContext.Append(ChatMessage.Assistant("legacy reply"));
         run.Finish(new AgentResult { Status = AgentStatus.Completed, FinalMessage = "legacy reply", Steps = 1 }, now.AddSeconds(3));
 
-        var priorProbe = SessionLogAccessProbe.LegacyAccessForTests.Value;
-        SessionLogAccessProbe.LegacyAccessForTests.Value = null;
-        try
-        {
-            using var legacyWriter = new SessionStoreWriter(fixture.Store, sessionId);
-            await legacyWriter.CommitAsync(legacySession, legacyContext, CancellationToken.None);
-        }
-        finally
-        {
-            SessionLogAccessProbe.LegacyAccessForTests.Value = priorProbe;
-        }
+        await new LegacyJsonlFixture(fixture.Store, sessionId)
+            .CommitAsync(legacySession, legacyContext, CancellationToken.None);
 
         File.WriteAllText(Path.Combine(fixture.Store, SessionStoreMigration.LeaseFileName), "");
         File.WriteAllText(Path.Combine(fixture.Store, sessionId + ".lock"), "");

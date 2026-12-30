@@ -48,7 +48,7 @@ public class DeletionTests
                 Json.SessionLogMessage));
             var imgDir = Directory.CreateDirectory(Path.Combine(root, sid + ".images"));
             File.WriteAllBytes(Path.Combine(imgDir.FullName, attId.ToString("N") + ".original"), png);
-            var path = Path.Combine(root, sid + SessionStoreWriter.LogFileSuffix);
+            var path = Path.Combine(root, sid + SessionLogFormat.LogFileSuffix);
             if (!File.Exists(path))
             {
                 var identity = new SessionLogIdentity(sid, root,
@@ -56,21 +56,21 @@ public class DeletionTests
                 File.WriteAllText(path, Line(new()
                 {
                     Format = SessionLogFormat.FormatName, SessionId = sid, WrittenUtc = Now, Sequence = 1,
-                    BatchId = SessionStoreWriter.BatchId(sid, 1),
-                    Records = [new SessionLogRecord(SessionStoreWriter.RecordId(sid, 1, 0), "identity",
+                    BatchId = SessionLogFormat.BatchId(sid, 1),
+                    Records = [new SessionLogRecord(SessionLogFormat.RecordId(sid, 1, 0), "identity",
                         JsonSerializer.SerializeToElement(identity, Json.SessionLogIdentity))]
                 }) + Line(new()
                 {
                     Format = SessionLogFormat.FormatName, SessionId = sid, WrittenUtc = Now, Sequence = 2,
-                    BatchId = SessionStoreWriter.BatchId(sid, 2),
+                    BatchId = SessionLogFormat.BatchId(sid, 2),
                     Records = [
-                        new SessionLogRecord(SessionStoreWriter.RecordId(sid, 2, 0), imgFact.Kind, imgFact.Payload),
-                        new SessionLogRecord(SessionStoreWriter.RecordId(sid, 2, 1), "turn",
+                        new SessionLogRecord(SessionLogFormat.RecordId(sid, 2, 0), imgFact.Kind, imgFact.Payload),
+                        new SessionLogRecord(SessionLogFormat.RecordId(sid, 2, 1), "turn",
                             JsonSerializer.SerializeToElement(turn2, Json.SessionLogTurn)),
-                        new SessionLogRecord(SessionStoreWriter.RecordId(sid, 2, 2), "run",
+                        new SessionLogRecord(SessionLogFormat.RecordId(sid, 2, 2), "run",
                             JsonSerializer.SerializeToElement(new SessionLogRun("turn2", new() { Id = "run", StartedUtc = Now }), Json.SessionLogRun)),
-                        new SessionLogRecord(SessionStoreWriter.RecordId(sid, 2, 3), Message("System", "system").Item1, Message("System", "system").Item2),
-                        new SessionLogRecord(SessionStoreWriter.RecordId(sid, 2, 4), msg.Item1, msg.Item2)
+                        new SessionLogRecord(SessionLogFormat.RecordId(sid, 2, 3), Message("System", "system").Item1, Message("System", "system").Item2),
+                        new SessionLogRecord(SessionLogFormat.RecordId(sid, 2, 4), msg.Item1, msg.Item2)
                     ]
                 }));
                 File.WriteAllText(Path.Combine(root, sid + ".lock"), "");

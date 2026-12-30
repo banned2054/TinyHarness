@@ -68,7 +68,7 @@ public class PreflightTests
     {
         using var dir = new TestTempDir();
         var root = dir.Root;
-        File.WriteAllText(Path.Combine(root, Store + SessionStoreWriter.LogFileSuffix), "legacy");
+        File.WriteAllText(Path.Combine(root, Store + SessionLogFormat.LogFileSuffix), "legacy");
         var missing = await Inspect(root, long.MaxValue);
         Assert.That(missing.Authority.State, Is.EqualTo(MigrationState.S1));
         Assert.That(missing.Blocks, Is.EquivalentTo(new[] { ProbeBlock.MissingLock, ProbeBlock.Space }));
@@ -137,7 +137,7 @@ public class PreflightTests
         File.WriteAllText(Path.Combine(root, SessionStoreMigration.MarkerFileName), Upgraded);
         File.WriteAllText(Path.Combine(root, SessionContentMigrationMarkers.ContentFile), Completed);
         Assert.That((await Inspect(root)).Authority.State, Is.EqualTo(MigrationState.S7));
-        File.WriteAllText(Path.Combine(root, Store + SessionStoreWriter.LogFileSuffix), "recreated");
+        File.WriteAllText(Path.Combine(root, Store + SessionLogFormat.LogFileSuffix), "recreated");
         var logOnly = await Inspect(root);
         Assert.That(logOnly.Authority.State, Is.EqualTo(MigrationState.S8));
         Assert.That(logOnly.Allowed, Is.EqualTo(MigrationOperation.Diagnose | MigrationOperation.ReadContent));

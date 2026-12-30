@@ -86,10 +86,8 @@ public sealed class DesktopStoreOrganizationTests
                 fixture.SessionIds.Add(session.Id);
                 continue;
             }
-            using var writer = new SessionStoreWriter(fixture.Store, session.Id);
-            await writer.CommitAsync(session,
-                                     new ConversationContext(new ContextOptions()),
-                                     CancellationToken.None);
+            await new LegacyJsonlFixture(fixture.Store, session.Id).CommitAsync(
+                session, new ConversationContext(new ContextOptions()), CancellationToken.None);
             fixture.SessionIds.Add(session.Id);
         }
 
