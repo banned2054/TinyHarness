@@ -16,6 +16,7 @@ using TinyHarness.Core.Services.ChatCompletions;
 using TinyHarness.Core.Services.ChatCompletions.Configuration;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Runtime;
 using TinyHarness.Desktop.Runtime;
 using TinyHarness.Desktop.ViewModels;
@@ -27,30 +28,53 @@ namespace TinyHarness.Desktop.Tests;
 public sealed class DesktopStartupOrganizeTests
 {
     [Test]
-    public async Task ExplicitLegacyOrganizationAcrossBatchesAndRestartsStaysIdempotent()
+    public async Task ExplicitV3OrganizationAcrossBatchesAndRestartsStaysIdempotent()
     {
         var fixture = await Fixture.CreateAsync();
-        for (var index = 0; index < 101; index++)
-            await CommitLegacySessionAsync(fixture.Store, fixture.First);
-        var             logPath = Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix)[0];
-        var             prefix  = await File.ReadAllBytesAsync(logPath);
+        var db = await DesktopSessionHistory.DatabaseAsync(fixture.Store);
+        await using (var connection = await db.OpenVerifiedV3ConnectionAsync(CancellationToken.None))
+        using (var tx = connection.BeginTransaction())
+        {
+            for (var index = 0; index < 101; index++)
+            {
+                using var cmd = connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO session (
+                        session_id, workspace_root, initial_model_id, created_utc, updated_utc, last_activity_utc
+                    ) VALUES ($sid, $root, 'offline', 1000, 1000, 1000);
+                    """;
+                cmd.Parameters.AddWithValue("$sid", Guid.NewGuid().ToString("N"));
+                cmd.Parameters.AddWithValue("$root", fixture.First);
+                await cmd.ExecuteNonQueryAsync();
+            }
+            tx.Commit();
+        }
 
         var first = await SessionProjectInitializer.InitializeAsync(fixture.Store, null, 100);
         Assert.That(first.HasMore, Is.True);
+        Assert.That(first.Outcomes.Count, Is.EqualTo(100));
         var second = await SessionProjectInitializer.InitializeAsync(fixture.Store, first.NextCursor, 100);
         Assert.That(second.HasMore, Is.False);
+        Assert.That(second.Outcomes, Has.Count.EqualTo(1));
 
-        var entries = await SessionStoreReader.ListAsync(fixture.Store, CancellationToken.None);
-        Assert.That(entries.Count(entry => entry.Session!.ProjectId is not null), Is.EqualTo(101));
-        Assert.That(entries.Select(entry => entry.Session!.ProjectId).Distinct().Count(), Is.EqualTo(1),
-                    "同目录旧日志必须复用同一个项目。");
-        Assert.That((await File.ReadAllBytesAsync(logPath)).Take(prefix.Length), Is.EqualTo(prefix));
+        await using (var connection = await db.OpenVerifiedV3ConnectionAsync(CancellationToken.None))
+        await using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT COUNT(*), COUNT(DISTINCT project_id) FROM session_placement WHERE project_id IS NOT NULL;";
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.That(await reader.ReadAsync(), Is.True);
+            Assert.That(reader.GetInt32(0), Is.EqualTo(101));
+            Assert.That(reader.GetInt32(1), Is.EqualTo(1), "同目录 v3 会话必须复用同一个项目。");
+        }
 
-        var catalog = await ProjectStore.LoadAsync(ProjectStore.FilePath(fixture.Store), CancellationToken.None);
-        Assert.That(catalog.Projects, Has.Count.EqualTo(1));
-        var bound = await File.ReadAllBytesAsync(logPath);
-        await SessionProjectInitializer.InitializeAsync(fixture.Store);
-        Assert.That(await File.ReadAllBytesAsync(logPath), Is.EqualTo(bound));
+        Assert.That((await SessionStoreRuntimeOrganization.LoadProjectsAsync(db, CancellationToken.None)).Projects,
+                    Has.Count.EqualTo(1));
+        var third = await SessionProjectInitializer.InitializeAsync(fixture.Store);
+        Assert.That(third.Outcomes, Is.Empty);
+        Assert.That(third.Projects, Is.Empty);
+        Assert.That(Directory.GetFiles(fixture.Store, "*" + SessionStoreWriter.LogFileSuffix), Is.Empty);
+        Assert.That(File.Exists(ProjectStore.FilePath(fixture.Store)), Is.False);
         Assert.That(fixture.Models, Is.Zero);
         Assert.That(fixture.Credentials.Reads, Is.Zero);
     }
