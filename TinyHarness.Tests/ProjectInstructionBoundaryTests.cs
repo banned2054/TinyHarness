@@ -1209,7 +1209,7 @@ public class ProjectInstructionBoundaryTests
 
         string sessionId;
         using (ISessionStoreWriter writer = legacy
-                   ? new SessionStoreWriter(journal!.Root, session.Id)
+                   ? new LegacyJsonlFixture(journal!.Root, session.Id)
                    : directory!.CreateWriter(session.Id))
         {
             var recorder = writer.CreateRunRecorder(session.Id, turn.Id, run.Id,
@@ -1237,8 +1237,8 @@ public class ProjectInstructionBoundaryTests
         // 旧日志将未配对的尾部交给 Restore 回退，保留该读者契约。
         if (legacy)
         {
-            using var reopened = await SessionStoreWriter.OpenExistingAsync(journal!.Root, sessionId, null, default);
-            var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, "sys");
+            var legacySnapshot = await SessionStoreReader.ReadAsync(journal!.Root, sessionId, default);
+            var restored = SessionResume.Restore(legacySnapshot!, workspace.Root, Model, "sys");
             Assert.That(restored.NeedsInspection, Is.Null);
             Assert.That(restored.RewoundTail, Is.True);
             return;

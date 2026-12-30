@@ -138,7 +138,7 @@ public class SessionProjectBindingTests
     private static async Task CommitSimpleSessionWithHistoryAsync(
         TestTempDir dir, ChatSession session, ConversationContext context)
     {
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             var turnId = session.Turns[0].Id;
@@ -176,7 +176,7 @@ public class SessionProjectBindingTests
         AddTurn(session, "question", "answer");
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
@@ -195,13 +195,13 @@ public class SessionProjectBindingTests
         AddTurn(session, "question", "answer");
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             Assert.That(writer.CommitSequence, Is.EqualTo(1));
         }
 
-        var path  = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path  = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         var lines = await File.ReadAllLinesAsync(path);
         Assert.That(lines.Length, Is.EqualTo(1));
         using var batchDoc = JsonDocument.Parse(lines[0]);
@@ -228,7 +228,7 @@ public class SessionProjectBindingTests
         AddTurn(session, "question", "answer");
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
@@ -259,13 +259,13 @@ public class SessionProjectBindingTests
             Reasoning = [new ReasoningContent("opaque summary", "protected-opaque-data", "item-1")]
         });
         session.PendingInspectionReason = "manual inspection pending";
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             context.ConfirmProjectInstructions();
         }
 
-        var path   = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path   = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         var before = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
         TestAssert.NotNull(before);
         Assert.That(before!.ProjectId, Is.Null);
@@ -273,7 +273,7 @@ public class SessionProjectBindingTests
         var prefix = await File.ReadAllBytesAsync(path);
 
         var projectId = NewId();
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id,
                                                                        CancellationToken.None))
         {
             await writer.AppendRecordsAsync([BindingRecord(projectId)], CancellationToken.None);
@@ -328,12 +328,12 @@ public class SessionProjectBindingTests
         AddTurn(session, "question", "answer");
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         await AppendRawBindingBatchAsync(path, session.Id, 2, new JsonObject
         {
             ["schema"]    = SessionLogProjectBinding.SchemaName,
@@ -347,7 +347,7 @@ public class SessionProjectBindingTests
 
         error = await TestAssert.ThrowsAsync<SessionStoreException>(() => new SessionHistoryReader().ReadPageAsync(
                                                                      dir.Root, session.Id,
-                                                                     SessionHistoryReader.MaxPageItems, null,
+                                                                     SessionHistoryPagingLimits.MaxPageItems, null,
                                                                      CancellationToken.None));
         TestAssert.Contains("project assignment", error.Message, StringComparison.Ordinal);
     }
@@ -363,12 +363,12 @@ public class SessionProjectBindingTests
         AddTurn(session, "question", "answer");
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         await AppendRawBindingBatchAsync(path, session.Id, 2, new JsonObject
         {
             ["schema"]    = SessionLogProjectBinding.SchemaName,
@@ -405,8 +405,8 @@ public class SessionProjectBindingTests
         {
             using var dir = new TestTempDir();
             await CommitSimpleSessionAsync(dir);
-            var sessionIds = Directory.GetFiles(dir.Root, "*" + SessionStoreWriter.LogFileSuffix);
-            var sessionId  = Path.GetFileName(sessionIds[0])[..^SessionStoreWriter.LogFileSuffix.Length];
+            var sessionIds = Directory.GetFiles(dir.Root, "*" + SessionLogFormat.LogFileSuffix);
+            var sessionId  = Path.GetFileName(sessionIds[0])[..^SessionLogFormat.LogFileSuffix.Length];
             await AppendRawBindingBatchAsync(sessionIds[0], sessionId, 2, payload);
             var error =
                 await TestAssert.ThrowsAsync<SessionStoreException>(() =>
@@ -450,7 +450,7 @@ public class SessionProjectBindingTests
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
                                                                        CancellationToken.None))
         {
@@ -498,7 +498,7 @@ public class SessionProjectBindingTests
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path   = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path   = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         var length = new FileInfo(path).Length;
         using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
                                                                        CancellationToken.None))
@@ -546,7 +546,7 @@ public class SessionProjectBindingTests
             new() { ["schema"] = SessionLogProjectBinding.SchemaName, ["projectId"] = projectId, ["note"] = "extra" }
         };
 
-        var path = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
                                                                        CancellationToken.None))
         {
@@ -588,7 +588,7 @@ public class SessionProjectBindingTests
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
                                                                        CancellationToken.None))
         {
@@ -667,7 +667,7 @@ public class SessionProjectBindingTests
         AddTurn(session, "question", "answer");
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
@@ -675,13 +675,13 @@ public class SessionProjectBindingTests
         AddTurn(session, "question two", "answer two");
         context.Append(ChatMessage.User("question two"));
         context.Append(ChatMessage.Assistant("answer two"));
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id,
                                                                        CancellationToken.None))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path     = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path     = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         var restored = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
         TestAssert.NotNull(restored);
         Assert.That(restored!.ProjectId, Is.EqualTo(projectId));
@@ -870,7 +870,7 @@ public class SessionProjectBindingTests
         AddTurn(session, "question", "answer");
         context.Append(ChatMessage.User("question"));
         context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             var checkpointMessages = context.Messages.ToArray();
@@ -886,10 +886,10 @@ public class SessionProjectBindingTests
         Assert.That(before.Conversation.FoldEndMessageIndex, Is.EqualTo(2));
         Assert.That(before.LastActivityUtc, Is.EqualTo(before.UpdatedUtc));
         var prefix =
-            await File.ReadAllBytesAsync(Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix));
+            await File.ReadAllBytesAsync(Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix));
 
         var projectId = NewId();
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id,
                                                                        CancellationToken.None))
         {
             await writer.AppendRecordsAsync([BindingRecord(projectId)], CancellationToken.None);
@@ -907,7 +907,7 @@ public class SessionProjectBindingTests
         Assert.That(after.Conversation.Messages.Count, Is.EqualTo(before.Conversation.Messages.Count));
         Assert.That(after.LastActivityUtc, Is.EqualTo(before.UpdatedUtc));
         Assert.That(after.UpdatedUtc, Is.GreaterThanOrEqualTo(before.UpdatedUtc));
-        var bytes = await File.ReadAllBytesAsync(Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix));
+        var bytes = await File.ReadAllBytesAsync(Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix));
         Assert.That(bytes.AsSpan(0, prefix.Length).SequenceEqual(prefix), Is.True);
     }
 
@@ -925,7 +925,7 @@ public class SessionProjectBindingTests
         Assert.That(before.Count, Is.EqualTo(2));
 
         var projectId = NewId();
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
+        using (var writer = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id,
                                                                        CancellationToken.None))
         {
             await writer.AppendRecordsAsync([BindingRecord(projectId)], CancellationToken.None);

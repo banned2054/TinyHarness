@@ -154,25 +154,18 @@ public class ModelSelectionContractTests
         context.Append(Core.Models.ChatCompletions.ChatMessage.System("sys"));
         // 前驱伪造为 0：写入端单记录校验不拦截，读取端按整链拒绝。
         var forged = V2(revision : 2, previous : 0) with { MessageBoundary = 1, Context = contextOptions };
-        var writer = new SessionStoreWriter(store.Root, session.Id);
-        try
-        {
-            await writer.CommitControlAsync(session, context,
-                                            [
-                                                new SessionLogRecord(string.Empty, "model-selection",
-                                                    JsonSerializer.SerializeToElement(forged,
-                                                        SessionLogJsonContext.Default.SessionModelSelection))
-                                            ],
-                                            CancellationToken.None);
+        using var writer = new LegacyJsonlFixture(store.Root, session.Id);
+        await writer.CommitControlAsync(session, context,
+                                        [
+                                            new SessionLogRecord(string.Empty, "model-selection",
+                                                JsonSerializer.SerializeToElement(forged,
+                                                    SessionLogJsonContext.Default.SessionModelSelection))
+                                        ],
+                                        CancellationToken.None);
 
-            var ex = await TestAssert.ThrowsAsync<SessionStoreException>(
-                () => SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None));
-            Assert.That(ex.Message, Does.Contain("Invalid model selection predecessor revision"));
-        }
-        finally
-        {
-            writer.Dispose();
-        }
+        var ex = await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None));
+        Assert.That(ex.Message, Does.Contain("Invalid model selection predecessor revision"));
     }
 
     [Test]

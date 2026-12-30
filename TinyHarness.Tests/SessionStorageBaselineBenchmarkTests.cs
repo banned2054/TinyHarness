@@ -200,9 +200,9 @@ public sealed class SessionStorageBaselineBenchmarkTests
     public void TotalLogSizeLimitClassifier_DistinguishesLogLimitFromOtherErrors()
     {
         var logLimit = new SessionStoreException(
-            $"Session log would exceed {SessionStoreWriter.MaxLogBytes:N0} bytes; no data was appended.");
+            $"Session log would exceed {SessionLogFormat.MaxLogBytes:N0} bytes; no data was appended.");
         var batchLimit = new SessionStoreException(
-            $"Session batch exceeds {SessionStoreWriter.MaxSnapshotBytes:N0} bytes; no data was appended.");
+            $"Session batch exceeds {SessionLogFormat.MaxSnapshotBytes:N0} bytes; no data was appended.");
         var wrappedLogLimit = new SessionStoreException(logLimit.Message, new IOException("disk full"));
         var unrelatedStore = new SessionStoreException("Session 'abc' is already open by another writer.");
         var ioError = new IOException("I/O error");
@@ -827,7 +827,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
 
         var expectedIds = new List<string>(totalEntries);
         long fileBytes;
-        using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+        using (var writer = new LegacyJsonlFixture(storeRoot, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             const int batchSize = 500;
@@ -910,7 +910,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
     {
         if (ex is not SessionStoreException sse) return false;
         if (sse.InnerException is not null) return false;
-        var expectedMessage = $"Session log would exceed {SessionStoreWriter.MaxLogBytes:N0} bytes; no data was appended.";
+        var expectedMessage = $"Session log would exceed {SessionLogFormat.MaxLogBytes:N0} bytes; no data was appended.";
         return string.Equals(sse.Message, expectedMessage, StringComparison.Ordinal);
     }
 
@@ -919,7 +919,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         var session = new ChatSession(sessionId, Path.GetDirectoryName(storeRoot)!, Model, FixedUtc);
         var context = new ConversationContext();
         context.Append(ChatMessage.System("R0 benchmark system prompt."));
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = new LegacyJsonlFixture(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
         var idx = 0;
         for (var r = 0; r < runs; r++)
@@ -1037,7 +1037,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         var unclassifiedMs = writeTotalMs - initialCommitMs - buildMs - copyMs - commitTotalMs - failedCommitMs;
 
         var (bytes, runRecords, cumulativeTools, distinctCount) = InspectRunStats(snapshotPath);
-        var limitBytes     = SessionStoreWriter.MaxLogBytes;
+        var limitBytes     = SessionLogFormat.MaxLogBytes;
         var remainingBytes = limitBytes - bytes;
 
         if (hitTotalLogLimit)
@@ -1220,7 +1220,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         var records         = new List<ToolCallRecord>(totalCalls);
         var expectedItems   = new List<ExpectedHistoryEntry>(totalGroup);
 
-        using var writer = new SessionStoreWriter(storeRoot, sessionId);
+        using var writer = new LegacyJsonlFixture(storeRoot, sessionId);
         await writer.CommitAsync(session, context, CancellationToken.None);
 
         var processWritten  = 0;
@@ -1572,7 +1572,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         string snapshotPath;
         long   commits;
         double writeMs;
-        using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+        using (var writer = new LegacyJsonlFixture(storeRoot, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
 
@@ -1622,7 +1622,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         string snapshotPath;
         long   commits;
         double writeMs;
-        using (var writer = new SessionStoreWriter(storeRoot, sessionId))
+        using (var writer = new LegacyJsonlFixture(storeRoot, sessionId))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
 

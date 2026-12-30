@@ -457,13 +457,13 @@ public class SessionResumeProtocolBaselineTests
         var (session, context) = BuildSessionAndContext(ws.Root, identity, messages, state, true, foldStart, foldEnd,
                                                         permissionSelection : null);
 
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
         using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null, CancellationToken.None);
+            await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id, CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity, SystemPrompt,
                                              CreateContextOptions());
 
@@ -676,7 +676,7 @@ public class SessionResumeProtocolBaselineTests
         session.AddTurn(turn);
         turn.AddRun(run);
 
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await CommitPermissionSelectionAsync(writer, session, context, DefaultPermissionSelection());
             var item = new SessionHistoryItem
@@ -717,7 +717,7 @@ public class SessionResumeProtocolBaselineTests
         session.AddTurn(turn);
         turn.AddRun(run);
 
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await CommitPermissionSelectionAsync(writer, session, context, DefaultPermissionSelection());
             var item = new SessionHistoryItem
@@ -893,7 +893,7 @@ public class SessionResumeProtocolBaselineTests
 
         string?[] expectedInvocationIds = keepRunInvocationId ? ["inv-1", "inv-2"] : [null, null];
 
-        using (var writer = new SessionStoreWriter(dir.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(dir.Root, sessionId))
         {
             await CommitPermissionSelectionAsync(writer, session, context, DefaultPermissionSelection());
             var records = new[]

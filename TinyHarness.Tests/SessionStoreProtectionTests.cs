@@ -9,6 +9,7 @@ using TinyHarness.Core.Models.Session;
 using TinyHarness.Core.Services.Context;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Runtime;
+using TinyHarness.Tests.SessionStorage.R6;
 
 namespace TinyHarness.Tests;
 
@@ -85,7 +86,7 @@ public sealed class SessionStoreProtectionTests
         var       session = NewSession();
         var       oldPath = Path.Combine(dir.Root, session.Id + ".session.json");
         await File.WriteAllTextAsync(oldPath, "unreadable old data");
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         }
@@ -106,15 +107,17 @@ public sealed class SessionStoreProtectionTests
         File.WriteAllText(lockTarget, "target");
         if (!TryCreateFileLink(Path.Combine(dir.Root, session.Id + ".lock"), lockTarget))
             Assert.Ignore("The environment cannot create file symbolic links.");
-        var lockError = TestAssert.Throws<SessionStoreException>(() => new SessionStoreWriter(dir.Root, session.Id));
+        var lockError = TestAssert.Throws<SessionStoreException>(
+            () => SessionStorePaths.EnsureStoreLeaf(dir.Root, Path.Combine(dir.Root, session.Id + ".lock")));
         Assert.That(lockError.Message, Does.Contain("link or reparse point"));
 
         File.Delete(Path.Combine(dir.Root, session.Id + ".lock"));
         var logTarget = Path.Combine(outside.Root, "outside.session.jsonl");
         File.WriteAllText(logTarget, "not a journal");
-        if (!TryCreateFileLink(Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix), logTarget))
+        if (!TryCreateFileLink(Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix), logTarget))
             Assert.Ignore("The environment cannot create file symbolic links.");
-        var logError = TestAssert.Throws<SessionStoreException>(() => new SessionStoreWriter(dir.Root, session.Id));
+        var logError = TestAssert.Throws<SessionStoreException>(
+            () => SessionStorePaths.EnsureStoreLeaf(dir.Root, Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix)));
         Assert.That(logError.Message, Does.Contain("link or reparse point"));
         var readError = await Assert.ThrowsAsync<SessionStoreException>(() =>
                                                                             SessionStoreReader.ReadAsync(dir.Root,
@@ -127,16 +130,19 @@ public sealed class SessionStoreProtectionTests
     [Test]
     public async Task Store_SecondWriterFailsAndDisposeAllowsReopen()
     {
-        using var dir     = new TestTempDir();
+        using var dir     = await V3TestSessionStore.CreateAsync();
         var       session = NewSession();
-        var       first   = new SessionStoreWriter(dir.Root, session.Id);
-        await first.CommitAsync(session, new ConversationContext(), CancellationToken.None);
-        var error = Assert.Throws<SessionStoreException>(() => new SessionStoreWriter(dir.Root, session.Id));
-        Assert.That(error!.Message, Does.Contain("already open"));
+        using (var initial = dir.CreateWriter(session.Id))
+            await initial.CommitAsync(session, new ConversationContext(), CancellationToken.None);
+
+        using var first = await dir.ResumeAsync(session.Id, null, CancellationToken.None);
+        var error = await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => dir.ResumeAsync(session.Id, null, CancellationToken.None));
+        Assert.That(error.Message, Does.Contain("already open"));
         first.Dispose();
-        using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null, CancellationToken.None);
+        using var reopened = await dir.ResumeAsync(session.Id, null, CancellationToken.None);
         Assert.That(reopened.CommitSequence, Is.EqualTo(1));
+        dir.AssertNoLegacyArtifacts();
     }
 
     [Test]
@@ -144,8 +150,8 @@ public sealed class SessionStoreProtectionTests
     {
         using var dir     = new TestTempDir();
         var       session = NewSession();
-        var       path    = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        var       path    = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         }
@@ -170,7 +176,7 @@ public sealed class SessionStoreProtectionTests
                                               PersistenceJsonContext.Default.AuditRecord).GetRawText())!.AsObject();
         auditPayload["nested"] = JsonNode.Parse(nested.ToString());
         using (var writer =
-               await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null, CancellationToken.None))
+               await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id, CancellationToken.None))
         {
             await writer.AppendRecordsAsync([
                 new SessionLogRecord("", "audit", JsonDocument.Parse(auditPayload.ToJsonString()).RootElement.Clone())
@@ -184,7 +190,7 @@ public sealed class SessionStoreProtectionTests
 
         using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
         {
-            stream.SetLength(SessionStoreWriter.MaxLogBytes + 1);
+            stream.SetLength(SessionLogFormat.MaxLogBytes + 1);
         }
 
         Assert.That((await Assert.ThrowsAsync<SessionStoreException>(() =>

@@ -912,7 +912,7 @@ public class SessionStoreBackupTests
         await fixture.WriteSessionAsync(fixture.BoundSessionId);
         await fixture.MigrateAsync();
         var databasePath = SessionStoreDatabase.PathFor(fixture.StoreDirectory);
-        var sessionLog   = Path.Combine(fixture.StoreDirectory, fixture.BoundSessionId + SessionStoreWriter.LogFileSuffix);
+        var sessionLog   = Path.Combine(fixture.StoreDirectory, fixture.BoundSessionId + SessionLogFormat.LogFileSuffix);
         var logBytes     = await File.ReadAllBytesAsync(sessionLog);
 
         // 待提交副本缺失等价于"替换已提交"，此时隔离名会被直接丢弃；记录借这个分支点名会话日志。
@@ -1014,7 +1014,7 @@ public class SessionStoreBackupTests
         var pendingCopy    = SessionStoreRestoreRecovery.NewPendingCopyPath(
             databasePath, SessionStoreRestoreRecovery.RestoreOperation);
         var pendingName    = Path.GetFileName(pendingCopy);
-        var sessionLogName = fixture.BoundSessionId + SessionStoreWriter.LogFileSuffix;
+        var sessionLogName = fixture.BoundSessionId + SessionLogFormat.LogFileSuffix;
         await File.WriteAllTextAsync(walPath, "journal-of-the-generation-under-recovery");
         await File.WriteAllTextAsync(pendingCopy, "pending-copy-still-unconsumed");
         var recordPath = SessionStoreRestoreRecovery.RecordPathFor(fixture.StoreDirectory);
@@ -1451,7 +1451,7 @@ public class SessionStoreBackupTests
         /// </summary>
         public async Task WriteSessionAsync(string sessionId)
         {
-            using var writer = new SessionStoreWriter(StoreDirectory, sessionId);
+            using var writer = new LegacyJsonlFixture(StoreDirectory, sessionId);
             var model = new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                  ChatApiKind.ChatCompletions);
             var session = new ChatSession(sessionId, Workspace, model, DateTimeOffset.UtcNow, ProjectId);

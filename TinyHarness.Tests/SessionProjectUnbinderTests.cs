@@ -90,8 +90,8 @@ public class SessionProjectUnbinderTests
     }
 
     /// <summary>
-    ///     <para>目标会话的旧 writer 持锁不阻塞业务库解绑，也不会覆盖解绑结果。</para>
-    ///     <para>A held legacy writer on the target session does not block or overwrite business-database unassignment.</para>
+    ///     <para>目标会话的旧日志锁被持有时不阻塞业务库解绑，也不会覆盖解绑结果。</para>
+    ///     <para>A held legacy session lock on the target session does not block or overwrite business-database unassignment.</para>
     /// </summary>
     [Test]
     public async Task HeldTargetWriter_DoesNotBlockBusinessUnassignment()
@@ -105,8 +105,10 @@ public class SessionProjectUnbinderTests
                                         new SessionModelIdentity("offline", "https://offline.invalid/v1",
                                                                  ChatApiKind.ChatCompletions),
                                         null, projectId, SessionProjectAssignmentState.Project);
-        using var writer = new SessionStoreWriter(store, session.Id);
+        using var writer = new LegacyJsonlFixture(store, session.Id);
         await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
+        using var heldLock = new FileStream(Path.Combine(store, session.Id + ".lock"), FileMode.OpenOrCreate,
+                                            FileAccess.ReadWrite, FileShare.None);
         await SessionStorePlacementStore.SetProjectAsync(store, session.Id, projectId, CancellationToken.None);
 
         var result = await SessionProjectUnbinder.UnassignAsync(store, projectId);

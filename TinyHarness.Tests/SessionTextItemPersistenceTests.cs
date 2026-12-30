@@ -95,7 +95,7 @@ public sealed class SessionTextItemPersistenceTests
         var       session = NewSession(dir.Root);
         var       context = NewContext(ChatMessage.Assistant("answer"));
         string    path;
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             path = writer.SnapshotPath;
@@ -122,7 +122,7 @@ public sealed class SessionTextItemPersistenceTests
                                                                      CancellationToken.None));
         await Assert.ThrowsAsync<SessionStoreException>(async () =>
         {
-            using var reopened = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
+            using var reopened = await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id,
                                                                             CancellationToken.None);
         });
     }
@@ -134,7 +134,7 @@ public sealed class SessionTextItemPersistenceTests
         using var dir     = new TestTempDir();
         var       session = NewSession(dir.Root);
         string    path;
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, NewContext(ChatMessage.Assistant("answer")), CancellationToken.None);
             path = writer.SnapshotPath;
@@ -151,7 +151,7 @@ public sealed class SessionTextItemPersistenceTests
 
         await File.WriteAllTextAsync(path, batch.ToJsonString() + "\n");
         using var reopened =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null, CancellationToken.None);
+            await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id, CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, dir.Root, "system");
         Assert.That(restored.Context.Messages[^1].Content, Is.EqualTo("answer"));
         Assert.That(restored.Context.Messages.All(message => message.TextItems is null), Is.True);

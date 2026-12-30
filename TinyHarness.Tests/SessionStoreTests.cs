@@ -40,7 +40,7 @@ public class SessionStoreTests
         AddTurn(session, "question one", "answer one");
         context.Append(ChatMessage.User("question one"));
         context.Append(ChatMessage.Assistant("answer one"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             AddTurn(session, "question two", "answer two");
@@ -50,7 +50,7 @@ public class SessionStoreTests
             Assert.That(writer.CommitSequence, Is.EqualTo(2));
         }
 
-        var path = Path.Combine(dir.Root, session.Id              + SessionStoreWriter.LogFileSuffix);
+        var path = Path.Combine(dir.Root, session.Id              + SessionLogFormat.LogFileSuffix);
         Assert.That(Path.GetFileName(path), Is.EqualTo(session.Id + ".session.jsonl"));
         var lines = await ReadLinesSharedAsync(path);
         Assert.That(lines.Length, Is.EqualTo(2));
@@ -69,12 +69,12 @@ public class SessionStoreTests
         using var dir     = new TestTempDir();
         var       session = NewSession();
         AddTurn(session, "q", "a");
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         }
 
-        var path  = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path  = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         var bytes = await File.ReadAllBytesAsync(path);
         await File.WriteAllBytesAsync(path, bytes[..^1]);
 
@@ -91,14 +91,14 @@ public class SessionStoreTests
         var       session = NewSession();
         AddTurn(session, "q", "a");
         var context = new ConversationContext();
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             context.Append(ChatMessage.User("second commit marker"));
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path  = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path  = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         var lines = (await ReadLinesSharedAsync(path)).ToList();
         lines[1] = lines[0];
         await File.WriteAllLinesAsync(path, lines);
@@ -116,14 +116,14 @@ public class SessionStoreTests
         var       session = NewSession();
         AddTurn(session, "q", "a");
         var context = new ConversationContext();
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             context.Append(ChatMessage.User("second commit marker"));
             await writer.CommitAsync(session, context, CancellationToken.None);
         }
 
-        var path   = Path.Combine(dir.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var path   = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
         var lines  = await ReadLinesSharedAsync(path);
         var second = JsonNode.Parse(lines[1])!.AsObject();
         second["sequence"] = 3;
@@ -141,13 +141,13 @@ public class SessionStoreTests
         using var dir     = new TestTempDir();
         var       session = NewSession();
         AddTurn(session, "q1", "a1");
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id))
         {
             await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         }
 
         using var resumed =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null, CancellationToken.None);
+            await LegacyJsonlFixture.OpenExistingAsync(dir.Root, session.Id, CancellationToken.None);
         Assert.That(resumed.CommitSequence, Is.EqualTo(1));
         AddTurn(session, "q2", "a2");
         await resumed.CommitAsync(session, new ConversationContext(), CancellationToken.None);
@@ -162,7 +162,7 @@ public class SessionStoreTests
         AddTurn(session, "preserve this turn", "answer");
         var context = new ConversationContext();
         context.Append(ChatMessage.System("system"));
-        context.Append(ChatMessage.Assistant(new string('x', SessionStoreWriter.MaxSnapshotBytes)));
+        context.Append(ChatMessage.Assistant(new string('x', SessionLogFormat.MaxSnapshotBytes)));
 
         using var writer = new SessionStoreWriter(dir.Root, session.Id);
         var error =

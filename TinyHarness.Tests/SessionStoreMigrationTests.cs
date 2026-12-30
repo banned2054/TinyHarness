@@ -493,7 +493,7 @@ public class SessionStoreMigrationTests
         await fixture.WriteSessionAsync(fixture.BoundSessionId, fixture.ProjectId);
         var damagedSessionId = StoreFixture.NewId();
         await File.WriteAllTextAsync(Path.Combine(fixture.StoreDirectory,
-                                                  damagedSessionId + SessionStoreWriter.LogFileSuffix),
+                                                  damagedSessionId + SessionLogFormat.LogFileSuffix),
                                      "{ this is not a session log");
         try
         {
@@ -1203,7 +1203,7 @@ public class SessionStoreMigrationTests
             string sessionId, string? projectId,
             SessionProjectAssignmentState state = SessionProjectAssignmentState.PendingInitialization)
         {
-            using var writer = new SessionStoreWriter(StoreDirectory, sessionId);
+            using var writer = new LegacyJsonlFixture(StoreDirectory, sessionId);
             var model = new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                  ChatApiKind.ChatCompletions);
             var session = projectId is null

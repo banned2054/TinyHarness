@@ -193,14 +193,14 @@ public class SessionResumeTests
 
         string sessionId;
         using (var host = new ChatSessionHost(ws.Root, Identity, Options(), client, new ToolRegistry([]), SystemPrompt,
-                                              sessionWriterFactory : id => new SessionStoreWriter(dir.Root, id)))
+                                              sessionWriterFactory : id => new LegacyJsonlFixture(dir.Root, id)))
         {
             sessionId = host.Session.Id;
             await host.SubmitTurnAsync("turn", CancellationToken.None);
         }
 
         // 只篡改 canonical message 的 opaque 值而不重算哈希；恢复仍须拒绝。
-        var journalPath = Path.Combine(dir.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var lines       = (await File.ReadAllLinesAsync(journalPath)).ToArray();
         var changed     = false;
         for (var i = 0; i < lines.Length && !changed; i++)
@@ -221,11 +221,10 @@ public class SessionResumeTests
         Assert.That(changed, Is.True);
         await File.WriteAllTextAsync(journalPath, string.Join('\n', lines) + "\n");
 
-        using var writer =
-            await SessionStoreWriter.OpenExistingAsync(dir.Root, sessionId, null, CancellationToken.None);
+        var persisted = await SessionStoreReader.ReadAsync(dir.Root, sessionId, CancellationToken.None);
         var error =
             TestAssert.Throws<SessionStoreException>(() =>
-                                                         SessionResume.Restore(writer.LoadedSnapshot!, ws.Root,
+                                                         SessionResume.Restore(persisted!, ws.Root,
                                                                                Identity, SystemPrompt));
         TestAssert.Contains("integrity check", error.Message, StringComparison.Ordinal);
     }

@@ -165,7 +165,7 @@ public sealed class CompactionRecoveryTests
         context.Append(ChatMessage.System("sys"));
         string path;
         string invalidBatch;
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(store.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             using var payload = JsonDocument.Parse(kind == "legacy"

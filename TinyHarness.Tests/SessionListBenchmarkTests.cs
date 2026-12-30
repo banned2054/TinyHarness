@@ -59,7 +59,7 @@ public class SessionListBenchmarkTests
         var (store, counts) = await EnsureFixtureAsync(CancellationToken.None);
         TestContext.Progress.WriteLine($"fixture store={store} " +
                                        $"short={counts.Short} long={counts.Long} toolHeavy={counts.ToolHeavy}");
-        Assert.That(Directory.GetFiles(store, "*" + SessionStoreWriter.LogFileSuffix).Length,
+        Assert.That(Directory.GetFiles(store, "*" + SessionLogFormat.LogFileSuffix).Length,
                     Is.EqualTo(counts.Short       + counts.Long + counts.ToolHeavy));
     }
 
@@ -80,8 +80,8 @@ public class SessionListBenchmarkTests
 
         // 来源枚举：只取文件名与长度，对应轻量准备之后的第一步。
         var enumerate = Stopwatch.StartNew();
-        var logs = Directory.GetFiles(store, "*" + SessionStoreWriter.LogFileSuffix)
-                            .Select(path => (Id : Path.GetFileName(path)[..^SessionStoreWriter.LogFileSuffix.Length],
+        var logs = Directory.GetFiles(store, "*" + SessionLogFormat.LogFileSuffix)
+                            .Select(path => (Id : Path.GetFileName(path)[..^SessionLogFormat.LogFileSuffix.Length],
                                              Bytes : new FileInfo(path).Length))
                             .ToArray();
         enumerate.Stop();
@@ -272,5 +272,5 @@ public class SessionListBenchmarkTests
             client,
             new ToolRegistry([]),
             "You are a benchmark harness.",
-            sessionWriterFactory : id => new SessionStoreWriter(store, id));
+            sessionWriterFactory : id => new LegacyJsonlFixture(store, id));
 }

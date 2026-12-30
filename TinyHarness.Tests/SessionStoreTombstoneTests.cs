@@ -70,8 +70,19 @@ public class SessionStoreTombstoneTests
         var       context = new ConversationContext();
         context.Append(ChatMessage.System("system"));
         context.Append(ChatMessage.User("hello"));
-        using var writer = new SessionStoreWriter(storeDirectory, session.Id);
+        using var writer = new LegacyJsonlFixture(storeDirectory, session.Id);
         await writer.CommitAsync(session, context, CancellationToken.None);
+        // 已迁移 store 的归属行由业务库承载，测试夹具同步写入对应 placement 行。
+        if ((await SessionStoreAuthority.ResolveAsync(storeDirectory, CancellationToken.None)).Mode ==
+            SessionStoreMode.Migrated)
+        {
+            if (session.ProjectAssignmentState == SessionProjectAssignmentState.Project && projectId is not null)
+                await SessionStorePlacementStore.SetProjectAsync(storeDirectory, session.Id, projectId,
+                                                                 CancellationToken.None);
+            else if (session.ProjectAssignmentState == SessionProjectAssignmentState.NoProject)
+                await SessionStorePlacementStore.SetNoProjectAsync(storeDirectory, session.Id, CancellationToken.None);
+        }
+
         return session.Id;
     }
 
@@ -94,7 +105,7 @@ public class SessionStoreTombstoneTests
                                                                     CancellationToken.None);
 
         Assert.That(issues, Is.Empty);
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False,
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.False,
                     "删除必须移除日志。");
         Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, sessionId, CancellationToken.None),
                     Is.True, "删除完成后墓碑必须保留。");
@@ -118,10 +129,11 @@ public class SessionStoreTombstoneTests
         var       store     = temp.CreateDirectory("sessions");
         await CreateMigratedStoreAsync(store);
         var sessionId = await CommitSessionAsync(store, workspace);
-        var logPath   = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
+        var logPath   = Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix);
         var operations = new SessionStoreOperations();
 
-        using (await SessionStoreWriter.OpenExistingAsync(store, sessionId, null, CancellationToken.None))
+        using (new FileStream(Path.Combine(store, sessionId + ".lock"), FileMode.OpenOrCreate,
+                              FileAccess.ReadWrite, FileShare.None))
         {
             await TestAssert.ThrowsAsync<SessionStoreException>(
                 () => operations.DeleteSessionPermanentlyAsync(store, workspace, sessionId, CancellationToken.None));
@@ -153,15 +165,14 @@ public class SessionStoreTombstoneTests
         var adjacentId = await CommitSessionAsync(store, workspace);
         var image = MultimodalWireTests.SingleImageInput();
         foreach (var id in new[] { sessionId, adjacentId })
-        {
-            using var writer = await SessionStoreWriter.OpenExistingAsync(store, id, null, token);
-            await writer.SaveImagesAsync(image, token);
-        }
+            foreach (var attachment in image.Input.Attachments)
+                await SessionImageFiles.SaveAsync(store, id, attachment, image.Originals[attachment.Id].AsMemory(),
+                                                  token);
 
         var imageDirectory = Path.Combine(store, sessionId + ".images");
         var adjacentOriginal = Path.Combine(store, adjacentId + ".images", $"{image.Input.Attachments[0].Id:N}.original");
-        var log = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
-        var adjacentLog = Path.Combine(store, adjacentId + SessionStoreWriter.LogFileSuffix);
+        var log = Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix);
+        var adjacentLog = Path.Combine(store, adjacentId + SessionLogFormat.LogFileSuffix);
         var adjacentLogBytes = await File.ReadAllBytesAsync(adjacentLog, token);
         var unexpectedEntry = Path.Combine(imageDirectory, "unexpected.txt");
         await File.WriteAllTextAsync(unexpectedEntry, "simulated cleanup failure", token);
@@ -210,12 +221,12 @@ public class SessionStoreTombstoneTests
         var adjacentId = await CommitSessionAsync(store, workspace);
         var images = Enumerable.Range(0, 3).Select(_ => MultimodalWireTests.SingleImageInput()).ToArray();
         foreach (var id in new[] { sessionId, adjacentId })
-        {
-            using var writer = await SessionStoreWriter.OpenExistingAsync(store, id, null, token);
-            foreach (var image in images)             await writer.SaveImagesAsync(image, token);
-        }
+            foreach (var image in images)
+                foreach (var attachment in image.Input.Attachments)
+                    await SessionImageFiles.SaveAsync(store, id, attachment, image.Originals[attachment.Id].AsMemory(),
+                                                      token);
 
-        var log = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
+        var log = Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix);
         var originals = OriginalPaths(sessionId);
         var adjacentOriginals = OriginalPaths(adjacentId);
         var operations = new SessionStoreOperations();
@@ -298,10 +309,11 @@ public class SessionStoreTombstoneTests
         var projectId = (await SessionStoreProjectCatalogStore.GetOrCreateAsync(store, workspace, null,
                                                                                CancellationToken.None)).Id;
         var sessionId = await CommitSessionAsync(store, workspace, projectId);
-        var logPath   = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
+        var logPath   = Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix);
         var operations = new SessionStoreOperations();
 
-        using (await SessionStoreWriter.OpenExistingAsync(store, sessionId, null, CancellationToken.None))
+        using (new FileStream(Path.Combine(store, sessionId + ".lock"), FileMode.OpenOrCreate,
+                              FileAccess.ReadWrite, FileShare.None))
         {
             await TestAssert.ThrowsAsync<SessionStoreException>(() =>
                 operations.DeleteSessionPermanentlyAsync(store, workspace, sessionId, CancellationToken.None));
@@ -344,7 +356,7 @@ public class SessionStoreTombstoneTests
         using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
             failed = (await operations.RecoverPendingSessionDeletionsAsync(store, CancellationToken.None)).ToList();
-            Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.True,
+            Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.True,
                         "日志锁仍被占用时不得删除日志。");
         }
 
@@ -356,7 +368,7 @@ public class SessionStoreTombstoneTests
 
         Assert.That(retry, Is.Empty);
         Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None), Is.Empty);
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.False);
         Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, sessionId, CancellationToken.None),
                     Is.True, "重试完成后保留已删除墓碑以防会话复活。");
         Assert.That(await SessionStoreReader.ListAsync(store, CancellationToken.None), Is.Empty,

@@ -45,7 +45,7 @@ public class SessionSummaryBuilderTests
         var build     = await SessionSummaryBuilder.BuildAsync(store, sessionId, CancellationToken.None);
         var stored    = await SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None);
         var summary   = build!.Summary;
-        var logLength = new FileInfo(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)).Length;
+        var logLength = new FileInfo(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)).Length;
 
         Assert.That(summary.Id, Is.EqualTo(stored!.Id));
         Assert.That(summary.WorkspaceRoot, Is.EqualTo(stored.WorkspaceRoot));
@@ -83,7 +83,7 @@ public class SessionSummaryBuilderTests
         var projectId = "0123456789abcdef0123456789abcdef";
 
         using (var writer =
-               await SessionStoreWriter.OpenExistingAsync(store, sessionId, null, CancellationToken.None))
+               await LegacyJsonlFixture.OpenExistingAsync(store, sessionId, CancellationToken.None))
         {
             await writer.AppendRecordsAsync(
             [
@@ -124,7 +124,7 @@ public class SessionSummaryBuilderTests
         var       created   = DateTimeOffset.UtcNow;
 
         // 无回合提交只写身份与状态批次。
-        using (var writer = new SessionStoreWriter(store, sessionId))
+        using (var writer = new LegacyJsonlFixture(store, sessionId))
         {
             await writer.CommitAsync(new ChatSession(sessionId, dir.Root, Identity, created),
                                      new ConversationContext(new ContextOptions()), CancellationToken.None);
@@ -138,7 +138,7 @@ public class SessionSummaryBuilderTests
         var session = new ChatSession(sessionId, dir.Root, Identity, created);
         session.AddTurn(new SessionTurn("turn-1", "seeded projection title"));
         using (var reopened =
-               await SessionStoreWriter.OpenExistingAsync(store, sessionId, null, CancellationToken.None))
+               await LegacyJsonlFixture.OpenExistingAsync(store, sessionId, CancellationToken.None))
         {
             await reopened.CommitAsync(session, new ConversationContext(new ContextOptions()),
                                        CancellationToken.None);
@@ -167,7 +167,7 @@ public class SessionSummaryBuilderTests
             sessionId = host.Session.Id;
         }
 
-        var logPath = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
+        var logPath = Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix);
         await File.AppendAllTextAsync(logPath, "{\"format\":\"tinyharness.session-log/1", CancellationToken.None);
 
         await Assert.ThrowsAsync<SessionStoreException>(
@@ -195,5 +195,5 @@ public class SessionSummaryBuilderTests
             client,
             new ToolRegistry([]),
             "You are a test harness.",
-            sessionWriterFactory : id => new SessionStoreWriter(store, id));
+            sessionWriterFactory : id => new LegacyJsonlFixture(store, id));
 }

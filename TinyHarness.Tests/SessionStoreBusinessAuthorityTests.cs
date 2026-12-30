@@ -84,7 +84,7 @@ public class SessionStoreBusinessAuthorityTests
         var context = new ConversationContext();
         context.Append(ChatMessage.System("system"));
         context.Append(ChatMessage.User("hello"));
-        using var writer = new SessionStoreWriter(storeDirectory, session.Id);
+        using var writer = new LegacyJsonlFixture(storeDirectory, session.Id);
         await writer.CommitAsync(session, context, CancellationToken.None);
         return session.Id;
     }
@@ -92,7 +92,7 @@ public class SessionStoreBusinessAuthorityTests
     private static Dictionary<string, byte[]> ReadLogBytes(string storeDirectory)
     {
         var bytesByFile = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        foreach (var path in Directory.GetFiles(storeDirectory, "*" + SessionStoreWriter.LogFileSuffix))
+        foreach (var path in Directory.GetFiles(storeDirectory, "*" + SessionLogFormat.LogFileSuffix))
             bytesByFile[Path.GetFileName(path)] = File.ReadAllBytes(path);
         return bytesByFile;
     }
@@ -293,7 +293,7 @@ public class SessionStoreBusinessAuthorityTests
         using var workspace = new TestTempDir();
         var       legacyProjectId = NewId();
         var       session  = await CommitLegacySessionAsync(store.Root, workspace.Root, legacyProjectId);
-        var       logPath  = Path.Combine(store.Root, session + SessionStoreWriter.LogFileSuffix);
+        var       logPath  = Path.Combine(store.Root, session + SessionLogFormat.LogFileSuffix);
         var       logBytes = await File.ReadAllBytesAsync(logPath, CancellationToken.None);
 
         await CreateMigratedStoreAsync(store.Root);
@@ -475,7 +475,7 @@ public class SessionStoreBusinessAuthorityTests
         Assert.That(placement.State, Is.EqualTo(SessionProjectAssignmentState.Project));
         Assert.That(placement.ProjectId, Is.EqualTo(project.Id));
 
-        var log = await File.ReadAllTextAsync(Path.Combine(store.Root, session.Id + SessionStoreWriter.LogFileSuffix),
+        var log = await File.ReadAllTextAsync(Path.Combine(store.Root, session.Id + SessionLogFormat.LogFileSuffix),
                                               CancellationToken.None);
         Assert.That(log, Does.Not.Contain("project-binding"),
                     "After migration ownership must not be appended to the journal.");
@@ -493,7 +493,7 @@ public class SessionStoreBusinessAuthorityTests
         Assert.That(noProjectPlacement.State, Is.EqualTo(SessionProjectAssignmentState.NoProject));
         var noProjectLog =
             await File.ReadAllTextAsync(Path.Combine(store.Root,
-                                                     noProjectSession.Id + SessionStoreWriter.LogFileSuffix),
+                                                     noProjectSession.Id + SessionLogFormat.LogFileSuffix),
                                         CancellationToken.None);
         Assert.That(noProjectLog, Does.Not.Contain("project-assignment"));
     }
@@ -504,7 +504,7 @@ public class SessionStoreBusinessAuthorityTests
         using var store     = new TestTempDir();
         using var workspace = new TestTempDir();
         var       sessionId = await CommitLegacySessionAsync(store.Root, workspace.Root);
-        var       logPath   = Path.Combine(store.Root, sessionId + SessionStoreWriter.LogFileSuffix);
+        var       logPath   = Path.Combine(store.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var       before    = await File.ReadAllBytesAsync(logPath, CancellationToken.None);
 
         await CreateMigratedStoreAsync(store.Root);
@@ -572,11 +572,13 @@ public class SessionStoreBusinessAuthorityTests
         context.Append(ChatMessage.System("system"));
         context.Append(ChatMessage.User("hello"));
 
-        var logPath = Path.Combine(store.Root, session.Id + SessionStoreWriter.LogFileSuffix);
+        var logPath = Path.Combine(store.Root, session.Id + SessionLogFormat.LogFileSuffix);
         long lengthBefore;
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(store.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
+            await SessionStorePlacementStore.SetProjectAsync(store.Root, session.Id, project.Id,
+                                                             CancellationToken.None);
             lengthBefore = new FileInfo(logPath).Length;
 
             using (var host = new ChatSessionHost(session, context,
@@ -953,7 +955,7 @@ public class SessionStoreBusinessAuthorityTests
         var issues = await operations.DeleteSessionPermanentlyAsync(store.Root, workspace.Root, sessionId,
                                                                     CancellationToken.None);
         Assert.That(issues, Is.Empty);
-        Assert.That(File.Exists(Path.Combine(store.Root, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
+        Assert.That(File.Exists(Path.Combine(store.Root, sessionId + SessionLogFormat.LogFileSuffix)), Is.False);
         Assert.That((await SessionStorePlacementStore.GetAsync(store.Root, sessionId, CancellationToken.None)).State,
                     Is.EqualTo(SessionProjectAssignmentState.PendingInitialization));
         var organization = await SessionStoreOrganizationStore.LoadAsync(store.Root, CancellationToken.None);
@@ -1005,7 +1007,7 @@ public class SessionStoreBusinessAuthorityTests
         var       context   = new ConversationContext();
         context.Append(ChatMessage.System("system"));
         context.Append(ChatMessage.User("hello"));
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(store.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             await writer.AppendRecordsAsync(

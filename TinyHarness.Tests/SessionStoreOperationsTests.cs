@@ -378,7 +378,7 @@ public class SessionStoreOperationsTests
         var issues = await ops.DeleteSessionPermanentlyAsync(store, workspace, sessionId, CancellationToken.None);
 
         Assert.That(issues, Is.Empty);
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.False);
         Assert.That((await SessionStoreArchiveStore.LoadAsync(store, CancellationToken.None)).ArchivedSessionIds,
                     Does.Not.Contain(sessionId));
         Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedSessionIds,
@@ -403,12 +403,12 @@ public class SessionStoreOperationsTests
         var       sessionId = await SeedSessionAsync(store);
         await SessionStoreArchiveStore.SetArchivedAsync(store, sessionId, true, CancellationToken.None);
 
-        using var writer = await SessionStoreWriter.OpenExistingAsync(store, sessionId, null,
-                                                                      CancellationToken.None);
+        using var heldLock = new FileStream(Path.Combine(store, sessionId + ".lock"), FileMode.OpenOrCreate,
+                                            FileAccess.ReadWrite, FileShare.None);
         await TestAssert.ThrowsAsync<SessionStoreException>(() => ops.DeleteSessionPermanentlyAsync(store, workspace,
                                                                 sessionId,
                                                                 CancellationToken.None));
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.True);
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.True);
         Assert.That((await SessionStoreArchiveStore.LoadAsync(store, CancellationToken.None)).ArchivedSessionIds,
                     Does.Contain(sessionId));
     }
@@ -435,7 +435,7 @@ public class SessionStoreOperationsTests
         var issues = await ops.DeleteSessionPermanentlyAsync(store, workspace, sessionId, CancellationToken.None);
 
         Assert.That(issues.Select(issue => issue.Area), Is.EqualTo(new[] { SessionStoreCleanupArea.ArchiveState }));
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.False);
         Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedSessionIds,
                     Does.Not.Contain(sessionId));
     }
@@ -464,7 +464,7 @@ public class SessionStoreOperationsTests
         var issues = await ops.DeleteSessionPermanentlyAsync(store, workspace, sessionId, CancellationToken.None);
 
         Assert.That(issues.Select(issue => issue.Area), Is.EqualTo(new[] { SessionStoreCleanupArea.PinState }));
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.False);
         Assert.That((await SessionStoreArchiveStore.LoadAsync(store, CancellationToken.None)).ArchivedSessionIds,
                     Does.Not.Contain(sessionId), "置顶清理失败不得回滚已完成的归档清理。");
     }
@@ -499,7 +499,7 @@ public class SessionStoreOperationsTests
         {
         }
 
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.True);
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.True);
         Assert.That((await SessionStoreArchiveStore.LoadAsync(store, CancellationToken.None)).ArchivedSessionIds,
                     Does.Contain(sessionId));
         Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedSessionIds,
@@ -525,8 +525,7 @@ public class SessionStoreOperationsTests
         var       sessionId   = await SeedSessionAsync(store, project.Id);
         await ops.SetProjectPinnedAsync(store, project.Id, true, null, CancellationToken.None);
         var       logBefore   = await File.ReadAllBytesAsync(Path.Combine(store,
-                                                                         sessionId + SessionStoreWriter
-                                                                            .LogFileSuffix));
+                                                                         sessionId + SessionLogFormat.LogFileSuffix));
         var gateway = new RecordingGateway();
 
         await TestAssert.ThrowsAsync<SessionStoreMigrationException>(() =>
@@ -539,7 +538,7 @@ public class SessionStoreOperationsTests
         Assert.That(catalog.Projects.Single().Id, Is.EqualTo(project.Id));
         Assert.That(catalog.Projects.Single().IsDeleting, Is.False);
         Assert.That(await File.ReadAllBytesAsync(Path.Combine(store,
-                                                              sessionId + SessionStoreWriter.LogFileSuffix)),
+                                                              sessionId + SessionLogFormat.LogFileSuffix)),
                     Is.EqualTo(logBefore));
     }
 
@@ -763,7 +762,7 @@ public class SessionStoreOperationsTests
     private static async Task<string> SeedSessionAsync(string store, string? projectId = null)
     {
         var session = new ChatSession(Guid.NewGuid().ToString("N"), Path.GetTempPath(), Identity, null, projectId);
-        using var writer = new SessionStoreWriter(store, session.Id);
+        using var writer = new LegacyJsonlFixture(store, session.Id);
         await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         return session.Id;
     }

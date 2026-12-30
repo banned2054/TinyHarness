@@ -127,7 +127,7 @@ public class ProjectInstructionPersistenceTests
         AddTurn(session, "turn-1", "run-1", "task");
         var context = ContextWithRules(legacy, "turn-1", "run-1");
         string legacyPath;
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(store.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             legacyPath = writer.SnapshotPath;
@@ -150,7 +150,7 @@ public class ProjectInstructionPersistenceTests
         resumed.Context.Append(ChatMessage.User("next task"));
         resumed.Context.Append(ChatMessage.Assistant("next answer"));
         using (var writer =
-               await SessionStoreWriter.OpenExistingAsync(store.Root, session.Id, null, CancellationToken.None))
+               await LegacyJsonlFixture.OpenExistingAsync(store.Root, session.Id, CancellationToken.None))
         {
             await writer.CommitAsync(resumed.Session, resumed.Context, CancellationToken.None);
         }
@@ -178,7 +178,7 @@ public class ProjectInstructionPersistenceTests
         AddTurn(session, "turn-1", "run-1", "task");
         var context = ContextWithRules(snapshot, "turn-1", "run-1");
         string path;
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(store.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             path = writer.SnapshotPath;
@@ -212,7 +212,7 @@ public class ProjectInstructionPersistenceTests
         var session = new ChatSession(sessionId, Path.GetTempPath(),
                                       new SessionModelIdentity("test-model", "https://example.invalid/v1",
                                                                ChatApiKind.ChatCompletions));
-        using (var writer = new SessionStoreWriter(directory.Root, sessionId))
+        using (var writer = new LegacyJsonlFixture(directory.Root, sessionId))
         {
             await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         }
@@ -373,7 +373,7 @@ public class ProjectInstructionPersistenceTests
         AddTurn(session, "turn-1", "run-1", "first task");
 
         string logPath;
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(store.Root, session.Id))
         {
             context.StageProjectInstructions(initial, "initial", "turn-1", "run-1");
             context.Append(ChatMessage.User("first task"));
@@ -510,7 +510,7 @@ public class ProjectInstructionPersistenceTests
         AddTurn(session, "turn-1", "run-1", "task");
         var context = ContextWithRules(snapshot, "turn-1", "run-1");
         string logPath;
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
+        using (var writer = new LegacyJsonlFixture(store.Root, session.Id))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             logPath = writer.SnapshotPath;

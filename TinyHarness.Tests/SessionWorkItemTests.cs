@@ -187,7 +187,7 @@ public class SessionWorkItemTests
         string path;
         using (var host = new ChatSessionHost(Path.GetTempPath(), Identity, Options, model, new ToolRegistry([]), "sys",
                                               sessionWriterFactory : sessionId =>
-                                                  new SessionStoreWriter(store.Root, sessionId)))
+                                                  new LegacyJsonlFixture(store.Root, sessionId)))
         {
             await host.SubmitTurnAsync("go", default);
             id   = host.Session.Id;

@@ -196,26 +196,21 @@ public class GrantEventWiringTests
         var context = new ConversationContext();
         context.Append(ChatMessage.System(SystemPrompt));
         var selection = new LegacyPermissionSelection { Revision = 1, Mode = "ReadOnly" };
-        var writer = new SessionStoreWriter(store.Root, session.Id);
-        try
+        using var writer = new LegacyJsonlFixture(store.Root, session.Id);
+        await writer.CommitControlAsync(session, context,
+                                        [
+                                            new SessionLogRecord(string.Empty, "permission-selection",
+                                                                 JsonSerializer.SerializeToElement(selection,
+                                                                     PermissionPersistenceJsonContext.Default
+                                                                        .LegacyPermissionSelection))
+                                        ], CancellationToken.None);
+        var snapshot = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
+        var restored = SessionResume.Restore(snapshot!, workspace.Root, SystemPrompt);
+        using (var host = new ChatSessionHost(restored.Session, restored.Context, Options(),
+                                             new FakeChatClient(), new ToolRegistry([]), SystemPrompt,
+                                             engine, approver : null, sessionWriter : writer))
         {
-            await writer.CommitControlAsync(session, context,
-                                            [
-                                                new SessionLogRecord(string.Empty, "permission-selection",
-                                                                     JsonSerializer.SerializeToElement(selection,
-                                                                         PermissionPersistenceJsonContext.Default
-                                                                            .LegacyPermissionSelection))
-                                            ], CancellationToken.None);
-            var snapshot = await SessionStoreReader.ReadAsync(store.Root, session.Id, CancellationToken.None);
-            var restored = SessionResume.Restore(snapshot!, workspace.Root, SystemPrompt);
-            using var host = new ChatSessionHost(restored.Session, restored.Context, Options(),
-                                                 new FakeChatClient(), new ToolRegistry([]), SystemPrompt,
-                                                 engine, approver : null, sessionWriter : writer);
             await host.ConfirmPermissionMigrationAsync(SessionApprovalMode.HumanApproval);
-        }
-        finally
-        {
-            writer.Dispose();
         }
 
         Assert.Multiple(() =>
@@ -337,7 +332,7 @@ public class GrantEventWiringTests
     private static PermissionGrantEventRecord[] ReadGrantEvents(string storeRoot, string sessionId)
     {
         var log = File.ReadAllTextAsync(Path.Combine(storeRoot,
-                                                     sessionId + SessionStoreWriter.LogFileSuffix))
+                                                     sessionId + SessionLogFormat.LogFileSuffix))
                          .GetAwaiter().GetResult();
         return ParseGrantEvents(log);
     }
