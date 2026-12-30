@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using System.Text.Json;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Configuration;
@@ -288,32 +287,6 @@ public class SessionStoreOperationsTests
     }
 
     /// <summary>
-    ///     <para>归档保存后尽力同步索引投影：可用索引的归档位随保存更新。</para>
-    ///     <para>
-    ///         After the archive save the index projection syncs best-effort: an available index tracks the
-    ///         saved archive bit.
-    ///     </para>
-    /// </summary>
-    [Test]
-    public async Task SetSessionArchived_SyncsIndexProjectionWhenAvailable()
-    {
-        using var dir       = new TestTempDir();
-        var       store     = dir.CreateDirectory("sessions");
-        var       ops       = new SessionStoreOperations();
-        var       sessionId = await SeedSessionAsync(store);
-        var       index     = new SessionIndexStore(store);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
-
-        var archives = await ops.SetSessionArchivedAsync(store, Resolve(store), sessionId, true,
-                                                         CancellationToken.None);
-        Assert.That(archives.ArchivedSessionIds, Does.Contain(sessionId));
-        Assert.That((await index.GetRowAsync(sessionId, CancellationToken.None))!.Archived, Is.True);
-
-        await ops.SetSessionArchivedAsync(store, Resolve(store), sessionId, false, CancellationToken.None);
-        Assert.That((await index.GetRowAsync(sessionId, CancellationToken.None))!.Archived, Is.False);
-    }
-
-    /// <summary>
     ///     <para>索引缺失时跳过投影同步且不创建库文件，归档权威保存不受影响。</para>
     ///     <para>
     ///         A missing index skips the projection sync without creating a database file, leaving the
@@ -387,22 +360,20 @@ public class SessionStoreOperationsTests
     }
 
     /// <summary>
-    ///     <para>永久删除会话移除日志、归档、置顶与索引投影；全部清理成功时无清理问题。</para>
+    ///     <para>永久删除会话移除日志、归档与置顶投影；全部清理成功时无清理问题。</para>
     ///     <para>
-    ///         Permanent session deletion removes the log, archive, pin, and index projections; a fully
+    ///         Permanent session deletion removes the log, archive, and pin projections; a fully
     ///         successful cleanup reports no issues.
     ///     </para>
     /// </summary>
     [Test]
-    public async Task DeleteSessionPermanently_RemovesLogAndAllProjections()
+    public async Task DeleteSessionPermanently_RemovesLogAndArchiveAndPinProjections()
     {
         using var dir       = new TestTempDir();
         var       store     = dir.CreateDirectory("sessions");
         var       workspace = dir.CreateDirectory("workspace");
         var       ops       = new SessionStoreOperations();
         var       sessionId = await SeedSessionAsync(store);
-        var       index     = new SessionIndexStore(store);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
         await SessionStoreArchiveStore.SetArchivedAsync(store, sessionId, true, CancellationToken.None);
         await SessionStorePinStore.SetSessionPinnedAsync(store, sessionId, true, CancellationToken.None);
         await ops.PrepareArchiveStateAsync(store, Resolve(store), CancellationToken.None);
@@ -415,7 +386,6 @@ public class SessionStoreOperationsTests
                     Does.Not.Contain(sessionId));
         Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedSessionIds,
                     Does.Not.Contain(sessionId));
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null);
         Assert.That(ops.ArchivedSessionIdsForStore(store), Does.Not.Contain(sessionId));
     }
 
@@ -448,9 +418,9 @@ public class SessionStoreOperationsTests
     }
 
     /// <summary>
-    ///     <para>归档投影清理失败记入 issues 并继续置顶与索引清理，不阻断删除结果。</para>
+    ///     <para>归档投影清理失败记入 issues 并继续置顶清理，不阻断删除结果。</para>
     ///     <para>
-    ///         A failed archive cleanup is recorded as an issue while pin and index cleanup continue, never
+    ///         A failed archive cleanup is recorded as an issue while pin cleanup continues, never
     ///         blocking the deletion outcome.
     ///     </para>
     /// </summary>
@@ -462,8 +432,6 @@ public class SessionStoreOperationsTests
         var       workspace = dir.CreateDirectory("workspace");
         var       ops       = new SessionStoreOperations();
         var       sessionId = await SeedSessionAsync(store);
-        var       index     = new SessionIndexStore(store);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
         await SessionStorePinStore.SetSessionPinnedAsync(store, sessionId, true, CancellationToken.None);
         // 归档状态叶子为目录占位：归档清理立即失败，其余清理继续。
         Directory.CreateDirectory(SessionStoreArchiveStore.FilePath(store));
@@ -474,13 +442,12 @@ public class SessionStoreOperationsTests
         Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
         Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedSessionIds,
                     Does.Not.Contain(sessionId));
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null);
     }
 
     /// <summary>
-    ///     <para>置顶投影清理失败记入 issues 并继续归档与索引清理，不阻断删除结果。</para>
+    ///     <para>置顶投影清理失败记入 issues 并继续归档清理，不阻断删除结果。</para>
     ///     <para>
-    ///         A failed pin cleanup is recorded as an issue while archive and index cleanup continue, never
+    ///         A failed pin cleanup is recorded as an issue while archive cleanup continues, never
     ///         blocking the deletion outcome.
     ///     </para>
     /// </summary>
@@ -492,8 +459,6 @@ public class SessionStoreOperationsTests
         var       workspace = dir.CreateDirectory("workspace");
         var       ops       = new SessionStoreOperations();
         var       sessionId = await SeedSessionAsync(store);
-        var       index     = new SessionIndexStore(store);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
         await SessionStoreArchiveStore.SetArchivedAsync(store, sessionId, true, CancellationToken.None);
         await SessionStorePinStore.SetSessionPinnedAsync(store, sessionId, true, CancellationToken.None);
         // 置顶状态叶子为目录占位：置顶清理立即失败，其余清理继续。
@@ -506,50 +471,12 @@ public class SessionStoreOperationsTests
         Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
         Assert.That((await SessionStoreArchiveStore.LoadAsync(store, CancellationToken.None)).ArchivedSessionIds,
                     Does.Not.Contain(sessionId), "置顶清理失败不得回滚已完成的归档清理。");
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null);
     }
 
     /// <summary>
-    ///     <para>索引投影清理失败记入 issues，归档与置顶清理照常完成，不阻断删除结果。</para>
+    ///     <para>删除前取消时异常原样传播：日志保留，归档与置顶状态原样。</para>
     ///     <para>
-    ///         A failed index cleanup is recorded as an issue while archive and pin cleanup complete as usual,
-    ///         never blocking the deletion outcome.
-    ///     </para>
-    /// </summary>
-    [Test]
-    public async Task DeleteSessionPermanently_FailedIndexCleanup_ReturnsIssueAndContinuesRest()
-    {
-        using var dir       = new TestTempDir();
-        var       store     = dir.CreateDirectory("sessions");
-        var       workspace = dir.CreateDirectory("workspace");
-        var       ops       = new SessionStoreOperations();
-        var       sessionId = await SeedSessionAsync(store);
-        var       index     = new SessionIndexStore(store);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
-        await SessionStoreArchiveStore.SetArchivedAsync(store, sessionId, true, CancellationToken.None);
-        await SessionStorePinStore.SetSessionPinnedAsync(store, sessionId, true, CancellationToken.None);
-
-        // 独立连接持写事务占用索引写锁：WAL 下可用性探测（读者）照常可用，删除写入等待超时后失败。
-        await using var connection = OpenRawIndexConnection(store);
-        await connection.OpenAsync(CancellationToken.None);
-        await using var writeTransaction = await connection.BeginTransactionAsync(CancellationToken.None);
-
-        var issues = await ops.DeleteSessionPermanentlyAsync(store, workspace, sessionId, CancellationToken.None);
-
-        Assert.That(issues.Select(issue => issue.Area), Is.EqualTo(new[] { SessionStoreCleanupArea.SessionIndex }));
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
-        Assert.That((await SessionStoreArchiveStore.LoadAsync(store, CancellationToken.None)).ArchivedSessionIds,
-                    Does.Not.Contain(sessionId));
-        Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedSessionIds,
-                    Does.Not.Contain(sessionId));
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Not.Null,
-                    "索引清理失败时行必须保留，等待后台对账追平。");
-    }
-
-    /// <summary>
-    ///     <para>删除前取消时异常原样传播：日志保留，归档、置顶与索引状态原样。</para>
-    ///     <para>
-    ///         A pre-deletion cancellation propagates untouched: the log stays, and archive, pin, and index
+    ///         A pre-deletion cancellation propagates untouched: the log stays, and archive and pin
     ///         states remain exactly as seeded.
     ///     </para>
     /// </summary>
@@ -561,8 +488,6 @@ public class SessionStoreOperationsTests
         var       workspace = dir.CreateDirectory("workspace");
         var       ops       = new SessionStoreOperations();
         var       sessionId = await SeedSessionAsync(store);
-        var       index     = new SessionIndexStore(store);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
         await SessionStoreArchiveStore.SetArchivedAsync(store, sessionId, true, CancellationToken.None);
         await SessionStorePinStore.SetSessionPinnedAsync(store, sessionId, true, CancellationToken.None);
         using var lifetime = new CancellationTokenSource();
@@ -583,14 +508,50 @@ public class SessionStoreOperationsTests
                     Does.Contain(sessionId));
         Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedSessionIds,
                     Does.Contain(sessionId));
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Not.Null);
     }
 
     /// <summary>
-    ///     <para>项目删除按固定顺序编排 gateway 各阶段，并完成解绑、置顶清理与目录册移除。</para>
+    ///     <para>未迁移项目删除在任何副作用之前被拒绝：目录册、置顶、日志与 gateway 均不改动。</para>
     ///     <para>
-    ///         Project deletion orchestrates the gateway stages in a fixed order, completing unassignment, pin
-    ///         cleanup, and catalog removal.
+    ///         Project deletion on an unmigrated store is refused before any side effect: the catalog, pins,
+    ///         journal, and gateway remain untouched.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task DeleteProject_UnmigratedStore_RefusesBeforeAnyDeletionSideEffect()
+    {
+        using var dir         = new TestTempDir();
+        var       store       = dir.CreateDirectory("sessions");
+        var       workspace   = dir.CreateDirectory("workspace");
+        var       ops         = new SessionStoreOperations();
+        var       catalogPath = ProjectStore.FilePath(store);
+        var       project     = await ProjectStore.GetOrCreateAsync(catalogPath, workspace);
+        var       sessionId   = await SeedSessionAsync(store, project.Id);
+        await ops.SetProjectPinnedAsync(store, project.Id, true, null, CancellationToken.None);
+        var       logBefore   = await File.ReadAllBytesAsync(Path.Combine(store,
+                                                                         sessionId + SessionStoreWriter
+                                                                            .LogFileSuffix));
+        var gateway = new RecordingGateway();
+
+        await TestAssert.ThrowsAsync<SessionStoreMigrationException>(() =>
+            ops.DeleteProjectAsync(store, project.Id, project.Revision, gateway, CancellationToken.None));
+
+        Assert.That(gateway.Calls, Is.Empty);
+        Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedProjectIds,
+                    Does.Contain(project.Id));
+        var catalog = await ProjectStore.LoadAsync(catalogPath, CancellationToken.None);
+        Assert.That(catalog.Projects.Single().Id, Is.EqualTo(project.Id));
+        Assert.That(catalog.Projects.Single().IsDeleting, Is.False);
+        Assert.That(await File.ReadAllBytesAsync(Path.Combine(store,
+                                                              sessionId + SessionStoreWriter.LogFileSuffix)),
+                    Is.EqualTo(logBefore));
+    }
+
+    /// <summary>
+    ///     <para>已迁移项目删除按固定顺序编排 gateway 各阶段，并完成解绑、置顶清理与目录册移除。</para>
+    ///     <para>
+    ///         Project deletion on a migrated store orchestrates the gateway stages in a fixed order, completing
+    ///         unassignment, pin cleanup, and catalog removal.
     ///     </para>
     /// </summary>
     [Test]
@@ -601,10 +562,12 @@ public class SessionStoreOperationsTests
         var       workspace   = dir.CreateDirectory("workspace");
         var       ops         = new SessionStoreOperations();
         var       catalogPath = ProjectStore.FilePath(store);
-        var       project     = await ProjectStore.GetOrCreateAsync(catalogPath, workspace);
-        var       sessionId   = await SeedSessionAsync(store, project.Id);
-        await new SessionIndexReconciler(new SessionIndexStore(store)).ReconcileAsync(CancellationToken.None);
-        await ops.SetProjectPinnedAsync(store, project.Id, true, null, CancellationToken.None);
+        await CreateMigratedStoreAsync(store);
+        var project = await SessionStoreProjectCatalogStore.GetOrCreateAsync(store, workspace, null,
+                                                                            CancellationToken.None);
+        var sessionId = await SeedSessionAsync(store, project.Id);
+        await SessionStorePlacementStore.SetProjectAsync(store, sessionId, project.Id, CancellationToken.None);
+        await SessionStoreOrganizationStore.SetProjectPinnedAsync(store, project.Id, true, CancellationToken.None);
         var gateway = new RecordingGateway();
 
         var deleting = await ops.DeleteProjectAsync(store, project.Id, project.Revision, gateway,
@@ -622,10 +585,10 @@ public class SessionStoreOperationsTests
             nameof(ISessionProjectDeletionGateway.CompletedAsync)
         }));
         Assert.That((await ProjectStore.LoadAsync(catalogPath, CancellationToken.None)).Projects, Is.Empty);
-        Assert.That((await SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None))!.ProjectId,
-                    Is.Null);
-        Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedProjectIds,
-                    Does.Not.Contain(project.Id));
+        Assert.That((await SessionStorePlacementStore.GetAsync(store, sessionId, CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.NoProject));
+        Assert.That((await SessionStoreOrganizationStore.LoadAsync(store, CancellationToken.None)).PinnedProjectIds,
+                    Is.Empty);
     }
 
     /// <summary>
@@ -636,31 +599,31 @@ public class SessionStoreOperationsTests
     ///     </para>
     /// </summary>
     [Test]
-    public async Task DeleteProject_WriterHeldIncompleteUnassignment_AbortsAndResumesOnRetry()
+    public async Task DeleteProject_GatewayHookThrows_AbortsAndResumesOnRetry()
     {
         using var dir         = new TestTempDir();
         var       store       = dir.CreateDirectory("sessions");
         var       workspace   = dir.CreateDirectory("workspace");
         var       ops         = new SessionStoreOperations();
         var       catalogPath = ProjectStore.FilePath(store);
-        var       project     = await ProjectStore.GetOrCreateAsync(catalogPath, workspace);
-        await SeedSessionAsync(store, project.Id);
+        await CreateMigratedStoreAsync(store);
+        var project = await SessionStoreProjectCatalogStore.GetOrCreateAsync(store, workspace, null,
+                                                                            CancellationToken.None);
+        var sessionId = await SeedSessionAsync(store, project.Id);
+        await SessionStorePlacementStore.SetProjectAsync(store, sessionId, project.Id, CancellationToken.None);
         var gateway = new RecordingGateway
         {
             UnassignmentPolicy = result =>
             {
-                Assert.That(result.IsComplete, Is.False, "前置：writer 占用必须产生不完整解绑。");
-                throw new InvalidOperationException("Incomplete unassignment policy.");
+                Assert.That(result.IsComplete, Is.True, "前置：业务库解绑已完成。");
+                Assert.That(result.Outcomes.Single().SessionId, Is.EqualTo(sessionId));
+                throw new InvalidOperationException("Injected gateway failure.");
             }
         };
 
-        using (var held = await SessionStoreWriter.OpenExistingAsync(store, await SingleSessionIdAsync(store),
-                                                                     null, CancellationToken.None))
-        {
-            await TestAssert.ThrowsAsync<InvalidOperationException>(() => ops.DeleteProjectAsync(store, project.Id,
-                                                                        project.Revision, gateway,
-                                                                        CancellationToken.None));
-        }
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() => ops.DeleteProjectAsync(store, project.Id,
+                                                                    project.Revision, gateway,
+                                                                    CancellationToken.None));
 
         Assert.That((await ProjectStore.LoadAsync(catalogPath, CancellationToken.None)).Projects.Single().IsDeleting,
                     Is.True);
@@ -672,10 +635,10 @@ public class SessionStoreOperationsTests
     }
 
     /// <summary>
-    ///     <para>gateway 不主动拒绝时 Core 自行中止不完整解绑：删除标记、置顶与日志归属保留，等待继续删除。</para>
+    ///     <para>解绑提交后并发重新挂上归属时 Core 中止完成：删除标记与重挂归属保留，等待继续删除。</para>
     ///     <para>
-    ///         With a gateway that never rejects, Core aborts an incomplete unassignment itself; the deletion
-    ///         marker, pins, and journal ownership are preserved for a later resume.
+    ///         When a placement is re-attached after the unassignment transaction commits, Core aborts completion;
+    ///         the deletion marker and the re-attached placement are preserved for a retry.
     ///     </para>
     /// </summary>
     [Test]
@@ -686,63 +649,29 @@ public class SessionStoreOperationsTests
         var       workspace   = dir.CreateDirectory("workspace");
         var       ops         = new SessionStoreOperations();
         var       catalogPath = ProjectStore.FilePath(store);
-        var       project     = await ProjectStore.GetOrCreateAsync(catalogPath, workspace);
-        var       sessionId   = await SeedSessionAsync(store, project.Id);
-        await ops.SetProjectPinnedAsync(store, project.Id, true, null, CancellationToken.None);
-        var gateway = new RecordingGateway();
-
-        using (var held = await SessionStoreWriter.OpenExistingAsync(store, sessionId, null, CancellationToken.None))
+        await CreateMigratedStoreAsync(store);
+        var project = await SessionStoreProjectCatalogStore.GetOrCreateAsync(store, workspace, null,
+                                                                            CancellationToken.None);
+        var sessionId = await SeedSessionAsync(store, project.Id);
+        await SessionStorePlacementStore.SetProjectAsync(store, sessionId, project.Id, CancellationToken.None);
+        await SessionStoreOrganizationStore.SetProjectPinnedAsync(store, project.Id, true, CancellationToken.None);
+        var gateway = new RecordingGateway
         {
-            var exception = await TestAssert
-               .ThrowsAsync<SessionProjectUnassignmentIncompleteException>(() => ops.DeleteProjectAsync(
-                                                                            store, project.Id, project.Revision,
-                                                                            gateway, CancellationToken.None));
-            Assert.That(exception.Result.Outcomes.Select(outcome => outcome.Status),
-                        Does.Contain(SessionProjectUnassignmentStatus.Pending), "前置：writer 占用产生 Pending 结果。");
-        }
+            UnassignmentPolicy = _ =>
+                SessionStorePlacementStore.SetProjectAsync(store, sessionId, project.Id, CancellationToken.None)
+        };
 
-        Assert.That((await ProjectStore.LoadAsync(catalogPath, CancellationToken.None)).Projects.Single().IsDeleting,
-                    Is.True);
-        Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedProjectIds,
-                    Does.Contain(project.Id));
-        // 归属未被改动：释放占用的 writer 后日志仍指向该项目，置顶清理与移除均未执行。
-        Assert.That((await SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None))!.ProjectId,
-                    Is.EqualTo(project.Id));
-        Assert.That(gateway.Calls, Does.Not.Contain(nameof(ISessionProjectDeletionGateway.PrepareCompletionAsync)));
-        Assert.That(gateway.Calls, Does.Not.Contain(nameof(ISessionProjectDeletionGateway.CompletedAsync)));
-    }
-
-    /// <summary>
-    ///     <para>gateway 不主动拒绝而解绑出现 Failed 结果时 Core 同样中止：目录册删除标记与置顶保留。</para>
-    ///     <para>
-    ///         When a passive gateway meets a Failed unassignment outcome, Core aborts as well; the catalog's
-    ///         deletion marker and pins are preserved.
-    ///     </para>
-    /// </summary>
-    [Test]
-    public async Task DeleteProject_PassiveGatewayFailedUnassignment_CoreRejectsIncompleteAndKeepsCatalog()
-    {
-        using var dir         = new TestTempDir();
-        var       store       = dir.CreateDirectory("sessions");
-        var       workspace   = dir.CreateDirectory("workspace");
-        var       ops         = new SessionStoreOperations();
-        var       catalogPath = ProjectStore.FilePath(store);
-        var       project     = await ProjectStore.GetOrCreateAsync(catalogPath, workspace);
-        // 非法会话 ID 的日志文件使解绑批次产生 Failed 结果，不依赖 writer 占用。
-        dir.WriteFile(Path.Combine("sessions", "broken-id" + SessionStoreWriter.LogFileSuffix), string.Empty);
-        await ops.SetProjectPinnedAsync(store, project.Id, true, null, CancellationToken.None);
-        var gateway = new RecordingGateway();
-
-        var exception = await TestAssert.ThrowsAsync<SessionProjectUnassignmentIncompleteException>(() =>
-            ops.DeleteProjectAsync(store, project.Id, project.Revision, gateway,
-                                   CancellationToken.None));
-
+        var exception = await TestAssert
+           .ThrowsAsync<SessionProjectUnassignmentIncompleteException>(() => ops.DeleteProjectAsync(
+                                                                        store, project.Id, project.Revision,
+                                                                        gateway, CancellationToken.None));
         Assert.That(exception.Result.Outcomes.Select(outcome => outcome.Status),
-                    Is.EqualTo(new[] { SessionProjectUnassignmentStatus.Failed }), "前置：坏文件名产生 Failed 结果。");
+                    Does.Contain(SessionProjectUnassignmentStatus.Pending), "前置：并发重挂产生 Pending 结果。");
+
         Assert.That((await ProjectStore.LoadAsync(catalogPath, CancellationToken.None)).Projects.Single().IsDeleting,
                     Is.True);
-        Assert.That((await SessionStorePinStore.LoadAsync(store, CancellationToken.None)).PinnedProjectIds,
-                    Does.Contain(project.Id));
+        Assert.That((await SessionStorePlacementStore.GetAsync(store, sessionId, CancellationToken.None)).ProjectId,
+                    Is.EqualTo(project.Id));
         Assert.That(gateway.Calls, Does.Not.Contain(nameof(ISessionProjectDeletionGateway.PrepareCompletionAsync)));
         Assert.That(gateway.Calls, Does.Not.Contain(nameof(ISessionProjectDeletionGateway.CompletedAsync)));
     }
@@ -762,8 +691,11 @@ public class SessionStoreOperationsTests
         var       workspace   = dir.CreateDirectory("workspace");
         var       ops         = new SessionStoreOperations();
         var       catalogPath = ProjectStore.FilePath(store);
-        var       project     = await ProjectStore.GetOrCreateAsync(catalogPath, workspace);
-        await SeedSessionAsync(store, project.Id);
+        await CreateMigratedStoreAsync(store);
+        var project = await SessionStoreProjectCatalogStore.GetOrCreateAsync(store, workspace, null,
+                                                                            CancellationToken.None);
+        var sessionId = await SeedSessionAsync(store, project.Id);
+        await SessionStorePlacementStore.SetProjectAsync(store, sessionId, project.Id, CancellationToken.None);
         using var lifetime = new CancellationTokenSource();
         var       gateway  = new RecordingGateway { OnDeletionMarked = () => lifetime.Cancel() };
 
@@ -840,27 +772,31 @@ public class SessionStoreOperationsTests
         return session.Id;
     }
 
-    private static async Task<string> SingleSessionIdAsync(string store)
+    private static async Task CreateMigratedStoreAsync(string storeDirectory)
     {
-        var files = Directory.EnumerateFiles(store, "*" + SessionStoreWriter.LogFileSuffix).ToList();
-        Assert.That(files.Count, Is.EqualTo(1), "前置：本测试只播种一份日志。");
-        return Path.GetFileName(files[0])[..^SessionStoreWriter.LogFileSuffix.Length];
-    }
-
-    /// <summary>
-    ///     <para>打开测试用的原始 SQLite 连接；禁用连接池，避免测试清理时文件仍被池持有。</para>
-    ///     <para>
-    ///         Opens a raw SQLite connection for tests; pooling is disabled so test cleanup never fights the
-    ///         pool.
-    ///     </para>
-    /// </summary>
-    private static SqliteConnection OpenRawIndexConnection(string store)
-    {
-        var builder = new SqliteConnectionStringBuilder
+        var database = new SessionStoreDatabase(storeDirectory);
+        await database.InitializeAsync(CancellationToken.None);
+        var migrationId = Guid.NewGuid().ToString("N");
+        string? identity;
+        await using (var connection = await database.OpenExistingForInternalUseAsync(CancellationToken.None))
         {
-            DataSource = SessionIndexStore.PathFor(store), Mode = SqliteOpenMode.ReadWrite, Pooling = false
-        };
-        return new SqliteConnection(builder.ToString());
+            identity = await SessionStoreDatabase.ReadStoreIdentityAsync(connection, CancellationToken.None);
+            await SessionStoreDatabase.WriteMetaValueAsync(connection, null, "migration_id", migrationId,
+                                                           CancellationToken.None);
+        }
+
+        var now    = DateTimeOffset.UtcNow;
+        var marker = SessionStoreMigrationMarker.Start(migrationId, now)
+                                                 .WithStoreIdentity(identity ?? throw new InvalidOperationException(
+                                                                                     "The test database has no identity."),
+                                                                    now)
+                                                 .WithBatchSwitched(SessionStoreMigrationBatch.OrganizationState,
+                                                                    "org-fingerprint", now)
+                                                 .WithBatchSwitched(SessionStoreMigrationBatch.ProjectCatalog,
+                                                                    "projects-fingerprint", now)
+                                                 .WithBatchSwitched(SessionStoreMigrationBatch.SessionPlacement,
+                                                                    "placement-fingerprint", now);
+        await SessionStoreMigration.WriteMarkerAsync(storeDirectory, marker, CancellationToken.None);
     }
 
     /// <summary>

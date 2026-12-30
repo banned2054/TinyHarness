@@ -97,12 +97,6 @@ public enum SessionStoreCleanupArea
     PinState,
 
     /// <summary>
-    ///     <para>SQLite 列表索引。</para>
-    ///     <para>The SQLite list index.</para>
-    /// </summary>
-    SessionIndex,
-
-    /// <summary>
     ///     <para>桌面侧栏偏好中的旧顺序与旧置顶引用。</para>
     ///     <para>Legacy order and pin references in desktop preferences.</para>
     /// </summary>
@@ -546,15 +540,8 @@ public sealed class SessionStoreOperations
     }
 
     /// <summary>
-    ///     <para>
-    ///         在串行门内校验受保护目录、保存归档状态并尽力同步索引投影；索引缺失或不可用时不创建库文件，
-    ///         同步失败只记诊断，不回滚已保存的归档权威。
-    ///     </para>
-    ///     <para>
-    ///         Under the serial gate, validates the protected directory, saves archive state, and syncs the index
-    ///         projection best-effort; a missing or unusable index is skipped without creating a database file, and
-    ///         sync failures stay diagnostic without rolling the authoritative save back.
-    ///     </para>
+    ///     <para>在串行门内校验受保护目录并保存归档状态。</para>
+    ///     <para>Under the serial gate, validates the protected directory and saves archive state.</para>
     /// </summary>
     /// <param name="storeDirectory">
     ///     <para>发起保存的会话存储目录。</para>
@@ -576,8 +563,8 @@ public sealed class SessionStoreOperations
     ///     <para>The requested archive state.</para>
     /// </param>
     /// <param name="cancellationToken">
-    ///     <para>取消解析、锁等待、归档保存与索引同步。</para>
-    ///     <para>Cancels resolution, gate waits, the archive save, and index syncing.</para>
+    ///     <para>取消解析、锁等待与归档保存。</para>
+    ///     <para>Cancels resolution, gate waits, and the archive save.</para>
     /// </param>
     /// <returns>
     ///     <para>保存后的归档快照。</para>
@@ -606,30 +593,6 @@ public sealed class SessionStoreOperations
             var archives = await SessionStoreArchiveStore.SetArchivedAsync(storeDirectory, sessionId, isArchived,
                                                                            cancellationToken);
             UpdateArchiveState(storeDirectory, archives);
-
-            // 权威归档状态已保存；索引投影尽力同步，失败不回滚归档保存，由后台对账从归档来源追平。
-            // The authoritative archive state is saved; the index projection syncs best-effort — a failure never
-            // rolls the save back, and background reconciliation catches up from the archive source.
-            try
-            {
-                var index        = new SessionIndexStore(storeDirectory);
-                // 索引缺失或不可用时不同步也不创建库文件：归档权威已保存，投影缺口留给后台对账追平。
-                // A missing or unusable index skips the sync without creating a database file: the authoritative
-                // archive state is saved, and background reconciliation closes the projection gap.
-                var availability = await index.GetAvailabilityAsync(cancellationToken).ConfigureAwait(false);
-                if (availability.Status == SessionIndexAvailabilityStatus.Available)
-                    await index.SyncArchiveProjectionAsync(new HashSet<string>(archives.ArchivedSessionIds,
-                                                                               StringComparer.Ordinal),
-                                                           cancellationToken)
-                               .ConfigureAwait(false);
-            }
-            catch (Exception indexException) when (indexException is SessionIndexException or IOException or
-                                                                     UnauthorizedAccessException)
-            {
-                Trace.TraceError("Session index archive projection for '{0}' failed to sync: {1}",
-                                 storeDirectory, indexException.Message);
-            }
-
             return archives;
         }
         finally
@@ -712,38 +675,11 @@ public sealed class SessionStoreOperations
                                                   CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(gateway);
-        if (await SessionStoreAuthority.IsMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false))
-            return await DeleteMigratedProjectAsync(storeDirectory, projectId, projectRevision, gateway,
-                                                    cancellationToken).ConfigureAwait(false);
-
-        var catalogPath = ProjectStore.FilePath(storeDirectory);
-        var deleting = await ProjectStore.BeginDeletionAsync(catalogPath, projectId, projectRevision,
-                                                             cancellationToken : cancellationToken);
-        await gateway.DeletionMarkedAsync(deleting, cancellationToken);
-        await gateway.UnbindDraftPagesAsync(storeDirectory, projectId, cancellationToken);
-        await gateway.UnbindOpenRuntimeSessionsAsync(storeDirectory, projectId, cancellationToken);
-
-        // 解绑放工作线程：日志扫描与追加不占用调用方上下文，与既有调度语义一致。
-        var result =
-            await Task.Run(() => SessionProjectUnbinder.UnassignAsync(storeDirectory, projectId, cancellationToken),
-                           cancellationToken);
-        await gateway.UnassignmentAppliedAsync(result, cancellationToken);
-
-        // 完整性由 Core 把关：应用行投影后仍有占用或失败时中止，删除标记、置顶与日志归属保留供重试。
-        if (!result.IsComplete)
-            throw new SessionProjectUnassignmentIncompleteException(result);
-
-        await ClearProjectPinStateAsync(storeDirectory, projectId, cancellationToken);
-
-        // 迁移完成后项目组织状态在业务库：置顶与手动顺序由 Core 直接清理，折叠分组键由宿主钩子按界面命名清理。
-        if (await SessionStoreAuthority.IsMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false))
-            await SessionStoreOrganizationStore
-                 .RemoveProjectReferencesAsync(storeDirectory, projectId, cancellationToken).ConfigureAwait(false);
-
-        await gateway.PrepareCompletionAsync(storeDirectory, projectId, cancellationToken);
-        await ProjectStore.CompleteDeletionAsync(catalogPath, projectId, deleting.Revision, cancellationToken);
-        await gateway.CompletedAsync(deleting, cancellationToken);
-        return deleting;
+        // 任何删除副作用之前拒绝未迁移或受阻状态，避免只写标记后无法解绑。
+        // Refuse unmigrated or blocked stores before any deletion side effect avoids a marker without unassignment.
+        await SessionStoreAuthority.RequireMigratedAsync(storeDirectory, cancellationToken).ConfigureAwait(false);
+        return await DeleteMigratedProjectAsync(storeDirectory, projectId, projectRevision, gateway,
+                                                cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -887,8 +823,8 @@ public sealed class SessionStoreOperations
         await SessionStoreDeletion.TryDeleteResolvedAsync(directory, sessionId, cancellationToken)
                                   .ConfigureAwait(false);
         var issues = await CleanupDeletedSessionProjectionsAsync(directory, sessionId).ConfigureAwait(false);
-        // 清理未完成时保留待收尾：置顶、归属、顺序或索引任一项暂时失败都会让墓碑退出恢复扫描，残留便再无补做路径。
-        // Keep the tombstone pending while any cleanup is unfinished: a temporary archive, placement, order, or index
+        // 清理未完成时保留待收尾：置顶、归属或顺序任一项暂时失败都会让墓碑退出恢复扫描，残留便再无补做路径。
+        // Keep the tombstone pending while any cleanup is unfinished: a temporary archive, placement, or order
         // failure would otherwise move it out of the recovery scan and leave the leftovers without a retry path.
         if (issues.Count == 0)
             await SessionStoreTombstoneStore.MarkDeletedAsync(directory, sessionId, cancellationToken)
@@ -1016,21 +952,19 @@ public sealed class SessionStoreOperations
     }
 
     /// <summary>
-    ///     <para>清理已删除日志的归档、置顶与索引投影；单项失败记入结果继续其余清理，不抛出。</para>
+    ///     <para>清理已删除日志的归档与置顶投影；单项失败记入结果继续其余清理，不抛出。</para>
     ///     <para>
-    ///         Clears archive, pin, and index projections of a deleted log; a failed item is recorded and the rest
-    ///         continue without throwing.
+    ///         Clears archive and pin projections of a deleted log; a failed item is recorded and the rest continue
+    ///         without throwing.
     ///     </para>
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         清理不接收取消令牌：删除已成功后清理必须完成，即使窗口正在关闭；置顶与归档清理共享串行门，
-    ///         索引清理按可用性尽力执行，缺失或不可用的索引不创建库文件。
+    ///         清理不接收取消令牌：删除已成功后清理必须完成，即使窗口正在关闭；置顶与归档清理共享串行门。
     ///     </para>
     ///     <para>
     ///         Cleanup takes no cancellation token: it must complete once deletion succeeded, even while the window
-    ///         is closing. Pin and archive cleanup share the serial gate, and index cleanup runs best-effort by
-    ///         availability without creating a database file for a missing or unusable index.
+    ///         is closing. Pin and archive cleanup share the serial gate.
     ///     </para>
     /// </remarks>
     public async Task<IReadOnlyList<SessionStoreCleanupIssue>> CleanupDeletedSessionProjectionsAsync(
@@ -1067,20 +1001,6 @@ public sealed class SessionStoreOperations
         finally
         {
             MutationGate.Release();
-        }
-
-        try
-        {
-            var index        = new SessionIndexStore(storeDirectory);
-            var availability = await index.GetAvailabilityAsync(CancellationToken.None);
-            if (availability.Status == SessionIndexAvailabilityStatus.Available)
-                await index.RemoveAsync(sessionId, CancellationToken.None);
-        }
-        catch (Exception exception) when (exception is SessionIndexException or IOException or
-                                                       UnauthorizedAccessException)
-        {
-            issues.Add(new SessionStoreCleanupIssue(SessionStoreCleanupArea.SessionIndex, exception.Message));
-            Trace.TraceError("Session index cleanup for '{0}' failed: {1}", storeDirectory, exception.Message);
         }
 
         // 迁移完成后归属与手工会话顺序在业务库：删除日志时一并清理归属行与顺序引用，避免已删会话复活。

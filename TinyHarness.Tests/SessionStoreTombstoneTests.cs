@@ -93,7 +93,6 @@ public class SessionStoreTombstoneTests
         var project = await SessionStoreProjectCatalogStore.GetOrCreateAsync(store, workspace, null,
                                                                              CancellationToken.None);
         var sessionId = await CommitSessionAsync(store, workspace, project.Id);
-        await BuildIndexAsync(store);
         var operations = new SessionStoreOperations();
         await operations.SetSessionPinnedAsync(store, sessionId, true, CancellationToken.None);
         await SessionStoreArchiveStore.SetArchivedAsync(store, sessionId, true, CancellationToken.None);
@@ -108,8 +107,6 @@ public class SessionStoreTombstoneTests
                     Is.True, "删除完成后墓碑必须保留。");
         Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None), Is.Empty,
                     "删除完成后不应留下待收尾墓碑。");
-        var index = new SessionIndexStore(store);
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null, "索引行必须被清理。");
         Assert.That((await SessionStorePlacementStore.GetAsync(store, sessionId, CancellationToken.None)).State,
                     Is.EqualTo(SessionProjectAssignmentState.PendingInitialization),
                     "归属行必须随删除移除。");
@@ -331,81 +328,78 @@ public class SessionStoreTombstoneTests
     }
 
     [Test]
-    public async Task Delete_WhenProjectionCleanupFails_LeavesTombstonePendingForRetry()
+    public async Task Delete_WhenWriterHeld_LeavesTombstonePendingAndRetryPreventsResurrection()
     {
         using var temp      = new TestTempDir();
         var       workspace = temp.CreateDirectory("workspace");
         var       store     = temp.CreateDirectory("sessions");
         await CreateMigratedStoreAsync(store);
-        var sessionId = await CommitSessionAsync(store, workspace);
-        await BuildIndexAsync(store);
+        var projectId = (await SessionStoreProjectCatalogStore.GetOrCreateAsync(store, workspace, null,
+                                                                               CancellationToken.None)).Id;
+        var sessionId = await CommitSessionAsync(store, workspace, projectId);
+        var logPath   = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
         var operations = new SessionStoreOperations();
 
-        List<SessionStoreCleanupIssue> issues;
-        // 独立连接持索引写事务：迁移后归档与置顶清理走业务库，索引仍是唯一可稳定注入失败的投影清理项。
-        // A separate connection holds an index write transaction: after migration the archive and pin cleanup go to
-        // the business database, leaving the index as the only projection cleanup that can be failed on purpose.
-        await using (var connection = OpenRawIndexConnection(store))
+        using (await SessionStoreWriter.OpenExistingAsync(store, sessionId, null, CancellationToken.None))
         {
-            await connection.OpenAsync(CancellationToken.None);
-            await using var writeTransaction = await connection.BeginTransactionAsync(CancellationToken.None);
-            issues = (await operations.DeleteSessionPermanentlyAsync(store, workspace, sessionId,
-                                                                     CancellationToken.None)).ToList();
-        }
+            await TestAssert.ThrowsAsync<SessionStoreException>(() =>
+                operations.DeleteSessionPermanentlyAsync(store, workspace, sessionId, CancellationToken.None));
+            Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None),
+                        Has.Count.EqualTo(1), "清理受阻时墓碑必须保持待收尾，否则残留投影再也无法补做。");
 
-        Assert.That(issues.Select(issue => issue.Area), Is.EqualTo(new[] { SessionStoreCleanupArea.SessionIndex }));
-        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
-        var index = new SessionIndexStore(store);
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Not.Null,
-                    "前置：索引清理确实失败并留下残留行。");
-        Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None),
-                    Has.Count.EqualTo(1), "清理未完成时墓碑必须保持待收尾，否则残留投影再也无法补做。");
+            var blocked = await operations.RecoverPendingSessionDeletionsAsync(store, CancellationToken.None);
+            Assert.That(blocked.Select(issue => issue.Area), Does.Contain(SessionStoreCleanupArea.SessionDeletion));
+            Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None),
+                        Has.Count.EqualTo(1), "恢复入口清理失败时同样不得把墓碑置为已删除。");
+        }
 
         var recovered = await operations.RecoverPendingSessionDeletionsAsync(store, CancellationToken.None);
 
         Assert.That(recovered, Is.Empty);
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null, "续作必须补齐残留索引行。");
+        Assert.That(File.Exists(logPath), Is.False);
         Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None), Is.Empty,
                     "续作成功后墓碑必须转为已删除。");
+        Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, sessionId, CancellationToken.None),
+                    Is.True, "已删除墓碑必须保留以防会话复活。");
+        Assert.That((await SessionStorePlacementStore.GetAsync(store, sessionId, CancellationToken.None)).State,
+                    Is.EqualTo(SessionProjectAssignmentState.PendingInitialization),
+                    "续作必须补齐归属清理，避免已删除会话复活。");
     }
 
     [Test]
-    public async Task Recovery_WhenProjectionCleanupStillFails_KeepsTombstonePending()
+    public async Task Recovery_WhenWriterStillHeld_KeepsTombstonePendingUntilRetry()
     {
         using var temp      = new TestTempDir();
         var       workspace = temp.CreateDirectory("workspace");
         var       store     = temp.CreateDirectory("sessions");
         await CreateMigratedStoreAsync(store);
         var sessionId = await CommitSessionAsync(store, workspace);
-        await BuildIndexAsync(store);
         var operations = new SessionStoreOperations();
-        // 直接构造中断现场：墓碑已提交、日志仍在，索引行也还在。
+        // 直接构造中断现场：墓碑已提交、日志锁仍被占用。墓碑提交后 OpenExistingAsync 会被拒绝，故直接持有 writer 排他锁文件。
         await SessionStoreTombstoneStore.MarkPendingAsync(store, sessionId, CancellationToken.None);
 
-        List<SessionStoreCleanupIssue> issues;
-        await using (var connection = OpenRawIndexConnection(store))
+        List<SessionStoreCleanupIssue> failed;
+        var lockPath = Path.Combine(store, sessionId + ".lock");
+        using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
-            await connection.OpenAsync(CancellationToken.None);
-            await using var writeTransaction = await connection.BeginTransactionAsync(CancellationToken.None);
-            issues = (await operations.RecoverPendingSessionDeletionsAsync(store, CancellationToken.None)).ToList();
+            failed = (await operations.RecoverPendingSessionDeletionsAsync(store, CancellationToken.None)).ToList();
+            Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.True,
+                        "日志锁仍被占用时不得删除日志。");
         }
 
-        Assert.That(issues.Select(issue => issue.Area), Is.EqualTo(new[] { SessionStoreCleanupArea.SessionIndex }));
+        Assert.That(failed.Select(issue => issue.Area), Does.Contain(SessionStoreCleanupArea.SessionDeletion));
         Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None),
                     Has.Count.EqualTo(1), "恢复入口清理失败时同样不得把墓碑置为已删除。");
-    }
 
-    /// <summary>
-    ///     <para>打开索引库的原始连接，用于从外部持有写事务并稳定制造清理失败。</para>
-    ///     <para>Opens a raw index connection so a write transaction can be held externally to fail cleanup deterministically.</para>
-    /// </summary>
-    private static SqliteConnection OpenRawIndexConnection(string store)
-    {
-        var builder = new SqliteConnectionStringBuilder
-        {
-            DataSource = SessionIndexStore.PathFor(store), Mode = SqliteOpenMode.ReadWrite, Pooling = false
-        };
-        return new SqliteConnection(builder.ToString());
+        var retry = await operations.RecoverPendingSessionDeletionsAsync(store, CancellationToken.None);
+
+        Assert.That(retry, Is.Empty);
+        Assert.That(await SessionStoreTombstoneStore.ListPendingAsync(store, CancellationToken.None), Is.Empty);
+        Assert.That(File.Exists(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix)), Is.False);
+        Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, sessionId, CancellationToken.None),
+                    Is.True, "重试完成后保留已删除墓碑以防会话复活。");
+        Assert.That(await SessionStoreReader.ListAsync(store, CancellationToken.None), Is.Empty,
+                    "已完成删除的会话不得重新出现在列表中。");
     }
 
     [Test]
