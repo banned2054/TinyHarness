@@ -1057,16 +1057,13 @@ public class SessionStoreBusinessAuthorityTests
         Assert.That((await SessionStoreAuthority.ResolveAsync(store.Root, CancellationToken.None)).Mode,
                     Is.EqualTo(SessionStoreMode.Blocked));
 
-        // 公开入口：严格恢复、单条读取、列表与降级扫描都不得回退日志推导的归属。
+        // 公开入口：严格恢复、单条读取与列表都不得回退日志推导的归属。
         var readError = await TestAssert.ThrowsAsync<SessionStoreMigrationException>(
             () => SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None));
         Assert.That(readError.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
         var listError = await TestAssert.ThrowsAsync<SessionStoreMigrationException>(
             () => SessionStoreReader.ListAsync(store.Root, CancellationToken.None));
         Assert.That(listError.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
-        var scanError = await TestAssert.ThrowsAsync<SessionStoreMigrationException>(
-            () => new SessionListProjection(store.Root).ScanSummariesAsync(CancellationToken.None));
-        Assert.That(scanError.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
 
         // 导入器入口：只读日志自身的严格投影，不解析迁移权威。
         var raw = await SessionStoreReader.ReadLogProjectionAsync(store.Root, sessionId, CancellationToken.None);

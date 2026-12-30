@@ -86,19 +86,18 @@ public class DeletionTests
         var targetAtt = Attach(Store);
         var otherAtt = Attach(OtherSession);
 
-        // 构造派生 session-index.db 残留行用于验证删除清理。
-        var indexStore = new SessionIndexStore(root);
-        await indexStore.InitializeAsync(default);
+        // 测试侧最小 SQLite 构造旧 session-index.db 残留行；生产仅按 lower(id) 删除，不依赖完整旧索引 schema。
         using (var idxDb = new SqliteConnection(new SqliteConnectionStringBuilder
         {
-            DataSource = indexStore.DatabasePath, Pooling = false
+            DataSource = Path.Combine(root, SessionStorePaths.LegacyIndexDatabaseFileName), Pooling = false
         }.ToString()))
         {
             idxDb.Open();
             using var cmd = idxDb.CreateCommand();
             cmd.CommandText = $"""
-                INSERT INTO session_summary VALUES ('{Store}','{root.Replace("'", "''")}','{ProjectId}',1,'target',1,1,1,1,NULL,1,1,1,NULL,0,NULL,0);
-                INSERT INTO session_summary VALUES ('{OtherSession}','{root.Replace("'", "''")}','{ProjectId}',1,'other',1,1,1,1,NULL,1,1,1,NULL,0,NULL,0);
+                CREATE TABLE session_summary (id TEXT PRIMARY KEY, title TEXT);
+                INSERT INTO session_summary (id, title) VALUES ('{Store}','target');
+                INSERT INTO session_summary (id, title) VALUES ('{OtherSession}','other');
                 """;
             cmd.ExecuteNonQuery();
         }
@@ -107,11 +106,11 @@ public class DeletionTests
         return (targetAtt, otherAtt);
     }
 
-    private static long CountSessionIndexRows(string root, string sessionId)
+    private static long CountLegacySummaryRows(string root, string sessionId)
     {
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder
         {
-            DataSource = Path.Combine(root, SessionIndexStore.DatabaseFileName), Pooling = false
+            DataSource = Path.Combine(root, SessionStorePaths.LegacyIndexDatabaseFileName), Pooling = false
         }.ToString());
         db.Open();
         using var cmd = db.CreateCommand();
@@ -174,9 +173,9 @@ public class DeletionTests
 
         // 附件与派生 session-index.db 残留均已清零，另一会话毫发无损。
         Assert.That(File.Exists(targetAtt), Is.False);
-        Assert.That(CountSessionIndexRows(dir.Root, Store), Is.Zero);
+        Assert.That(CountLegacySummaryRows(dir.Root, Store), Is.Zero);
         Assert.That(File.Exists(otherAtt), Is.True);
-        Assert.That(CountSessionIndexRows(dir.Root, OtherSession), Is.EqualTo(1));
+        Assert.That(CountLegacySummaryRows(dir.Root, OtherSession), Is.EqualTo(1));
         Assert.That(Sql(dir.Root, $"SELECT COUNT(*) FROM session WHERE session_id='{OtherSession}'"), Is.EqualTo(1));
 
         // 重复删除保持幂等。

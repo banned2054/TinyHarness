@@ -672,7 +672,7 @@ public sealed class R2DConcurrencyAndWalTests
     }
 
     [Test]
-    public async Task ListCacheDecision_V3KeysetListVsIndependentSessionIndexDb_MeasuresCost()
+    public async Task ListKeyset_V3KeysetPaginationAndPlan_MeasuresWarmCost()
     {
         using var ws = new R2DIsolatedRoot();
         var storeDir = Path.Combine(ws.Root, "list-store");
@@ -738,45 +738,5 @@ public sealed class R2DConcurrencyAndWalTests
 
             TestContext.Out.WriteLine($"v3 ListSessions warm page1: {SampleStats.From(page1Lat).FormatMs()}, page2: {SampleStats.From(page2Lat).FormatMs()}");
         }
-
-        // 独立可重建列表缓存 session-index.db：写入维护成本与查询成本。
-        var index = new SessionIndexStore(storeDir);
-        await index.InitializeAsync(CancellationToken.None);
-        var writeLat = new List<double>();
-        var now = DateTimeOffset.UtcNow;
-        for (var i = 0; i < 200; i++)
-        {
-            var summary = new SessionSummary
-            {
-                Id = i.ToString("D32"),
-                WorkspaceRoot = @"C:\work",
-                ProjectAssignmentState = SessionProjectAssignmentState.NoProject,
-                Title = $"Session {i}",
-                CreatedUtc = now,
-                UpdatedUtc = now,
-                LastActivityUtc = now.AddMilliseconds(i / 4),
-                TurnCount = 1,
-                CommitSequence = 1,
-                IndexedBytes = 100
-            };
-            var t0 = Stopwatch.GetTimestamp();
-            await index.TryAdvanceFromCommitAsync(summary, 100, now, CancellationToken.None);
-            writeLat.Add(Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
-        }
-
-        var indexQueryLat = new List<double>();
-        for (var i = 0; i < 30; i++)
-        {
-            var t0 = Stopwatch.GetTimestamp();
-            var rows = await index.ListSummariesAsync(new SessionSummaryQuery { Limit = 50, Archived = false }, CancellationToken.None);
-            indexQueryLat.Add(Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
-            Assert.That(rows.Count, Is.EqualTo(50));
-        }
-
-        var space = StoreSpaceUsage.Measure(storeDir);
-        TestContext.Out.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"List cache comparison: session-index upsert avg/median={writeLat.Average():F3}/{SampleStats.From(writeLat).Median:F3} ms, " +
-            $"session-index warm query={SampleStats.From(indexQueryLat).FormatMs()}, " +
-            $"session-index.db bytes={space.ListIndexDbBytes}, wal={space.ListIndexWalBytes}, v3 main db already includes session rows and keyset index (no extra DB)."));
     }
 }

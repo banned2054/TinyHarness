@@ -13,12 +13,12 @@ namespace TinyHarness.Tests;
 /// <summary>
 ///     <para>
 ///         S5 删除墓碑测试：迁移后的会话删除先落墓碑再删日志与投影、日志被占用时保持待收尾并由恢复入口续作、
-///         读取与列表拒绝已删除会话、对账不复活残留日志，以及项目删除在单个事务内解绑并清理组织引用。
+///         读取与列表拒绝已删除会话且不复活残留日志，以及项目删除在单个事务内解绑并清理组织引用。
 ///     </para>
 ///     <para>
 ///         S5 tombstone tests: a post-migration session deletion records the tombstone before removing the log and
 ///         projections, a held log stays pending for the recovery entry, reads and listing refuse deleted sessions,
-///         reconciliation never resurrects a leftover log, and project deletion unassigns plus clears organization
+///         leftover logs never reappear in listings, and project deletion unassigns plus clears organization
 ///         references inside one transaction.
 ///     </para>
 /// </summary>
@@ -73,13 +73,6 @@ public class SessionStoreTombstoneTests
         using var writer = new SessionStoreWriter(storeDirectory, session.Id);
         await writer.CommitAsync(session, context, CancellationToken.None);
         return session.Id;
-    }
-
-    private static async Task BuildIndexAsync(string storeDirectory)
-    {
-        var index = new SessionIndexStore(storeDirectory);
-        await index.InitializeAsync(CancellationToken.None);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
     }
 
     [Test]
@@ -219,9 +212,8 @@ public class SessionStoreTombstoneTests
         foreach (var id in new[] { sessionId, adjacentId })
         {
             using var writer = await SessionStoreWriter.OpenExistingAsync(store, id, null, token);
-            foreach (var image in images) await writer.SaveImagesAsync(image, token);
+            foreach (var image in images)             await writer.SaveImagesAsync(image, token);
         }
-        await BuildIndexAsync(store);
 
         var log = Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix);
         var originals = OriginalPaths(sessionId);
@@ -255,7 +247,7 @@ public class SessionStoreTombstoneTests
             {
                 using var reused = new SessionStoreWriter(store, sessionId);
             });
-            var summaries = await new SessionListProjection(store).ListSummariesAsync(new SessionSummaryQuery(), token);
+            var summaries = await SessionStoreReader.ListAsync(store, token);
             Assert.That(summaries.Select(item => item.Id), Is.EqualTo(new[] { adjacentId }));
             Assert.That(await operations.RecoverPendingSessionDeletionsAsync(store, token), Has.Count.EqualTo(1));
             Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.True);
@@ -285,7 +277,6 @@ public class SessionStoreTombstoneTests
         var       store     = temp.CreateDirectory("sessions");
         await CreateMigratedStoreAsync(store);
         var sessionId = await CommitSessionAsync(store, workspace);
-        await BuildIndexAsync(store);
 
         // 模拟"墓碑已提交、日志尚未删除"的崩溃窗口：日志仍在，但会话必须视为已删除。
         await SessionStoreTombstoneStore.MarkPendingAsync(store, sessionId, CancellationToken.None);
@@ -295,36 +286,6 @@ public class SessionStoreTombstoneTests
         Assert.That(readError.Message, Does.Contain("deleted"));
         Assert.That(await SessionStoreReader.ListAsync(store, CancellationToken.None), Is.Empty,
                     "日志仍在也不能出现在列表里。");
-        Assert.That(await new SessionListProjection(store).ScanSummariesAsync(CancellationToken.None), Is.Empty);
-        Assert.That(await new SessionListProjection(store).ListSummariesAsync(new SessionSummaryQuery(),
-                                                                              CancellationToken.None), Is.Empty,
-                    "索引分页路径同样必须过滤墓碑会话。");
-    }
-
-    [Test]
-    public async Task Reconciliation_RemovesTombstonedRowWhoseLogIsAlreadyGone()
-    {
-        using var temp      = new TestTempDir();
-        var       workspace = temp.CreateDirectory("workspace");
-        var       store     = temp.CreateDirectory("sessions");
-        await CreateMigratedStoreAsync(store);
-        var sessionId = await CommitSessionAsync(store, workspace);
-        await BuildIndexAsync(store);
-        var index = new SessionIndexStore(store);
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Not.Null);
-
-        // "日志已删除、索引清理尚未成功"的中断窗口：日志不在了，索引行与墓碑都还在。
-        // 残留行不属于来源集合，只有孤儿清理能处理它；按墓碑整体排除会让它永久留在索引里。
-        // The interrupted window after the log is deleted but before the index cleanup succeeded: the log is gone
-        // while both the index row and the tombstone remain. The leftover row is not a source, so only the orphan
-        // pass can remove it; excluding the whole tombstone set would keep it in the index forever.
-        await SessionStoreTombstoneStore.MarkPendingAsync(store, sessionId, CancellationToken.None);
-        File.Delete(Path.Combine(store, sessionId + SessionStoreWriter.LogFileSuffix));
-
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
-
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null,
-                    "日志已消失的墓碑索引行必须由对账清理。");
     }
 
     [Test]
@@ -425,29 +386,6 @@ public class SessionStoreTombstoneTests
                     "宿主必须收到实际解绑的会话 ID，才能更新没有打开 runtime 的现存行。");
         Assert.That(gateway.UnassignmentAppliedComplete, Is.True,
                     "解绑已在事务内完成，交给宿主的解绑结果必须按完整报告。");
-    }
-
-    [Test]
-    public async Task Reconciliation_RemovesAndNeverRewritesTombstonedRow()
-    {
-        using var temp      = new TestTempDir();
-        var       workspace = temp.CreateDirectory("workspace");
-        var       store     = temp.CreateDirectory("sessions");
-        await CreateMigratedStoreAsync(store);
-        var sessionId = await CommitSessionAsync(store, workspace);
-        await BuildIndexAsync(store);
-        var index = new SessionIndexStore(store);
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Not.Null);
-
-        await SessionStoreTombstoneStore.MarkPendingAsync(store, sessionId, CancellationToken.None);
-
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null,
-                    "对账必须移除墓碑会话的残留索引行。");
-
-        // 再跑一轮也不能把仍在磁盘上的日志重新投影回索引。
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
-        Assert.That(await index.GetRowAsync(sessionId, CancellationToken.None), Is.Null);
     }
 
     [Test]

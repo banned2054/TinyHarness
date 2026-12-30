@@ -458,7 +458,7 @@ public class SessionStoreBackupTests
             await fixture.MigrateAsync();
             await SessionStoreBackup.CreateAsync(fixture.StoreDirectory, fixture.BackupDirectory,
                                                  CancellationToken.None);
-            var indexPath = Path.Combine(fixture.StoreDirectory, SessionIndexStore.DatabaseFileName);
+            var indexPath = Path.Combine(fixture.StoreDirectory, SessionStorePaths.LegacyIndexDatabaseFileName);
             foreach (var path in new[] { indexPath, indexPath + "-wal", indexPath + "-shm" })
                 await File.WriteAllTextAsync(path, "derived index artifact");
             var businessBytesBefore = await File.ReadAllBytesAsync(SessionStoreDatabase.PathFor(fixture.StoreDirectory));
@@ -469,7 +469,7 @@ public class SessionStoreBackupTests
 
             Assert.Multiple(() =>
             {
-                Assert.That(File.Exists(indexPath), Is.False, "索引库必须被删除以便对账重建。");
+                Assert.That(File.Exists(indexPath), Is.False, "恢复必须清理旧索引残留文件。");
                 Assert.That(File.Exists(indexPath + "-wal"), Is.False);
                 Assert.That(File.Exists(indexPath + "-shm"), Is.False);
                 foreach (var path in legacyBytes.Keys)

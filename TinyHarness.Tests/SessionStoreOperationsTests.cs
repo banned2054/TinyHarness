@@ -287,10 +287,9 @@ public class SessionStoreOperationsTests
     }
 
     /// <summary>
-    ///     <para>索引缺失时跳过投影同步且不创建库文件，归档权威保存不受影响。</para>
+    ///     <para>归档保存不创建独立索引文件，归档权威保存不受影响。</para>
     ///     <para>
-    ///         A missing index skips the projection sync without creating a database file, leaving the
-    ///         authoritative archive save untouched.
+    ///         Archiving never creates a standalone index file, leaving the authoritative archive save untouched.
     ///     </para>
     /// </summary>
     [Test]
@@ -304,16 +303,16 @@ public class SessionStoreOperationsTests
         var archives = await ops.SetSessionArchivedAsync(store, Resolve(store), sessionId, true,
                                                          CancellationToken.None);
         Assert.That(archives.ArchivedSessionIds, Does.Contain(sessionId));
-        Assert.That(SessionIndexStore.Exists(store), Is.False, "缺失索引不得被归档同步创建。");
+        Assert.That(File.Exists(Path.Combine(store, SessionStorePaths.LegacyIndexDatabaseFileName)), Is.False,
+                    "归档不得创建独立索引文件。");
         Assert.That((await SessionStoreArchiveStore.LoadAsync(store, CancellationToken.None)).ArchivedSessionIds,
                     Does.Contain(sessionId));
     }
 
     /// <summary>
-    ///     <para>索引不可用时跳过同步不回滚归档保存；损坏库文件保持原样，不抛出阻断。</para>
+    ///     <para>目录中已有损坏旧索引时归档保存不回滚；损坏库文件保持原样，不抛出阻断。</para>
     ///     <para>
-    ///         An unusable index skips the sync without rolling the archive save back; the damaged database
-    ///         file stays as is and nothing blocks the caller.
+    ///         Archiving neither rolls back nor touches an existing damaged legacy index file.
     ///     </para>
     /// </summary>
     [Test]
@@ -323,9 +322,7 @@ public class SessionStoreOperationsTests
         var       store     = dir.CreateDirectory("sessions");
         var       ops       = new SessionStoreOperations();
         var       sessionId = await SeedSessionAsync(store);
-        var       index     = new SessionIndexStore(store);
-        await new SessionIndexReconciler(index).ReconcileAsync(CancellationToken.None);
-        var databasePath = SessionIndexStore.PathFor(store);
+        var       databasePath = Path.Combine(store, SessionStorePaths.LegacyIndexDatabaseFileName);
         await File.WriteAllTextAsync(databasePath, "corrupted database bytes", CancellationToken.None);
 
         var archives = await ops.SetSessionArchivedAsync(store, Resolve(store), sessionId, true,
@@ -404,7 +401,6 @@ public class SessionStoreOperationsTests
         var       workspace = dir.CreateDirectory("workspace");
         var       ops       = new SessionStoreOperations();
         var       sessionId = await SeedSessionAsync(store);
-        await new SessionIndexReconciler(new SessionIndexStore(store)).ReconcileAsync(CancellationToken.None);
         await SessionStoreArchiveStore.SetArchivedAsync(store, sessionId, true, CancellationToken.None);
 
         using var writer = await SessionStoreWriter.OpenExistingAsync(store, sessionId, null,

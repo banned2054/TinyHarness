@@ -192,58 +192,6 @@ public sealed class SessionTitleTests
         Assert.That(history.Count(item => item.Kind == SessionHistoryKind.User), Is.EqualTo(2));
     }
 
-    // 旧独立索引重建与更新失败状态只能在旧日志上验证。
-    [Test]
-    public async Task PendingAndGeneratedNamesSurviveRestoreAndIndexRebuildWithoutChangingActivity()
-    {
-        using var directory = new TestTempDir();
-        var       client    = new FakeChatClient();
-        client.Enqueue(FakeChatClient.Text("answer"));
-        client.Enqueue(FakeChatClient.Text("next answer"));
-        var index   = new SessionIndexStore(directory.Root);
-        var updater = new SessionIndexUpdater(index);
-        using var host = new ChatSessionHost(Path.GetTempPath(),
-                                             new SessionModelIdentity("offline", "https://offline.invalid/v1",
-                                                                      ChatApiKind.ChatCompletions),
-                                             new AgentOptions
-                                             {
-                                                 Model = "offline", MaxAgentSteps = 2, DefaultToolTimeoutSeconds = 10
-                                             },
-                                             client, new ToolRegistry([]), "title test",
-                                             sessionWriterFactory : id => new SessionStoreWriter(directory.Root, id,
-                                                 batchCommitted : updater.HandleBatchCommittedAsync));
-        await host.SubmitTurnAsync("第一条输入\n其他内容", default);
-        var before = (await SessionStoreReader.ReadAsync(directory.Root, host.Session.Id, default))!;
-        Assert.That(before.Title.Pending, Is.True);
-        Assert.That(await host.PrepareTitleGenerationAsync(default), Is.True);
-        var pending = (await SessionStoreReader.ReadAsync(directory.Root, host.Session.Id, default))!;
-        Assert.That(pending.Title.Pending, Is.True);
-        Assert.That(pending.LastActivityUtc, Is.EqualTo(before.LastActivityUtc));
-        Assert.That((await SessionSummaryBuilder.BuildAsync(directory.Root, host.Session.Id, default))!.Summary.Title,
-                    Is.EqualTo("第一条输入"));
-        Assert.That(SessionResume.Restore(pending, Path.GetTempPath(), "title test").Session.Title.Pending, Is.True);
-
-        Assert.That(await host.TrySetGeneratedTitleAsync("生成的名称", default), Is.True);
-        Assert.That(await host.TrySetGeneratedTitleAsync("迟到的名称", default), Is.False);
-        var named = (await SessionStoreReader.ReadAsync(directory.Root, host.Session.Id, default))!;
-        Assert.That(named.Title.Name, Is.EqualTo("生成的名称"));
-        Assert.That(named.Title.Pending, Is.False);
-        Assert.That(named.LastActivityUtc, Is.EqualTo(before.LastActivityUtc));
-        Assert.That(SessionResume.Restore(named, Path.GetTempPath(), "title test").Session.Title.Name,
-                    Is.EqualTo("生成的名称"));
-        Assert.That((await index.GetRowAsync(host.Session.Id, default))!.Summary!.Title, Is.EqualTo("生成的名称"));
-        await host.SubmitTurnAsync("后续话题", default);
-        Assert.That(await host.PrepareTitleGenerationAsync(default), Is.False);
-        Assert.That((await index.GetRowAsync(host.Session.Id, default))!.Summary!.Title, Is.EqualTo("生成的名称"));
-        await index.RebuildSchemaAsync(default);
-        var rebuilt = await SessionSummaryBuilder.BuildAsync(directory.Root, host.Session.Id, default);
-        Assert.That(rebuilt!.Summary.Title, Is.EqualTo("生成的名称"));
-        Assert.That(updater.LastFailure, Is.Null);
-        var history =
-            await new SessionHistoryReader().ReadPageAsync(directory.Root, host.Session.Id, 200, null, default);
-        Assert.That(history.Items.Count(item => item.Kind == SessionHistoryKind.User), Is.EqualTo(2));
-    }
-
     [Test]
     public void TitleRecordRequiresAnExplicitValidState()
     {

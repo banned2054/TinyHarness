@@ -257,7 +257,7 @@ public class CutoverTests
         Assert.Throws<SessionContentStoreException>(() => SessionContentAccess.EnsureSessionIndexDisabled(access));
         var list = await SessionContentAccess.ListSessionsAsync(dir.Root, 10, default);
         Assert.That(list.Select(x => x.SessionId), Is.EqualTo([Store]));
-        Assert.That(File.Exists(Path.Combine(dir.Root, SessionIndexStore.DatabaseFileName)), Is.False);
+        Assert.That(File.Exists(Path.Combine(dir.Root, SessionStorePaths.LegacyIndexDatabaseFileName)), Is.False);
 
         // 3. G0 重建日志 / 图片 / 修改旧 JSON 均触发 S8：新库只读 + 报警 + 阻断写，不自动清理。
         var recreatedLog = Path.Combine(dir.Root, Store + SessionStoreWriter.LogFileSuffix);

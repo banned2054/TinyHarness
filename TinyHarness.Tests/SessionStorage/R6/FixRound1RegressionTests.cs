@@ -113,7 +113,7 @@ public sealed class FixRound1RegressionTests
         var sessionId = await CreateSessionAsync(runtime.Database, dir.Root, "target");
 
         // 放置损坏的 session-index.db 占位：生产删除严禁打开或修改它。
-        var indexPath = Path.Combine(dir.Root, SessionIndexStore.DatabaseFileName);
+        var indexPath = Path.Combine(dir.Root, SessionStorePaths.LegacyIndexDatabaseFileName);
         var sentinel = "not-a-sqlite-index-file"u8.ToArray();
         await File.WriteAllBytesAsync(indexPath, sentinel);
         var hashBefore = Convert.ToHexStringLower(SHA256.HashData(sentinel));
