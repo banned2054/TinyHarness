@@ -619,8 +619,7 @@ public sealed partial class SessionViewModel
         if (_runtime.Host.Session.Title.Name is { } name) Title = name;
         _workspaceRoot         = _runtime.Host.Session.WorkspaceRoot;
         StoreDirectory         = Path.GetDirectoryName(_runtime.Host.PersistencePath);
-        if (!UseLegacyCatalogForTests && !_factory.UseLegacyStoreForTests &&
-            IsolatedDatabase is null && _productionDatabase is null && StoreDirectory is { } openedStore)
+        if (IsolatedDatabase is null && _productionDatabase is null && StoreDirectory is { } openedStore)
         {
             var openedRuntime = await SessionStoreRuntime.OpenExistingAsync(
                 openedStore, _openingCancellation?.Token ?? CancellationToken.None);

@@ -127,15 +127,10 @@ public sealed record DesktopSessionRequest(
 /// </summary>
 public sealed partial class DesktopSessionFactory
 {
-    internal bool UseLegacyStoreForTests { get; init; }
-
     private readonly ICredentialStore                                            _credentials;
     private readonly Func<TinyHarnessConfig, string, IChatCompletionClient>?     _modelFactory;
     private readonly ConditionalWeakTable<ChatSessionHost, ResolvedNetworkRoute> _networkRoutes = new();
     private readonly ConcurrentDictionary<string, string>                        _secrets = new(StringComparer.Ordinal);
-
-    private readonly ConcurrentDictionary<string, SessionIndexUpdater> _sessionIndexUpdaters =
-        new(StringComparer.Ordinal);
 
     private readonly Func<TinyHarnessConfig, string, IChatCompletionClient>? _titleModelFactory;
 
@@ -554,50 +549,32 @@ public sealed partial class DesktopSessionFactory
             if (request.SessionId is { } sessionId)
             {
                 var normalizedId = sessionId.ToLowerInvariant();
-                PersistedSession snapshot;
-                SessionStoreRuntimeResult? runtime = null;
-                if (UseLegacyStoreForTests)
-                {
-                    var legacy = await SessionStoreWriter.OpenExistingAsync(directory, sessionId, secrets, cancellationToken,
-                        SessionIndexUpdaterFor(directory).HandleBatchCommittedAsync).ConfigureAwait(false);
-                    writer = legacy;
-                    snapshot = legacy.LoadedSnapshot!;
-                }
-                else
-                {
-                    runtime = await SessionStoreRuntime
-                                       .OpenExistingAsync(directory, cancellationToken, normalizedId)
-                                       .ConfigureAwait(false);
-                    if (runtime.IsReadOnly)
-                        throw new SessionContentStoreException(
-                            SessionContentErrorCategory.ReadOnly,
-                            $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止续聊写入。");
+                var runtime = await SessionStoreRuntime
+                                   .OpenExistingAsync(directory, cancellationToken, normalizedId)
+                                   .ConfigureAwait(false);
+                if (runtime.IsReadOnly)
+                    throw new SessionContentStoreException(
+                        SessionContentErrorCategory.ReadOnly,
+                        $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止续聊写入。");
 
-                    lockStream = SessionContentIsolatedRuntime.AcquireSessionLock(
-                        runtime.Database.StoreDirectory, normalizedId);
-                    snapshot = await SessionContentIsolatedRuntime
-                                        .ReadPersistedSessionAsync(runtime.Database, normalizedId, cancellationToken)
-                                        .ConfigureAwait(false);
-                }
+                lockStream = SessionContentIsolatedRuntime.AcquireSessionLock(
+                    runtime.Database.StoreDirectory, normalizedId);
+                var snapshot = await SessionContentIsolatedRuntime
+                                    .ReadPersistedSessionAsync(runtime.Database, normalizedId, cancellationToken)
+                                    .ConfigureAwait(false);
                 // 会话沿用保存的系统提示；应用升级不改变历史指令，当前权限由执行引擎独立约束。
                 var systemPrompt = snapshot.Conversation?.Messages.FirstOrDefault()?.Content ??
                                    WorkspacePrompts.Current;
                 var restored = SessionResume.Restore(snapshot, root, systemPrompt, options.Context);
-                if (writer is SessionStoreWriter legacyWriter)
-                    await SessionProjectBinding.BindRestoredAsync(directory, restored.Session, legacyWriter, cancellationToken)
-                                               .ConfigureAwait(false);
-                else
-                {
-                    await SessionStoreRuntimeOrganization
-                         .BindRestoredAsync(runtime!.Database, restored.Session, cancellationToken)
-                         .ConfigureAwait(false);
-                    contentStore = new SessionContentIncrementalStore(runtime!.Database);
-                    innerWriter  = await SessionContentStoreWriter
-                                        .OpenExistingAsync(contentStore, normalizedId, secrets, ownsStore : true,
-                                                           cancellationToken)
-                                        .ConfigureAwait(false);
-                    writer = new SessionContentLockedWriter(innerWriter, lockStream!);
-                }
+                await SessionStoreRuntimeOrganization
+                     .BindRestoredAsync(runtime.Database, restored.Session, cancellationToken)
+                     .ConfigureAwait(false);
+                contentStore = new SessionContentIncrementalStore(runtime.Database);
+                innerWriter  = await SessionContentStoreWriter
+                                    .OpenExistingAsync(contentStore, normalizedId, secrets, ownsStore : true,
+                                                       cancellationToken)
+                                    .ConfigureAwait(false);
+                writer = new SessionContentLockedWriter(innerWriter, lockStream!);
                 var     saved       = restored.Session.ModelSelection;
                 // 旧日志允许没有选择记录；宿主接管前按初始模型定位，缺失强度保持未知。
                 var     savedModel  = saved?.Model ?? restored.Session.InitialModel;
@@ -679,9 +656,9 @@ public sealed partial class DesktopSessionFactory
                                              config.ApiKeyCredentialTarget);
                 var networkRoute = NetworkRouteResolver.Resolve(user.Settings?.Network, profile?.Network);
                 var initial      = await instructions.LoadAsync(null, [], cancellationToken).ConfigureAwait(false);
-                var runtime = UseLegacyStoreForTests ? null : await SessionStoreRuntime.OpenOrInitializeAsync(directory, cancellationToken)
+                var runtime = await SessionStoreRuntime.OpenOrInitializeAsync(directory, cancellationToken)
                                                        .ConfigureAwait(false);
-                if (runtime?.IsReadOnly == true)
+                if (runtime.IsReadOnly)
                     throw new SessionContentStoreException(
                         SessionContentErrorCategory.ReadOnly,
                         $"会话存储检测到旧目录变更（{runtime.Warning ?? SessionContentAccess.LegacyDriftWarning}），当前为只读模式，禁止新建会话。");
@@ -689,9 +666,7 @@ public sealed partial class DesktopSessionFactory
                 Project? project = null;
                 if (request.ProjectAssignmentState != SessionProjectAssignmentState.NoProject)
                 {
-                    project = runtime is null
-                        ? await SessionProjectBinding.GetProjectAsync(directory, root, cancellationToken).ConfigureAwait(false)
-                        : await SessionStoreRuntimeOrganization
+                    project = await SessionStoreRuntimeOrganization
                                    .GetOrCreateProjectAsync(runtime.Database, root, null, cancellationToken)
                                    .ConfigureAwait(false);
                     if (request.ProjectId is { } expectedProject && expectedProject != project.Id)
@@ -709,16 +684,10 @@ public sealed partial class DesktopSessionFactory
                                               assignmentState);
                 var context = new ConversationContext(options.Context);
                 context.Append(ChatMessage.System(WorkspacePrompts.Current));
-                if (runtime is null)
-                    writer = new SessionStoreWriter(directory, session.Id, secrets,
-                                                    SessionIndexUpdaterFor(directory).HandleBatchCommittedAsync);
-                else
-                {
-                    contentStore = new SessionContentIncrementalStore(runtime.Database);
-                    writer = SessionContentIsolatedRuntime.CreateLockedWriter(contentStore, session.Id, secrets, ownsStore : true);
-                    await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, session.Id, project?.Id,
-                                                                             cancellationToken).ConfigureAwait(false);
-                }
+                contentStore = new SessionContentIncrementalStore(runtime.Database);
+                writer = SessionContentIsolatedRuntime.CreateLockedWriter(contentStore, session.Id, secrets, ownsStore : true);
+                await SessionStoreRuntimeOrganization.SetPlacementAsync(runtime.Database, session.Id, project?.Id,
+                                                                         cancellationToken).ConfigureAwait(false);
                 host = new ChatSessionHost(session, context, options, model, tools, WorkspacePrompts.Current,
                                            permissions, routedApprovals, sink, sessionWriter : writer,
                                            instructionLoader : instructions, initialInstructions : initial,
@@ -832,21 +801,6 @@ public sealed partial class DesktopSessionFactory
                              activeCapabilities : sandbox is null ? null : grants,
                              grantContext : grantContext);
     }
-
-    /// <summary>
-    ///     <para>
-    ///         按已解析的会话存储目录取共享索引更新器：writer 每次可靠提交后增量推进列表索引，
-    ///         索引故障不改变提交结果，由后台对账追平。
-    ///     </para>
-    ///     <para>
-    ///         Returns the shared index updater for the resolved session-store directory: writers advance the list
-    ///         index incrementally after every durable commit, and index faults never change commit outcomes —
-    ///         background reconciliation catches up.
-    ///     </para>
-    /// </summary>
-    private SessionIndexUpdater SessionIndexUpdaterFor(string directory) =>
-        _sessionIndexUpdaters.GetOrAdd(directory,
-                                       static resolved => new SessionIndexUpdater(new SessionIndexStore(resolved)));
 
     private IChatCompletionClient CreateClient(TinyHarnessConfig config, UserProfile? profile,
                                                NetworkSettings?  networkSettings,

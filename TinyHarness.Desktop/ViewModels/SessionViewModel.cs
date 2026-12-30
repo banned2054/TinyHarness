@@ -1038,7 +1038,6 @@ public sealed partial class SessionViewModel : ObservableObject
     }
 
     internal SessionContentDatabase? IsolatedDatabase { get; init; }
-    internal bool UseLegacyCatalogForTests { get; init; }
     private SessionContentDatabase? _productionDatabase;
     internal void SetProductionDatabase(SessionContentDatabase? database) => _productionDatabase = database;
     private SessionContentDatabase? ActiveContentDatabase => IsolatedDatabase ?? _productionDatabase;
@@ -1048,9 +1047,6 @@ public sealed partial class SessionViewModel : ObservableObject
 
     private async Task<SessionHistoryCatalog?> OpenCatalogAsync(string directory, string sessionId)
     {
-        if (UseLegacyCatalogForTests)
-            return await SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None);
-
         if (ActiveContentDatabase is { } existing)
             return await SessionHistoryCatalog.OpenContentAsync(existing, sessionId, CancellationToken.None);
 
