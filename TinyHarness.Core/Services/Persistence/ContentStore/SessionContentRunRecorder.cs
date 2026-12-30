@@ -1,4 +1,7 @@
+using Microsoft.Win32.SafeHandles;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -27,8 +30,11 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 ///         transitions with confirm-before-advance projections.
 ///     </para>
 /// </summary>
-internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRecorder, IHostImageRunRecorder
+internal sealed partial class SessionContentRunRecorder : IStructuredAuthorizationRunRecorder, IHostImageRunRecorder
 {
+    private const int MaxArtifactBytes  = 2 * 1024 * 1024;
+    private const int MaxArtifactsBytes = 4 * 1024 * 1024;
+
     private readonly SessionContentStoreWriter                               _writer;
     private readonly Func<CancellationToken, Task>                           _commitInitialContext;
     private readonly SecretRedactor                                          _redactor;
@@ -519,6 +525,33 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         var patchFiles = ConvertPatchFiles(result.PatchChanges);
         var isHostImage = _hostImageInvocations.Contains(invocationId);
 
+        var remainingBytes = MaxArtifactsBytes;
+        var stdout         = result.Stdout;
+        var stderr         = result.Stderr;
+        var outputWarnings = new List<string>();
+        if (result.ExecutionIncomplete)
+            outputWarnings.Add("tool execution is incomplete; retained output does not confirm overall completion");
+        else if (hasUnknownPatch)
+            outputWarnings.Add("patch execution left one or more file outcomes unknown");
+
+        if (result.StdoutArtifactPath is { } stdoutPath)
+        {
+            var artifact = await ReadArtifactAsync(stdoutPath, remainingBytes, cancellationToken).ConfigureAwait(false);
+            remainingBytes -= artifact.BytesRead;
+            if (artifact.Text is not null) stdout = artifact.Text;
+            if (artifact.Warning is not null) outputWarnings.Add("stdout: " + artifact.Warning);
+        }
+
+        if (result.StderrArtifactPath is { } stderrPath)
+        {
+            var artifact = await ReadArtifactAsync(stderrPath, remainingBytes, cancellationToken).ConfigureAwait(false);
+            if (artifact.Text is not null) stderr = artifact.Text;
+            if (artifact.Warning is not null) outputWarnings.Add("stderr: " + artifact.Warning);
+        }
+
+        var outputWarning = outputWarnings.Count == 0 ? null : string.Join("; ", outputWarnings);
+        var outputIncomplete = executionUnknown || outputWarning is not null;
+
         SessionContentMcpImageObservationFact? mcpTerminal = null;
         string? mcpTerminalEventId = null;
         if (!executionUnknown && _mcpIntentObservations.TryGetValue(invocationId, out var mcpIntent))
@@ -556,16 +589,12 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 Succeeded : result.Succeeded ? null : false,
                 ExecutionIncomplete : result.ExecutionIncomplete,
                 OutputIncomplete : result.ExecutionIncomplete || hasUnknownPatch,
-                OutputWarning : result.ExecutionIncomplete
-                    ? "tool execution is incomplete; retained output does not confirm overall completion"
-                    : hasUnknownPatch
-                        ? "patch execution left one or more file outcomes unknown"
-                        : null,
+                OutputWarning : outputWarning,
                 Reason : "tool execution is incomplete or left file outcomes unknown",
                 ProtocolResultText : result.Content,
                 UiResultText : result.Content,
-                StdoutText : result.Stdout,
-                StderrText : result.Stderr,
+                StdoutText : stdout,
+                StderrText : stderr,
                 PatchFiles : patchFiles,
                 EventId : _writer.NextEventId()));
         }
@@ -578,8 +607,8 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 Succeeded : result.Succeeded,
                 ProtocolResultText : result.Content,
                 UiResultText : result.Content,
-                StdoutText : result.Stdout,
-                StderrText : result.Stderr,
+                StdoutText : stdout,
+                StderrText : stderr,
                 ExitCode : result.ExitCode,
                 TimedOut : result.TimedOut,
                 OutputTruncated : result.OutputTruncated,
@@ -587,7 +616,9 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                 ExecutionPolicy : _redactor.RedactNullable(preparation.ExecutionPolicy),
                 EventId : _writer.NextEventId(),
                 McpObservationTerminal : mcpTerminal,
-                McpObservationEventId : mcpTerminalEventId));
+                McpObservationEventId : mcpTerminalEventId,
+                OutputWarning : outputWarning,
+                OutputIncomplete : outputIncomplete));
         }
 
         var protocolAppended = 0;
@@ -627,7 +658,8 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
             ? nameof(ToolCallExecutionState.UnknownResult)
             : nameof(ToolCallExecutionState.ConfirmedResult);
         var item = CreateToolHistoryItem(pending, invocationId, result, executionState,
-                                         outputIncomplete : executionUnknown, receipt.CommitPosition);
+                                         outputIncomplete : outputIncomplete, receipt.CommitPosition,
+                                         stdout : stdout, stderr : stderr, outputWarning : outputWarning);
         await PublishHistoryItemAsync(item, cancellationToken).ConfigureAwait(false);
     }
 
@@ -1006,7 +1038,10 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         string          state,
         bool            outputIncomplete,
         long            commitPosition,
-        ToolCallRecord? execution = null)
+        ToolCallRecord? execution = null,
+        string?         stdout = null,
+        string?         stderr = null,
+        string?         outputWarning = null)
     {
         var preparation = pending.Preparation;
         var displayId   = _invocationDisplayIds.GetValueOrDefault(invocationId)
@@ -1030,10 +1065,11 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
                               exitCode : result?.ExitCode,
                               timedOut : result?.TimedOut               ?? false,
                               outputTruncated : result?.OutputTruncated ?? false,
-                              stdout : result?.Stdout,
-                              stderr : result?.Stderr,
+                              stdout : stdout ?? result?.Stdout,
+                              stderr : stderr ?? result?.Stderr,
                               patchChanges : result?.PatchChanges,
-                              outputIncomplete : outputIncomplete) with
+                              outputIncomplete : outputIncomplete,
+                              outputWarning : outputWarning) with
         {
             Id                  = displayId,
             Sequence            = commitPosition,
@@ -1049,7 +1085,8 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         string? approval = null, string? state = null, bool? succeeded = null, int? exitCode = null,
         bool timedOut = false, bool outputTruncated = false, string? stdout = null, string? stderr = null,
         IReadOnlyList<PatchChange>? patchChanges = null, bool outputIncomplete = false,
-        string? preparationError = null, string? invocationId = null, string? notStartedReason = null) => new()
+        string? preparationError = null, string? invocationId = null, string? notStartedReason = null,
+        string? outputWarning = null) => new()
     {
         Id               = string.Empty,
         Sequence         = 0,
@@ -1078,8 +1115,164 @@ internal sealed class SessionContentRunRecorder : IStructuredAuthorizationRunRec
         Stdout           = stdout,
         Stderr           = stderr,
         PatchChanges     = patchChanges,
-        OutputIncomplete = outputIncomplete
+        OutputIncomplete = outputIncomplete,
+        OutputWarning    = outputWarning
     };
+
+    internal static async Task<ArtifactReadResult> ReadArtifactAsync(
+        string path, int remainingBytes, CancellationToken cancellationToken)
+    {
+        var limit = Math.Min(MaxArtifactBytes, remainingBytes);
+        if (limit <= 0) return new ArtifactReadResult(null, "aggregate 4 MiB artifact budget exceeded", 0);
+
+        FileStream? stream = null;
+        List<SafeFileHandle>? ancestorPins = null;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            (stream, ancestorPins) = OpenArtifactStream(path);
+            using (stream)
+            {
+                using var buffer = new MemoryStream(Math.Min(limit, (int)Math.Min(stream.Length, limit)));
+                var chunk = new byte[16 * 1024];
+                while (buffer.Length <= limit)
+                {
+                    var requested = (int)Math.Min(chunk.Length, limit + 1L - buffer.Length);
+                    if (requested <= 0) break;
+                    var read = await stream.ReadAsync(chunk.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
+                    if (read == 0) break;
+                    buffer.Write(chunk, 0, read);
+                }
+
+                if (buffer.Length > limit)
+                    return new ArtifactReadResult(null,
+                                                  stream.Length > MaxArtifactBytes
+                                                      ? "artifact exceeds 2 MiB limit"
+                                                      : "aggregate 4 MiB artifact budget exceeded",
+                                                  limit);
+
+                return new ArtifactReadResult(Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length), null,
+                                              (int)buffer.Length);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
+                                         NotSupportedException)
+        {
+            return new ArtifactReadResult(null, ex is FileNotFoundException or DirectoryNotFoundException
+                                              ? "artifact is missing"
+                                              : "artifact could not be read", 0);
+        }
+        finally
+        {
+            if (ancestorPins is not null)
+                foreach (var pin in ancestorPins) pin.Dispose();
+        }
+    }
+
+    // Windows 逐级固定全部祖先目录（禁止删除共享并校验非重解析点），末级以 OPEN_REPARSE_POINT 打开后从同一句柄校验并读取。
+    internal static (FileStream Stream, List<SafeFileHandle>? Pins) OpenArtifactStream(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            // 非 Windows 尚无等价的同句柄无跟踪安全打开保护，保守拒绝回读并由上层保留预览。
+            // Non-Windows lacks equivalent handle-bound no-follow protection; conservatively reject readback and keep preview.
+            throw new IOException("Handle-bound artifact readback is only verified on Windows.");
+        }
+
+        const uint fileListDirectory = 0x00000001;
+        const uint genericRead = 0x80000000;
+        const uint openReparsePoint = 0x00200000;
+        const uint backupSemantics = 0x02000000;
+        const uint overlapped = 0x40000000;
+
+        var fullPath = Path.GetFullPath(path);
+        var chain = new Stack<string>();
+        for (var current = Path.GetDirectoryName(fullPath); !string.IsNullOrEmpty(current);
+             current = Path.GetDirectoryName(current))
+            chain.Push(current);
+
+        var pins = new List<SafeFileHandle>(chain.Count);
+        SafeFileHandle? leafHandle = null;
+        try
+        {
+            while (chain.TryPop(out var directoryPath))
+            {
+                // FILE_LIST_DIRECTORY 参与内核共享访问冲突检查，配合排除 FILE_SHARE_DELETE 阻止祖先改名/替换。
+                var dirHandle = CreateFileW(directoryPath, fileListDirectory, 3, nint.Zero, 3,
+                                            backupSemantics | openReparsePoint, nint.Zero);
+                if (dirHandle.IsInvalid)
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    dirHandle.Dispose();
+                    throw CreateArtifactOpenException(error, directoryPath);
+                }
+
+                pins.Add(dirHandle);
+                VerifyArtifactHandle(dirHandle, isDirectory : true, directoryPath);
+            }
+
+            leafHandle = CreateFileW(fullPath, genericRead, 1, nint.Zero, 3, overlapped | openReparsePoint, nint.Zero);
+            if (leafHandle.IsInvalid)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                leafHandle.Dispose();
+                leafHandle = null;
+                throw CreateArtifactOpenException(error, fullPath);
+            }
+
+            VerifyArtifactHandle(leafHandle, isDirectory : false, fullPath);
+            var stream = new FileStream(leafHandle, FileAccess.Read, 16 * 1024, isAsync : true);
+            leafHandle = null;
+            return (stream, pins);
+        }
+        catch
+        {
+            leafHandle?.Dispose();
+            foreach (var pin in pins) pin.Dispose();
+            throw;
+        }
+    }
+
+    private static void VerifyArtifactHandle(SafeFileHandle handle, bool isDirectory, string path)
+    {
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new IOException($"Cannot inspect artifact handle for '{path}'.");
+        var attributes = (FileAttributes)info.Attributes;
+        if ((attributes & FileAttributes.ReparsePoint) != 0 ||
+            attributes.HasFlag(FileAttributes.Directory) != isDirectory)
+            throw new IOException($"Artifact handle failed file-type or reparse-point verification: '{path}'.");
+    }
+
+    private static Exception CreateArtifactOpenException(int error, string path) => error switch
+    {
+        2 => new FileNotFoundException("Artifact file was not found.", path),
+        3 => new DirectoryNotFoundException($"Artifact directory was not found: '{path}'."),
+        5 => new UnauthorizedAccessException($"Access to artifact was denied: '{path}'."),
+        _ => new IOException($"Cannot open artifact '{path}' (Win32 error {error}).")
+    };
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ArtifactFileInformation
+    {
+        internal uint Attributes;
+        internal uint CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh;
+        internal uint Volume, SizeHigh, SizeLow, Links, High, Low;
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", StringMarshalling = StringMarshalling.Utf16,
+                   SetLastError = true)]
+    private static partial SafeFileHandle CreateFileW(
+        string path, uint access, uint share, nint security, uint disposition, uint flags, nint template);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return : MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetFileInformationByHandle(SafeFileHandle handle, out ArtifactFileInformation info);
+
+    internal sealed record ArtifactReadResult(string? Text, string? Warning, int BytesRead);
 
     private static string? ReasoningText(IReadOnlyList<ReasoningContent>? entries)
     {

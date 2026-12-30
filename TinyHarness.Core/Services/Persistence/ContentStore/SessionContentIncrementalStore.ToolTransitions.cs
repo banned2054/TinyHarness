@@ -587,9 +587,10 @@ internal sealed partial class SessionContentIncrementalStore
                         protocol_result_content_id = $protoCid, ui_result_content_id = $uiCid,
                         stdout_content_id = $outCid, stderr_content_id = $errCid,
                         exit_code = $exitCode, timed_out = $timedOut, output_truncated = $trunc,
+                        output_incomplete = $outInc, output_warning = $warn,
                         last_outcome_commit_position = $pos, row_version = $ver
                     WHERE session_id = $sid AND run_id = $rid AND invocation_id = $iid;
-                    """, "$ok", "$protoCid", "$uiCid", "$outCid", "$errCid", "$exitCode", "$timedOut", "$trunc", "$pos", "$ver", "$sid", "$rid", "$iid");
+                    """, "$ok", "$protoCid", "$uiCid", "$outCid", "$errCid", "$exitCode", "$timedOut", "$trunc", "$outInc", "$warn", "$pos", "$ver", "$sid", "$rid", "$iid");
             upd[0] = f.Succeeded ? 1 : 0;
             upd[1] = (object?)protoRef?.ContentId ?? DBNull.Value;
             upd[2] = (object?)uiRef?.ContentId ?? DBNull.Value;
@@ -598,11 +599,13 @@ internal sealed partial class SessionContentIncrementalStore
             upd[5] = (object?)f.ExitCode ?? DBNull.Value;
             upd[6] = f.TimedOut ? 1 : 0;
             upd[7] = f.OutputTruncated ? 1 : 0;
-            upd[8] = pos;
-            upd[9] = nextVersion;
-            upd[10] = sessionId;
-            upd[11] = f.RunId;
-            upd[12] = f.InvocationId;
+            upd[8] = (f.OutputIncomplete || f.OutputWarning is not null) ? 1 : 0;
+            upd[9] = (object?)f.OutputWarning ?? DBNull.Value;
+            upd[10] = pos;
+            upd[11] = nextVersion;
+            upd[12] = sessionId;
+            upd[13] = f.RunId;
+            upd[14] = f.InvocationId;
             upd.ExecuteNonQuery();
         }
 

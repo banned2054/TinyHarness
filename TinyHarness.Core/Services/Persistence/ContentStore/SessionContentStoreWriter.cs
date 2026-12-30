@@ -655,10 +655,19 @@ internal sealed class SessionContentStoreWriter : IIncrementalSessionStoreWriter
         string                                                  turnId,
         string                                                  runId,
         Func<CancellationToken, Task>                           commitInitialContext,
-        Func<SessionHistoryItem, CancellationToken, ValueTask>? historyItemCommitted)
+        Func<SessionHistoryItem, CancellationToken, ValueTask>? historyItemCommitted) =>
+        CreateRunRecorder(sessionId, turnId, runId, commitInitialContext, historyItemCommitted, historyPublishError : null);
+
+    internal IRunRecorder CreateRunRecorder(
+        string                                                  sessionId,
+        string                                                  turnId,
+        string                                                  runId,
+        Func<CancellationToken, Task>                           commitInitialContext,
+        Func<SessionHistoryItem, CancellationToken, ValueTask>? historyItemCommitted,
+        Action<Exception>?                                      historyPublishError)
     {
         var recorder = new SessionContentRunRecorder(this, sessionId, turnId, runId, commitInitialContext,
-                                                     _knownSecrets, historyItemCommitted);
+                                                     _knownSecrets, historyItemCommitted, historyPublishError);
         _activeRecorder = recorder;
         return recorder;
     }

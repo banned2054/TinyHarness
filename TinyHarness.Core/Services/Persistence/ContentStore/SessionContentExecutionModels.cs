@@ -331,7 +331,9 @@ internal sealed record SettleToolConfirmedResultFact(
     string                                        EventId,
     SessionContentMcpImageObservationFact?        McpObservationTerminal = null,
     string?                                       McpObservationEventId  = null,
-    string? ExecutionPolicy = null) : SessionContentFact;
+    string?                                       ExecutionPolicy = null,
+    string?                                       OutputWarning = null,
+    bool                                          OutputIncomplete = false) : SessionContentFact;
 
 /// <summary>
 ///     <para>

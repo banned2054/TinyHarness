@@ -727,6 +727,13 @@ internal sealed partial class SessionContentIncrementalStore
                     AppendField(buffer, f.EventId);
                     AppendMcpObservation(buffer, f.McpObservationTerminal, f.McpObservationEventId);
                     if (f.ExecutionPolicy is not null) AppendField(buffer, f.ExecutionPolicy);
+                    // 默认组合不追加任何字段以保持历史摘要；扩展组合写入固定标记槽位与固定顺序双槽位消除歧义。
+                    if (f.OutputWarning is not null || f.OutputIncomplete)
+                    {
+                        AppendField(buffer, "settle-ext-v1");
+                        AppendNullableField(buffer, f.OutputWarning);
+                        AppendField(buffer, f.OutputIncomplete ? "1" : "0");
+                    }
                     break;
                 case SettleToolUnknownResultFact f :
                     AppendField(buffer, f.TurnId);
