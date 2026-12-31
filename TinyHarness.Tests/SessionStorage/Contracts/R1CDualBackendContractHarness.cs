@@ -404,12 +404,11 @@ public sealed record ObservedHistoryRow(
 /// <summary>
 ///     <para>
 ///         参与者 1：真实 JSONL 生产观察器。严格经由 <see cref="SessionStoreReader.ReadAsync" />、
-///         <see cref="SessionResume.Restore" />、
-///         <see cref="SessionHistoryReader.ReadPageAsync" /> 与 <see cref="SessionHistoryCatalog.LoadAsync" /> 观察。
+///         <see cref="SessionResume.Restore" /> 与 <see cref="SessionHistoryCatalog.LoadAsync" /> 观察。
 ///     </para>
 ///     <para>
 ///         Participant 1: real legacy JSONL production observer strictly using production Reader, Resume,
-///         HistoryReader, and HistoryCatalog.
+///         and HistoryCatalog.
 ///     </para>
 /// </summary>
 internal sealed class LegacyJsonlReferenceParticipant : IContractStorageParticipant
@@ -453,31 +452,33 @@ internal sealed class LegacyJsonlReferenceParticipant : IContractStorageParticip
 
         try
         {
-            var reader = new SessionHistoryReader();
-            pagedItems = [];
-            SessionHistoryCursor? cursor = null;
-            do
-            {
-                var page = await reader.ReadPageAsync(storeDirectory, sessionId, SessionHistoryPagingLimits.MaxPageItems,
-                                                      cursor, cancellationToken).ConfigureAwait(false);
-                pagedItems.AddRange(page.Items);
-                pagingWarning ??= page.Warning;
-                cursor = page.NextCursor;
-            } while (cursor is not null);
-
             var catalog = await SessionHistoryCatalog.LoadAsync(storeDirectory, sessionId, cancellationToken)
                                                      .ConfigureAwait(false);
+            pagedItems = [];
             if (catalog is not null)
             {
                 catalogMeta = catalog.Metadata;
                 catalogEntryCount = catalog.EntryCount;
                 catalogWarning = catalog.Warning;
                 catalogTruncation = catalog.TruncationNotice;
+                pagingWarning = catalog.Warning;
                 var tail = await catalog.ReadWindowAsync(
                     new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
                                              SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
                     cancellationToken).ConfigureAwait(false);
                 catalogTail = tail.Items;
+
+                var page = tail;
+                pagedItems.InsertRange(0, page.Items);
+                while (page.HasEarlier && page.DisplayPositions.Count > 0)
+                {
+                    page = await catalog.ReadWindowAsync(
+                        new HistoryWindowRequest(HistoryWindowDirection.Earlier, page.DisplayPositions[0],
+                                                 SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+                        cancellationToken).ConfigureAwait(false);
+                    if (page.Items.Count == 0) break;
+                    pagedItems.InsertRange(0, page.Items);
+                }
             }
         }
         catch (Exception ex)

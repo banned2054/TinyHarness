@@ -144,21 +144,27 @@ public sealed class R1CHistoryQueryParityTests
         using var ws  = new TestTempDir();
         var sessionId = await WriteMultiRunSessionAsync(dir.Root, ws.Root, longRunItemCount : 215, secondRunItemCount : 10);
 
-        // 1. 真实 JSONL 生产路径：SessionHistoryReader 完整正向分页（跨 200 项页界）
-        var reader = new SessionHistoryReader();
-        var page1  = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
-        Assert.That(page1.Items.Count, Is.EqualTo(SessionHistoryPagingLimits.MaxPageItems));
-        Assert.That(page1.NextCursor, Is.Not.Null);
-        var page2 = await reader.ReadPageAsync(dir.Root, sessionId, SessionHistoryPagingLimits.MaxPageItems, page1.NextCursor, CancellationToken.None);
-        Assert.That(page2.Items.Count, Is.EqualTo(26));
-        Assert.That(page2.NextCursor, Is.Null);
-        var legacyAll = page1.Items.Concat(page2.Items).ToArray();
-        Assert.That(legacyAll.Length, Is.EqualTo(226));
-
-        // 2. 真实 SessionHistoryCatalog 加载与选择元数据、尾窗、双向翻页
+        // 1. 真实 SessionHistoryCatalog 加载与完整跨页遍历（跨 200 项页界）
         var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, CancellationToken.None);
         TestAssert.NotNull(catalog);
         Assert.That(catalog!.EntryCount, Is.EqualTo(226));
+
+        var tailPage = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+            CancellationToken.None);
+        Assert.That(tailPage.Items.Count, Is.EqualTo(SessionHistoryPagingLimits.MaxPageItems));
+        Assert.That(tailPage.HasEarlier, Is.True);
+        var earlierPage = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Earlier, tailPage.DisplayPositions[0],
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+            CancellationToken.None);
+        Assert.That(earlierPage.Items.Count, Is.EqualTo(26));
+        Assert.That(earlierPage.HasEarlier, Is.False);
+        var legacyAll = earlierPage.Items.Concat(tailPage.Items).ToArray();
+        Assert.That(legacyAll.Length, Is.EqualTo(226));
+
+        // 2. 选择元数据、尾窗、双向翻页
 
         var legacyTail = await catalog.ReadWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 20, SessionHistoryPagingLimits.MaxPageBytes),
@@ -474,7 +480,7 @@ public sealed class R1CHistoryQueryParityTests
     public void R0ScaleBounds_CiteBehavioralEvidence_AndVerifyTargetRunFullAddressabilityOver400()
     {
         // 以下为生产契约常数核对；真实行为证据由 R0 规模测试提供（不将常数检查冒充行为验证）：
-        // - Catalog 50,000 硬上限及丢弃最旧 25% 行为：见 R0 SessionStorageBaselineBenchmarkTests.CatalogEntryCapBoundary_49999_50000_50001_ReconcilesRetentionAndUnreachableRange
+        // - Catalog 50,000 硬上限常数由下方断言锁定（旧写者规模边界测试随 R6-B 旧写者退役）
         // - Desktop 单组 400 项 / 4 MiB 截断行为：见 R0 DesktopLongRunReachabilityBaselineTests（399/400/401、4 MiB ± 1 与 874 项生命周期）
         Assert.That(SessionHistoryPagingLimits.MaxPageItems, Is.EqualTo(200));
         Assert.That(SessionHistoryPagingLimits.MaxPageBytes, Is.EqualTo(8 * 1024 * 1024));
