@@ -61,6 +61,7 @@ internal static class SessionContentMigrationImporter
         using var lease = new Lease(root, token);
         var snapshot = await SessionLegacyRootSnapshot.CaptureAsync(root, token).ConfigureAwait(false);
         Require(snapshot.Fingerprint() == report.SourceFingerprint);
+        using var pinned = SessionMigrationSourcePins.TryAcquire(root, snapshot, token);
         if (File.Exists(originPath))
         {
             var persistedOrigin = await ReadOriginEvidenceAsync(originPath, token).ConfigureAwait(false);
@@ -167,31 +168,34 @@ internal static class SessionContentMigrationImporter
         foreach (var id in ids)
         {
             var journal = new SessionContentMigrationJournal(id, source);
-            MigrationMap[] saved;
-            using (var tx = db.BeginTransaction(deferred: true)) saved = journal.Load(db, tx);
+            List<MigrationMap> saved;
+            using (var tx = db.BeginTransaction(deferred: true)) saved = [.. journal.Load(db, tx)];
             if (report.Deleted.Contains(id))
             {
-                Require(saved.Length == 0);
+                Require(saved.Count == 0);
                 continue;
             }
             var lines = await SessionLegacyBatchConverter.ScanAsync(root, id, token).ConfigureAwait(false);
-            Require(saved.Length <= lines.Count);
+            Require(saved.Count <= lines.Count);
             var converter = new SessionLegacyBatchConverter(lines);
             foreach (var (batch, digest) in lines)
             {
                 token.ThrowIfCancellationRequested();
                 var plan = converter.ConvertBatch(batch, digest);
                 using var tx = SessionContentDatabase.BeginImmediateTransaction(db);
-                var fresh = batch.Sequence > saved.Length;
+                var fresh = batch.Sequence > saved.Count;
                 if (fresh)
                 {
-                    Require(batch.Sequence == saved.Length + 1);
+                    Require(batch.Sequence == saved.Count + 1);
                     await AttachmentsAsync(root, plan, true, token, cut).ConfigureAwait(false);
                     Write(db, tx, source, converter.Identity!, plan, batch.WrittenUtc.ToUnixTimeMilliseconds(), cut);
-                    saved = [.. saved, plan.Map];
-                    journal.Advance(db, tx, saved);
+                    saved.Add(plan.Map);
+                    journal.Advance(db, tx, plan.Map);
                     cut?.Invoke("before");
-                    await CheckSourceAsync(root, source.Fingerprint, token).ConfigureAwait(false);
+                    if (pinned == null || batch.Sequence == lines.Count)
+                        await CheckSourceAsync(root, source.Fingerprint, token).ConfigureAwait(false);
+                    else
+                        pinned.VerifyEntries(token);
                 }
                 journal.Verify(db, tx, saved[(int)batch.Sequence - 1], plan);
                 tx.Commit();
@@ -371,6 +375,28 @@ internal static class SessionContentMigrationImporter
                 (c, t, pos) => SessionContentIncrementalStore.ApplyImportedFacts(c, t, request, pos), part.LegacyId);
             Require(!receipt.WasIdempotentReplay && receipt.CommitPosition == part.Position);
             if (i + 1 < plan.Requests.Length) cut?.Invoke("between");
+        }
+        // 旧快照可早于协议声明。只在声明实际到达的源事务中补齐参数，不覆盖已有证据。
+        foreach (var (run, invocation, tool) in plan.LateArguments)
+        {
+            var owner = SessionContentBlobStore.FormatToolInvocationOwner(run, invocation);
+            var blob = SessionContentBlobStore.PutOrShare(db, tx, identity.Id, SessionContentSourceScope.ToolArguments,
+                                                         owner, tool.Arguments, writtenUtcMs)
+                    ?? throw new InvalidDataException("Missing legacy protocol arguments.");
+            using var bind = db.CreateCommand();
+            bind.Transaction = tx;
+            bind.CommandText = """
+                UPDATE tool_call SET arguments_content_id = $blob
+                WHERE session_id=$sid AND run_id=$run AND invocation_id=$inv AND call_id=$call AND tool_name=$name
+                  AND (arguments_content_id IS NULL OR arguments_content_id=$blob)
+                """;
+            bind.Parameters.AddWithValue("$sid", identity.Id);
+            bind.Parameters.AddWithValue("$run", run);
+            bind.Parameters.AddWithValue("$inv", invocation);
+            bind.Parameters.AddWithValue("$call", tool.Id);
+            bind.Parameters.AddWithValue("$name", tool.Name);
+            bind.Parameters.AddWithValue("$blob", blob.ContentId);
+            Require(bind.ExecuteNonQuery() == 1);
         }
         if (plan.StandaloneTimelineEntries.Length > 0)
         {
