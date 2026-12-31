@@ -12,5 +12,6 @@ public enum OverlayKind
     Settings,
     About,
     Licenses,
-    Update
+    Update,
+    Migration
 }

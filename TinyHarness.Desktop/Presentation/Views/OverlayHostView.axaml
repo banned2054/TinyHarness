@@ -14,6 +14,36 @@
                 PointerWheelChanged="OnMaskPointerWheelChanged" />
 
         <Panel x:Name="PanelContainer" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <Border x:Name="MigrationFrame" Classes="overlay-panel overlay-small"
+                    IsVisible="{Binding IsMigrationOpen}" Focusable="True">
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Margin="28,24" Spacing="16">
+                        <TextBlock Text="{Binding Maintenance.Heading}" FontSize="21" FontWeight="SemiBold" />
+                        <TextBlock Text="{Binding Maintenance.Guidance}" TextWrapping="Wrap" LineHeight="22" />
+                        <ProgressBar IsVisible="{Binding Maintenance.Busy}" IsIndeterminate="True" Height="4" />
+                        <Border IsVisible="{Binding Maintenance.HasPlan}" Padding="14" CornerRadius="10"
+                                Background="{DynamicResource PopupItemHoverBrush}">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="{Binding Maintenance.Summary}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock Text="备份位置" Classes="caption" />
+                                <SelectableTextBlock Text="{Binding Maintenance.Backup}" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Expander Header="查看详情" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <SelectableTextBlock Text="{Binding Maintenance.Message}" TextWrapping="Wrap" FontSize="12" />
+                        </Expander>
+                        <WrapPanel HorizontalAlignment="Right" IsEnabled="{Binding !Maintenance.Busy}">
+                            <Button Content="稍后处理" Command="{Binding CloseOverlayCommand}" Margin="4" />
+                            <Button Content="设置" Command="{Binding OpenSettingsCommand}" Margin="4" />
+                            <Button Content="重新检查" Command="{Binding Maintenance.Inspect}" Margin="4"
+                                    IsVisible="{Binding !Maintenance.HasPlan}" Classes="accent" />
+                            <Button Content="{Binding Maintenance.PrimaryLabel}" Command="{Binding Maintenance.Upgrade}"
+                                    Margin="4" IsVisible="{Binding Maintenance.HasPlan}" Classes="accent" />
+                        </WrapPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+
             <Border x:Name="SettingsFrame" Classes="overlay-panel"
                     Width="800" Height="700"
                     IsVisible="{Binding IsSettingsOpen}"

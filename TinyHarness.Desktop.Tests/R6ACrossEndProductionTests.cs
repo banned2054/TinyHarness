@@ -291,6 +291,27 @@ public sealed class R6ACrossEndProductionTests
     }
 
     [Test]
+    public async Task OrphanSidecarShowsDiagnosticOnlyInMigrationDetails()
+    {
+        using var fixture = new CrossEndFixture();
+        Directory.CreateDirectory(fixture.Store);
+        await File.WriteAllTextAsync(Path.Combine(fixture.Store, SessionStoreMigration.LeaseFileName), "");
+        await File.WriteAllTextAsync(Path.Combine(fixture.Store, "session-store.db-wal"), "orphan");
+        var before = SnapshotDirectory(fixture.Store);
+        await using var vm = new MainWindowViewModel(
+            fixture.CreateFactory(new ScriptedChatClient("unused")), fixture.UserConfigPath,
+            action => { action(); return ValueTask.CompletedTask; });
+        await vm.InitializeAsync();
+        Assert.That(vm.IsMigrationOpen, Is.True);
+        Assert.That(vm.Notice, Does.Not.Contain("MigrationDiagnostic"));
+        Assert.That(vm.Maintenance.Message, Does.Contain("InconsistentMigrationState"));
+        Assert.That(vm.Maintenance.Message, Does.Contain("DatabaseSidecar"));
+        Assert.That(vm.Maintenance.Guidance, Does.Contain("退出其他"));
+        Assert.That(vm.Maintenance.Upgrade.CanExecute(null), Is.False);
+        Assert.That(SnapshotDirectory(fixture.Store), Is.EqualTo(before));
+    }
+
+    [Test]
     public async Task LegacyS1DirectoryRefusesAllEntriesAndPreservesEveryByte()
     {
         using var fixture = new CrossEndFixture();
@@ -306,7 +327,11 @@ public sealed class R6ACrossEndProductionTests
         try
         {
             await vm.InitializeAsync();
-            Assert.That(vm.Notice, Does.Contain("Migration required"));
+            Assert.That(vm.IsMigrationOpen, Is.True);
+            Assert.That(vm.Notice, Does.Not.Contain("Migration required"));
+            Assert.That(vm.Maintenance.Message, Does.Contain("Migration required"));
+            Assert.That(vm.Maintenance.Summary, Does.Contain("1 个会话"));
+            Assert.That(vm.Maintenance.Upgrade.CanExecute(null), Is.False);
             Assert.That(vm.Sessions, Is.Empty);
 
             var cliList = await fixture.RunCliAsync("session", "list");

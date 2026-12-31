@@ -11,11 +11,11 @@ namespace TinyHarness.Desktop.Presentation.Views;
 /// <summary>
 ///     <para>
 ///         统一窗口内面板宿主：承担单层遮罩、滚轮拦截、尺寸钳制、焦点保存与恢复、
-///         Esc 优先返回上一级以及四个业务面板的切换协调。
+///         Esc 优先返回上一级以及五个业务面板的切换协调。
 ///     </para>
 ///     <para>
 ///         Unified in-window overlay host: owns the single mask, wheel interception, size clamping, focus save and
-///         restore, Escape back-first handling, and coordination across the four business panels.
+///         restore, Escape back-first handling, and coordination across the five business panels.
 ///     </para>
 /// </summary>
 public sealed partial class OverlayHostView : UserControl
@@ -122,6 +122,7 @@ public sealed partial class OverlayHostView : UserControl
             OverlayKind.About    => AboutFrame,
             OverlayKind.Licenses => LicensesFrame,
             OverlayKind.Update   => UpdateFrame,
+            OverlayKind.Migration => MigrationFrame,
             _                    => null
         };
         if (target is null) return;
@@ -165,6 +166,8 @@ public sealed partial class OverlayHostView : UserControl
         LicensesFrame.MaxHeight = maxHeight;
         UpdateFrame.MaxWidth    = maxWidth;
         UpdateFrame.MaxHeight   = maxHeight;
+        MigrationFrame.MaxWidth  = maxWidth;
+        MigrationFrame.MaxHeight = maxHeight;
     }
 
     private void OnMaskPointerPressed(object? sender, PointerPressedEventArgs e)

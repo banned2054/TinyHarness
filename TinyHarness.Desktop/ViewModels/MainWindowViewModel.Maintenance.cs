@@ -1,3 +1,4 @@
+using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Desktop.ViewModels;
@@ -45,6 +46,7 @@ public sealed partial class MainWindowViewModel
                     "status" => service.InspectAsync(token),
                     "preserve" => service.PreserveAsync(backup, token),
                     "prepare" => service.PrepareAsync(backup, token),
+                    "upgrade" => BackupAndMigrateAsync(service, backup, token),
                     "migrate" => service.MigrateAsync(backup, token),
                     "resume" => service.ResumeAsync(backup, token),
                     "abort" => service.AbortAsync(backup, target, token),
@@ -57,11 +59,25 @@ public sealed partial class MainWindowViewModel
             {
                 _refreshGate.Release();
             }
-            if (result is { ExitCode: 0, State: MigrationState.S7 } && action is "migrate" or "resume")
+            var key = SessionStoreOperations.StoreKey(root);
+            var retryOpen = action == "status" &&
+                            (RuntimeForStore(root) is not { IsReadOnly: false } ||
+                             _storeModes.GetValueOrDefault(key)?.Mode == SessionStoreMode.Blocked);
+            if (result is { ExitCode: 0, State: MigrationState.S7 } &&
+                (retryOpen || action is "upgrade" or "migrate" or "resume"))
             {
                 _factory.SetReopening(true);
+                var previousMode = _storeModes.GetValueOrDefault(key);
+                Notice = string.Empty;
                 await InitializeAsync();
-                if (RuntimeForStore(root) is not { IsReadOnly: false }) throw new InvalidOperationException("重开失败。");
+                var mode = _storeModes.GetValueOrDefault(key);
+                if (root != _storeDirectory || RuntimeForStore(root) is not { IsReadOnly: false } ||
+                    mode?.Mode != SessionStoreMode.Migrated)
+                {
+                    var detail = _factory.Redact(ReferenceEquals(mode, previousMode) ? Notice : mode?.Detail ?? Notice);
+                    return result with { Error = $"重开失败。{detail}", Actions = ["status"] };
+                }
+                if (IsMigrationOpen) FinishCloseOverlay();
             }
             return result;
         }
@@ -72,5 +88,18 @@ public sealed partial class MainWindowViewModel
             OnPropertyChanged(nameof(StoreBlocked));
             StartProjectCatalogSyncLoop();
         }
+    }
+
+    /// <summary>
+    ///     <para>仅在备份核验通过且允许迁移时继续迁移。</para>
+    ///     <para>Continues only when preparation verifies the backup and permits migration.</para>
+    /// </summary>
+    private static async Task<MaintenanceResult> BackupAndMigrateAsync(
+        SessionContentMaintenance service, string backup, CancellationToken token)
+    {
+        var prepared = await service.PrepareAsync(backup, token);
+        if (prepared.ExitCode != 0 || prepared.Evidence?.Backup != backup || !prepared.Actions.Contains("migrate"))
+            return prepared with { Error = prepared.Error ?? "PreparationIncomplete" };
+        return await service.MigrateAsync(backup, token);
     }
 }

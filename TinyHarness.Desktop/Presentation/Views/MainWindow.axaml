@@ -335,12 +335,8 @@
                               Width="8"
                               HorizontalAlignment="Center" VerticalAlignment="Stretch" />
             </Grid>
-            <StackPanel Grid.Row="1">
-                <views:StoreMaintenanceView DataContext="{Binding Maintenance}"
-                    IsVisible="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).StoreBlocked}" />
-                <TextBlock x:Name="NoticeText" Text="{Binding Notice}" Margin="16,4" TextWrapping="Wrap"
+            <TextBlock Grid.Row="1" x:Name="NoticeText" Text="{Binding Notice}" Margin="16,4" TextWrapping="Wrap"
                        Classes="caption" IsEnabled="{Binding !IsOverlayOpen}" />
-            </StackPanel>
             <!-- 统一窗口内面板宿主：覆盖主体与 Notice（不含标题栏）。 -->
             <views:OverlayHostView x:Name="OverlayHost" Grid.RowSpan="2"
                                    IsVisible="{Binding IsOverlayOpen}" />

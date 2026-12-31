@@ -11,6 +11,8 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 /// </summary>
 internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, string> LegacyFileFingerprints)
 {
+    internal long SourceBytes { get; private init; }
+
     /// <summary>
     ///     <para>拒绝路径任一层的重解析点。</para>
     ///     <para>Rejects reparse points at any path component.</para>
@@ -34,6 +36,7 @@ internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, str
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         var entries = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
         var pending = new Stack<(string Directory, bool Images)>();
+        long sourceBytes = 0;
         pending.Push((root, false));
         while (pending.TryPop(out var item))
         {
@@ -65,12 +68,13 @@ internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, str
                 {
                     await using var file = SessionMigrationReadHandles.Read(path, beforeOpen);
                     var digest = await SHA256.HashDataAsync(file, cancellationToken).ConfigureAwait(false);
+                    sourceBytes += file.Position;
                     Add(key, Convert.ToHexStringLower(digest));
                 }
             }
         }
 
-        var snapshot = new SessionLegacyRootSnapshot(entries.ToImmutable());
+        var snapshot = new SessionLegacyRootSnapshot(entries.ToImmutable()) { SourceBytes = sourceBytes };
         snapshot.Validate();
         return snapshot;
 
@@ -81,12 +85,12 @@ internal sealed record SessionLegacyRootSnapshot(ImmutableDictionary<string, str
         }
     }
 
-    private static bool Excluded(string key) =>
+    internal static bool Excluded(string key) =>
         key.Equals(".legacy-jsonl-archive", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("content-v2", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("attachments", StringComparison.OrdinalIgnoreCase);
 
-    private static bool Watched(string key) =>
+    internal static bool Watched(string key) =>
         key.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase) ||
         key.EndsWith(".json", StringComparison.OrdinalIgnoreCase) &&
         !key.Equals(SessionStoreMigration.MarkerFileName, StringComparison.OrdinalIgnoreCase) &&

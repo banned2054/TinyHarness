@@ -526,6 +526,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public bool IsAboutOpen    => _activeOverlay == OverlayKind.About;
     public bool IsLicensesOpen => _activeOverlay == OverlayKind.Licenses;
     public bool IsUpdateOpen   => _activeOverlay == OverlayKind.Update;
+    public bool IsMigrationOpen => _activeOverlay == OverlayKind.Migration;
 
     public AboutViewModel? AboutPanel
     {
@@ -661,7 +662,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
 
         // 已处于目标面板时直接复用当前实例与返回导航，避免重复创建 ViewModel 或重复发起异步请求。
-        if (_activeOverlay == kind) return;
+        if (_activeOverlay == kind || IsMigrationOpen && Maintenance.Busy) return;
 
         LeaveCurrentOverlay(kind);
 
@@ -744,7 +745,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </summary>
     public void CloseOverlay()
     {
-        if (_activeOverlay == OverlayKind.None) return;
+        if (_activeOverlay == OverlayKind.None || IsMigrationOpen && Maintenance.Busy) return;
         if (_activeOverlay == OverlayKind.Settings)
         {
             Settings.CloseCommand.Execute(null);
@@ -779,6 +780,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(IsAboutOpen));
         OnPropertyChanged(nameof(IsLicensesOpen));
         OnPropertyChanged(nameof(IsUpdateOpen));
+        OnPropertyChanged(nameof(IsMigrationOpen));
         OnPropertyChanged(nameof(SettingsOpen));
     }
 
@@ -1192,6 +1194,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (changed)
         {
             await StopOrganizeMigrationAsync();
+        }
+
+        if (!_closing && store == _storeDirectory && StoreBlocked && !Maintenance.Busy &&
+            RuntimeForStore(store) is null && !IsOverlayOpen)
+        {
+            OpenOverlay(OverlayKind.Migration);
+            var detail = _storeModes[SessionStoreOperations.StoreKey(store)].Detail;
+            await Maintenance.StartAsync(store, detail);
         }
 
         // 成功与失败路径都到达：目录册损坏时同步循环仍建立，修复后的内容恢复能被发现。
@@ -2066,7 +2076,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             _storeModes[storeKey] = new SessionStoreModeResolution(
                 SessionStoreMode.Blocked, SessionStoreMigrationStatus.InProgress, exception.Message);
             _projects = [];
-            Notice    = exception.Message;
+            Notice = "会话存储暂不可用，请在设置的「通用」中检查存储状态。";
             _storeOperations.MarkPinStateUnavailable(directory);
             _storeOperations.MarkArchiveStateUnavailable(directory);
             _projectSyncFailureNoticed = true;
