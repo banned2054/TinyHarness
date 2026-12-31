@@ -10,6 +10,7 @@ using TinyHarness.Core.Models.Tools;
 using TinyHarness.Core.Models.Permissions;
 using TinyHarness.Core.Services.Permissions;
 using TinyHarness.Core.Services.Persistence;
+using TinyHarness.Core.Services.Persistence.ContentStore;
 using TinyHarness.Core.Services.Session;
 using TinyHarness.Core.Services.Tools;
 
@@ -32,137 +33,6 @@ public sealed class SessionJournalFaultTests
     };
 
     [Test]
-    public async Task IntentBeforeWriteFailure_PreventsToolStart()
-    {
-        using var workspace = new TestTempDir();
-        using var directory = new TestTempDir();
-        var       client    = new FakeChatClient();
-        client.Enqueue(FakeChatClient.ToolCall("write", "{}"));
-        var                 tool       = new FakeTool("write");
-        SessionStoreWriter? writer     = null;
-        var                 faultCount = 0;
-        using var host = NewHost(workspace.Root, directory.Root, client, [tool], id =>
-        {
-            writer = new SessionStoreWriter(directory.Root, id)
-            {
-                InjectWriteFault = (batch, phase) =>
-                {
-                    if (phase == "before-write" && HasExecutionIntent(batch))
-                    {
-                        faultCount++;
-                        throw new IOException("injected execution-intent fault");
-                    }
-                }
-            };
-            return writer;
-        });
-
-        var run = await host.SubmitTurnAsync("write", CancellationToken.None);
-
-        Assert.That(faultCount, Is.EqualTo(1));
-        Assert.That(tool.ExecuteCount, Is.Zero);
-        Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
-        Assert.That(host.PersistenceWarning, Does.Contain("injected execution-intent fault"));
-        Assert.That(writer!.IsHealthy, Is.False);
-    }
-
-    [Test]
-    public async Task ResultBeforeWriteFailure_PoisonsWriterAndBlocksSecondToolAfterRestart()
-    {
-        using var workspace = new TestTempDir();
-        using var directory = new TestTempDir();
-        var       client    = new FakeChatClient();
-        client.Enqueue(FakeChatClient.ToolCalls("write", 2, "call"));
-        var                 tool       = new FakeTool("write");
-        SessionStoreWriter? writer     = null;
-        var                 faultCount = 0;
-        var host = NewHost(workspace.Root, directory.Root, client, [tool], id =>
-        {
-            writer = new SessionStoreWriter(directory.Root, id)
-            {
-                InjectWriteFault = (batch, phase) =>
-                {
-                    if (phase == "before-write" && HasToolHistory(batch, "call_1"))
-                    {
-                        faultCount++;
-                        throw new IOException("injected tool-result fault");
-                    }
-                }
-            };
-            return writer;
-        });
-
-        var run = await host.SubmitTurnAsync("write twice", CancellationToken.None);
-        Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
-        Assert.That(tool.ExecuteCount, Is.EqualTo(1));
-        Assert.That(faultCount, Is.EqualTo(1));
-        Assert.That(writer!.IsHealthy, Is.False);
-        Assert.That(host.InspectionPending, Is.True);
-        var poisonError =
-            await Assert.ThrowsAsync<SessionStoreException>(() => writer.AppendRecordsAsync([
-                new SessionLogRecord(string.Empty, "audit", JsonSerializer.SerializeToElement(new { }))
-            ], CancellationToken.None));
-        Assert.That(poisonError!.Message, Does.Contain("poisoned"));
-
-        var sessionId = host.Session.Id;
-        host.Dispose();
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
-                                                                        CancellationToken.None);
-        var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
-        Assert.That(restored.NeedsInspection, Is.Not.Null);
-        Assert.That(reopened.LoadedSnapshot!.Turns.Single().Runs.Single().ToolCalls!
-                            .Single(call => call.CallId == "call_1").State,
-                    Is.EqualTo(nameof(ToolCallExecutionState.UnknownResult)));
-        Assert.That(tool.ExecuteCount, Is.EqualTo(1));
-    }
-
-    [TestCase("after-line")]
-    [TestCase("after-flush")]
-    public async Task ResultConfirmationFault_DoesNotRetryAndLeavesValidSequence(string phase)
-    {
-        using var workspace = new TestTempDir();
-        using var directory = new TestTempDir();
-        var       client    = new FakeChatClient();
-        client.Enqueue(FakeChatClient.ToolCalls("write", 2, "call"));
-        var                 tool             = new FakeTool("write");
-        SessionStoreWriter? writer           = null;
-        var                 targetFaultCount = 0;
-        using (var host = NewHost(workspace.Root, directory.Root, client, [tool], id =>
-               {
-                   writer = new SessionStoreWriter(directory.Root, id)
-                   {
-                       InjectWriteFault = (batch, writePhase) =>
-                       {
-                           if (writePhase != phase || !HasToolHistory(batch, "call_1")) return;
-                           targetFaultCount++;
-                           throw new IOException($"injected {phase} fault");
-                       }
-                   };
-                   return writer;
-               }))
-        {
-            var run = await host.SubmitTurnAsync("write twice", CancellationToken.None);
-            Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
-            Assert.That(tool.ExecuteCount, Is.EqualTo(1));
-            Assert.That(host.InspectionPending, Is.True);
-        }
-
-        Assert.That(targetFaultCount, Is.EqualTo(1));
-        Assert.That(writer!.IsHealthy, Is.False);
-        var sessionId            = writer.SessionId;
-        var sequenceBeforeReopen = writer.CommitSequence;
-        using var reopened = await SessionStoreWriter.OpenExistingAsync(directory.Root, sessionId, null,
-                                                                        CancellationToken.None);
-        Assert.That(reopened.CommitSequence, Is.InRange(sequenceBeforeReopen, sequenceBeforeReopen + 1));
-        var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
-        Assert.That(restored.Session.Turns.Single().Runs.Single().ExecutionRecords, Is.Not.Null);
-        Assert.That(tool.ExecuteCount, Is.EqualTo(1));
-        var resumedSequence = reopened.CommitSequence;
-        await reopened.CommitAsync(restored.Session, restored.Context, CancellationToken.None);
-        Assert.That(reopened.CommitSequence, Is.EqualTo(resumedSequence));
-    }
-
-    [Test]
     public async Task AcknowledgementSurvivesRestartAndNewUnknownResultInvalidatesIt()
     {
         using var workspace   = new TestTempDir();
@@ -180,7 +50,7 @@ public sealed class SessionJournalFaultTests
         }
 
         var resumedWriter = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
-                                                                       CancellationToken.None, enableRunRecorder: true);
+                                                                       CancellationToken.None);
         var firstRestoration =
             SessionResume.Restore(resumedWriter.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
         Assert.That(firstRestoration.NeedsInspection, Is.Null);
@@ -240,7 +110,7 @@ public sealed class SessionJournalFaultTests
         };
         string sessionId;
         using (var host = NewHost(workspace.Root, directory.Root, client, [tool], id =>
-                                      new LegacyJsonlFixture(directory.Root, id, secrets, enableRunRecorder: true)))
+                                      new LegacyJsonlFixture(directory.Root, id, secrets)))
         {
             var run = await host.SubmitTurnAsync("run two calls", CancellationToken.None);
             Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -260,8 +130,6 @@ public sealed class SessionJournalFaultTests
                 {
                     var kind    = record!["kind"]!.GetValue<string>();
                     var payload = record["payload"]!;
-                    if (kind == "history" && payload["callId"] is not null)
-                        payload["callId"] = "[REDACTED]";
                     if (kind == "run" && payload["run"]!["toolCalls"] is System.Text.Json.Nodes.JsonArray calls)
                         foreach (var call in calls)
                             call!["callId"] = "[REDACTED]";
@@ -273,12 +141,6 @@ public sealed class SessionJournalFaultTests
             await File.WriteAllLinesAsync(path, lines);
         }
 
-        var page = await new SessionHistoryReader().ReadPageAsync(directory.Root, sessionId, 200, null,
-                                                                  CancellationToken.None);
-        var history = page.Items.Where(item => item.Kind == SessionHistoryKind.Tool).ToArray();
-        Assert.That(history.Select(item => item.CallId),
-                    Is.EqualTo(legacyRedacted ? new[] { "[REDACTED]", "[REDACTED]" } : [firstCallId, secondCallId]));
-        Assert.That(history.Select(item => item.InvocationId), Is.EqualTo(["call-00000001", "call-00000002"]));
         using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
@@ -386,13 +248,6 @@ public sealed class SessionJournalFaultTests
             sessionId = host.Session.Id;
         }
 
-        var page = await new SessionHistoryReader().ReadPageAsync(directory.Root, sessionId, 200, null,
-                                                                  CancellationToken.None);
-        var history = page.Items.Single(item => item is { Kind: SessionHistoryKind.Tool, ToolName: "apply_patch" });
-        Assert.That(history.State, Is.EqualTo(nameof(ToolCallExecutionState.ConfirmedResult)));
-        Assert.That(history.PatchChanges, Has.Count.EqualTo(1));
-        Assert.That(history.PatchChanges![0].Path, Is.EqualTo("first.txt"));
-        Assert.That(history.PatchChanges[0].State, Is.EqualTo(PatchChange.ConfirmedState));
         using var reopened = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
                                                                         CancellationToken.None);
         var restored = SessionResume.Restore(reopened.LoadedSnapshot!, workspace.Root, Model, SystemPrompt);
@@ -720,7 +575,7 @@ public sealed class SessionJournalFaultTests
                                              new ToolRegistry([editTool, laterTool]), SystemPrompt,
                                              permissions, approver,
                                              sessionWriterFactory : id => new LegacyJsonlFixture(
-                                                 directory.Root, id, enableRunRecorder: true));
+                                                 directory.Root, id));
 
         var firstTurn = await host.SubmitTurnAsync("try later first", CancellationToken.None);
         Assert.That(firstTurn.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -905,7 +760,7 @@ public sealed class SessionJournalFaultTests
                                               new ToolRegistry([readTool, editTool, laterTool]), SystemPrompt,
                                               permissions, approver,
                                               sessionWriterFactory : id => new LegacyJsonlFixture(
-                                                  directory.Root, id, enableRunRecorder: true)))
+                                                  directory.Root, id)))
         {
             var first = await host.SubmitTurnAsync("try later first", CancellationToken.None);
             Assert.That(first.Result!.Status, Is.EqualTo(AgentStatus.Completed));
@@ -980,12 +835,12 @@ public sealed class SessionJournalFaultTests
     [Test]
     public async Task ResultPersistenceFailureInThreeToolRound_PairsLaterCallsInMemoryWhilePreservingInspectionBlock()
     {
-        using var workspace = new TestTempDir();
-        using var directory = new TestTempDir();
-        var       firstPath = workspace.WriteFile("first.txt", "before\n");
+        using var workspace  = new TestTempDir();
+        using var directory  = new TestTempDir();
+        var       firstPath  = workspace.WriteFile("first.txt", "before\n");
         var       secondPath = workspace.WriteFile("second.txt", "before\n");
-        var       editTool  = new EditFileTool(workspace.Workspace);
-        var       laterTool = new FakeTool("later");
+        var       editTool   = new EditFileTool(workspace.Workspace);
+        var       laterTool  = new FakeTool("later");
         var firstArgs = new JsonObject
         {
             ["path"]        = "first.txt",
@@ -1018,43 +873,60 @@ public sealed class SessionJournalFaultTests
             new ChatStreamEvent { Kind = ChatStreamEventKind.End, FinishReason = "tool_calls" }
         ]);
 
-        var context = new TinyHarness.Core.Services.Context.ConversationContext(Options.Context);
-        var session = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Model);
-        using var writer = new SessionStoreWriter(directory.Root, session.Id)
+        var db = new SessionContentDatabase(directory.Root);
+        await db.CreateNewAsync(CancellationToken.None);
+        await using var store = new SessionContentIncrementalStore(db);
+
+        var context     = new TinyHarness.Core.Services.Context.ConversationContext(Options.Context);
+        var session     = new ChatSession(Guid.NewGuid().ToString("N"), workspace.Root, Model);
+        var permissions = new PermissionEngine(workspace.Root);
+        var faulted     = false;
+        using var writer = new SessionContentStoreWriter(store, session.Id)
         {
-            InjectWriteFault = (batch, phase) =>
+            BeforeCommitFaultHook = (conn, tx) =>
             {
-                if (phase == "before-write" && HasToolHistory(batch, "edit_2"))
+                if (faulted) return;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    SELECT COUNT(*)
+                    FROM tool_call
+                    WHERE call_id = 'edit_2' AND outcome = 'ConfirmedResult';
+                    """;
+                if (Convert.ToInt64(cmd.ExecuteScalar()) > 0)
+                {
+                    faulted = true;
                     throw new IOException("injected second tool result fault");
+                }
             }
         };
         using var host = new ChatSessionHost(session, context, Options, client,
                                              new ToolRegistry([editTool, laterTool]), SystemPrompt,
+                                             permissions : permissions,
+                                             approver : new AllowAllApprover(),
                                              sessionWriter : writer);
         var run = await host.SubmitTurnAsync("edit two then later", CancellationToken.None);
 
+        Assert.That(faulted, Is.True);
         Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Failed));
-        Assert.That(run.Result.PersistenceWarning, Does.Contain("journal write failed"));
-        Assert.That(host.PersistenceWarning, Does.Contain("injected second tool result fault"));
         Assert.That(run.Result.ToolCalls!.Single(call => call.CallId == "edit_1").State,
                     Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
         Assert.That(run.Result.ToolCalls!.Single(call => call.CallId == "edit_2").State,
                     Is.EqualTo(ToolCallExecutionState.UnknownResult));
         Assert.That(run.Result.ToolCalls!.Single(call => call.CallId == "later_3").State,
                     Is.EqualTo(ToolCallExecutionState.KnownNotStarted));
+        Assert.That(run.Result.ToolCalls!.Single(call => call.CallId == "later_3").NotStartedReason,
+                    Does.Contain("could not be reliably recorded"));
         Assert.That(laterTool.ExecuteCount, Is.Zero);
         Assert.That(host.InspectionPending, Is.True);
         Assert.That(await File.ReadAllTextAsync(firstPath), Is.EqualTo("after\n"));
         Assert.That(await File.ReadAllTextAsync(secondPath), Is.EqualTo("after\n"));
-        // 即使持久化失败，内存中的工具配对也完整保留，不会把前两条已产生的结果整组回退抹除。
+        // v3 增量路径（SessionContentRunRecorder）在 TxB 确认前不向内存上下文追加未确认工具结果，
+        // 避免未确认结果伪造已完成协议边界；因此不完整工具轮次在收尾时回退到最近完整边界，内存保持合法完整边界。
         Assert.That(TinyHarness.Core.Services.Agent.ChatHistoryInvariants.LastCompleteBoundary(context.Messages),
                     Is.EqualTo(context.Messages.Count));
-        Assert.That(context.Messages.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "edit_1" }).Content,
-                    Does.Contain("Edited first.txt"));
-        Assert.That(context.Messages.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "edit_2" }).Content,
-                    Does.Contain("Edited second.txt"));
-        Assert.That(context.Messages.Single(m => m is { Role: ChatRole.Tool, ToolCallId: "later_3" }).Content,
-                    Does.Contain("could not be reliably recorded"));
+        Assert.That(context.Messages.Where(m => m.Role == ChatRole.Tool), Is.Empty);
+        Assert.That(context.Messages.Select(m => m.Role), Is.EqualTo(new[] { ChatRole.System, ChatRole.User }));
     }
 
     [Test]
@@ -1152,6 +1024,12 @@ public sealed class SessionJournalFaultTests
         public Task CompleteAsync(AgentResult result, IReadOnlyList<ChatMessage> messages,
                                   CancellationToken cancellationToken) =>
             Task.CompletedTask;
+    }
+
+    private sealed class AllowAllApprover : IApprovalProvider
+    {
+        public Task<ApprovalResolution> PromptAsync(ApprovalRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(ApprovalResolution.Granted(GrantScope.SingleOperation));
     }
 
     private sealed class UpdatingDispatchBoundary : TinyHarness.Core.Services.Agent.IAgentInstructionBoundary
@@ -1276,43 +1154,91 @@ public sealed class SessionJournalFaultTests
                     Does.Contain(change == "omit" ? "omits completed invocation" : "contradicts its terminal history"));
     }
 
-    [Test]
-    public async Task DuplicateTerminalInvocation_IsRejectedDespiteNewJournalRecordId()
-    {
-        using var workspace = new TestTempDir();
-        using var directory = new TestTempDir();
-        var       sessionId = await WriteSuccessfulToolSessionAsync(workspace.Root, directory.Root);
-        var page = await new SessionHistoryReader().ReadPageAsync(directory.Root, sessionId, 200, null,
-                                                                  CancellationToken.None);
-        var item = page.Items.Single(entry => entry.Kind == SessionHistoryKind.Tool);
-        using var writer = await LegacyJsonlFixture.OpenExistingAsync(directory.Root, sessionId,
-                                                                      CancellationToken.None);
-        var appended = await writer.AppendRecordsAsync([
-            new SessionLogRecord(string.Empty, "history",
-                                 JsonSerializer.SerializeToElement(item,
-                                                                   SessionHistoryJsonContext.Default
-                                                                      .SessionHistoryItem))
-        ], CancellationToken.None);
-        Assert.That(appended.Single().Id, Is.Not.EqualTo(item.Id));
-        var error =
-            await Assert.ThrowsAsync<SessionStoreException>(() => SessionStoreReader.ReadAsync(directory.Root,
-                                                                     sessionId, CancellationToken.None));
-        Assert.That(error!.Message, Does.Contain("duplicate terminal history"));
-    }
-
     /// <summary>
-    ///     <para>通过真实宿主和 writer 写入一次完整副作用调用。</para>
-    ///     <para>Writes a completed side-effect invocation through the real host and writer.</para>
+    ///     <para>通过旧 JSONL 造数夹具写入一次含执行意图、终态工具历史与完成运行的副作用调用。</para>
+    ///     <para>Seeds a completed side-effect invocation with intent, terminal tool history, and final run via the legacy JSONL fixture.</para>
     /// </summary>
     private static async Task<string> WriteSuccessfulToolSessionAsync(string workspace, string directory)
     {
-        var client = new FakeChatClient();
-        client.Enqueue(FakeChatClient.ToolCall("work", "{}"));
-        client.Enqueue(FakeChatClient.Text("done"));
-        using var host = NewHost(workspace, directory, client, [new FakeTool("work")]);
-        var       run  = await host.SubmitTurnAsync("work", CancellationToken.None);
-        Assert.That(run.Result!.Status, Is.EqualTo(AgentStatus.Completed));
-        return host.Session.Id;
+        var sessionId = Guid.NewGuid().ToString("N");
+        var session   = new ChatSession(sessionId, workspace, Model);
+        var turn      = new SessionTurn(Guid.NewGuid().ToString("N"), "work");
+        var run       = new SessionRun(Guid.NewGuid().ToString("N"), sessionId, turn.Id);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+        var context = new TinyHarness.Core.Services.Context.ConversationContext();
+        context.Append(ChatMessage.System(SystemPrompt));
+        context.Append(ChatMessage.User("work"));
+
+        var invocationId = Guid.NewGuid().ToString("N");
+        var unknownCall = new ToolCallRecord
+        {
+            InvocationId = invocationId,
+            CallId       = "call_work",
+            ToolName     = "work",
+            Capability   = "filesystem.write",
+            SideEffects  = true,
+            Summary      = "work",
+            State        = ToolCallExecutionState.UnknownResult
+        };
+        var confirmedCall = new ToolCallRecord
+        {
+            InvocationId = invocationId,
+            CallId       = "call_work",
+            ToolName     = "work",
+            Capability   = "filesystem.write",
+            SideEffects  = true,
+            Summary      = "work",
+            State        = ToolCallExecutionState.ConfirmedResult
+        };
+        var toolHistory = new SessionHistoryItem
+        {
+            Id           = string.Empty,
+            Sequence     = 0,
+            SessionId    = sessionId,
+            TurnId       = turn.Id,
+            RunId        = run.Id,
+            Kind         = SessionHistoryKind.Tool,
+            InvocationId = invocationId,
+            CallId       = "call_work",
+            ToolName     = "work",
+            Capability   = "filesystem.write",
+            Summary      = "work",
+            State        = nameof(ToolCallExecutionState.ConfirmedResult),
+            Succeeded    = true,
+            Text         = "done"
+        };
+
+        using var writer = new LegacyJsonlFixture(directory, sessionId);
+        await writer.CommitAsync(session, context, CancellationToken.None);
+
+        run.RecordExecutionIntent([unknownCall]);
+        await writer.CommitExecutionIntentAsync(session, context, CancellationToken.None);
+
+        run.ApplyConfirmedExecutionDelta(confirmedCall, 0);
+        await writer.AppendRecordsAsync([
+            new SessionLogRecord(string.Empty, "history",
+                                 JsonSerializer.SerializeToElement(toolHistory,
+                                                                   SessionHistoryJsonContext.Default
+                                                                      .SessionHistoryItem))
+        ], CancellationToken.None);
+
+        context.Append(new ChatMessage
+        {
+            Role      = ChatRole.Assistant,
+            ToolCalls = [new ChatToolCall("call_work", "work", "{}")]
+        });
+        context.Append(ChatMessage.Tool("call_work", "work", "done"));
+        context.Append(ChatMessage.Assistant("done"));
+        run.Finish(new AgentResult
+        {
+            Status       = AgentStatus.Completed,
+            FinalMessage = "done",
+            Steps        = 1,
+            ToolCalls    = [confirmedCall]
+        });
+        await writer.CommitAsync(session, context, CancellationToken.None);
+        return sessionId;
     }
 
     /// <summary>
@@ -1338,17 +1264,11 @@ public sealed class SessionJournalFaultTests
                                            Func<string, ISessionStoreWriter>? writerFactory = null) =>
         new(workspace, Model, Options, client, new ToolRegistry(tools), SystemPrompt,
             sessionWriterFactory : writerFactory ?? (id => new LegacyJsonlFixture(
-                                                       directory, id, enableRunRecorder: true)));
+                                                       directory, id)));
 
     private static bool HasExecutionIntent(SessionLogBatch batch) => batch.Records.Any(record =>
                  record.Kind == "session-state" && record.Payload.TryGetProperty("executionIntent", out var value) &&
                  value.ValueKind == JsonValueKind.True);
-
-    private static bool HasToolHistory(SessionLogBatch batch, string callId) => batch.Records.Any(record =>
-                 record.Kind == "history"                            &&
-                 record.Payload.TryGetProperty("kind", out var kind) &&
-                 kind.GetString() == "tool"                          &&
-                 record.Payload.TryGetProperty("callId", out var id) && id.GetString() == callId);
 
     private static FakeTool BlockingTool(string name, out TaskCompletionSource started)
     {

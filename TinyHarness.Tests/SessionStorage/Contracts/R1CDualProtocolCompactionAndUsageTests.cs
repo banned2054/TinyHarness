@@ -85,7 +85,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         File.Copy(srcJournal, cJournal);
 
         using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(
-                   dir.Root, sessionId, CancellationToken.None, enableRunRecorder: true))
+                   dir.Root, sessionId, CancellationToken.None))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity,
                                                  SessionResumeProtocolBaselineTests.SystemPrompt,
@@ -210,7 +210,7 @@ public sealed class R1CDualProtocolCompactionAndUsageTests
         clientSqlite.Enqueue(FakeChatClient.Text("continued"));
 
         using (var reopened = await LegacyJsonlFixture.OpenExistingAsync(
-                   dir.Root, sessionId, CancellationToken.None, enableRunRecorder: true))
+                   dir.Root, sessionId, CancellationToken.None))
         {
             var restored = SessionResume.Restore(reopened.LoadedSnapshot!, ws.Root, identity,
                                                  SessionResumeProtocolBaselineTests.SystemPrompt,

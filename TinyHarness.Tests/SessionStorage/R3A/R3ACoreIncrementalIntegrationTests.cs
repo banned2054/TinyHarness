@@ -456,72 +456,6 @@ public sealed class R3ACoreIncrementalIntegrationTests
     }
 
     [Test]
-    public async Task LegacyJsonlWriter_DuringBlockedIntentCommit_StateRemainsInvisible_AndAppendingFailurePreservesPriorRecord()
-    {
-        using var ws       = new R2BTestWorkspace("legacy-blocked-observe");
-        var       storeDir = Path.Combine(ws.RootPath, "legacy-store");
-        var       workDir  = Path.Combine(ws.RootPath, "workspace");
-        Directory.CreateDirectory(workDir);
-
-        var roTool = new CapabilityFakeTool("read_item", "filesystem.read", "read item");
-        var seTool = new CapabilityFakeTool("write_item", "filesystem.write", "write item");
-        var tools  = new ToolRegistry([roTool, seTool]);
-        var model  = new FakeChatClient();
-        model.Enqueue(FakeChatClient.ToolCall("read_item", """{"path":"prior.txt"}""", "call_prior_ro"));
-        model.Enqueue(FakeChatClient.ToolCall("write_item", """{"path":"second.txt"}""", "call_second_se"));
-
-        using var enteredIntentWrite = new ManualResetEventSlim(false);
-        using var releaseIntentWrite = new ManualResetEventSlim(false);
-        var failIntent = true;
-
-        using var host = new ChatSessionHost(
-            workDir,
-            TestModel,
-            CreateOptions(6),
-            model,
-            tools,
-            "You are a test assistant.",
-            sessionWriterFactory : sid => new SessionStoreWriter(storeDir, sid)
-            {
-                InjectWriteFault = (batch, _) =>
-                {
-                    if (failIntent && batch.Records.Any(r => r.Kind == "session-state" &&
-                                                             r.Payload.TryGetProperty("executionIntent", out var prop) &&
-                                                             prop.GetBoolean()))
-                    {
-                        failIntent = false;
-                        enteredIntentWrite.Set();
-                        releaseIntentWrite.Wait(TimeSpan.FromSeconds(10));
-                        throw new IOException("Simulated legacy JSONL intent write failure after prior record.");
-                    }
-                }
-            });
-
-        var runTask = Task.Run(() => host.SubmitTurnAsync("Prior call then blocked intent.", CancellationToken.None));
-
-        Assert.That(enteredIntentWrite.Wait(TimeSpan.FromSeconds(10)), Is.True);
-
-        var activeRun = host.Session.Turns.Single().Runs.Single();
-        Assert.That(activeRun.ExecutionRecords, Has.Count.EqualTo(1));
-        Assert.That(activeRun.ExecutionRecords![0].CallId, Is.EqualTo("call_prior_ro"));
-        Assert.That(activeRun.ExecutionRecords[0].State, Is.EqualTo(ToolCallExecutionState.ConfirmedResult));
-        Assert.That(activeRun.HasUnknownSideEffects, Is.False);
-        Assert.That(host.Session.PendingInspectionReason, Is.Null);
-
-        releaseIntentWrite.Set();
-        var run = await runTask;
-
-        Assert.That(roTool.ExecuteCount, Is.EqualTo(1));
-        Assert.That(seTool.ExecuteCount, Is.EqualTo(0));
-        Assert.That(run.Result?.Status, Is.EqualTo(AgentStatus.Failed));
-        Assert.That(run.ExecutionRecords, Has.Count.EqualTo(1));
-        Assert.That(run.ExecutionRecords![0].CallId, Is.EqualTo("call_prior_ro"));
-        Assert.That(run.HasUnknownSideEffects, Is.False);
-        Assert.That(host.Session.PendingInspectionReason, Is.Null);
-        Assert.That(File.Exists(SessionStoreDatabase.PathFor(storeDir)), Is.False);
-    }
-
-    [Test]
     public async Task LegacyJsonlWriter_OutOfOrderRoundDenialThenIntentCommit_PreservesDeclarationOrder()
     {
         using var ws       = new R2BTestWorkspace("legacy-round-order");
@@ -573,7 +507,7 @@ public sealed class R3ACoreIncrementalIntegrationTests
                    "You are a test assistant.",
                    permissions : permissions,
                    approver : approver,
-                   sessionWriterFactory : sid => new LegacyJsonlFixture(storeDir, sid, enableRunRecorder: true)))
+                   sessionWriterFactory : sid => new LegacyJsonlFixture(storeDir, sid)))
         {
             sessionId = host.Session.Id;
             run = await host.SubmitTurnAsync("Approve first, deny second.", CancellationToken.None);

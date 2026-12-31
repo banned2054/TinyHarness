@@ -288,7 +288,7 @@ public sealed class R1ARound2RegressionTests
         string sessionId;
         using (var host = new ChatSessionHost(ws.Root, identity, options, client, new ToolRegistry([tool]),
                                               "You are a test harness.",
-                                              sessionWriterFactory : id => new SessionStoreWriter(dir.Root, id)))
+                                              sessionWriterFactory : id => new LegacyJsonlFixture(dir.Root, id)))
         {
             sessionId = host.Session.Id;
             var run = await host.SubmitTurnAsync("run two writes", CancellationToken.None);

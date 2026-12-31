@@ -27,8 +27,6 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
     private readonly string _directory;
     private readonly string _sessionId;
     private readonly SecretRedactor _redactor;
-    private readonly IReadOnlyDictionary<string, string>? _knownSecrets;
-    private readonly bool _enableRunRecorder;
     private long _sequence;
     private int _persistedModelSelectionCount;
     private int _persistedTurnCount;
@@ -41,19 +39,17 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
     private string? _checkpointFingerprint;
     private SessionLogSessionState? _lastSessionState;
 
-    internal LegacyJsonlFixture(string directory, string sessionId, IReadOnlyDictionary<string, string>? knownSecrets = null,
-                                bool enableRunRecorder = false)
+    internal LegacyJsonlFixture(string directory, string sessionId,
+                                IReadOnlyDictionary<string, string>? knownSecrets = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         if (!SessionStorePaths.IsValidSessionId(sessionId))
             throw new ArgumentException("A session id must contain exactly 32 hexadecimal characters.",
                                         nameof(sessionId));
-        _directory         = Path.GetFullPath(directory);
-        _sessionId         = sessionId.ToLowerInvariant();
-        _redactor          = new SecretRedactor(knownSecrets);
-        _knownSecrets      = knownSecrets;
-        _enableRunRecorder = enableRunRecorder;
+        _directory = Path.GetFullPath(directory);
+        _sessionId = sessionId.ToLowerInvariant();
+        _redactor  = new SecretRedactor(knownSecrets);
         Directory.CreateDirectory(_directory);
         var lockPath = Path.Combine(_directory, _sessionId + ".lock");
         SessionStorePaths.EnsureStoreLeaf(_directory, lockPath);
@@ -73,18 +69,15 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
     }
 
     /// <summary>
-    ///     <para>仅在显式开启时提供生产旧 JSONL 记录器；默认返回 null 供纯批次造数使用。</para>
+    ///     <para>造数器不提供旧运行记录器；历史与审计条目需由测试通过 <see cref="AppendRecordsAsync" /> 显式写入。</para>
     ///     <para>
-    ///         Provides the production legacy JSONL run recorder only when opted in; returns null by default for batch-only seeding.
+    ///         The builder provides no legacy run recorder; tests append history and audit records explicitly via
+    ///         <see cref="AppendRecordsAsync" />.
     ///     </para>
     /// </summary>
     public IRunRecorder? CreateRunRecorder(
         string sessionId, string turnId, string runId, Func<CancellationToken, Task> commitInitialContext,
-        Func<SessionHistoryItem, CancellationToken, ValueTask>? historyItemCommitted) =>
-        _enableRunRecorder
-            ? new SessionLogRunRecorder(this, sessionId, turnId, runId, commitInitialContext, _knownSecrets,
-                                        historyItemCommitted)
-            : null;
+        Func<SessionHistoryItem, CancellationToken, ValueTask>? historyItemCommitted) => null;
 
     /// <summary>
     ///     <para>将已准备的图片原件写入会话图片目录；不写日志批次或持有写入锁。</para>
@@ -166,12 +159,12 @@ internal sealed class LegacyJsonlFixture : ISessionStoreWriter
     ///     <para>Reads an existing valid legacy log and continues from its snapshot cursors.</para>
     /// </summary>
     internal static async Task<LegacyJsonlFixture> OpenExistingAsync(
-        string directory, string sessionId, CancellationToken cancellationToken, bool enableRunRecorder = false)
+        string directory, string sessionId, CancellationToken cancellationToken)
     {
         var snapshot = await SessionStoreReader.ReadAsync(directory, sessionId.ToLowerInvariant(), cancellationToken)
                                         .ConfigureAwait(false)
                     ?? throw new SessionStoreException($"No JSONL session log exists for '{sessionId}'.");
-        var fixture = new LegacyJsonlFixture(directory, sessionId, enableRunRecorder: enableRunRecorder);
+        var fixture = new LegacyJsonlFixture(directory, sessionId);
         fixture.Seed(snapshot);
         return fixture;
     }

@@ -185,7 +185,7 @@ public class M13ReviewFixTests
         var context = new ConversationContext();
         context.Append(ChatMessage.System("sys"));
         string stored;
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id, secrets))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id, secrets))
         {
             await writer.CommitAsync(session, context, CancellationToken.None);
             stored = await ReadSharedTextAsync(writer.SnapshotPath);
