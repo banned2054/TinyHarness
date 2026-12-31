@@ -429,4 +429,279 @@ public class MigrationReconciliationTests
         File.AppendAllText(path, Line(Batch(3, (record.Kind, record.Payload), Message("User", input.ValidateAndGetText()))));
         await Assert.CatchAsync<IOException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default));
     }
+
+    [Test]
+    public async Task BlankProtocolReasoningSurvivesMigrationReconciliationWithoutVisibleReasoning()
+    {
+        using var dir = new TestTempDir();
+        using var ws  = new TestTempDir();
+        var identity = new SessionLogIdentity(Store, ws.Root,
+                                              new("test", "https://offline.invalid", ChatApiKind.ChatCompletions), Now);
+        PreflightTests.CreateDatabase(dir.Root, false, "");
+        File.WriteAllText(Path.Combine(dir.Root, Store + ".lock"), "");
+        var path = Path.Combine(dir.Root, Store + SessionLogFormat.LogFileSuffix);
+        File.WriteAllText(
+            path,
+            Line(Batch(1, ("identity", JsonSerializer.SerializeToElement(identity, Json.SessionLogIdentity)))) +
+            Line(Batch(2,
+                ("turn", JsonSerializer.SerializeToElement(new SessionLogTurn("turn", "hello", Now), Json.SessionLogTurn)),
+                ("run", JsonSerializer.SerializeToElement(new SessionLogRun("turn", new()
+                {
+                    Id = "run", StartedUtc = Now, FinishedUtc = Now.AddSeconds(1),
+                    Status = "Completed", FinalMessage = "world", Steps = 1
+                }), Json.SessionLogRun)),
+                Message("System", "system"),
+                Message("User", "hello"),
+                ("message", JsonSerializer.SerializeToElement(new SessionLogMessage(new PersistedMessage
+                {
+                    Role = "Assistant", Content = "world",
+                    Reasoning =
+                    [
+                        new PersistedReasoning { Text = "\n", OpaqueHash = PersistedReasoning.ComputeOpaqueHash(null, null) },
+                        new PersistedReasoning { Text = "\u3000", OpaqueHash = PersistedReasoning.ComputeOpaqueHash(null, null) }
+                    ]
+                }), Json.SessionLogMessage)))));
+
+        // ImportAsync 内部执行 ReconcileAsync；对账失败会直接抛出。
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentCutover.SwitchAsync(dir.Root, default);
+
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM protocol_message_part p JOIN protocol_message m " +
+                                  "ON m.session_id=p.session_id AND m.message_id=p.message_id " +
+                                  "WHERE p.session_id='" + Store + "' AND p.part_kind='reasoning'"),
+                    Is.EqualTo(2L), "原始协议 reasoning parts 必须完整保留。");
+
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(dir.Root, default);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, Store, default);
+        var window  = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+            default);
+        Assert.That(window.Items.Single(i => i.Text == "world").ContentRow!.HasReasoning, Is.False);
+    }
+
+    private static (string, JsonElement) Hist(long seq, int index, string kind, string? text,
+                                              string? reasoning = null, string? runId = "run") =>
+        ("history", JsonSerializer.SerializeToElement(new SessionHistoryItem
+        {
+            Id = SessionLogFormat.RecordId(Store, seq, index), Sequence = seq, SessionId = Store,
+            TurnId = "turn", RunId = runId, Kind = kind, Text = text, Reasoning = reasoning
+        }, SessionHistoryJsonContext.Default.SessionHistoryItem));
+
+    private static string HistId(long seq, int index) => SessionLogFormat.RecordId(Store, seq, index);
+
+    private static (string, JsonElement) Assistant(string content, string? reasoning = null,
+                                                    PersistedToolCall[]? toolCalls = null) =>
+        ("message", JsonSerializer.SerializeToElement(new SessionLogMessage(new PersistedMessage
+        {
+            Role = "Assistant", Content = content, ToolCalls = toolCalls,
+            Reasoning = reasoning is null ? null :
+                [new PersistedReasoning { Text = reasoning, OpaqueHash = PersistedReasoning.ComputeOpaqueHash(null, null) }]
+        }), Json.SessionLogMessage));
+
+    private static (string, JsonElement) ToolResult(string content, string callId) =>
+        ("message", JsonSerializer.SerializeToElement(new SessionLogMessage(new PersistedMessage
+        {
+            Role = "Tool", Content = content, ToolCallId = callId, Name = "read_file"
+        }), Json.SessionLogMessage));
+
+    [Test]
+    public async Task HistoryCoversProcessFinalAndUser_ProtocolMessagesStayFullWithoutDuplicateDisplayRows()
+    {
+        using var dir  = new TestTempDir();
+        var     path = Seed(dir.Root);
+        File.AppendAllText(path, Line(Batch(3,
+            Hist(3, 0, SessionHistoryKind.User, "hello"),
+            Hist(3, 1, SessionHistoryKind.Process, "thinking body", " "),
+            Assistant("thinking body", "\n"),
+            Hist(3, 3, SessionHistoryKind.Final, "answer body", "\u3000"),
+            Message("User", "follow up"),
+            ("run", JsonSerializer.SerializeToElement(new SessionLogRun("turn", new()
+            {
+                Id = "run", StartedUtc = Now, FinishedUtc = Now.AddSeconds(1),
+                Status = "Completed", FinalMessage = "answer body", Steps = 1
+            }), Json.SessionLogRun)),
+            Assistant("answer body", "\u3000"))));
+        File.AppendAllText(path, Line(Batch(4, Hist(4, 0, SessionHistoryKind.User, "follow up"))));
+
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentCutover.SwitchAsync(dir.Root, default);
+
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry"),
+                    Is.EqualTo(4L), "turn 用户行 + history.user/process/final 各一行，无协议重复展示行。");
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM protocol_message"),
+                    Is.EqualTo(5L), "System、两条 User、2 条 Assistant 协议消息全部保留。");
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM protocol_message_part WHERE part_kind='reasoning'"),
+                    Is.EqualTo(2L), "协议原始 reasoning parts 仍完整保留。");
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(dir.Root, default);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, Store, default);
+        var window  = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+            default);
+        Assert.That(window.Items.Select(i => i.Id),
+                    Is.EqualTo(new[] { HistId(2, 0), HistId(3, 1), HistId(3, 3), HistId(4, 0) }));
+        Assert.That(window.Items.Single(i => i.Id == HistId(3, 1)).ContentRow!.HasReasoning, Is.False);
+        Assert.That(window.Items.Single(i => i.Id == HistId(3, 3)).ContentRow!.HasReasoning, Is.False);
+    }
+
+    [Test]
+    public async Task SameRunRepeatedIdenticalTextKeepsBothDisplayRows()
+    {
+        using var dir  = new TestTempDir();
+        var     path = Seed(dir.Root);
+        File.AppendAllText(path, Line(Batch(3,
+            Hist(3, 0, SessionHistoryKind.Process, "repeat"),
+            Hist(3, 1, SessionHistoryKind.Process, "repeat"),
+            Assistant("repeat"),
+            Assistant("repeat"))));
+
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentCutover.SwitchAsync(dir.Root, default);
+
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry WHERE entry_kind='process'"),
+                    Is.EqualTo(2L), "同一 Run 内两次合法重复文本各保留一条展示行。");
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM protocol_message WHERE role='Assistant'"),
+                    Is.EqualTo(2L), "两条协议消息均完整保留。");
+    }
+
+    [Test]
+    public async Task UnmatchedUserAndFinalRemainVisibleWhenProcessHasSameText()
+    {
+        using var dir = new TestTempDir();
+        var path = Seed(dir.Root);
+        File.AppendAllText(path, Line(Batch(3,
+            Message("User", "additional input"),
+            Hist(3, 1, SessionHistoryKind.Process, "same"),
+            Assistant("same"), Assistant("same"),
+            ("run", JsonSerializer.SerializeToElement(new SessionLogRun("turn", new()
+            {
+                Id = "run", StartedUtc = Now, FinishedUtc = Now.AddSeconds(1),
+                Status = "Completed", FinalMessage = "same", Steps = 2
+            }), Json.SessionLogRun)))));
+
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry WHERE entry_kind='user'"), Is.EqualTo(2L));
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry WHERE entry_kind='process'"), Is.EqualTo(1L));
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry WHERE entry_kind='final'"), Is.EqualTo(1L));
+    }
+
+    [Test]
+    public async Task ProtocolOnlyAssistantWithoutHistoryKeepsItsDisplayRow()
+    {
+        using var dir  = new TestTempDir();
+        var     path = Seed(dir.Root);
+        File.AppendAllText(path, Line(Batch(3, Assistant("protocol only"))));
+
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentCutover.SwitchAsync(dir.Root, default);
+
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(dir.Root, default);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, Store, default);
+        var window  = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+            default);
+        Assert.That(window.Items.Select(i => i.Text), Does.Contain("protocol only"));
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry WHERE entry_kind='process'"),
+                    Is.EqualTo(1L), "无对应 history 的协议 Assistant 消息仍保留协议来源展示行。");
+    }
+
+    [Test]
+    public async Task ProcessToolProcessSequenceDoesNotDuplicateToolAdjacentText()
+    {
+        using var dir  = new TestTempDir();
+        var     path = Seed(dir.Root);
+        var call = LegacyConversionTests.Read("inv-1") with { CallId = "c1", State = "ConfirmedResult" };
+        var histTool = new SessionHistoryItem
+        {
+            Id = HistId(4, 1), Sequence = 4, SessionId = Store, TurnId = "turn", RunId = "run",
+            Kind = SessionHistoryKind.Tool, CallId = "c1", InvocationId = "inv-1", ToolName = "read_file",
+            Capability = "filesystem.read", Summary = "read", State = "ConfirmedResult", Succeeded = true,
+            Text = "tool-ui-body", Stdout = "out-1", ExitCode = 0
+        };
+        File.AppendAllText(path, Line(Batch(3, Hist(3, 0, SessionHistoryKind.Process, "before tool"))));
+        File.AppendAllText(path, Line(Batch(4,
+            LegacyConversionTests.Run(call),
+            ("history", JsonSerializer.SerializeToElement(histTool, SessionHistoryJsonContext.Default.SessionHistoryItem)),
+            Hist(4, 2, SessionHistoryKind.Process, "after tool"),
+            Hist(4, 3, SessionHistoryKind.Final, "final answer"))));
+        File.AppendAllText(path, Line(Batch(5,
+            Assistant("before tool", "\n", [new PersistedToolCall("c1", "read_file", "{}")]),
+            ToolResult("tool result", "c1"),
+            Assistant("after tool", "\u3000"),
+            Assistant("final answer"),
+            ("run", JsonSerializer.SerializeToElement(new SessionLogRun("turn", new()
+            {
+                Id = "run", StartedUtc = Now, FinishedUtc = Now.AddSeconds(2),
+                Status = "Completed", FinalMessage = "final answer", Steps = 3, ToolExecutions = 1, ToolCalls = [call]
+            }), Json.SessionLogRun)))));
+
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentCutover.SwitchAsync(dir.Root, default);
+
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry"),
+                    Is.EqualTo(5L), "turn + 4 history 展示行（含 tool），process→tool→process 无重复文本。");
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM protocol_message"),
+                    Is.EqualTo(6L), "System、User、协议声明、工具结果与两条后续 Assistant 消息完整保留。");
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(dir.Root, default);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, Store, default);
+        var window  = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+            default);
+        Assert.That(window.Items.Select(i => i.Id),
+                    Is.EqualTo(new[] { HistId(2, 0), HistId(3, 0), HistId(4, 0) + ":0", HistId(4, 2), HistId(4, 3) }));
+    }
+
+    [Test]
+    public async Task ProjectInstructionsHistoryCoversProtocolInstructionsMessage()
+    {
+        using var dir  = new TestTempDir();
+        var     path = Seed(dir.Root);
+        var snapshot = Core.Models.ProjectInstructions.ProjectInstructionRenderer.Create([], ["."]);
+        var summary = $"revision {snapshot.Revision}; 0 document(s)";
+        var instruction = new Core.Models.ProjectInstructions.ProjectInstructionRecord
+        {
+            Action = "rules-applied", Revision = snapshot.Revision, TurnId = "turn", RunId = "run", Reason = "initial",
+            Snapshot = snapshot, CanonicalMessageIndex = 3
+        };
+        File.AppendAllText(path, Line(Batch(3,
+            Hist(3, 0, SessionHistoryKind.Process, "before"), Assistant("before"),
+            Message("User", Core.Models.ProjectInstructions.ProjectInstructionRenderer.Render(snapshot)),
+            ("project-instructions", JsonSerializer.SerializeToElement(instruction, Json.ProjectInstructionRecord)),
+            Hist(3, 4, SessionHistoryKind.ProjectInstructions, summary))));
+
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentCutover.SwitchAsync(dir.Root, default);
+
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM timeline_entry WHERE entry_kind='project-instructions'"),
+                    Is.EqualTo(1L), "project-instructions 仅保留 history 展示行。");
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(dir.Root, default);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, Store, default);
+        var window  = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
+                                     SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
+            default);
+        Assert.That(window.Items.Single(i => i.Id == HistId(3, 4)).Text, Is.EqualTo(summary));
+    }
+
+    [TestCase("extra")]
+    [TestCase("missing")]
+    public async Task ReconcilerStillRejectsTimelineDriftAfterDeduplication(string mode)
+    {
+        using var dir  = new TestTempDir();
+        var     path = Seed(dir.Root);
+        File.AppendAllText(path, Line(Batch(3,
+            Hist(3, 0, SessionHistoryKind.Process, "thinking body"),
+            Assistant("thinking body", "\n"))));
+
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        if (mode == "extra")
+            Sql(dir.Root, "INSERT INTO timeline_entry(session_id,display_entry_id,first_commit_position,first_event_index,last_settled_commit_position,row_version,turn_id,run_id,entry_kind) VALUES('" + Store + "','rogue-extra',3,99,3,1,'turn','run','process')");
+        else
+            Sql(dir.Root, "DELETE FROM timeline_entry WHERE display_entry_id='" + HistId(3, 0) + "'");
+        await Assert.ThrowsAsync<SessionContentStoreException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default));
+    }
 }

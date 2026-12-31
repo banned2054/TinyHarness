@@ -349,6 +349,357 @@ public class LegacyConversionTests
         Assert.That(second.Changes.Single().Intent, Is.EqualTo(LegacyIntent.Deduplicated));
     }
 
+    private static (string, JsonElement) Intent() =>
+        ("session-state", JsonSerializer.SerializeToElement(new SessionLogSessionState(null, "risk", true),
+                                                           Json.SessionLogSessionState));
+
+    [TestCase(SessionHistoryKind.Process)]
+    [TestCase(SessionHistoryKind.Final)]
+    public void RejectAssistantImageBeforeMatchingTextOnlyHistory(string kind)
+    {
+        var turn = new SessionLogTurn("turn", "input", Now);
+        var start = Batch(1, ("turn", JsonSerializer.SerializeToElement(turn, Json.SessionLogTurn)),
+                          Run(), Message("User", "input"));
+        var history = new SessionHistoryItem
+        {
+            Id = SessionLogFormat.RecordId(Store, 2, 0), Sequence = 2, SessionId = Store,
+            TurnId = "turn", RunId = "run", Kind = kind, Text = "same"
+        };
+        var assistant = new SessionLogMessage(new PersistedMessage
+        {
+            Role = "Assistant", Content = "same", ImageInputId = Guid.NewGuid()
+        });
+        var output = Batch(2,
+            ("history", JsonSerializer.SerializeToElement(history, SessionHistoryJsonContext.Default.SessionHistoryItem)),
+            ("message", JsonSerializer.SerializeToElement(assistant, Json.SessionLogMessage)));
+        var finish = Batch(3, ("run", JsonSerializer.SerializeToElement(new SessionLogRun("turn", new()
+        {
+            Id = "run", StartedUtc = Now, FinishedUtc = Now.AddSeconds(1), Status = "Completed",
+            FinalMessage = kind == SessionHistoryKind.Final ? "same" : "other"
+        }), Json.SessionLogRun)));
+
+        var error = Assert.Throws<InvalidDataException>(() => ValidateSource(start, output, finish));
+        Assert.That(error!.Message, Does.Contain("Only User messages").And.Contain(output.Records[1].Id));
+    }
+
+    [Test]
+    public void CoverageCannotCrossRunsOrReverseHistoryOrder()
+    {
+        var turn = new SessionLogTurn("turn", "input", Now);
+        var start = Batch(1, ("turn", JsonSerializer.SerializeToElement(turn, Json.SessionLogTurn)),
+                          Run(), Message("User", "input"));
+        var rows = Batch(2, Process(0, "first"), Process(1, "second"), Process(2, "again"));
+        var messages = Batch(3, Message("Assistant", "second"), Message("Assistant", "first"),
+                             Message("Assistant", "second"));
+        var other = Batch(4, ("run", JsonSerializer.SerializeToElement(new SessionLogRun("turn",
+            new() { Id = "other", StartedUtc = Now }), Json.SessionLogRun)), Message("Assistant", "again"));
+        var correlation = new SessionLegacyCorrelation([(start, ""), (rows, ""), (messages, ""), (other, "")]);
+
+        Assert.That(correlation.IsCovered(messages.Records[0].Id), Is.True);
+        Assert.That(correlation.IsCovered(messages.Records[1].Id), Is.False);
+        Assert.That(correlation.IsCovered(messages.Records[2].Id), Is.False);
+        Assert.That(correlation.IsCovered(other.Records[1].Id), Is.False);
+
+        static (string, JsonElement) Process(int index, string text) =>
+            ("history", JsonSerializer.SerializeToElement(new SessionHistoryItem
+            {
+                Id = SessionLogFormat.RecordId(Store, 2, index), Sequence = 2, SessionId = Store,
+                TurnId = "turn", RunId = "run", Kind = SessionHistoryKind.Process, Text = text
+            }, SessionHistoryJsonContext.Default.SessionHistoryItem));
+    }
+
+    private static SessionLegacyBatchConverter ValidateSource(params SessionLogBatch[] batches) =>
+        new(batches.Select(b => (b, "digest")));
+
+    private static SessionLogBatch SideHistory(long sequence, string state)
+    {
+        var json = SessionHistoryJsonContext.Default.SessionHistoryItem;
+        var item = History("a", "filesystem.write").Item2.Deserialize(json)! with
+        {
+            State = state, Succeeded = state == "ConfirmedResult" ? true : null
+        };
+        return Batch(sequence, ("history", JsonSerializer.SerializeToElement(item, json)));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void DelayedNeverStartedCallDoesNotAcquireFutureIntent(bool futureIntent)
+    {
+        var identity = new SessionLogIdentity(Store, "root", ModelIdentity, Now);
+        var turn = new SessionLogTurn("turn", "input", Now);
+        var call = Read() with { SideEffects = true, Capability = "filesystem.write", State = "KnownNotStarted" };
+        SessionLogBatch[] batches =
+        [
+            Batch(1, ("identity", JsonSerializer.SerializeToElement(identity, Json.SessionLogIdentity))),
+            Batch(2, ("turn", JsonSerializer.SerializeToElement(turn, Json.SessionLogTurn)), Run(), Message("User", "input")),
+            SideHistory(3, call.State),
+            futureIntent ? Batch(4, Run(call), Intent()) : Batch(4, Run(call)),
+            Batch(5, Run(call))
+        ];
+        var converter = ValidateSource(batches);
+        var facts = new List<SessionContentFact>();
+        foreach (var batch in batches)
+        {
+            var plan = converter.ConvertBatch(batch, "digest");
+            facts.AddRange(plan.Requests.SelectMany(r => r.Facts));
+            converter.Accept(plan);
+        }
+        Assert.That(facts.OfType<CommitExecutionIntentFact>(), Is.Empty);
+        Assert.That(facts.OfType<SettleToolKnownNotStartedFact>().Count(), Is.EqualTo(1));
+    }
+
+    [TestCase("UnknownResult")]
+    [TestCase("ConfirmedResult")]
+    public void DelayedNeverStartedHistoryRejectsConflictingSnapshots(string state)
+    {
+        var call = Read() with { SideEffects = true, Capability = "filesystem.write", State = "KnownNotStarted" };
+        var first = Batch(1, Run(), Intent());
+        var history = SideHistory(2, call.State);
+        var conflict = Batch(3, Run(call with { State = state }));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history, conflict));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history, conflict, Batch(4, Run(call))));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history, Batch(3, Run(call)),
+            Batch(4, Run(call with { State = state })), Batch(5, Run(call))));
+    }
+
+    [TestCase("UnknownResult")]
+    [TestCase("ConfirmedResult")]
+    public void DelayedExecutionCannotBorrowIntentFromFirstSnapshot(string state)
+    {
+        var call = Read() with { SideEffects = true, Capability = "filesystem.write", State = state };
+        var error = Assert.Throws<InvalidDataException>(() =>
+            ValidateSource(Batch(1, Run()), SideHistory(2, state), Batch(3, Run(call), Intent())));
+        Assert.That(error!.Message, Does.Contain("original history batch 2"));
+    }
+
+    [Test]
+    public void DelayedSideEffectRequiresIntentAtOriginalHistory()
+    {
+        var call = Read() with { SideEffects = true, Capability = "filesystem.write", State = "UnknownResult" };
+        var json = SessionHistoryJsonContext.Default.SessionHistoryItem;
+        var item = History("a", call.Capability).Item2.Deserialize(json)! with { State = call.State, Succeeded = null };
+        var history = Batch(2, ("history", JsonSerializer.SerializeToElement(item, json)));
+        var future = Batch(3, Run(call), Intent());
+        Assert.Throws<InvalidDataException>(() => ValidateSource(Batch(1, Run()), history, future));
+        Assert.DoesNotThrow(() => ValidateSource(Batch(1, Run(), Intent()), history, Batch(3, Run(call))));
+        var reset = ("session-state", JsonSerializer.SerializeToElement(new SessionLogSessionState(null, null),
+                                                                       Json.SessionLogSessionState));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(Batch(1, Run(), Intent()), Batch(2, reset),
+            history with { Sequence = 3 }, Batch(4, Run(call), Intent())));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SameTextAmendmentAfterPairedTurnIsNotAnotherCandidate(bool split)
+    {
+        var identity = new SessionLogIdentity(Store, "root", ModelIdentity, Now);
+        var first = Batch(1, ("identity", JsonSerializer.SerializeToElement(identity, Json.SessionLogIdentity)));
+        var turn = ("turn", JsonSerializer.SerializeToElement(new SessionLogTurn("turn", "继续", Now), Json.SessionLogTurn));
+        var user = Message("User", "继续");
+        var amendment = new RunAmendment
+        {
+            Id = Guid.NewGuid().ToString("N"), TurnId = "turn", RunId = "run",
+            Text = "继续", DisplayText = "继续", CreatedUtc = Now
+        };
+        var batches = new List<SessionLogBatch> { first, split ? Batch(2, turn, Run()) : Batch(2, turn, Run(), user) };
+        if (split) batches.Add(Batch(3, user));
+        batches.Add(Batch(batches.Count + 1, ("run-amendment", JsonSerializer.SerializeToElement(amendment, Json.RunAmendment)), user));
+        var converter = ValidateSource(batches.ToArray());
+        var facts = new List<SessionContentFact>();
+        foreach (var batch in batches)
+        {
+            var plan = converter.ConvertBatch(batch, "digest");
+            facts.AddRange(plan.Requests.SelectMany(r => r.Facts));
+            converter.Accept(plan);
+        }
+        Assert.That(facts.OfType<StartTurnWithUserMessageFact>().Count(), Is.EqualTo(1));
+        Assert.That(facts.OfType<RecordAmendmentTimelineEntryFact>().Count(), Is.EqualTo(1));
+    }
+
+    [Test]
+    public void RejectMismatchedTurnImageIdentity()
+    {
+        var turn = new SessionLogTurn("turn", "input", Now) { ImageInputId = Guid.NewGuid() };
+        var start = Batch(1, ("turn", JsonSerializer.SerializeToElement(turn, Json.SessionLogTurn)), Run());
+        Assert.Throws<InvalidDataException>(() => ValidateSource(start, Batch(2, Message("User", "input"))));
+    }
+
+    [TestCase("turn", "null")]
+    [TestCase("history", "null")]
+    [TestCase("project-instructions", "null")]
+    [TestCase("message", "{\"message\":null}")]
+    [TestCase("run", "{\"run\":null}")]
+    [TestCase("run", "{\"run\":false}")]
+    public void MalformedSourcePayloadHasCorruptionCategory(string kind, string payload)
+    {
+        using var document = JsonDocument.Parse(payload);
+        var batch = Batch(7, (kind, document.RootElement));
+        var error = Assert.Throws<InvalidDataException>(() => ValidateSource(batch))!;
+        Assert.That(error.InnerException, Is.InstanceOf<JsonException>());
+        Assert.That(error.Message, Does.Contain("batch 7").And.Contain(batch.Records[0].Id));
+        Assert.That(SessionContentErrorClassifier.ClassifyException(error), Is.EqualTo(SessionContentErrorCategory.DataCorruption));
+    }
+
+    [Test]
+    public async Task ResumeEmptyV1MappingTwicePreservesImportedBatches()
+    {
+        using var dir = new TestTempDir();
+        var path = Seed(dir.Root);
+        var first = (await File.ReadAllLinesAsync(path))[0];
+        var turn = ("turn", JsonSerializer.SerializeToElement(new SessionLogTurn("turn", "hello", Now), Json.SessionLogTurn));
+        await File.WriteAllTextAsync(path, first + "\n" + Line(Batch(2, turn, Run())) +
+            Line(Batch(3, Message("System", "system"), Message("User", "hello"))));
+
+        // 复现旧导入器初始化已经提交、首批尚未提交的 S3 持久化边界。
+        await Assert.ThrowsAsync<IOException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default, cut: point =>
+        {
+            if (point == "before") throw new IOException("interrupted");
+        }));
+        const string mapping = "SELECT value FROM store_meta WHERE key='content_migration_v1.mapping." + Store + "'";
+        Assert.That((await SessionContentMigrationProbe.InspectAsync(dir.Root, 0, default)).Authority.State,
+                    Is.EqualTo(MigrationState.S3));
+        Assert.That(Sql(dir.Root, mapping), Is.EqualTo("[]"));
+        Assert.That(Sql(dir.Root, "SELECT COUNT(*) FROM commit_batch"), Is.EqualTo(0));
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        var saved = Sql(dir.Root, mapping);
+        var count = Sql(dir.Root, "SELECT COUNT(*) FROM commit_batch");
+        Assert.That(saved, Is.Not.EqualTo("[]"));
+        Assert.That(count, Is.GreaterThan(0));
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        Assert.That(Sql(dir.Root, mapping), Is.EqualTo(saved));
+        Assert.That(Sql(dir.Root, "SELECT COUNT(*) FROM commit_batch"), Is.EqualTo(count));
+        Assert.That(Sql(dir.Root, "SELECT COUNT(DISTINCT legacy_batch_id) FROM commit_batch"), Is.EqualTo(count));
+        Assert.That(Sql(dir.Root, "SELECT COUNT(*) FROM session"), Is.EqualTo(1));
+        Assert.That(Sql(dir.Root, "PRAGMA integrity_check"), Is.EqualTo("ok"));
+    }
+
+    [Test]
+    public void DelayedSnapshotRequiresExactIdentityAndFinalState()
+    {
+        var history = Batch(2, History("a"));
+        var first = Batch(1, Run());
+        Assert.DoesNotThrow(() => ValidateSource(first, history, Batch(3, Run(Read()))));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history, Batch(3, Run(Read("b")))));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history, Batch(3, Run(Read(), Read()))));
+        var other = new SessionLogRun("turn", new() { Id = "other", StartedUtc = Now, ToolCalls = [Read()] });
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history,
+            Batch(3, ("run", JsonSerializer.SerializeToElement(other, Json.SessionLogRun)))));
+        var pending = Read() with { State = "KnownNotStarted" };
+        Assert.Throws<InvalidDataException>(() => ValidateSource(first, history, Batch(3, Run(pending))));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(Batch(1, Run(pending)), history, Batch(3, Run(Read()))));
+        Assert.DoesNotThrow(() => ValidateSource(Batch(1, Run(pending), Intent()), history, Batch(3, Run(Read()))));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(Batch(1, Run(pending), Intent()), history,
+            Batch(3, Run(Read())), Batch(4, Run(pending))));
+        Assert.That(SessionContentErrorClassifier.ClassifyException(new InvalidDataException()),
+                    Is.EqualTo(SessionContentErrorCategory.DataCorruption));
+    }
+
+    [Test]
+    public void RetainOnlyExistingIntentAcrossPassiveRecords()
+    {
+        var side = Read() with { SideEffects = true, Capability = "filesystem.write", State = "UnknownResult" };
+        var audit = ("audit", JsonSerializer.SerializeToElement(new AuditRecord
+        {
+            Kind = "run.started", RunId = "run", TimestampUtc = Now
+        }, PersistenceJsonContext.Default.AuditRecord));
+        var placeholder = side with { State = "KnownNotStarted" };
+        Assert.DoesNotThrow(() => ValidateSource(Batch(1, Run(placeholder), Intent()), Batch(2, audit), Batch(3, Run(side))));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(Batch(1, Run(placeholder)), Batch(2, Run(side))));
+        var gap = Batch(2, audit, History("a"));
+        var next = Batch(3, Run(Read(), side with { InvocationId = "b", CallId = "other" }));
+        Assert.DoesNotThrow(() => ValidateSource(Batch(1, Run(Read()), Intent()), gap, next));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(Batch(1, Run(Read())), gap, next));
+    }
+
+    [Test]
+    public void SplitTurnConsumesOnlyTheUniqueNonInstructionUser()
+    {
+        var turn = ("turn", JsonSerializer.SerializeToElement(new SessionLogTurn("turn", "input", Now), Json.SessionLogTurn));
+        var start = Batch(2, turn, Run());
+        var snapshot = ProjectInstructionRenderer.Create([], ["."]);
+        var instruction = ("project-instructions", JsonSerializer.SerializeToElement(new ProjectInstructionRecord
+        {
+            Action = "applied", TurnId = "turn", RunId = "run", Reason = "test", Revision = snapshot.Revision,
+            Snapshot = snapshot, CanonicalMessageIndex = 0
+        }, Json.ProjectInstructionRecord));
+        var user = Message("User", "input");
+        var identity = new SessionLogIdentity(Store, "root", ModelIdentity, Now);
+        var first = Batch(1, ("identity", JsonSerializer.SerializeToElement(identity, Json.SessionLogIdentity)));
+        var end = Batch(3, Message("User", "instructions"), user, instruction);
+        var converter = ValidateSource(first, start, end);
+        var facts = new List<SessionContentFact>();
+        foreach (var batch in new[] { first, start, end })
+        {
+            var plan = converter.ConvertBatch(batch, "digest");
+            facts.AddRange(plan.Requests.SelectMany(r => r.Facts));
+            converter.Accept(plan);
+        }
+        Assert.That(facts.OfType<StartTurnWithUserMessageFact>().Count(), Is.EqualTo(1));
+        Assert.That(facts.OfType<RecordAmendmentTimelineEntryFact>(), Is.Empty);
+        Assert.Throws<InvalidDataException>(() => ValidateSource(start, Batch(3, Message("User", "other"))));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(start, Batch(3, user, user)));
+        Assert.Throws<InvalidDataException>(() => ValidateSource(start, Batch(3, turn, user)));
+    }
+
+    [Test]
+    public async Task EarlyProtocolAndHistoryWaitForMatchingSnapshot()
+    {
+        using var dir = new TestTempDir();
+        var path = Seed(dir.Root);
+        var declaration = new SessionLogMessage(new()
+        {
+            Role = "Assistant", Content = "", ToolCalls = [new("call", "read_file", "{}")]
+        });
+        var result = new SessionLogMessage(new() { Role = "Tool", ToolCallId = "call", Content = "ok" });
+        var history = History("a").Item2.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)! with
+        {
+            Id = SessionLogFormat.RecordId(Store, 3, 0), Sequence = 3
+        };
+        var entry = JsonSerializer.SerializeToElement(history, SessionHistoryJsonContext.Default.SessionHistoryItem);
+        await File.AppendAllTextAsync(path, Line(Batch(3, ("history", entry))) +
+            Line(Batch(4, ("message", JsonSerializer.SerializeToElement(declaration, Json.SessionLogMessage)),
+                          ("message", JsonSerializer.SerializeToElement(result, Json.SessionLogMessage)))) +
+            Line(Batch(5, Run(Read()))));
+        var count = 0;
+        await Assert.ThrowsAsync<IOException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default, cut: point =>
+        {
+            if (point == "after" && ++count == 4) throw new IOException("interrupted");
+        }));
+        Assert.That(Sql(dir.Root, "SELECT lifecycle FROM tool_call"), Is.EqualTo("Declared"));
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        Assert.That(Sql(dir.Root, "SELECT outcome FROM tool_call"), Is.EqualTo("ConfirmedResult"));
+    }
+
+    [Test]
+    public async Task ProtocolArgumentsBindOnlyWhenTheMessageArrivesAndSurviveResume()
+    {
+        using var dir = new TestTempDir();
+        var path = Seed(dir.Root);
+        var declaration = new SessionLogMessage(new()
+        {
+            Role = "Assistant", Content = "", ToolCalls = [new("call", "read_file", "{}")]
+        });
+        var result = new SessionLogMessage(new() { Role = "Tool", ToolCallId = "call", Content = "ok" });
+        var history = History("a").Item2.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)! with
+        {
+            Id = SessionLogFormat.RecordId(Store, 5, 0), Sequence = 5
+        };
+        await File.AppendAllTextAsync(path, Line(Batch(3, Run(Read()))) +
+            Line(Batch(4, ("message", JsonSerializer.SerializeToElement(declaration, Json.SessionLogMessage)),
+                          ("message", JsonSerializer.SerializeToElement(result, Json.SessionLogMessage)))) +
+            Line(Batch(5, ("history", JsonSerializer.SerializeToElement(history, SessionHistoryJsonContext.Default.SessionHistoryItem)))));
+        var count = 0;
+        await Assert.ThrowsAsync<IOException>(() => SessionContentMigrationImporter.ImportAsync(dir.Root, default, cut: point =>
+        {
+            if (point == "after" && ++count == 3) throw new IOException("interrupted");
+        }));
+        Assert.That(Sql(dir.Root, "SELECT arguments_content_id IS NULL FROM tool_call"), Is.EqualTo(1));
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        Assert.That(Sql(dir.Root, "SELECT count(*) FROM tool_call WHERE arguments_content_id IS NOT NULL"), Is.EqualTo(1));
+    }
+
     [Test]
     public void PrefixIsOrderedAndOnlyUnknownCanChange()
     {
