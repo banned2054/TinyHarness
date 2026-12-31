@@ -290,7 +290,7 @@ public class RestoreDrillTests
             "epoch" => "INSERT INTO store_meta VALUES ('store_epoch','1')",
             _ => ""
         });
-        if (mode == "residue") source.CreateDirectory(".pending-session-deletions");
+        if (mode == "residue") source.CreateDirectory(Path.Combine(".pending-session-deletions", "unknown"));
         if (mode == "recovery") source.WriteFile(SessionStoreRestoreRecovery.RecordFileName, "{}");
         await Assert.ThrowsAsync<MigrationFailure>(() => CreateAsync(source.Root, target.Root, default));
         Assert.That(Directory.GetFileSystemEntries(target.Root), Is.Empty);

@@ -129,15 +129,15 @@ internal static class SessionContentMigrationMarkers
     }
 
     internal static async Task WriteContentMarkerAsync(
-        string root, ContentAuthorityMarker marker, CancellationToken token)
+        string root, ContentAuthorityMarker marker, CancellationToken token, Func<IDisposable?>? pinBeforeReplace = null)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(marker, MigrationMarkerContext.Default.ContentAuthorityMarker);
         ParseContent(bytes);
-        await WriteMarkerFileAtomicAsync(root, ContentFile, bytes, token).ConfigureAwait(false);
+        await WriteMarkerFileAtomicAsync(root, ContentFile, bytes, token, pinBeforeReplace).ConfigureAwait(false);
     }
 
     private static async Task WriteMarkerFileAtomicAsync(
-        string root, string fileName, byte[] bytes, CancellationToken token)
+        string root, string fileName, byte[] bytes, CancellationToken token, Func<IDisposable?>? pinBeforeReplace = null)
     {
         var target = SessionContentBackupFiles.Resolve(root, fileName);
         var temp = target + ".tmp-" + Guid.NewGuid().ToString("N");
@@ -154,7 +154,8 @@ internal static class SessionContentMigrationMarkers
                 stream.Flush(true);
             }
             await SessionContentBackupFiles.MoveFileVerifiedByHandleAsync(
-                temp, target, expectedSha, bytes.LongLength, replaceIfExists: true, token).ConfigureAwait(false);
+                temp, target, expectedSha, bytes.LongLength, replaceIfExists: true, token,
+                pinBeforeReplace: pinBeforeReplace).ConfigureAwait(false);
         }
         catch
         {

@@ -100,6 +100,8 @@ public class PreflightTests
         Assert.That(report.Deleted, Does.Contain(Content));
         Assert.That((await Inspect(dir.Root, expected: Org)).Authority.State, Is.EqualTo(MigrationState.S9));
         Directory.CreateDirectory(Path.Combine(dir.Root, ".pending-session-deletions"));
+        Assert.That((await Inspect(dir.Root)).Blocks, Is.Empty);
+        File.WriteAllText(Path.Combine(dir.Root, ".pending-session-deletions", "unknown"), "");
         Assert.That((await Inspect(dir.Root)).Blocks, Does.Contain(ProbeBlock.DeletionResidue));
         File.WriteAllText(Path.Combine(dir.Root, "session-store.db-wal"), "uncheckpointed");
         Assert.That((await Inspect(dir.Root)).Blocks, Does.Contain(ProbeBlock.DatabaseSidecar));

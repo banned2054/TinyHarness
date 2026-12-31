@@ -44,6 +44,8 @@ internal sealed partial class SessionMigrationReadHandles
 
     internal SafeFileHandle DirectoryHandle => _directories.Peek();
 
+    internal static SafeFileHandle PinDirectoryUnderPinnedRoot(string path) => Open(path, true, false, null);
+
     internal static SessionMigrationReadHandles EnsureDirectory(string root, string path)
     {
         var pins = Pin(root);
@@ -399,7 +401,8 @@ internal static partial class SessionContentBackupFiles
 
     internal static async Task MoveFileVerifiedByHandleAsync(
         string sourcePath, string targetPath, string? expectedSha256, long? expectedLength,
-        bool replaceIfExists, CancellationToken token, Action? beforeMove = null)
+        bool replaceIfExists, CancellationToken token, Action? beforeMove = null,
+        Func<IDisposable?>? pinBeforeReplace = null)
     {
         SessionMigrationReadHandles.RequireSupportedPlatform(OperatingSystem.IsWindows());
         using var handle = SessionMigrationReadHandles.OpenForVerifiedMove(sourcePath);
@@ -431,6 +434,7 @@ internal static partial class SessionContentBackupFiles
                 token.ThrowIfCancellationRequested();
                 if (File.Exists(targetPath))
                     SessionMigrationReadHandles.VerifyTargetRegularFile(targetPath);
+                using var guard = pinBeforeReplace?.Invoke();
                 try
                 {
                     Rename(handle, targetPath, replaceIfExists: true);
@@ -581,6 +585,40 @@ internal static partial class SessionContentBackupFiles
         Require(expected.Count == 0);
     }
 
+    internal const string PendingDeletions = ".pending-session-deletions";
+
+    internal static IDisposable PinEmptyDeletionDirectory(string path, bool rootPinnedForPublish = false)
+    {
+        // 发布时父链已由 PinForPublish 固定，重复以只读共享打开根会阻止同目录重命名。
+        IDisposable pin = rootPinnedForPublish
+            ? SessionMigrationReadHandles.PinDirectoryUnderPinnedRoot(path)
+            : SessionMigrationReadHandles.Pin(path);
+        try
+        {
+            Require(!Directory.EnumerateFileSystemEntries(path).Any(), Error.InconsistentMigrationState);
+            return pin;
+        }
+        catch
+        {
+            pin.Dispose();
+            throw;
+        }
+    }
+
+    internal static bool HasDeletionResidue(string path)
+    {
+        try
+        {
+            using var pin = PinEmptyDeletionDirectory(path);
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SessionContentStoreException)
+        {
+            // 无法证明是空的普通目录时，保留待删除阻断。
+            return true;
+        }
+    }
+
     internal static HashSet<string> Names(string root)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -601,7 +639,8 @@ internal static partial class SessionContentBackupFiles
 
             Require(names.Add(name));
         }
-        Require(!names.Contains(".pending-session-deletions") && !names.Contains(SessionStoreRestoreRecovery.RecordFileName) &&
+        Require((!names.TryGetValue(PendingDeletions, out var pending) || !HasDeletionResidue(Resolve(root, pending))) &&
+                !names.Contains(SessionStoreRestoreRecovery.RecordFileName) &&
                 !names.Contains(Database + "-journal"), Error.InconsistentMigrationState);
         return names;
     }

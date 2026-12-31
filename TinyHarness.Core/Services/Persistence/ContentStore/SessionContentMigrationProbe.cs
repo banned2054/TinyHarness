@@ -24,6 +24,9 @@ internal sealed record MigrationProbeReport(
     SessionContentAuthority Authority, ImmutableHashSet<ProbeBlock> Blocks, ImmutableHashSet<string> Deleted,
     string? SourceFingerprint, long AvailableBytes, Error? Error, MigrationDiagnostic? Diagnostic, long? StoreEpoch)
 {
+    internal (int Sessions, long Bytes)? SourceSize { get; init; }
+    internal bool CanCreateGlobalLock { get; init; }
+
     internal MigrationOperation Allowed =>
         Blocks.IsEmpty ? Authority.Allowed :
         Authority.State == MigrationState.S8 && Blocks.SetEquals([ProbeBlock.MissingLock])
@@ -43,13 +46,15 @@ internal static class SessionContentMigrationProbe
     /// </summary>
     internal static async Task<MigrationProbeReport> InspectAsync(
         string directory, long requiredBytes, CancellationToken cancellationToken, string? expectedIdentity = null,
-        Action<string>? beforeOpen = null, Action? onSqlProgress = null)
+        Action<string>? beforeOpen = null, Action? onSqlProgress = null, FileStream? heldGlobalLock = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(requiredBytes);
         cancellationToken.ThrowIfCancellationRequested();
         var blocks = ImmutableHashSet.CreateBuilder<ProbeBlock>();
         var deleted = ImmutableHashSet.CreateBuilder<string>();
         var locks = new List<FileStream>();
+        var canCreateGlobalLock = false;
+        (int Sessions, long Bytes)? sourceSize = null;
         long available = 0;
         long? epoch = null;
         MigrationDiagnostic? diagnostic = null;
@@ -61,14 +66,19 @@ internal static class SessionContentMigrationProbe
             using var pins = SessionMigrationReadHandles.Pin(root, beforeOpen);
             available = new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace;
             if (available < requiredBytes) blocks.Add(ProbeBlock.Space);
-            var paths = ListRoot(root, cancellationToken);
+            var paths = ListRoot(root, cancellationToken, blocks);
             if (paths.Contains(SessionStoreRestoreRecovery.RecordFileName))
             {
                 blocks.Add(ProbeBlock.RestorePending);
                 return Report(SessionContentAuthority.Invalid, Error.InconsistentMigrationState);
             }
-            if (paths.Contains(".pending-session-deletions")) blocks.Add(ProbeBlock.DeletionResidue);
-            ProbeLock(SessionStoreMigration.LeaseFileName);
+            if (heldGlobalLock == null) ProbeLock(SessionStoreMigration.LeaseFileName);
+            else
+            {
+                Require(paths.Contains(SessionStoreMigration.LeaseFileName));
+                SessionMigrationReadHandles.VerifyRegularFile(heldGlobalLock.SafeFileHandle,
+                    Path.Combine(root, SessionStoreMigration.LeaseFileName));
+            }
             var sessions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var path in paths)
             {
@@ -83,6 +93,9 @@ internal static class SessionContentMigrationProbe
 
             var snapshot = await SessionLegacyRootSnapshot.CaptureAsync(root, cancellationToken, beforeOpen).ConfigureAwait(false);
             fingerprint = snapshot.Fingerprint();
+            sourceSize = (snapshot.LegacyFileFingerprints.Keys.Count(key =>
+                !key.Contains('/') && key.EndsWith(SessionLogFormat.LogFileSuffix, StringComparison.OrdinalIgnoreCase)),
+                snapshot.SourceBytes);
             var orgBytes = await ReadMarkerAsync(SessionStoreMigration.MarkerFileName).ConfigureAwait(false);
             var contentBytes = await ReadMarkerAsync(ContentFile).ConfigureAwait(false);
             var org = orgBytes == null ? null : ParseOrganization(orgBytes);
@@ -113,13 +126,17 @@ internal static class SessionContentMigrationProbe
                 Require(before.SequenceEqual(after), Error.IdentityOrOwnershipConflict);
             }
 
-            Require(paths.SetEquals(ListRoot(root, cancellationToken)), Error.IdentityOrOwnershipConflict);
+            Require(paths.SetEquals(ListRoot(root, cancellationToken, blocks)), Error.IdentityOrOwnershipConflict);
             Require(Same(orgBytes, await ReadMarkerAsync(SessionStoreMigration.MarkerFileName).ConfigureAwait(false)) &&
                     Same(contentBytes, await ReadMarkerAsync(ContentFile).ConfigureAwait(false)), Error.IdentityOrOwnershipConflict);
             var latest = await SessionLegacyRootSnapshot.CaptureAsync(root, cancellationToken, beforeOpen).ConfigureAwait(false);
             Require(snapshot.Compare(latest).IsEmpty, Error.IdentityOrOwnershipConflict);
             if (file != null) CheckPath(databasePath);
             var authority = SessionContentAuthority.Evaluate(org, content, db, snapshot);
+            canCreateGlobalLock = (authority.State == MigrationState.S2 ||
+                                   authority.State == MigrationState.S1 && !snapshot.LegacyFileFingerprints.IsEmpty) &&
+                                  !paths.Contains("content-v2") && !paths.Contains(SessionStoreMigration.LeaseFileName) &&
+                                  sessions.All(paths.Contains) && blocks.SetEquals([ProbeBlock.MissingLock]);
             return Report(authority, authority.State == MigrationState.S9 ? Error.InconsistentMigrationState : null);
 
             void ProbeLock(string name)
@@ -194,7 +211,8 @@ internal static class SessionContentMigrationProbe
             new(authority, blocks.ToImmutable(), deleted.ToImmutable(), fingerprint, available,
                 error ?? (blocks.Contains(ProbeBlock.BusyLock) ? Error.LockConflictOrBusy :
                           blocks.Contains(ProbeBlock.Space) ? Error.DiskFull :
-                          blocks.Count != 0 ? Error.InconsistentMigrationState : null), diagnostic, epoch);
+                          blocks.Count != 0 ? Error.InconsistentMigrationState : null), diagnostic, epoch)
+            { SourceSize = sourceSize, CanCreateGlobalLock = canCreateGlobalLock };
     }
 
     /// <summary>
@@ -217,12 +235,16 @@ internal static class SessionContentMigrationProbe
     private static bool Same(byte[]? left, byte[]? right) =>
         left == null ? right == null : right != null && left.SequenceEqual(right);
 
-    private static HashSet<string> ListRoot(string root, CancellationToken cancellationToken)
+    private static HashSet<string> ListRoot(
+        string root, CancellationToken cancellationToken, ImmutableHashSet<ProbeBlock>.Builder blocks)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in Directory.EnumerateFileSystemEntries(root))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (Path.GetFileName(path).Equals(SessionContentBackupFiles.PendingDeletions, StringComparison.OrdinalIgnoreCase) &&
+                SessionContentBackupFiles.HasDeletionResidue(path))
+                blocks.Add(ProbeBlock.DeletionResidue);
             CheckPath(path);
             Require(names.Add(Path.GetFileName(path)));
         }

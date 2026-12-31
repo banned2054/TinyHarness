@@ -101,7 +101,7 @@ internal static class SessionContentCutover
                     State = "Switching",
                     UpdatedUtcMs = Math.Max(now, content.UpdatedUtcMs)
                 };
-                await WriteContentMarkerAsync(root, content, token).ConfigureAwait(false);
+                await WriteContentMarkerAsync(root, content, token, PinDeletionDirectory).ConfigureAwait(false);
                 cut?.Invoke("after-external-switching");
                 state = MigrationState.S4;
             }
@@ -200,7 +200,7 @@ internal static class SessionContentCutover
                 UpdatedUtcMs = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), content.UpdatedUtcMs),
                 LegacyRootSnapshot = remainingSnapshot
             };
-            await WriteContentMarkerAsync(root, completedMarker, token).ConfigureAwait(false);
+            await WriteContentMarkerAsync(root, completedMarker, token, PinDeletionDirectory).ConfigureAwait(false);
             cut?.Invoke("after-external-completed");
             CheckpointWalTruncate(db);
         }
@@ -213,6 +213,14 @@ internal static class SessionContentCutover
                 $"Cutover completed but reopen verification yielded {verified.Authority.State} (blocks: {string.Join(",", verified.Blocks)}).");
 
         return completedMarker;
+
+        IDisposable? PinDeletionDirectory()
+        {
+            // 每次原子替换前重新枚举，覆盖初检后新建的目录，并固定已有目录直至替换结束。
+            var path = Directory.EnumerateFileSystemEntries(root).SingleOrDefault(entry =>
+                Path.GetFileName(entry).Equals(PendingDeletions, StringComparison.OrdinalIgnoreCase));
+            return path == null ? null : PinEmptyDeletionDirectory(path, rootPinnedForPublish: true);
+        }
     }
 
     internal static SqliteConnection OpenReadWriteStoreConnection(string root)

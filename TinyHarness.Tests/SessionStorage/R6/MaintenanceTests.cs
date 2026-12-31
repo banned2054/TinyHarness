@@ -9,6 +9,134 @@ namespace TinyHarness.Tests.SessionStorage.R6;
 [Platform("Win")]
 public class MaintenanceTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CliPreparesOldStoreWithoutGlobalLock(bool organized)
+    {
+        using var store = new TestTempDir();
+        using var backup = new TestTempDir();
+        MigrationImportTests.Seed(store.Root, organized);
+        var path = Path.Combine(store.Root, SessionStoreMigration.LeaseFileName);
+        File.Delete(path);
+        store.CreateDirectory(".pending-session-deletions");
+        var before = SnapshotFiles(store.Root);
+        var service = new SessionContentMaintenance(store.Root);
+        var status = await service.InspectAsync(default);
+        Assert.That(status.Reason, Is.EqualTo("MissingLock"));
+        Assert.That(status.Actions, Is.EqualTo(new[] { "status", "prepare" }));
+        await RunAsync(store.Root, "status", 2);
+        await RunAsync(store.Root, "migrate", 2, "--backup-dir", backup.Root, "--yes");
+        Assert.That(SnapshotFiles(store.Root), Is.EqualTo(before));
+        await RunAsync(store.Root, "prepare", 0, "--backup-dir", backup.Root);
+        Assert.That(File.Exists(path), Is.True);
+        var prepared = await service.InspectAsync(default);
+        Assert.That(prepared.Evidence?.Trial, Is.EqualTo(Path.Combine(backup.Root, "trial")));
+        await RunAsync(store.Root, "migrate", 0, "--backup-dir", backup.Root, "--yes");
+        Assert.That((await service.InspectAsync(default)).State, Is.EqualTo(MigrationState.S7));
+    }
+
+    [Test]
+    public async Task PreparedStoreRetainsAllBlockersWhenRecheckingEvidence()
+    {
+        using var store = new TestTempDir();
+        using var backup = new TestTempDir();
+        MigrationImportTests.Seed(store.Root, false);
+        var service = new SessionContentMaintenance(store.Root);
+        Assert.That((await service.PrepareAsync(backup.Root, default)).ExitCode, Is.Zero);
+        File.Delete(Path.Combine(store.Root, MarkerTests.Store + ".lock"));
+        store.CreateDirectory(Path.Combine(".pending-session-deletions", "unknown"));
+        var status = await service.InspectAsync(default);
+        Assert.That(status.Reason, Does.Contain("MissingLock").And.Contain("DeletionResidue"));
+        Assert.That(status.Actions, Is.EqualTo(new[] { "status" }));
+        Assert.That((await service.PrepareAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+        Assert.That((await service.MigrateAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+    }
+
+    [TestCase("missing")]
+    [TestCase("race")]
+    [TestCase("evidence")]
+    public async Task MissingGlobalLockNeverBypassesSessionLocksOrEvidence(string mode)
+    {
+        using var store = new TestTempDir();
+        using var backup = new TestTempDir();
+        MigrationImportTests.Seed(store.Root, false);
+        var global = Path.Combine(store.Root, SessionStoreMigration.LeaseFileName);
+        var session = Path.Combine(store.Root, MarkerTests.Store + ".lock");
+        File.Delete(global);
+        if (mode == "missing") File.Delete(session);
+        if (mode == "evidence") store.CreateDirectory("content-v2");
+        var exclusive = false;
+        var service = new SessionContentMaintenance(store.Root, point =>
+        {
+            if (point != "global-lock-acquired") return;
+            try
+            {
+                using var handle = File.OpenRead(global);
+            }
+            catch (IOException ex) when ((ex.HResult & 0xffff) == 32)
+            {
+                exclusive = true;
+            }
+            File.Delete(session);
+        });
+        Assert.That((await service.PrepareAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+        Assert.That(exclusive, Is.EqualTo(mode == "race"));
+        Assert.That(File.Exists(global), Is.EqualTo(mode == "race"));
+        Assert.That((await service.MigrateAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+        Assert.That(Directory.GetFileSystemEntries(backup.Root), Is.Empty);
+    }
+
+    [TestCase("file")]
+    [TestCase("directory")]
+    [TestCase("junction")]
+    [TestCase("regular-file")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task UnsafeDeletionPathBlocksMaintenanceBackupAndCutover(string kind)
+    {
+        using var store = new TestTempDir();
+        using var backup = new TestTempDir();
+        using var outside = new TestTempDir();
+        MigrationImportTests.Seed(store.Root);
+        const string name = ".pending-session-deletions";
+        var path = Path.Combine(store.Root, name);
+        void AddResidue()
+        {
+            if (kind == "junction")
+                Assert.That(SandboxRuntimeTempSlotTestSupport.TryCreateJunction(path, outside.Root), Is.True);
+            else if (kind == "regular-file") File.WriteAllText(path, "");
+            else
+            {
+                Directory.CreateDirectory(path);
+                if (kind == "directory") Directory.CreateDirectory(Path.Combine(path, "unknown"));
+                else File.WriteAllText(Path.Combine(path, "unknown"), "");
+            }
+        }
+        void RemoveResidue()
+        {
+            if (kind == "regular-file") File.Delete(path);
+            else Directory.Delete(path, recursive: kind != "junction");
+        }
+        var service = new SessionContentMaintenance(store.Root);
+        AddResidue();
+        try
+        {
+            Assert.That((await service.InspectAsync(default)).Reason, Does.Contain("DeletionResidue"));
+            Assert.That((await service.PrepareAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+            await Assert.ThrowsAsync<MigrationFailure>(() => SessionContentBackupV2.CreateAsync(store.Root, backup.Root, default));
+            Assert.That(Directory.GetFileSystemEntries(backup.Root), Is.Empty);
+        }
+        finally { RemoveResidue(); }
+        await SessionLegacyPreservation.CreateAsync(store.Root, backup.Root, default);
+        await SessionContentMigrationImporter.ImportAsync(store.Root, default, backup.Root);
+        AddResidue();
+        try
+        {
+            await Assert.CatchAsync<SessionContentStoreException>(() => SessionContentCutover.SwitchAsync(store.Root, default));
+        }
+        finally { RemoveResidue(); }
+        Assert.That((await service.InspectAsync(default)).State, Is.EqualTo(MigrationState.S3));
+    }
+
     private static string[] SnapshotFiles(string root) =>
         Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order().Select(p =>
             p + File.GetLastWriteTimeUtc(p).Ticks + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(p)))).ToArray();

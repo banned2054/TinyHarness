@@ -110,6 +110,32 @@ public class CutoverTests
         }
     }
 
+    [TestCase("before-external-switching", "S3", "Importing")]
+    [TestCase("before-external-completed", "S5", "Switching")]
+    public async Task DeletionResiduePreventsMarkerPublication(string point, string state, string marker)
+    {
+        using var dir = new TestTempDir();
+        Seed(dir.Root);
+        var pending = dir.CreateDirectory(".pending-session-deletions");
+        await SessionContentMigrationImporter.ImportAsync(dir.Root, default);
+        var path = Path.Combine(dir.Root, SessionContentMigrationMarkers.ContentFile);
+        byte[]? before = null;
+        await Assert.ThrowsAsync<SessionContentStoreException>(() => SessionContentCutover.SwitchAsync(dir.Root, default, cut =>
+        {
+            if (cut != point) return;
+            before = File.ReadAllBytes(path);
+            var unknown = Path.Combine(pending, "unknown");
+            if (state == "S3") File.WriteAllText(unknown, "unexpected");
+            else Directory.CreateDirectory(unknown);
+        }));
+        Assert.That(before, Is.Not.Null);
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(before));
+        Assert.That(SessionContentMigrationMarkers.ParseContent(before!).State, Is.EqualTo(marker));
+        var probe = await SessionContentMigrationProbe.InspectAsync(dir.Root, 0, default);
+        Assert.That(probe.Authority.State.ToString(), Is.EqualTo(state));
+        Assert.That(probe.Blocks, Does.Contain(ProbeBlock.DeletionResidue));
+    }
+
     [TestCase("before-external-switching", "S3", 0)]
     [TestCase("after-external-switching", "S4", 0)]
     [TestCase("after-internal-switching", "S4", 0)]

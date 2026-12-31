@@ -42,6 +42,9 @@ internal sealed record MaintenanceResult(
     MigrationDiagnostic? Diagnostic, MaintenanceEvidence? Evidence = null, bool Reconciled = false,
     MaintenanceDelta? Delta = null, string? Snapshot = null, string? Restored = null, string? PreviewHash = null)
 {
+    internal (int Sessions, long Bytes)? SourceSize { get; init; }
+    internal bool CanCreateGlobalLock { get; init; }
+
     public int ExitCode => State switch
     {
         S8 when Reason == "PreservationFailed" => 2,
@@ -209,9 +212,10 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
             actions = prepared ? ["status", "resume", "migrate"] : ["status"];
         var reason = !prepared && state is S3 or S4 or S5 ? "MissingMaintenanceEvidence" :
             p.Authority.Reason ?? (prepared ? null : state == S7 ? "NoMigrationBackup" : "PreparationRequired");
-        return new(state, authority, blocked ? ["status"] : actions,
+        return new(state, authority, blocked && !p.CanCreateGlobalLock ? ["status"] : actions,
                    p.Blocks.IsEmpty ? reason : string.Join(",", p.Blocks),
-                   p.Error?.ToString() ?? (blocked ? "Blocked" : null), p.Diagnostic);
+                   p.Error?.ToString() ?? (blocked ? "Blocked" : null), p.Diagnostic)
+            { SourceSize = p.SourceSize, CanCreateGlobalLock = p.CanCreateGlobalLock };
     }
 
     private async Task<MaintenanceResult> RunAsync(
@@ -258,6 +262,18 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
                 await SessionContentBackupV2.CreateAsync(_root, backup, token);
                 await SessionContentBackupV2.VerifyForPurpose(backup, BackupKind.DriftedReadOnlySnapshot, token);
                 return status with { Snapshot = backup, Error = null };
+            }
+            if (action == "prepare" && status.CanCreateGlobalLock)
+            {
+                token.ThrowIfCancellationRequested();
+                using var rootPin = SessionMigrationReadHandles.Pin(_root);
+                var path = Resolve(_root, SessionStoreMigration.LeaseFileName);
+                using var globalLock = SessionMigrationReadHandles.OpenOrCreateRegularLockNoFollow(_root, path);
+                cut?.Invoke("global-lock-acquired");
+                var checkedSource = await SessionContentMigrationProbe.InspectAsync(_root, 0, token, heldGlobalLock: globalLock);
+                Require(checkedSource.Authority.State == status.State && checkedSource.Blocks.IsEmpty &&
+                        !Names(_root).Contains("content-v2"));
+                status = status with { Error = null, Reason = null, SourceSize = checkedSource.SourceSize, CanCreateGlobalLock = false };
             }
             if (action == "prepare" && !Directory.Exists(backup))
                 SessionMigrationReadHandles.EnsureDirectory(Path.GetDirectoryName(backup)!, backup).Dispose();
@@ -375,9 +391,10 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
             var diagnostic = ex is MigrationFailure failure ? failure.Diagnostic :
                 MigrationDiagnostic.From(SessionContentErrorClassifier.ClassifyException(ex), ex);
             var current = await StatusAsync(token);
-            var retry = current.State is S1 or S2 && !File.Exists(Resolve(content, ".origin-source.v1"));
+            var retry = current.Actions.Contains("prepare") && !File.Exists(Resolve(content, ".origin-source.v1"));
             return current with { Actions = retry ? ["status", "prepare"] : ["status"],
                                   Reason = action == "preserve" ? "PreservationFailed" :
+                                           current.Error != null && !current.CanCreateGlobalLock ? current.Reason :
                                            current.State == S7 ? "RollbackEvidenceInvalid" : "MaintenanceBlocked",
                                   Error = diagnostic.Category.ToString(), Diagnostic = diagnostic,
                                   Evidence = evidence, Snapshot = status.Snapshot, Delta = status.Delta };
@@ -481,7 +498,7 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
         Require(evidence.Origin == "S1" && evidence.Store == root);
         var names = Names(root);
         Require(!names.Contains(ContentFile) && !names.Contains(Database + "-journal") &&
-                !names.Contains(SessionStoreRestoreRecovery.RecordFileName) && !names.Contains(".pending-session-deletions"));
+                !names.Contains(SessionStoreRestoreRecovery.RecordFileName));
         var origin = await SessionContentMigrationImporter.ReadOriginEvidenceAsync(Resolve(root, "content-v2/.origin-source.v1"), token);
         Require(origin.OriginState == "S1" && origin.SourceFingerprint == evidence.Fingerprint);
         var pending = await ReadMarkerBytesAsync(root, Organization, token);
