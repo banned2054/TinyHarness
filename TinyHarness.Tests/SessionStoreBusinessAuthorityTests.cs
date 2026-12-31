@@ -455,48 +455,6 @@ public class SessionStoreBusinessAuthorityTests
         Assert.That(placement.ProjectId, Is.EqualTo(firstProject.Id));
     }
 
-    [Test]
-    public async Task Writer_FirstCommitInMigratedStoreWritesPlacementAndOmitsJournalOwnership()
-    {
-        using var store       = new TestTempDir();
-        using var workspace   = new TestTempDir();
-        using var otherRoot   = new TestTempDir();
-        await CreateMigratedStoreAsync(store.Root);
-        var project = await CreateProjectAsync(store.Root, workspace.Root);
-        var session = new ChatSession(NewId(), workspace.Root, Model, null, project.Id,
-                                      SessionProjectAssignmentState.Project);
-        var context = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        context.Append(ChatMessage.User("hello"));
-        using (var writer = new SessionStoreWriter(store.Root, session.Id))
-            await writer.CommitAsync(session, context, CancellationToken.None);
-
-        var placement = await SessionStorePlacementStore.GetAsync(store.Root, session.Id, CancellationToken.None);
-        Assert.That(placement.State, Is.EqualTo(SessionProjectAssignmentState.Project));
-        Assert.That(placement.ProjectId, Is.EqualTo(project.Id));
-
-        var log = await File.ReadAllTextAsync(Path.Combine(store.Root, session.Id + SessionLogFormat.LogFileSuffix),
-                                              CancellationToken.None);
-        Assert.That(log, Does.Not.Contain("project-binding"),
-                    "After migration ownership must not be appended to the journal.");
-        Assert.That(log, Does.Contain("\"identity\""));
-
-        // 明确无项目的新会话同样只写业务库归属行。
-        var noProjectSession = new ChatSession(NewId(), otherRoot.Root, Model, null, null,
-                                               SessionProjectAssignmentState.NoProject);
-        var noProjectContext = new ConversationContext();
-        noProjectContext.Append(ChatMessage.System("system"));
-        using (var writer = new SessionStoreWriter(store.Root, noProjectSession.Id))
-            await writer.CommitAsync(noProjectSession, noProjectContext, CancellationToken.None);
-        var noProjectPlacement = await SessionStorePlacementStore.GetAsync(store.Root, noProjectSession.Id,
-                                                                           CancellationToken.None);
-        Assert.That(noProjectPlacement.State, Is.EqualTo(SessionProjectAssignmentState.NoProject));
-        var noProjectLog =
-            await File.ReadAllTextAsync(Path.Combine(store.Root,
-                                                     noProjectSession.Id + SessionLogFormat.LogFileSuffix),
-                                        CancellationToken.None);
-        Assert.That(noProjectLog, Does.Not.Contain("project-assignment"));
-    }
 
     [Test]
     public async Task Binding_RestoredSessionWritesPlacementWithoutAppendingJournal()
@@ -1064,7 +1022,7 @@ public class SessionStoreBusinessAuthorityTests
             () => SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None));
         Assert.That(readError.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
         var listError = await TestAssert.ThrowsAsync<SessionStoreMigrationException>(
-            () => SessionStoreReader.ListAsync(store.Root, CancellationToken.None));
+            () => SessionPlacementOverlay.LoadAsync(store.Root, CancellationToken.None));
         Assert.That(listError.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
 
         // 导入器入口：只读日志自身的严格投影，不解析迁移权威。

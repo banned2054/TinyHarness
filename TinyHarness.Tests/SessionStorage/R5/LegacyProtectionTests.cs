@@ -9,8 +9,8 @@ using TinyHarness.Core.Services.Persistence.ContentStore;
 namespace TinyHarness.Tests.SessionStorage.R5;
 
 /// <summary>
-///     <para>模拟旧根重建，使用当前生产写者验证拒绝路径。</para>
-///     <para>Simulates legacy recreation and verifies rejection through the current production writer.</para>
+///     <para>模拟旧根重建与 G1 双重阻断，验证权威库版本与迁移标记拒绝旧读写路径。</para>
+///     <para>Simulates legacy recreation and G1 dual blocking, verifying authoritative schema version and migration marker reject legacy access.</para>
 /// </summary>
 public class LegacyProtectionTests
 {
@@ -73,20 +73,23 @@ public class LegacyProtectionTests
     {
         using var dir = new TestTempDir();
         PreflightTests.CreateDatabase(dir.Root, true, "");
+        Assert.That(MigrationImportTests.Sql(dir.Root, "SELECT value FROM store_meta WHERE key='schema_version'"),
+                    Is.EqualTo("3"));
         var database = new SessionStoreDatabase(dir.Root);
         var availability = await database.GetAvailabilityAsync(CancellationToken.None);
         Assert.That(availability.Status, Is.EqualTo(SessionStoreDatabaseStatus.Unsupported));
-        File.WriteAllText(Path.Combine(dir.Root, SessionStoreMigration.MarkerFileName), Upgraded);
+        var markerPath = Path.Combine(dir.Root, SessionStoreMigration.MarkerFileName);
+        File.WriteAllText(markerPath, Upgraded);
+        var orgMarker = SessionContentMigrationMarkers.ParseOrganization(File.ReadAllBytes(markerPath));
+        Assert.That(orgMarker.Schema, Is.EqualTo(SessionContentMigrationMarkers.V2));
         var result = await SessionStoreAuthority.ResolveAsync(dir.Root, CancellationToken.None);
         Assert.That(result.Mode, Is.EqualTo(SessionStoreMode.Blocked));
-        var model = new SessionModelIdentity("test", "https://example.invalid", ChatApiKind.ChatCompletions);
-        var session = new ChatSession(Store, dir.Root, model, null);
-        using var writer = new SessionStoreWriter(dir.Root, Store);
-        Assert.That(new FileInfo(writer.SnapshotPath).Length, Is.Zero);
-        var failure = await Assert.ThrowsAsync<SessionStoreMigrationException>(() =>
-            writer.CommitAsync(session, new ConversationContext(), CancellationToken.None));
-        Assert.That(failure!.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
-        Assert.That(new FileInfo(writer.SnapshotPath).Length, Is.Zero);
-        Assert.That(writer.CommitSequence, Is.Zero);
+        var readFailure = await Assert.ThrowsAsync<SessionStoreMigrationException>(() =>
+            SessionStoreReader.ReadAsync(dir.Root, Store, CancellationToken.None));
+        Assert.That(readFailure!.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
+        var overlayFailure = await Assert.ThrowsAsync<SessionStoreMigrationException>(() =>
+            SessionPlacementOverlay.LoadAsync(dir.Root, CancellationToken.None));
+        Assert.That(overlayFailure!.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
+        Assert.That(File.Exists(Path.Combine(dir.Root, Store + SessionLogFormat.LogFileSuffix)), Is.False);
     }
 }

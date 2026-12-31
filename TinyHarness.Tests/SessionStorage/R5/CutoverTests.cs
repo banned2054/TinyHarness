@@ -233,22 +233,23 @@ public class CutoverTests
         var restoredProbe = await SessionContentMigrationProbe.InspectAsync(s7Restored.Root, 0, default);
         Assert.That(restoredProbe.Authority.State, Is.EqualTo(MigrationState.S7));
 
-        // 1. G1 阻断：旧 SessionStoreDatabase 判 Unsupported，SessionStoreAuthority 判 Blocked，写者写前即拒。
+        // 1. G1 双重阻断：权威库 schema_version = 3 与组织迁移标记 tinyharness.session-store-migration/2 共同生效；
+        //    旧 SessionStoreDatabase 判 Unsupported，SessionStoreAuthority 判 Blocked，旧路径读取/归属叠加即拒且不落盘旧日志。
+        Assert.That(Sql(dir.Root, "SELECT value FROM store_meta WHERE key='schema_version'"), Is.EqualTo("3"));
+        var markerBytes = File.ReadAllBytes(Path.Combine(dir.Root, SessionStoreMigration.MarkerFileName));
+        var orgMarker = SessionContentMigrationMarkers.ParseOrganization(markerBytes);
+        Assert.That(orgMarker.Schema, Is.EqualTo(SessionContentMigrationMarkers.V2));
         var legacyDb = new SessionStoreDatabase(dir.Root);
         Assert.That((await legacyDb.GetAvailabilityAsync(default)).Status, Is.EqualTo(SessionStoreDatabaseStatus.Unsupported));
         Assert.That((await SessionStoreAuthority.ResolveAsync(dir.Root, default)).Mode, Is.EqualTo(SessionStoreMode.Blocked));
-        var model = new SessionModelIdentity("test", "https://offline.invalid", ChatApiKind.ChatCompletions);
-        var session = new ChatSession(Store, dir.Root, model, null);
-        string g1EmptySnapshot;
-        using (var writer = new SessionStoreWriter(dir.Root, Store))
-        {
-            g1EmptySnapshot = writer.SnapshotPath;
-            var failure = await Assert.ThrowsAsync<SessionStoreMigrationException>(() =>
-                writer.CommitAsync(session, new ConversationContext(), default));
-            Assert.That(failure!.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
-            Assert.That(new FileInfo(g1EmptySnapshot).Length, Is.Zero);
-        }
-        File.Delete(g1EmptySnapshot);
+        var legacyReadFailure = await Assert.ThrowsAsync<SessionStoreMigrationException>(() =>
+            SessionStoreReader.ReadAsync(dir.Root, Store, default));
+        Assert.That(legacyReadFailure!.Kind, Is.EqualTo(SessionStoreFailureKind.Conflict));
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(dir.Root, default);
+        Assert.That(runtime.AccessState, Is.EqualTo(MigrationState.S7));
+        Assert.That(runtime.IsReadOnly, Is.False);
+        Assert.That(runtime.IndexDisabled, Is.True);
+        Assert.That(File.Exists(Path.Combine(dir.Root, Store + SessionLogFormat.LogFileSuffix)), Is.False);
 
         // 2. 隔离 S7 停用独立 session-index.db，直接查 v3 session 表。
         var access = await SessionContentAccess.RequireWritableAsync(dir.Root, default);

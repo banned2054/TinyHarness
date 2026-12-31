@@ -280,8 +280,8 @@ public sealed class DesktopStartupOrganizeTests
         Assert.That(SnapshotStore(fixture.Store), Is.EqualTo(before),
                     "保护拒绝前后目录内文件集与字节必须完全不变：不得创建目录册、锁或追加日志。");
         Assert.That(error!.Message, Does.Contain("lies inside"));
-        var entries = await SessionStoreReader.ListAsync(fixture.Store, CancellationToken.None);
-        Assert.That(entries.Single().Session!.ProjectId, Is.Null, "整理不得追加归属。");
+        var restored = await SessionStoreReader.ReadAsync(fixture.Store, id, CancellationToken.None);
+        Assert.That(restored!.ProjectId, Is.Null, "整理不得追加归属。");
     }
 
     /// <summary>

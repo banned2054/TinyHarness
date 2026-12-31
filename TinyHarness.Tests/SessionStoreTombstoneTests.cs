@@ -253,13 +253,9 @@ public class SessionStoreTombstoneTests
             Assert.That(File.Exists(originals[2]), Is.False);
             await TestAssert.ThrowsAsync<SessionStoreException>(() => SessionStoreReader.ReadAsync(store, sessionId, token));
             await TestAssert.ThrowsAsync<SessionStoreException>(
-                () => new SessionHistoryReader().ReadPageAsync(store, sessionId, 10, null, token));
-            Assert.Throws<SessionStoreException>(() =>
-            {
-                using var reused = new SessionStoreWriter(store, sessionId);
-            });
-            var summaries = await SessionStoreReader.ListAsync(store, token);
-            Assert.That(summaries.Select(item => item.Id), Is.EqualTo(new[] { adjacentId }));
+                () => SessionHistoryCatalog.LoadAsync(store, sessionId, token));
+            Assert.That(SessionStoreDeletion.ListPendingLegacySessions(store), Is.EquivalentTo(new[] { sessionId }));
+            Assert.That(await SessionStoreReader.ReadAsync(store, adjacentId, token), Is.Not.Null);
             Assert.That(await operations.RecoverPendingSessionDeletionsAsync(store, token), Has.Count.EqualTo(1));
             Assert.That(SessionStoreDeletion.HasPendingLegacyLog(store, sessionId), Is.True);
         }
@@ -295,8 +291,11 @@ public class SessionStoreTombstoneTests
         var readError = await TestAssert.ThrowsAsync<SessionStoreException>(
             () => SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None));
         Assert.That(readError.Message, Does.Contain("deleted"));
-        Assert.That(await SessionStoreReader.ListAsync(store, CancellationToken.None), Is.Empty,
-                    "日志仍在也不能出现在列表里。");
+        await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None));
+        var deletedIds = await SessionStoreTombstoneStore.TryLoadForReadsAsync(store, CancellationToken.None);
+        Assert.That(deletedIds, Is.Not.Null);
+        Assert.That(deletedIds!, Does.Contain(sessionId), "日志仍在也必须在读路径中被墓碑屏蔽。");
     }
 
     [Test]
@@ -371,8 +370,10 @@ public class SessionStoreTombstoneTests
         Assert.That(File.Exists(Path.Combine(store, sessionId + SessionLogFormat.LogFileSuffix)), Is.False);
         Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, sessionId, CancellationToken.None),
                     Is.True, "重试完成后保留已删除墓碑以防会话复活。");
-        Assert.That(await SessionStoreReader.ListAsync(store, CancellationToken.None), Is.Empty,
-                    "已完成删除的会话不得重新出现在列表中。");
+        await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None));
+        await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None));
     }
 
     [Test]

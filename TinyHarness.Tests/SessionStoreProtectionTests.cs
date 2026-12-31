@@ -64,10 +64,12 @@ public sealed class SessionStoreProtectionTests
     public async Task Store_RejectsInvalidAndEscapingIdentifiersButCanonicalizesHexCase()
     {
         using var dir = new TestTempDir();
-        Assert.Throws<ArgumentException>(() => new SessionStoreWriter(dir.Root, "../escape"));
-        Assert.Throws<ArgumentException>(() => new SessionStoreWriter(dir.Root, "not-a-session-id"));
+        await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => SessionStoreReader.ReadAsync(dir.Root, "../escape", CancellationToken.None));
+        await TestAssert.ThrowsAsync<SessionStoreException>(
+            () => SessionStoreReader.ReadAsync(dir.Root, "not-a-session-id", CancellationToken.None));
         var session = NewSession();
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id.ToUpperInvariant()))
+        using (var writer = new LegacyJsonlFixture(dir.Root, session.Id.ToUpperInvariant()))
         {
             await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
         }
@@ -94,7 +96,6 @@ public sealed class SessionStoreProtectionTests
         Assert.That((await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None))!.Id,
                     Is.EqualTo(session.Id));
         Assert.That(await File.ReadAllTextAsync(oldPath), Is.EqualTo("unreadable old data"));
-        Assert.Throws<SessionStoreException>(() => new SessionStoreWriter(dir.Root, session.Id));
     }
 
     [Test]
