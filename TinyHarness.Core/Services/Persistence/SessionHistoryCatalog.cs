@@ -412,11 +412,9 @@ internal sealed partial class SessionHistoryCatalog
                     if (!TryVerifyFileSnapshot()) await RebuildAsync(cancellationToken).ConfigureAwait(false);
                     if (cursor is not null && cursor.UpperSequence < _reconciledRebuildSequence)
                     {
-                        // 增量对账重建可能把旧未绑定输入重排或绑定到更新批次：早于该重建上界的旧分页游标回退到严格前缀读取，
-                        // 保持“固定快照上界、不重不漏”的既有游标契约。
-                        return await new SessionHistoryReader()
-                            .ReadPageAsync(_directory, _sessionId, limit, cursor, cancellationToken)
-                            .ConfigureAwait(false);
+                        // 严格旧前缀回退随旧历史读取器退役；本批仅解除编译依赖，旧扫描缓存留 3b-3b-2 拆除。
+                        throw new NotSupportedException(
+                            "Legacy strict-prefix history cursor fallback has been retired.");
                     }
 
                     var entries = _entries;
@@ -2790,7 +2788,7 @@ internal sealed partial class SessionHistoryCatalog
                     {
                         (suffixImageTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(turnId);
                         (batchInlineSourceTurns ??= new HashSet<string>(StringComparer.Ordinal)).Add(turnId);
-                        // 已处于恢复模式时，新增含图轮次必须按输入来源坐标落位以与 SessionHistoryReader 保持一致；
+                        // 已处于恢复模式时，新增含图轮次必须按输入来源坐标落位；
                         // 若先前存在于后缀之前的纯文本轮次首次收到图片，也需重建纳入该轮次之前的 turn／run-amendment。
                         if (_requiresRecovery ||
                             ((_imageTurnIds is null || !_imageTurnIds.Contains(turnId)) &&
