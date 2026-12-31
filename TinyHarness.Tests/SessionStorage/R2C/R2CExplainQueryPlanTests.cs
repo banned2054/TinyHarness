@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using TinyHarness.Core.Services.Persistence.ContentStore;
 
 namespace TinyHarness.Tests.SessionStorage.R2C;
@@ -5,6 +6,53 @@ namespace TinyHarness.Tests.SessionStorage.R2C;
 [TestFixture]
 public sealed class R2CExplainQueryPlanTests
 {
+    [TestCase("SELECT * FROM t WHERE id=1 ORDER BY id", false)]
+    [TestCase("SELECT * FROM t\nWhErE (id=1 oR id=2)\nORDER\tBY id", true)]
+    [TestCase("SELECT (SELECT a FROM u WHERE a OR b ORDER BY a) FROM t WHERE id=1 ORDER BY id", false)]
+    [TestCase("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE a OR b ORDER BY a) ORDER BY id", false)]
+    [TestCase("SELECT * FROM t WHERE id=1 OR EXISTS (SELECT 1 FROM u\nWHERE a ORDER BY a) ORDER BY id", true)]
+    [TestCase("SELECT * FROM t WHERE origin='it''s OR (' AND \"x\"\" OR \"=[OR] AND `OR`=1 -- OR\nORDER /* OR */ BY id", false)]
+    [TestCase("SELECT * FROM t WHERE id=1/* ORDER BY */or(id=2) ORDER BY id", true)]
+    public void WindowFilter_DetectsOnlyOuterQueryDisjunctions(string sql, bool expected) =>
+        Assert.That(HasOuterFilterOr(sql), Is.EqualTo(expected));
+
+    private static bool HasOuterFilterOr(string sql)
+    {
+        // 引号、注释和参数整体分词，避免其中的括号或关键字影响外层查询。
+        const string tokens = """
+            \s+|--[^\r\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[@:$]?[\w$]+|.
+            """;
+        var depth = 0;
+        var subquery = 0;
+        var inWhere = false;
+        var order = false;
+        var found = false;
+        foreach (Match match in Regex.Matches(sql, tokens))
+        {
+            var token = match.Value;
+            if (char.IsWhiteSpace(token[0]) || token.StartsWith("--", StringComparison.Ordinal) ||
+                token.StartsWith("/*", StringComparison.Ordinal)) continue;
+
+            if (order && token.Equals("BY", StringComparison.OrdinalIgnoreCase)) return found;
+            order = false;
+            if (token == "(") depth++;
+            else if (token == ")")
+            {
+                if (depth == subquery) subquery = 0;
+                depth--;
+            }
+            else if (depth == 0 && token.Equals("WHERE", StringComparison.OrdinalIgnoreCase)) inWhere = true;
+            else if (depth == 0 && inWhere && token.Equals("ORDER", StringComparison.OrdinalIgnoreCase)) order = true;
+            // 普通括号内的 OR 仍属于外层过滤条件，只有子查询独立计数。
+            else if (depth > 0 && subquery == 0 && token.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
+                subquery = depth;
+            else if (inWhere && subquery == 0 && token.Equals("OR", StringComparison.OrdinalIgnoreCase))
+                found = true;
+        }
+
+        throw new AssertionException($"Missing top-level WHERE or ORDER BY in window SQL: {sql}");
+    }
+
     [Test]
     public async Task CoreQueries_ReuseActualStoreSql_AndUseInitialIndexesWithoutFullTableScans()
     {
@@ -177,7 +225,8 @@ public sealed class R2CExplainQueryPlanTests
         foreach (var (label, sql, parameters, expectedIndex, extraSeek) in windowCases)
         {
             Assert.That(sql, Does.Not.Contain("OFFSET").IgnoreCase, $"{label} SQL must never use deep OFFSET paging.");
-            Assert.That(sql, Does.Not.Contain(" OR "), $"{label} keyset SQL must not use OR residual key filters.");
+            Assert.That(HasOuterFilterOr(sql), Is.False,
+                        $"{label} keyset SQL must not use OR residual key filters.");
             var plan = SessionContentQueryStore.ExplainQueryPlan(conn, null, sql, parameters);
             AssertNoFullScanAndUsesOneOf(plan, expectedIndex, label);
             Assert.That(string.Join(" | ", plan), Does.Contain(extraSeek), $"{label} plan must seek composite key '{extraSeek}'. Plan: {string.Join(" | ", plan)}");
