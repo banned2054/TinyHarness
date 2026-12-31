@@ -233,7 +233,10 @@ internal sealed partial class SessionHistoryCatalog
         using var reader = command.ExecuteReader();
         if (!reader.Read() || (scope.ProcessGroupOnly && reader.GetString(2) is not ("process" or "tool")))
             throw new SessionStoreException("窗口锚点已失效。");
-        return new SessionContentTimelineCursor(_storeIdentity!, _sessionId, _selection, 1, _upperSequence,
+        var epoch = SessionContentStoreEpoch.Read(connection, tx, _contentDatabase!.ExpectedStoreEpoch ?? 1);
+        if (_contentDatabase.ExpectedStoreEpoch is { } expectedEpoch && epoch != expectedEpoch)
+            throw new SessionStoreException("会话存储快照已失效。");
+        return new SessionContentTimelineCursor(_storeIdentity!, _sessionId, _selection, epoch, _upperSequence,
                                                 scope, new(seq, index), reader.GetString(0), reader.GetInt64(1));
     }
 

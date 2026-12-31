@@ -871,6 +871,26 @@ public sealed class DesktopCollapsedVisualTreeTests
         }
     }, CancellationToken.None);
 
+    [Test]
+    public Task ToolSummarySeparatorDotHidesWhenNoSummaryExists() => Run(window =>
+    {
+        var empty = new ToolActivityItemViewModel(
+            new ToolActivity(1, "call-1", "shell", null, ToolActivityStatus.Succeeded, null, null,
+                             DateTimeOffset.UnixEpoch));
+        window.Content = new ToolActivityView { DataContext = empty };
+        Layout(window);
+        Assert.That(Descendants<Avalonia.Controls.Shapes.Ellipse>(window).Single().IsVisible, Is.False,
+                    "无摘要时隐藏标题与摘要之间的分隔点。");
+
+        var withSummary = new ToolActivityItemViewModel(
+            new ToolActivity(1, "call-1", "shell", null, ToolActivityStatus.Succeeded, null, null,
+                             DateTimeOffset.UnixEpoch) { Summary = "echo hi" });
+        window.Content = new ToolActivityView { DataContext = withSummary };
+        Layout(window);
+        Assert.That(Descendants<Avalonia.Controls.Shapes.Ellipse>(window).Single().IsVisible, Is.True,
+                    "有摘要时显示分隔点。");
+    });
+
     private static void Layout(Window window)
     {
         window.UpdateLayout();

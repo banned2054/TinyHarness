@@ -22,6 +22,11 @@ internal static class SessionContentQueryStore
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     internal static readonly AsyncLocal<Action<int>?> BodyMaterialized = new();
 
+    // 与 .NET string.IsNullOrWhiteSpace（char.IsWhiteSpace）一致的 Unicode 空白码点；SQLite trim 默认只去 ASCII 空格。
+    // 仅用于窗口元数据判定 HasReasoning，不物化思考正文，也不改变索引查找路径。
+    private const string UnicodeWhitespaceChars =
+        "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)";
+
     private static string? ObserveBody(string? body)
     {
         if (body is not null) BodyMaterialized.Value?.Invoke(Encoding.UTF8.GetByteCount(body));
@@ -215,6 +220,9 @@ internal static class SessionContentQueryStore
         var toolHasNoResult = "t.entry_kind = 'tool' AND tc.outcome IN ('Pending','KnownNotStarted')";
         var bodyExpr = includeBodyText ? $"CASE WHEN {toolHasNoResult} THEN NULL ELSE CAST(b.body_text AS BLOB) END" : "NULL";
         var lengthExpr = $"CASE WHEN {toolHasNoResult} THEN NULL ELSE b.byte_length END";
+        var hasReasoningExpr =
+            $"CASE WHEN t.reasoning_content_id IS NULL OR rb.byte_length = 0 THEN 0 " +
+            $"WHEN trim(rb.body_text, {UnicodeWhitespaceChars}) <> '' THEN 1 ELSE 0 END";
         return $"""
             SELECT t.display_entry_id, t.first_commit_position, t.first_event_index,
                    t.last_settled_commit_position, t.row_version, t.turn_id,
@@ -233,7 +241,7 @@ internal static class SessionContentQueryStore
                         ORDER BY r.run_order LIMIT 1)
                    ELSE t.run_id END,
                    t.invocation_id, t.entry_kind, t.summary_text, {bodyExpr}, {lengthExpr},
-                   tc.outcome, CASE WHEN t.reasoning_content_id IS NULL THEN 0 ELSE 1 END, b.source_scope,
+                   tc.outcome, {hasReasoningExpr}, b.source_scope,
                    tc.business_succeeded, tc.call_id, tc.tool_name, tc.capability,
                    tc.authorization_status, tc.approval_outcome, tc.not_started_reason, tc.preparation_error,
                    CASE WHEN tc.arguments_content_id IS NULL THEN 0 ELSE 1 END,
@@ -248,6 +256,7 @@ internal static class SessionContentQueryStore
                    tc.exit_code, tc.timed_out, tc.output_truncated, tc.output_incomplete, tc.output_warning
             FROM timeline_entry t
             LEFT JOIN content_blob b ON b.session_id = t.session_id AND b.content_id = t.primary_content_id
+            LEFT JOIN content_blob rb ON rb.session_id = t.session_id AND rb.content_id = t.reasoning_content_id
             LEFT JOIN tool_call tc ON tc.session_id = t.session_id AND tc.run_id = t.run_id AND tc.invocation_id = t.invocation_id
             LEFT JOIN tool_call_event failed ON tc.preparation_error IS NOT NULL AND failed.session_id=t.session_id
                 AND failed.commit_position=tc.last_outcome_commit_position AND failed.run_id=t.run_id

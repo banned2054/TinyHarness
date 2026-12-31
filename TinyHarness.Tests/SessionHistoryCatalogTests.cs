@@ -1,4 +1,7 @@
+using Microsoft.Data.Sqlite;
 using NUnit.Framework;
+using System.Security.Cryptography;
+using System.Text;
 using TinyHarness.Core.Exceptions;
 using TinyHarness.Core.Models.Agent;
 using TinyHarness.Core.Models.ChatCompletions;
@@ -289,6 +292,103 @@ public sealed class SessionHistoryCatalogTests
     }
 
     /// <summary>
+    ///     <para>
+    ///         迁移或恢复后 <c>store_epoch</c> 推进到 2 时，尾窗及过程组双向翻页必须沿用持久化代次而非硬编码 1；
+    ///         外部再次推进代次仍须拒绝。
+    ///     </para>
+    ///     <para>
+    ///         After migration or restore advances <c>store_epoch</c> to 2, tail and bidirectional run-group paging must
+    ///         reuse the persisted epoch instead of hardcoded 1; a further external epoch advance must still be rejected.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_AdvancedStoreEpochPagingSucceedsAndEpochDriftStillRejects()
+    {
+        var token = TestContext.CurrentContext.CancellationToken;
+        using var store = await V3TestSessionStore.CreateAsync(token);
+        var sessionId = Guid.NewGuid().ToString("N");
+        var session = new ChatSession(sessionId, store.Root, TestModel);
+        var turn = new SessionTurn("t-1", "init");
+        var run = new SessionRun("r-1", sessionId, turn.Id);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("sys"));
+        context.Append(ChatMessage.User("init"));
+
+        using (var writer = store.CreateWriter(sessionId))
+        {
+            await writer.CommitAsync(session, context, token);
+        }
+
+        for (var batch = 0; batch < 3; batch++)
+            await AppendHistoryAsync(store.Database, sessionId,
+                                     Enumerable.Range(0, 10)
+                                               .Select(index => HistoryItem(sessionId, "t-1", "r-1",
+                                                                            SessionHistoryKind.Process,
+                                                                            $"note {batch}-{index}"))
+                                               .ToArray(),
+                                     token);
+
+        await using (var connection = await store.OpenConnectionAsync(token))
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "UPDATE store_meta SET value='2' WHERE key='store_epoch';";
+            await command.ExecuteNonQueryAsync(token);
+        }
+
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, token, sessionId);
+        Assert.That(runtime.StoreEpoch, Is.EqualTo(2));
+        Assert.That(runtime.Database.ExpectedStoreEpoch, Is.EqualTo(2));
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, sessionId, token);
+        var expected = new[] { "init" }
+                       .Concat(Enumerable.Range(0, 3)
+                                         .SelectMany(batch => Enumerable.Range(0, 10)
+                                                                        .Select(index => $"note {batch}-{index}")))
+                       .ToArray();
+
+        var tail = await catalog.ReadRunWindowAsync(
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 10,
+                                            SessionHistoryPagingLimits.MaxPageBytes), token);
+        Assert.That(tail.Items.Select(item => item.Text), Is.EqualTo(expected.Skip(21).Take(10)));
+        Assert.That(tail.HasEarlier, Is.True);
+        Assert.That(tail.HasLater, Is.False);
+
+        var earlier = await catalog.ReadRunWindowAsync(
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Earlier, tail.DisplayPositions[0], 10,
+                                            SessionHistoryPagingLimits.MaxPageBytes), token);
+        Assert.That(earlier.Items.Select(item => item.Text), Is.EqualTo(expected.Skip(11).Take(10)));
+        Assert.That(earlier.HasEarlier, Is.True);
+        Assert.That(earlier.HasLater, Is.True);
+
+        var later = await catalog.ReadRunWindowAsync(
+            "r-1", new HistoryWindowRequest(HistoryWindowDirection.Later, earlier.DisplayPositions[^1], 10,
+                                            SessionHistoryPagingLimits.MaxPageBytes), token);
+        Assert.That(later.Items.Select(item => item.Text), Is.EqualTo(expected.Skip(21).Take(10)));
+        Assert.That(later.HasEarlier, Is.True);
+        Assert.That(later.HasLater, Is.False);
+
+        // 主时间线同样使用持久化代次，避免仅过程组路径通过。
+        var mainEarlier = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Earlier, tail.DisplayPositions[0], 10,
+                                     SessionHistoryPagingLimits.MaxPageBytes), token);
+        Assert.That(mainEarlier.Items.Select(item => item.Text), Is.EqualTo(expected.Skip(11).Take(10)));
+
+        await using (var connection = await runtime.Database.OpenVerifiedV3ConnectionAsync(token))
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "UPDATE store_meta SET value='3' WHERE key='store_epoch';";
+            await command.ExecuteNonQueryAsync(token);
+        }
+
+        var driftEx = await Assert.ThrowsAsync<SessionContentStoreException>(
+            () => catalog.ReadWindowAsync(
+                new HistoryWindowRequest(HistoryWindowDirection.Earlier, mainEarlier.DisplayPositions[0], 10,
+                                         SessionHistoryPagingLimits.MaxPageBytes), token));
+        Assert.That(driftEx!.Category, Is.EqualTo(SessionContentErrorCategory.IdentityOrOwnershipConflict));
+    }
+
+    /// <summary>
     ///     <para>窗口字节预算截止页面而不丢记录；单项超过预算时以 Overflow 报告位置与大小并继续读取其余条目。</para>
     ///     <para>
     ///         The window byte budget seals a page without losing records; an item above the budget is reported by
@@ -557,6 +657,206 @@ public sealed class SessionHistoryCatalogTests
             Assert.That(range.LogicalCount, Is.EqualTo(itemsPerRun),
                         $"Run {runId} 的逻辑计数必须精确为 {itemsPerRun}。");
         }
+    }
+
+    private static readonly (string Label, string? Body, bool Expected)[] ReasoningCases =
+    [
+        ("null", null, false),
+        ("empty", "", false),
+        ("space", " ", false),
+        ("newline", "\n", false),
+        ("tab", "\t", false),
+        ("nbsp", "\u00A0", false),
+        ("ideographic", "\u3000", false),
+        ("nel", "\u0085", false),
+        ("single-char", "想", true),
+        ("punctuation", ".", true),
+        ("multi-paragraph", "第一段\n第二段", true),
+        ("embedded-nul", "\0", true),
+        ("space-around-nul", " \0 ", true),
+        ("large-200kb", new string('x', 200 * 1024), true)
+    ];
+
+    /// <summary>
+    ///     <para>
+    ///         已迁移 S7 库中直接存在的空白 reasoning_content_id 经窗口元数据过滤；单字符与多段有效思考保留，
+    ///         且窗口不提前物化任何思考正文。
+    ///     </para>
+    ///     <para>
+    ///         Blank reasoning_content_id values already present in migrated S7 stores are filtered by window metadata;
+    ///         single-character and multi-paragraph reasoning stays visible without eager body materialization.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public async Task Catalog_HasReasoningFiltersBlankUnicodeBodiesWithoutMaterializingReasoning()
+    {
+        var token = TestContext.CurrentContext.CancellationToken;
+        using var store = await V3TestSessionStore.CreateAsync(token);
+        var sessionId = Guid.NewGuid().ToString("N");
+        var session = new ChatSession(sessionId, store.Root, TestModel);
+        var turn = new SessionTurn("t-1", "init");
+        var run = new SessionRun("r-1", sessionId, turn.Id);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("sys"));
+        context.Append(ChatMessage.User("init"));
+        using (var writer = store.CreateWriter(sessionId))
+            await writer.CommitAsync(session, context, token);
+
+        for (var i = 0; i < ReasoningCases.Length; i++)
+            await AppendHistoryAsync(store.Database, sessionId,
+                                     [HistoryItem(sessionId, "t-1", "r-1", SessionHistoryKind.Process, $"case-{i}")],
+                                     token);
+
+        await using (var connection = await store.OpenConnectionAsync(token))
+        {
+            using var tx = connection.BeginTransaction(deferred: true);
+            using var query = connection.CreateCommand();
+            query.Transaction = tx;
+            query.CommandText = """
+                SELECT display_entry_id FROM timeline_entry
+                WHERE session_id=$sid AND entry_kind='process'
+                ORDER BY first_commit_position, first_event_index
+                """;
+            query.Parameters.AddWithValue("$sid", sessionId);
+            var ids = new List<string>();
+            using (var reader = query.ExecuteReader())
+                while (reader.Read()) ids.Add(reader.GetString(0));
+            Assert.That(ids, Has.Count.EqualTo(ReasoningCases.Length));
+            for (var i = 0; i < ids.Count; i++)
+                if (ReasoningCases[i].Body is { } body)
+                    AttachReasoningBlob(connection, tx, sessionId, ids[i], body);
+            tx.Commit();
+        }
+
+        // 模拟真实迁移库重开，不依赖任何进程内缓存。
+        var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, token, sessionId);
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(runtime.Database, sessionId, token);
+        var window = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, SessionHistoryPagingLimits.MaxPageItems,
+                                     SessionHistoryPagingLimits.MaxPageBytes), token);
+        Assert.That(catalog.ContentBodiesMaterialized, Is.EqualTo(window.Items.Count),
+                    "窗口只物化主正文，不提前物化任何思考正文。");
+        for (var i = 0; i < ReasoningCases.Length; i++)
+        {
+            var (label, _, expected) = ReasoningCases[i];
+            var item = window.Items.Single(x => x.Text == $"case-{i}");
+            Assert.That(item.ContentRow!.HasReasoning, Is.EqualTo(expected), $"用例 {label} 的 HasReasoning 不符。");
+            Assert.That(item.ContentRow.ReasoningText, Is.Null, $"用例 {label} 不得提前物化思考正文。");
+            Assert.That(item.Reasoning, Is.Null);
+        }
+
+        var valid = window.Items.Single(x => x.Text == "case-8");
+        Assert.That(await catalog.ReadContentReasoningAsync(valid.Id, SessionHistoryPagingLimits.MaxPageBytes, token),
+                    Is.EqualTo("想"), "按需读取仍返回原始非空白思考正文。");
+        var blank = window.Items.Single(x => x.Text == "case-2");
+        Assert.That(await catalog.ReadContentReasoningAsync(blank.Id, SessionHistoryPagingLimits.MaxPageBytes, token),
+                    Is.EqualTo(" "), "存储中的原始空白正文保持不变，仅展示语义过滤。");
+    }
+
+    /// <summary>
+    ///     <para>新协议写入路径以非空白判定可见思考入口，同时保留原始协议 reasoning parts。</para>
+    ///     <para>The new protocol write path gates visible reasoning on non-blank text while preserving original reasoning parts.</para>
+    /// </summary>
+    [Test]
+    public async Task NewProtocolPath_IgnoresBlankVisibleReasoning_ButPreservesReasoningParts()
+    {
+        var token = TestContext.CurrentContext.CancellationToken;
+        using var store = await V3TestSessionStore.CreateAsync(token);
+        var sessionId = Guid.NewGuid().ToString("N");
+        var session = new ChatSession(sessionId, store.Root, TestModel);
+        var turn = new SessionTurn("t-1", "init");
+        var run = new SessionRun("r-1", sessionId, turn.Id);
+        session.AddTurn(turn);
+        turn.AddRun(run);
+        var context = new ConversationContext();
+        context.Append(ChatMessage.System("sys"));
+        context.Append(ChatMessage.User("init"));
+        using (var writer = store.CreateWriter(sessionId))
+            await writer.CommitAsync(session, context, token);
+
+        var blankId = Guid.NewGuid().ToString("N");
+        var validId = Guid.NewGuid().ToString("N");
+        await using (var incremental = new SessionContentIncrementalStore(store.Database))
+        {
+            await incremental.CommitBatchAsync(
+                new SessionContentBatchRequest(sessionId, Guid.NewGuid().ToString("N"), null,
+                                               DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                                               [
+                                                   new AppendProtocolMessageFact(
+                                                       "r-1", Guid.NewGuid().ToString("N"), 2, "Assistant",
+                                                       "blank body", TurnIdForTimeline : "t-1",
+                                                       DisplayEntryId : blankId, TimelineEntryKind : SessionHistoryKind.Process,
+                                                       AdvanceCompleteBoundary : true, EventId : "ev-blank",
+                                                       ReasoningParts : [new SessionContentReasoningPart("\u3000", null, null)],
+                                                       VisibleReasoningText : "\u3000"),
+                                                   new AppendProtocolMessageFact(
+                                                       "r-1", Guid.NewGuid().ToString("N"), 3, "Assistant",
+                                                       "valid body", TurnIdForTimeline : "t-1",
+                                                       DisplayEntryId : validId, TimelineEntryKind : SessionHistoryKind.Process,
+                                                       AdvanceCompleteBoundary : true, EventId : "ev-valid",
+                                                       ReasoningParts : [new SessionContentReasoningPart("想", null, null)],
+                                                       VisibleReasoningText : "想")
+                                               ]),
+                token);
+        }
+
+        await using (var connection = await store.OpenConnectionAsync(token))
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = """
+                SELECT display_entry_id, reasoning_content_id FROM timeline_entry
+                WHERE session_id=$sid AND display_entry_id IN ($blank, $valid)
+                """;
+            command.Parameters.AddWithValue("$sid", sessionId);
+            command.Parameters.AddWithValue("$blank", blankId);
+            command.Parameters.AddWithValue("$valid", validId);
+            var reasoningIds = new Dictionary<string, string?>(StringComparer.Ordinal);
+            using (var reader = command.ExecuteReader())
+                while (reader.Read()) reasoningIds[reader.GetString(0)] = reader.IsDBNull(1) ? null : reader.GetString(1);
+            Assert.That(reasoningIds[blankId], Is.Null, "空白思考不得写入 reasoning_content_id。");
+            Assert.That(reasoningIds[validId], Is.Not.Null, "有效思考仍写入 reasoning_content_id。");
+
+            command.CommandText = """
+                SELECT count(*) FROM protocol_message_part p JOIN protocol_message m
+                  ON m.session_id=p.session_id AND m.message_id=p.message_id
+                WHERE p.session_id=$sid AND p.part_kind='reasoning'
+                """;
+            Assert.That(Convert.ToInt32(command.ExecuteScalar()), Is.EqualTo(2),
+                        "协议原始 reasoning parts 原样保留，不因可见性收口而丢失。");
+        }
+
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(store.Database, sessionId, token);
+        var window = await catalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, SessionHistoryPagingLimits.MaxPageItems,
+                                     SessionHistoryPagingLimits.MaxPageBytes), token);
+        Assert.That(window.Items.Single(i => i.Id == blankId).ContentRow!.HasReasoning, Is.False);
+        Assert.That(window.Items.Single(i => i.Id == validId).ContentRow!.HasReasoning, Is.True);
+    }
+
+    private static void AttachReasoningBlob(
+        SqliteConnection connection, SqliteTransaction tx, string sessionId, string displayEntryId, string body)
+    {
+        var contentId = "reasoning-" + displayEntryId;
+        var bytes = Encoding.UTF8.GetBytes(body);
+        using var command = connection.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = """
+            INSERT INTO content_blob (session_id, content_id, source_scope, source_owner_id,
+                                      body_text, byte_length, sha256, created_utc)
+            VALUES ($sid, $cid, 'assistant_reasoning', $owner, $body, $len, $sha, 1);
+            UPDATE timeline_entry SET reasoning_content_id = $cid
+            WHERE session_id = $sid AND display_entry_id = $did;
+            """;
+        command.Parameters.AddWithValue("$sid", sessionId);
+        command.Parameters.AddWithValue("$cid", contentId);
+        command.Parameters.AddWithValue("$owner", $"msg:{displayEntryId}:r:visible");
+        command.Parameters.AddWithValue("$body", body);
+        command.Parameters.AddWithValue("$len", bytes.Length);
+        command.Parameters.AddWithValue("$sha", Convert.ToHexStringLower(SHA256.HashData(bytes)));
+        command.Parameters.AddWithValue("$did", displayEntryId);
+        command.ExecuteNonQuery();
     }
 
     private static SessionHistoryItem HistoryItem(

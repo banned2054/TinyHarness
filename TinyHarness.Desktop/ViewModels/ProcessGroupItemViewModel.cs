@@ -663,6 +663,15 @@ public sealed class ProcessGroupItemViewModel : ConversationItemViewModel
 
     private void OnItemPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
+        // 延迟加载证实为空白的思考投影立即移出过程组，避免留下永久空白行。
+        if (sender is MessageItemViewModel { IsProcessReasoningProjection: true, HasReasoning: false, HasProcessBody: false } projection &&
+            args.PropertyName == nameof(MessageItemViewModel.HasReasoning))
+        {
+            projection.ReasoningSource?.DetachProcessReasoningProjection();
+            Items.Remove(projection);
+            return;
+        }
+
         if (sender is MessageItemViewModel message &&
             args.PropertyName is nameof(MessageItemViewModel.HasProcessBody) or
                                  nameof(MessageItemViewModel.HasReasoning)

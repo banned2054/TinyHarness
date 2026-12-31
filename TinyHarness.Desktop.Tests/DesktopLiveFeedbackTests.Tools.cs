@@ -432,4 +432,97 @@ public sealed partial class DesktopLiveFeedbackTests
             return new ToolResult { Succeeded = true, Content = "blocking result" };
         }
     }
+
+    // ---------- P0-A / P0-B：空白思考收口与历史工具持久化摘要 ----------
+
+    [TestCase(" ")]
+    [TestCase("\n")]
+    [TestCase("\u00A0")]
+    [TestCase("\u3000")]
+    public void DeferredBlankReasoning_ClearsHasReasoningAndCollapsesProjection(string text)
+    {
+        var message = new MessageItemViewModel(
+            new ConversationMessage(1, "m-1", MessageRole.Assistant, "body", DateTimeOffset.UnixEpoch,
+                                    Reasoning : " "));
+        message.DeferReasoning(() => Task.FromResult<string?>(text));
+        var projection = message.GetProcessReasoningProjection();
+        Assert.That(projection, Is.Not.Null);
+        Assert.That(message.HasReasoning, Is.True);
+        Assert.That(projection!.HasReasoning, Is.True);
+
+        projection.ToggleReasoningCommand.Execute(null);
+        Assert.That(() => message.HasReasoning, Is.False.After(1000, 10));
+        Assert.That(message.IsReasoningExpanded, Is.False);
+        Assert.That(message.HasVisibleReasoning, Is.False);
+        Assert.That(message.ReasoningSummary, Is.Null);
+        Assert.That(message.IsReasoningProjected, Is.False);
+        Assert.That(projection.HasReasoning, Is.False);
+        Assert.That(projection.HasVisibleReasoning, Is.False);
+        Assert.That(projection.IsReasoningExpanded, Is.False);
+        Assert.That(projection.ReasoningBodyContent, Is.Null);
+    }
+
+    [TestCase("想")]
+    [TestCase(".")]
+    public void DeferredSingleCharacterReasoning_StaysVisibleWithoutCollapse(string text)
+    {
+        var message = new MessageItemViewModel(
+            new ConversationMessage(1, "m-2", MessageRole.Assistant, "body", DateTimeOffset.UnixEpoch));
+        message.DeferReasoning(() => Task.FromResult<string?>(text));
+        message.ToggleReasoningCommand.Execute(null);
+        Assert.That(() => message.Reasoning, Is.EqualTo(text).After(1000, 10));
+        Assert.That(message.HasReasoning, Is.True);
+        Assert.That(message.HasVisibleReasoning, Is.True);
+        Assert.That(message.IsReasoningExpanded, Is.True);
+        Assert.That(message.ReasoningDisplayText, Is.EqualTo(text));
+    }
+
+    [Test]
+    public void HistoryToolSummary_UsesPersistedSummaryBeforeArgumentsLoadAndDerivedFormatAfterLoad()
+    {
+        var activity = new ToolActivity(1, "r-1:inv-1", "shell", null, ToolActivityStatus.Succeeded,
+                                        "ok", null, DateTimeOffset.UnixEpoch)
+        {
+            Summary = "历史持久化摘要"
+        };
+        var tool = new ToolActivityItemViewModel(activity);
+        var loads = 0;
+        tool.DeferArguments(() =>
+        {
+            loads++;
+            return Task.FromResult<string?>("""{"command":"echo hi"}""");
+        });
+
+        Assert.That(tool.SummaryText, Is.EqualTo("历史持久化摘要"));
+        Assert.That(loads, Is.Zero, "折叠态绝不触发参数正文批量读取。");
+        tool.IsExpanded = true;
+        Assert.That(loads, Is.EqualTo(1));
+        Assert.That(tool.SummaryText, Is.EqualTo("echo hi"),
+                    "参数加载完成后使用 ToolCallText.GetSummary 的专用格式。");
+    }
+
+    [Test]
+    public void HistoryToolSummary_FallsBackToPersistedSummaryAndPreservesErrorAndDiffPriority()
+    {
+        var persisted = new ToolActivityItemViewModel(
+            new ToolActivity(1, "r-1:inv-1", "shell", "\n{}", ToolActivityStatus.Succeeded,
+                             null, null, DateTimeOffset.UnixEpoch) { Summary = "回退摘要" });
+        Assert.That(persisted.SummaryText, Is.EqualTo("回退摘要"), "参数推导为空时回退持久化摘要。");
+        Assert.That(persisted.SummaryText, Does.Not.Contain("·"));
+
+        var empty = new ToolActivityItemViewModel(
+            new ToolActivity(2, "r-1:inv-2", "shell", null, ToolActivityStatus.Succeeded,
+                             null, null, DateTimeOffset.UnixEpoch));
+        Assert.That(empty.SummaryText, Is.Empty, "确实无摘要时折叠行摘要为空，不显示分隔点。");
+
+        var failed = new ToolActivityItemViewModel(
+            new ToolActivity(3, "r-1:inv-3", "shell", null, ToolActivityStatus.Failed,
+                             null, "命令被拒绝\n第二行", DateTimeOffset.UnixEpoch) { Summary = "历史摘要" });
+        Assert.That(failed.SummaryText, Is.EqualTo("命令被拒绝"), "失败原因优先于持久化摘要。");
+
+        var todo = new ToolActivityItemViewModel(
+            new ToolActivity(4, "r-1:inv-4", "todo_write", """{"todos":[]}""", ToolActivityStatus.Succeeded,
+                             null, null, DateTimeOffset.UnixEpoch) { Summary = "历史摘要" }, "新增 1 项");
+        Assert.That(todo.SummaryText, Does.EndWith("· 新增 1 项"), "todo_write diff 段拼接优先级保留。");
+    }
 }

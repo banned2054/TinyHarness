@@ -2470,7 +2470,8 @@ public sealed partial class SessionViewModel : ObservableObject
                                 item.PreparationError ?? (succeeded ? null : item.State),
                                 DateTimeOffset.Now)
         {
-            McpSourceTitle = McpSourceTitle(item.McpServerId, item.McpOriginalToolName, item.Capability, item.Summary)
+            McpSourceTitle = McpSourceTitle(item.McpServerId, item.McpOriginalToolName, item.Capability, item.Summary),
+            Summary = item.Summary
         };
     }
 

@@ -76,8 +76,8 @@ internal sealed record SessionContentTimelineEntry(
 {
     internal string? ImageInputId { get; init; }
     /// <summary>
-    ///     <para>是否存在独立可见推理正文（来自 reasoning_content_id 元数据；窗口不物化正文时区分“无推理”与“未加载”）。</para>
-    ///     <para>Whether visible reasoning body exists (metadata from reasoning_content_id); distinguishes absent from not-yet-loaded when windows omit bodies.</para>
+    ///     <para>是否存在非空白的独立可见推理正文（按 reasoning_content_id 对应正文判定；窗口不物化正文）。</para>
+    ///     <para>Whether non-blank visible reasoning body exists (checked from reasoning_content_id without materializing bodies in windows).</para>
     /// </summary>
     public bool HasReasoning { get; init; }
     internal bool? BusinessSucceeded { get; init; }

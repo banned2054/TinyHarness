@@ -54,6 +54,12 @@ public sealed record ToolActivity(
     /// </summary>
     internal string? McpSourceTitle { get; init; }
 
+    /// <summary>
+    ///     <para>历史工具行持久化的准备摘要；参数按需加载前直接用于折叠行。</para>
+    ///     <para>Persisted preparation summary for history tool rows, shown before arguments load on demand.</para>
+    /// </summary>
+    internal string? Summary { get; init; }
+
     public ToolActivity Settle(
         ToolActivityStatus status, string? resultText, string? errorReason, DateTimeOffset completedAt)
     {

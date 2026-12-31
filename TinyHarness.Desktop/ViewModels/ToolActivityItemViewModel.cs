@@ -22,6 +22,8 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
     /// <summary>todo_write 的 diff 摘要段（新增/更新/移除），发起时由组装器定格；其余工具为 null。</summary>
     private readonly string? _todoDiffSummary;
 
+    private readonly string? _persistedSummary;
+
     private string? _errorReason;
     private bool    _isExpanded;
     private string? _mcpSourceTitle;
@@ -49,6 +51,7 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
         _resultText          = activity.ResultText;
         _errorReason         = activity.ErrorReason;
         _mcpSourceTitle      = activity.McpSourceTitle;
+        _persistedSummary    = activity.Summary;
         _todoDiffSummary     = todoDiffSummary;
         CreatedAtText        = activity.CreatedAt.ToLocalTime().ToString("HH:mm");
         ToggleDetailsCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
@@ -121,12 +124,19 @@ public sealed class ToolActivityItemViewModel : ConversationItemViewModel
     public string Title => _mcpSourceTitle ?? ToolCallLabels.GetTitle(Name);
 
     /// <summary>
-    ///     折叠行摘要：失败时显示错误首行，否则按工具变体从参数推导；
+    ///     折叠行摘要：失败时显示错误首行，否则参数未加载时用持久化摘要、加载后优先专用格式并回退持久化摘要；
     ///     todo_write 在其后拼 diff 段（对齐官方 summarySuffix 的拼接位）。
     /// </summary>
     public string SummaryText => IsFailed && !string.IsNullOrWhiteSpace(ErrorReason)
         ? ToolCallText.FirstLine(ErrorReason)
-        : JoinWithDiff(ToolCallText.GetSummary(Name, ArgumentsText), _todoDiffSummary);
+        : JoinWithDiff(ArgumentsSummary, _todoDiffSummary);
+
+    private string ArgumentsSummary =>
+        string.IsNullOrWhiteSpace(ArgumentsText)
+            ? _persistedSummary ?? string.Empty
+            : ToolCallText.GetSummary(Name, ArgumentsText) is { Length: > 0 } derived
+                ? derived
+                : _persistedSummary ?? string.Empty;
 
     internal bool IsReceivingArguments { get; private set; }
     internal bool InterruptedBeforeStart { get; private set; }

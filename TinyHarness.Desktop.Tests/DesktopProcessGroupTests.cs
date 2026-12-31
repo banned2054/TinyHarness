@@ -500,6 +500,72 @@ public sealed class DesktopProcessGroupTests
         Assert.That(segments[2].ExpandedContent, Is.Null);
     }
 
+    [TestCase(" \n ")]
+    [TestCase("\u3000")]
+    public void DeferredBlankReasoningProjection_RemovedFromExpandedProcessGroupAndSegmentsRefresh(string text)
+    {
+        var source = new MessageItemViewModel(
+            new ConversationMessage(2, "m-2", MessageRole.Assistant, "body", DateTimeOffset.UnixEpoch,
+                                    Reasoning : " "));
+        source.DeferReasoning(() => Task.FromResult<string?>(text));
+        var projection = source.GetProcessReasoningProjection()!;
+        var tool       = Tool(1, "read_file", ToolActivityStatus.Failed);
+        var group      = new ProcessGroupItemViewModel(1, "run", "model", true);
+        var removals   = new List<NotifyCollectionChangedAction>();
+        group.Items.CollectionChanged += (_, change) => removals.Add(change.Action);
+        group.Items.Add(tool);
+        group.Items.Add(projection);
+
+        var segments = group.SegmentedItems.OfType<ProcessSegmentItemViewModel>().ToArray();
+        Assert.That(segments, Has.Length.EqualTo(1));
+        Assert.That(segments[0].Items, Is.EqualTo(new ConversationItemViewModel[] { tool, projection }));
+        Assert.That(segments[0].SummaryText, Does.Contain("已思考"));
+
+        projection.ToggleReasoningCommand.Execute(null);
+
+        Assert.That(() => group.Items.Contains(projection), Is.False.After(1000, 10));
+        Assert.That(removals, Does.Contain(NotifyCollectionChangedAction.Remove));
+        Assert.That(group.Items, Is.EqualTo(new ConversationItemViewModel[] { tool }));
+        Assert.That(group.HasItems, Is.True);
+        var refreshed = group.SegmentedItems.OfType<ProcessSegmentItemViewModel>().ToArray();
+        Assert.That(refreshed, Has.Length.EqualTo(1));
+        Assert.That(refreshed[0].Items, Is.EqualTo(new ConversationItemViewModel[] { tool }));
+        Assert.That(refreshed[0].SummaryText, Is.EqualTo("读取文件"));
+        Assert.That(refreshed[0].SummaryText, Does.Not.Contain("已思考"));
+        Assert.That(source.HasReasoning, Is.False);
+        Assert.That(source.IsReasoningProjected, Is.False);
+        Assert.That(source.ProcessReasoningProjection, Is.Null);
+    }
+
+    [TestCase(" \n ")]
+    [TestCase("\u3000")]
+    public void DeferredBlankReasoningProjection_RemovedWhileProcessGroupCollapsed_AndExpansionConverges(string text)
+    {
+        var source = new MessageItemViewModel(
+            new ConversationMessage(2, "m-2", MessageRole.Assistant, "body", DateTimeOffset.UnixEpoch,
+                                    Reasoning : " "));
+        source.DeferReasoning(() => Task.FromResult<string?>(text));
+        var projection = source.GetProcessReasoningProjection()!;
+        var group      = new ProcessGroupItemViewModel(1, "run", "model", false);
+        var removals   = new List<NotifyCollectionChangedAction>();
+        group.Items.CollectionChanged += (_, change) => removals.Add(change.Action);
+        group.Items.Add(projection);
+        Assert.That(group.HasItems, Is.True);
+        Assert.That(group.SegmentedItems, Is.Empty, "折叠态不预建分段。");
+
+        projection.ToggleReasoningCommand.Execute(null);
+
+        Assert.That(() => group.Items, Is.Empty.After(1000, 10));
+        Assert.That(removals, Does.Contain(NotifyCollectionChangedAction.Remove));
+        Assert.That(group.HasItems, Is.False);
+        Assert.That(group.Summary, Is.EqualTo("执行过程 · 0 项"));
+        group.ToggleCommand.Execute(null);
+        Assert.That(group.IsExpanded, Is.True);
+        Assert.That(group.SegmentedItems, Is.Empty, "空过程组展开后不留永久空白项。");
+        Assert.That(source.HasReasoning, Is.False);
+        Assert.That(source.ProcessReasoningProjection, Is.Null);
+    }
+
     private static MessageItemViewModel Message(long seq, string content, string? reasoning = null) =>
         new(new ConversationMessage(seq, $"message-{seq}", MessageRole.Assistant, content,
                                     DateTimeOffset.UnixEpoch, Reasoning : reasoning));

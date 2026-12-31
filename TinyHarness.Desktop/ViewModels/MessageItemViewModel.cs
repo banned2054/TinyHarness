@@ -231,7 +231,48 @@ public sealed class MessageItemViewModel : ConversationItemViewModel
         _reasoningLoaded = true;
         _retryReasoningLoad = false;
         ReasoningLoaded?.Invoke(text);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            CollapseEmptyReasoning();
+            return;
+        }
         AppendReasoning(text);
+        OnPropertyChanged(nameof(ReasoningDisplayText));
+    }
+
+    /// <summary>
+    ///     <para>延迟加载确认思考为空白时清除思考状态并收起展开态，避免残留空白思考行。</para>
+    ///     <para>Clears reasoning state and collapses expansion when deferred loading confirms blank reasoning.</para>
+    /// </summary>
+    private void CollapseEmptyReasoning()
+    {
+        if (ReasoningSource is { } source && !ReferenceEquals(source, this))
+            source.CollapseEmptyReasoning();
+        else
+            ClearEmptyReasoningCore();
+    }
+
+    private void ClearEmptyReasoningCore()
+    {
+        var hadReasoning = HasReasoning;
+        _reasoning = null;
+        _reasoningBuffer = null;
+        _reasoningSummary.Clear();
+        HasReasoning = false;
+        IsReasoningExpanded = false;
+        if (IsReasoningProjected)
+        {
+            IsReasoningProjected = false;
+            _processReasoningProjection?.ClearEmptyReasoningCore();
+        }
+        OnPropertyChanged(nameof(Reasoning));
+        if (hadReasoning)
+        {
+            OnPropertyChanged(nameof(HasReasoning));
+            OnPropertyChanged(nameof(HasVisibleReasoning));
+        }
+        OnPropertyChanged(nameof(ReasoningSummary));
+        OnPropertyChanged(nameof(ReasoningBodyContent));
         OnPropertyChanged(nameof(ReasoningDisplayText));
     }
 

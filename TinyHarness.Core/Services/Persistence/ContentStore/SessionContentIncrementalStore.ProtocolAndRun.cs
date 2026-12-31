@@ -355,7 +355,8 @@ internal sealed partial class SessionContentIncrementalStore
                     var rBlob = SessionContentBlobStore.PutOrShare(
                         connection, tx, sessionId, SessionContentSourceScope.AssistantReasoning, rOwner,
                         entry.Text, writtenUtcMs, tombstoneVerifiedInTransaction : true)!.Value;
-                    visibleReasoningBlob ??= rBlob;
+                    // 原始协议 reasoning parts 原样保留，仅以非空白文本作为可见思考入口。
+                    if (!string.IsNullOrWhiteSpace(entry.Text)) visibleReasoningBlob ??= rBlob;
 
                     var rCmd = SessionContentCommandCache.Rent(connection, tx, """
                         INSERT INTO protocol_message_part (
@@ -403,7 +404,7 @@ internal sealed partial class SessionContentIncrementalStore
             }
         }
 
-        if (!string.IsNullOrEmpty(f.VisibleReasoningText))
+        if (!string.IsNullOrWhiteSpace(f.VisibleReasoningText))
         {
             var owner = $"msg:{f.MessageId}:r:visible";
             visibleReasoningBlob = SessionContentBlobStore.PutOrShare(

@@ -67,4 +67,13 @@ internal sealed class ReasoningSummaryBuilder
         if (_prefix.Length < Limit) _prefix.Append(character);
         if (!char.IsWhiteSpace(character)) _lastNonWhitespace = _length;
     }
+
+    internal void Clear()
+    {
+        _prefix.Clear();
+        _ended = false;
+        _lastNonWhitespace = 0;
+        _length = 0;
+        _pendingStar = false;
+    }
 }
