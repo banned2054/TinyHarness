@@ -215,38 +215,15 @@ internal static partial class Program
         double tailMs    = 0;
         double readMs    = 0;
 
-        SessionHistoryCatalog? catalog  = null;
-        HistoryWindow?         tail     = null;
-        PersistedSession?      restored = null;
+        PersistedSession? restored = null;
 
         // 核心计时与分配/GC 采样区间仅覆盖目标生产读取调用，不包含后续校验与摘要计算。
         switch (operation)
         {
             case "catalog-only":
-            {
-                var t0 = Stopwatch.GetTimestamp();
-                catalog = await SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None)
-                                                     .ConfigureAwait(false)
-                          ?? throw new InvalidDataException($"Session '{sessionId}' catalog returned null.");
-                catalogMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-                break;
-            }
             case "catalog-tail":
-            {
-                var t0 = Stopwatch.GetTimestamp();
-                catalog = await SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None)
-                                                     .ConfigureAwait(false)
-                          ?? throw new InvalidDataException($"Session '{sessionId}' catalog returned null.");
-                catalogMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-
-                var t1 = Stopwatch.GetTimestamp();
-                tail = await catalog.ReadWindowAsync(
-                    new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                             SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
-                    CancellationToken.None).ConfigureAwait(false);
-                tailMs = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
-                break;
-            }
+                throw new NotSupportedException(
+                    "Legacy JSONL catalog cold-read probe has been retired; use v3 sqlite cold-read commands.");
             case "reader-full":
             {
                 var t0 = Stopwatch.GetTimestamp();
@@ -267,21 +244,18 @@ internal static partial class Program
         var gc2Delta   = GC.CollectionCount(2) - gc2Before;
 
         // 以下后置完整性信息在计时与分配采样之后提取，不污染核心指标。
-        var metaSessionId     = catalog?.Metadata.SessionId ?? restored?.Id ?? "-";
-        var commitSeq         = catalog?.ReliableUpperSequence ?? restored?.CommitSequence ?? 0;
-        var hasHistoricalRuns = catalog?.Metadata.HasHistoricalRuns ?? (restored is { Turns.Count: > 0 });
-        var warningPresent    = catalog?.Warning is not null;
-        var entryCount        = catalog?.EntryCount ?? 0;
-        var tailCount         = tail?.Items.Count ?? 0;
-        var firstTailId       = tail is { Items.Count: > 0 } ? tail.Items[0].Id : "-";
-        var lastTailId        = tail is { Items.Count: > 0 } ? tail.Items[^1].Id : "-";
-        var tailHasEarlier    = tail?.HasEarlier ?? false;
-        var tailHasLater      = tail?.HasLater ?? false;
-        var tailOverflow      = tail?.Overflow.Count ?? 0;
-        var tailIdsSha256     = tail is { Items.Count: > 0 }
-            ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                  string.Join('\n', tail.Items.Select(i => $"{i.Id}|{i.RunId}|{i.Kind}")))))
-            : "-";
+        var metaSessionId     = restored?.Id ?? "-";
+        var commitSeq         = restored?.CommitSequence ?? 0;
+        var hasHistoricalRuns = restored is { Turns.Count: > 0 };
+        const bool warningPresent = false;
+        const int  entryCount     = 0;
+        const int  tailCount      = 0;
+        const string firstTailId  = "-";
+        const string lastTailId   = "-";
+        const bool tailHasEarlier = false;
+        const bool tailHasLater   = false;
+        const int  tailOverflow   = 0;
+        const string tailIdsSha256 = "-";
         var restoredTurns = restored?.Turns.Count ?? 0;
         var restoredRuns  = restored?.Turns.Sum(turn => turn.Runs.Count) ?? 0;
         var restoredCalls = restored?.Turns.Sum(turn => turn.Runs.Sum(run => run.ToolCalls?.Count ?? 0)) ?? 0;

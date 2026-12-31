@@ -76,7 +76,6 @@ public sealed class SessionStorageBaselineBenchmarkTests
         Assert.That(actual.ApplyPatchCount, Is.EqualTo(manifest.ExpectedEditCount));
         Assert.That(actual.WriteFileCount, Is.EqualTo(manifest.ExpectedWriteCount));
         Assert.That(actual.EditAndWriteDisplayPositions.All(pos => pos >= 12), Is.True);
-        Assert.That(actual.CatalogReadableCount, Is.EqualTo(manifest.ExpectedTotalGroupRecords));
     }
 
     [Test]
@@ -111,7 +110,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
             $"applyPatch={actual.ApplyPatchCount}, writeFile={actual.WriteFileCount}, " +
             $"minEditWritePos={(actual.EditAndWriteDisplayPositions.Count > 0 ? actual.EditAndWriteDisplayPositions.Min() : 0)}, " +
             $"maxEditWritePos={(actual.EditAndWriteDisplayPositions.Count > 0 ? actual.EditAndWriteDisplayPositions.Max() : 0)}, " +
-            $"catalogReadable={actual.CatalogReadableCount}, catalogMs={actual.CatalogMs:F1}, readMs={actual.ReadMs:F1}");
+            $"readMs={actual.ReadMs:F1}");
 
         Assert.That(actual.ProcessHistoryCount, Is.EqualTo(manifest.ExpectedProcessCount));
         Assert.That(actual.ToolHistoryCount, Is.EqualTo(manifest.ExpectedToolCount));
@@ -128,7 +127,6 @@ public sealed class SessionStorageBaselineBenchmarkTests
         Assert.That(actual.EditAndWriteDisplayPositions.Count, Is.EqualTo(46));
         Assert.That(actual.EditAndWriteDisplayPositions.All(pos => pos > 400), Is.True,
                     "All 46 edit/write records must appear strictly after display position 400.");
-        Assert.That(actual.CatalogReadableCount, Is.EqualTo(874));
     }
 
     [Test]
@@ -141,12 +139,12 @@ public sealed class SessionStorageBaselineBenchmarkTests
 
         var multi500 = await MeasureMultiRunAsync(totalCalls: 500, runs: 10);
 
-        TestContext.Out.WriteLine("| Mode | Runs | ExpectedCalls | Commits | RunRecords | CumulativeToolEntries | ActualDistinctInvocations | JsonlBytes | WriteMs | CatalogMs | ReadMs |");
-        TestContext.Out.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        TestContext.Out.WriteLine("| Mode | Runs | ExpectedCalls | Commits | RunRecords | CumulativeToolEntries | ActualDistinctInvocations | JsonlBytes | WriteMs | ReadMs |");
+        TestContext.Out.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
         foreach (var r in results.Append(multi500))
         {
             TestContext.Out.WriteLine(
-                $"| {r.Mode} | {r.Runs} | {r.ExpectedCalls} | {r.Commits} | {r.RunRecords} | {r.CumulativeToolEntries} | {r.ActualDistinctInvocations} | {r.JsonlBytes} | {r.WriteMs:F1} | {r.CatalogMs:F1} | {r.ReadMs:F1} |");
+                $"| {r.Mode} | {r.Runs} | {r.ExpectedCalls} | {r.Commits} | {r.RunRecords} | {r.CumulativeToolEntries} | {r.ActualDistinctInvocations} | {r.JsonlBytes} | {r.WriteMs:F1} | {r.ReadMs:F1} |");
         }
 
         foreach (var r in results)
@@ -181,24 +179,26 @@ public sealed class SessionStorageBaselineBenchmarkTests
             writeCount: 1,
             editWriteStartDisplayPos: 210);
 
-        var catalog = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
+        await using var sqliteWs = await new SessionStorage.R2C.SqliteContractStorageParticipant().ImportAsync(
+            storeRoot, sessionId, new Core.Models.Context.ContextOptions());
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(sqliteWs.Database, sessionId, CancellationToken.None);
         TestAssert.NotNull(catalog);
-        Assert.That(catalog!.EntryCount, Is.EqualTo(manifest.Entries.Count));
+        Assert.That(catalog.EntryCount, Is.EqualTo(SessionHistoryPagingLimits.MaxPageItems + 1));
 
-        var forwardPage = await catalog.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
+        var forwardWindow = await catalog.ReadSequentialWindowAsync(manifest.Entries[0].Id, null, CancellationToken.None);
         var tailWindow = await catalog.ReadWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
                                      SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
             CancellationToken.None);
 
-        AssertForwardPageAndTailWindow(manifest, forwardPage, tailWindow);
-        Assert.That(forwardPage.Items[0].Id, Is.Not.EqualTo(tailWindow.Items[0].Id));
-        Assert.That(forwardPage.Items[^1].Id, Is.Not.EqualTo(tailWindow.Items[^1].Id));
+        AssertForwardPageAndTailWindow(manifest, forwardWindow, tailWindow);
+        Assert.That(forwardWindow.Items[0].Id, Is.Not.EqualTo(tailWindow.Items[0].Id));
+        Assert.That(forwardWindow.Items[^1].Id, Is.Not.EqualTo(tailWindow.Items[^1].Id));
     }
 
     private static void AssertForwardPageAndTailWindow(
         ExpectedLongRunManifest manifest,
-        SessionHistoryPage      forwardPage,
+        HistoryWindow           forwardPage,
         HistoryWindow           tailWindow)
     {
         var expectedPageCount = Math.Min(SessionHistoryPagingLimits.MaxPageItems, manifest.Entries.Count);
@@ -514,25 +514,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
             }
         }
 
-        // B. SessionHistoryCatalog 分页读取结果。
-        var catalogStarted = Stopwatch.GetTimestamp();
-        var catalog        = await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
-        var catalogMs      = Stopwatch.GetElapsedTime(catalogStarted).TotalMilliseconds;
-        TestAssert.NotNull(catalog);
-
-        var catalogHistory = new List<SessionHistoryItem>(manifest.ExpectedTotalGroupRecords);
-        SessionHistoryCursor? cursor = null;
-        while (true)
-        {
-            var page = await catalog!.ReadPageAsync(200, cursor, CancellationToken.None);
-            foreach (var item in page.Items)
-            {
-                if (item.Kind is SessionHistoryKind.Process or SessionHistoryKind.Tool)
-                    catalogHistory.Add(item);
-            }
-            if (page.NextCursor is null) break;
-            cursor = page.NextCursor;
-        }
+        // B. 旧 JSONL Catalog 已随 R6-B 退役，此处仅对账 JSONL 扫描与 SessionStoreReader。
 
         // C. SessionStoreReader 恢复后的 Run.ToolCalls。
         var readStarted = Stopwatch.GetTimestamp();
@@ -547,16 +529,14 @@ public sealed class SessionStorageBaselineBenchmarkTests
         Assert.That(restoredRun.Id, Is.EqualTo(manifest.RunId));
         var restoredCalls = restoredRun.ToolCalls ?? [];
 
-        // 三方逐条对账：预期清单 vs A (JSONL) vs B (Catalog) vs C (恢复后 Run.ToolCalls)。
+        // 逐条对账：预期清单 vs A (JSONL) vs C (恢复后 Run.ToolCalls)。
         Assert.That(jsonlHistory.Count, Is.EqualTo(manifest.Entries.Count), "JSONL history count mismatch.");
-        Assert.That(catalogHistory.Count, Is.EqualTo(manifest.Entries.Count), "Catalog history count mismatch.");
 
         var expectedTools = new Dictionary<string, ExpectedHistoryEntry>(StringComparer.Ordinal);
         for (var i = 0; i < manifest.Entries.Count; i++)
         {
             var expected = manifest.Entries[i];
             AssertHistoryEntryMatches(expected, jsonlHistory[i], "JSONL");
-            AssertHistoryEntryMatches(expected, catalogHistory[i], "Catalog");
             if (expected.Kind == SessionHistoryKind.Tool)
                 expectedTools.Add(expected.InvocationId!, expected);
         }
@@ -617,8 +597,6 @@ public sealed class SessionStorageBaselineBenchmarkTests
             applyPatch,
             writeFile,
             editWritePos,
-            catalogHistory.Count,
-            catalogMs,
             readMs);
     }
 
@@ -682,10 +660,6 @@ public sealed class SessionStorageBaselineBenchmarkTests
 
         var (bytes, runRecords, cumulativeTools, distinctCount) = InspectRunStats(snapshotPath);
 
-        var catalogStarted = Stopwatch.GetTimestamp();
-        await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
-        var catalogMs = Stopwatch.GetElapsedTime(catalogStarted).TotalMilliseconds;
-
         var readStarted = Stopwatch.GetTimestamp();
         var restored    = await SessionStoreReader.ReadAsync(storeRoot, sessionId, CancellationToken.None);
         var readMs      = Stopwatch.GetElapsedTime(readStarted).TotalMilliseconds;
@@ -697,7 +671,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         Assert.That(restoredCalls.All(c => c.Capability == "filesystem.read" && !c.SideEffects), Is.True);
 
         return new GrowthRow("SingleRun", 1, callCount, commits, runRecords,
-                             cumulativeTools, distinctCount, bytes, writeMs, catalogMs, readMs);
+                             cumulativeTools, distinctCount, bytes, writeMs, readMs);
     }
 
     private static async Task<GrowthRow> MeasureMultiRunAsync(int totalCalls, int runs)
@@ -743,10 +717,6 @@ public sealed class SessionStorageBaselineBenchmarkTests
 
         var (bytes, runRecords, cumulativeTools, distinctCount) = InspectRunStats(snapshotPath);
 
-        var catalogStarted = Stopwatch.GetTimestamp();
-        await SessionHistoryCatalog.LoadAsync(storeRoot, sessionId, CancellationToken.None);
-        var catalogMs = Stopwatch.GetElapsedTime(catalogStarted).TotalMilliseconds;
-
         var readStarted = Stopwatch.GetTimestamp();
         var restored    = await SessionStoreReader.ReadAsync(storeRoot, sessionId, CancellationToken.None);
         var readMs      = Stopwatch.GetElapsedTime(readStarted).TotalMilliseconds;
@@ -770,7 +740,7 @@ public sealed class SessionStorageBaselineBenchmarkTests
         Assert.That(restoredInvocations.Count, Is.EqualTo(totalCalls));
 
         return new GrowthRow("MultiRun", runs, totalCalls, commits, runRecords,
-                             cumulativeTools, distinctCount, bytes, writeMs, catalogMs, readMs);
+                             cumulativeTools, distinctCount, bytes, writeMs, readMs);
     }
 
     private static (long Bytes, long RunRecords, long CumulativeTools, int DistinctInvocations) InspectRunStats(string path)
@@ -854,8 +824,6 @@ public sealed class SessionStorageBaselineBenchmarkTests
         int       ApplyPatchCount,
         int       WriteFileCount,
         List<int> EditAndWriteDisplayPositions,
-        int       CatalogReadableCount,
-        double    CatalogMs,
         double    ReadMs);
 
     private sealed record GrowthRow(
@@ -868,6 +836,5 @@ public sealed class SessionStorageBaselineBenchmarkTests
         int    ActualDistinctInvocations,
         long   JsonlBytes,
         double WriteMs,
-        double CatalogMs,
         double ReadMs);
 }

@@ -252,8 +252,6 @@ public class SessionStoreTombstoneTests
             Assert.That(File.Exists(originals[0]) && File.Exists(originals[1]), Is.True);
             Assert.That(File.Exists(originals[2]), Is.False);
             await TestAssert.ThrowsAsync<SessionStoreException>(() => SessionStoreReader.ReadAsync(store, sessionId, token));
-            await TestAssert.ThrowsAsync<SessionStoreException>(
-                () => SessionHistoryCatalog.LoadAsync(store, sessionId, token));
             Assert.That(SessionStoreDeletion.ListPendingLegacySessions(store), Is.EquivalentTo(new[] { sessionId }));
             Assert.That(await SessionStoreReader.ReadAsync(store, adjacentId, token), Is.Not.Null);
             Assert.That(await operations.RecoverPendingSessionDeletionsAsync(store, token), Has.Count.EqualTo(1));
@@ -291,8 +289,7 @@ public class SessionStoreTombstoneTests
         var readError = await TestAssert.ThrowsAsync<SessionStoreException>(
             () => SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None));
         Assert.That(readError.Message, Does.Contain("deleted"));
-        await TestAssert.ThrowsAsync<SessionStoreException>(
-            () => SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None));
+        Assert.That(await SessionStoreTombstoneStore.IsTombstonedAsync(store, sessionId, CancellationToken.None), Is.True);
         var deletedIds = await SessionStoreTombstoneStore.TryLoadForReadsAsync(store, CancellationToken.None);
         Assert.That(deletedIds, Is.Not.Null);
         Assert.That(deletedIds!, Does.Contain(sessionId), "日志仍在也必须在读路径中被墓碑屏蔽。");
@@ -372,8 +369,44 @@ public class SessionStoreTombstoneTests
                     Is.True, "重试完成后保留已删除墓碑以防会话复活。");
         await TestAssert.ThrowsAsync<SessionStoreException>(
             () => SessionStoreReader.ReadAsync(store, sessionId, CancellationToken.None));
-        await TestAssert.ThrowsAsync<SessionStoreException>(
-            () => SessionHistoryCatalog.LoadAsync(store, sessionId, CancellationToken.None));
+    }
+
+    [Test]
+    public async Task V3Catalog_DeletedSession_BlocksOpenAndActiveReads()
+    {
+        var token = TestContext.CurrentContext.CancellationToken;
+        using var workspace = new TestTempDir();
+        using var store = await SessionStorage.R6.V3TestSessionStore.CreateAsync(token);
+        var sessionId = Guid.NewGuid().ToString("N");
+        using (var writer = store.CreateWriter(sessionId))
+        {
+            var session = new ChatSession(sessionId, workspace.Root,
+                                          new SessionModelIdentity("test-model", "https://example.invalid/v1",
+                                                                   Core.Models.Configuration.ChatApiKind.ChatCompletions));
+            session.AddTurn(new SessionTurn("turn-1", "hello"));
+            var context = new Core.Services.Context.ConversationContext();
+            context.Append(Core.Models.ChatCompletions.ChatMessage.System("sys"));
+            context.Append(Core.Models.ChatCompletions.ChatMessage.User("hello"));
+            await writer.CommitAsync(session, context, token);
+        }
+
+        var activeCatalog = await SessionHistoryCatalog.OpenContentAsync(store.Database, sessionId, token);
+        var initialWindow = await activeCatalog.ReadWindowAsync(
+            new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 10, SessionHistoryPagingLimits.MaxPageBytes),
+            token);
+        Assert.That(initialWindow.Items, Is.Not.Empty);
+
+        await Core.Services.Persistence.ContentStore.SessionContentDeletion.DeleteProductionAsync(
+            store.Database, sessionId, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), token);
+
+        await TestAssert.ThrowsAsync<Core.Services.Persistence.ContentStore.SessionContentStoreException>(
+            () => SessionHistoryCatalog.OpenContentAsync(store.Database, sessionId, token));
+        await TestAssert.ThrowsAsync<Core.Services.Persistence.ContentStore.SessionContentStoreException>(
+            () => activeCatalog.ReadWindowAsync(
+                new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 10, SessionHistoryPagingLimits.MaxPageBytes),
+                token));
+        await TestAssert.ThrowsAsync<Core.Services.Persistence.ContentStore.SessionContentStoreException>(
+            () => activeCatalog.EnsureFreshAsync(token));
     }
 
     [Test]

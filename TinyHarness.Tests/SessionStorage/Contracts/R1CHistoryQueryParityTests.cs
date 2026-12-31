@@ -144,10 +144,13 @@ public sealed class R1CHistoryQueryParityTests
         using var ws  = new TestTempDir();
         var sessionId = await WriteMultiRunSessionAsync(dir.Root, ws.Root, longRunItemCount : 215, secondRunItemCount : 10);
 
-        // 1. 真实 SessionHistoryCatalog 加载与完整跨页遍历（跨 200 项页界）
-        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, CancellationToken.None);
+        // 1. 导入 v3 SQLite 并经真实 SessionHistoryCatalog.OpenContentAsync 加载与完整跨页遍历（跨 200 项页界）
+        await using var catalogSqliteWs = await new SqliteContractStorageParticipant().ImportAsync(
+            dir.Root, sessionId, new ContextOptions { ContextWindowTokens = 100_000, ReservedOutputTokens = 1_000 });
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(catalogSqliteWs.Database, sessionId, CancellationToken.None);
         TestAssert.NotNull(catalog);
-        Assert.That(catalog!.EntryCount, Is.EqualTo(226));
+        Assert.That(catalog.EntryCount, Is.EqualTo(SessionHistoryPagingLimits.MaxPageItems + 1));
+        Assert.That(catalog.HasRelocatableEarlier, Is.True);
 
         var tailPage = await catalog.ReadWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
@@ -184,9 +187,20 @@ public sealed class R1CHistoryQueryParityTests
             CancellationToken.None);
         Assert.That(legacyLater.Items.Select(i => i.Id), Is.EqualTo(legacyTail.Items.Select(i => i.Id)));
 
-        // 3. 独立目标契约映射（直接从磁盘原始 JSONL 批次映射）
+        // 3. 独立目标契约映射（直接从磁盘原始 JSONL 批次映射），并按展示 ID 提取原始推理正文与原始 RunId 预期表
         var journalPath  = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var rawSource    = RawJournalSourceLoader.LoadFromFile(journalPath, sessionId);
+        var rawReasoningById = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var rawRunIdById     = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var batch in rawSource.Batches)
+            foreach (var rec in batch.Records)
+            {
+                if (rec.Kind != "history") continue;
+                var item = rec.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                           ?? throw new SessionStoreException("Empty history payload.");
+                rawReasoningById[item.Id] = item.Reasoning;
+                rawRunIdById[item.Id]     = item.RunId;
+            }
         var targetMapped = TargetContractMappingParticipant.MapFromRawSource(
             rawSource, dir.Root, ws.Root, ModelIdentity, SystemPrompt);
         var timeline = targetMapped.TimelineStore;
@@ -201,8 +215,8 @@ public sealed class R1CHistoryQueryParityTests
                 catalog.Metadata.Model?.ModelId == targetMapped.Snapshot.EffectiveModel.ModelId,
                 catalog.Metadata.Model?.ModelId, targetMapped.Snapshot.EffectiveModel.ModelId),
             new("select.metadata.entryCount", EquivalenceClassification.MustBeEquivalent,
-                catalog.EntryCount == targetMapped.Snapshot.HistoryRows.Count,
-                catalog.EntryCount.ToString(), targetMapped.Snapshot.HistoryRows.Count.ToString()),
+                legacyAll.Length == targetMapped.Snapshot.HistoryRows.Count,
+                legacyAll.Length.ToString(), targetMapped.Snapshot.HistoryRows.Count.ToString()),
             new("select.metadata.warning", EquivalenceClassification.MustBeEquivalent,
                 catalog.Warning == null, catalog.Warning, null)
         };
@@ -217,19 +231,19 @@ public sealed class R1CHistoryQueryParityTests
             scanWin = timeline.ReadEarlier(scanWin.EarlierCursor!, 100, SessionHistoryPagingLimits.MaxPageBytes);
             targetAll.InsertRange(0, scanWin.Items);
         }
-        AssertWindowMatchesLegacy(legacyAll, targetAll);
+        AssertWindowMatchesLegacy(legacyAll, targetAll, rawReasoningById, rawRunIdById);
 
         // 6. 尾窗、更早、更晚逐行对照
         var targetTail = timeline.SelectTail(TimelineWindowScope.Main, 20, SessionHistoryPagingLimits.MaxPageBytes);
-        AssertWindowMatchesLegacy(legacyTail.Items, targetTail.Items);
+        AssertWindowMatchesLegacy(legacyTail.Items, targetTail.Items, rawReasoningById, rawRunIdById);
         Assert.That(targetTail.HasEarlier, Is.EqualTo(legacyTail.HasEarlier));
         Assert.That(targetTail.HasLater, Is.EqualTo(legacyTail.HasLater));
 
         var targetEarlier = timeline.ReadEarlier(targetTail.EarlierCursor!, 20, SessionHistoryPagingLimits.MaxPageBytes);
-        AssertWindowMatchesLegacy(legacyEarlier.Items, targetEarlier.Items);
+        AssertWindowMatchesLegacy(legacyEarlier.Items, targetEarlier.Items, rawReasoningById, rawRunIdById);
 
         var targetLater = timeline.ReadLater(targetEarlier.LaterCursor!, 20, SessionHistoryPagingLimits.MaxPageBytes);
-        AssertWindowMatchesLegacy(legacyLater.Items, targetLater.Items);
+        AssertWindowMatchesLegacy(legacyLater.Items, targetLater.Items, rawReasoningById, rawRunIdById);
 
         // 7. 实际观测差异断言（旧 Catalog 仅支持主时间线 Tail/Earlier/Later，无原生 ReadAroundKey 或 Run 独立窗口；
         // 目标窗口原生支持 ReadAroundKey 与 Run 独立窗口，且 Desktop 旧 400 项限制由 R0 DesktopLongRunReachabilityBaselineTests 实证）
@@ -241,7 +255,7 @@ public sealed class R1CHistoryQueryParityTests
         var around = timeline.ReadAroundKey(TimelineWindowScope.Main, midKey, beforeCount : 5, afterCount : 5);
         Assert.That(around.Items.Count, Is.EqualTo(11));
         Assert.That(around.Items[5].DisplayEntryId, Is.EqualTo(midKey));
-        AssertWindowMatchesLegacy(legacyAll.Skip(105).Take(11).ToArray(), around.Items);
+        AssertWindowMatchesLegacy(legacyAll.Skip(105).Take(11).ToArray(), around.Items, rawReasoningById, rawRunIdById);
 
         var runSegments = timeline.DescribeRunSegments("run-long", segmentSize : 50);
         Assert.That(runSegments.Count, Is.EqualTo(5));
@@ -249,10 +263,10 @@ public sealed class R1CHistoryQueryParityTests
         Assert.That(runTail.Items.All(i => i.RunId == "run-long"), Is.True,
                     "Target run-internal window returns strictly entries belonging to the requested run.");
         var expectedRunLongAll = legacyAll.Where(i => i.RunId == "run-long").ToArray();
-        Assert.That(expectedRunLongAll.Length, Is.EqualTo(216));
-        AssertWindowMatchesLegacy(expectedRunLongAll.TakeLast(15).ToArray(), runTail.Items);
+        Assert.That(expectedRunLongAll.Length, Is.EqualTo(215));
+        AssertWindowMatchesLegacy(expectedRunLongAll.TakeLast(15).ToArray(), runTail.Items, rawReasoningById, rawRunIdById);
         var runEarlier = timeline.ReadEarlier(runTail.EarlierCursor!, 15, SessionHistoryPagingLimits.MaxPageBytes);
-        AssertWindowMatchesLegacy(expectedRunLongAll.Skip(216 - 30).Take(15).ToArray(), runEarlier.Items);
+        AssertWindowMatchesLegacy(expectedRunLongAll.Skip(215 - 30).Take(15).ToArray(), runEarlier.Items, rawReasoningById, rawRunIdById);
 
         // 8. 整轮复制精确预期字符串断言（含未落盘回复、排除纯思考与工具、取消返回 null、超 8 MiB BudgetExceeded）
         var unflushed = new UnflushedReplySegment(
@@ -307,11 +321,11 @@ public sealed class R1CHistoryQueryParityTests
                 sqliteConn, null, sqlTail.EarlierCursor!, 40, SessionHistoryPagingLimits.MaxPageBytes);
             sqlForward.InsertRange(0, sqlTail.Items);
         }
-        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyAll, sqlForward);
+        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyAll, sqlForward, rawReasoningById);
 
         var sqlLegacyTail = SessionContentQueryStore.SelectTail(
             sqliteConn, null, sessionId, SessionContentWindowScope.Main, 20, SessionHistoryPagingLimits.MaxPageBytes);
-        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyTail.Items, sqlLegacyTail.Items);
+        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyTail.Items, sqlLegacyTail.Items, rawReasoningById);
         Assert.That(sqlLegacyTail.HasEarlier, Is.True);
         Assert.That(sqlLegacyTail.HasLater, Is.False);
 
@@ -326,7 +340,7 @@ public sealed class R1CHistoryQueryParityTests
             sqliteConn, null, sessionId, SessionContentWindowScope.Main, midKey, 5, 5, 65_536);
         Assert.That(sqlAround.Items.Count, Is.EqualTo(11));
         Assert.That(sqlAround.Items[5].DisplayEntryId, Is.EqualTo(midKey));
-        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyAll.Skip(105).Take(11).ToArray(), sqlAround.Items);
+        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, legacyAll.Skip(105).Take(11).ToArray(), sqlAround.Items, rawReasoningById);
 
         var sqlSegments = SessionContentQueryStore.DescribeRunSegments(
             sqliteConn, null, sessionId, "run-long", 50);
@@ -336,10 +350,10 @@ public sealed class R1CHistoryQueryParityTests
         Assert.That(expectedRunLongNonUser.Length, Is.EqualTo(215));
         var sqlRunTail = SessionContentQueryStore.SelectTail(
             sqliteConn, null, sessionId, SessionContentWindowScope.ForRun("run-long"), 15, SessionHistoryPagingLimits.MaxPageBytes);
-        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, expectedRunLongNonUser.TakeLast(15).ToArray(), sqlRunTail.Items);
+        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, expectedRunLongNonUser.TakeLast(15).ToArray(), sqlRunTail.Items, rawReasoningById);
         var sqlRunEarlier = SessionContentQueryStore.ReadEarlier(
             sqliteConn, null, sqlRunTail.EarlierCursor!, 15, SessionHistoryPagingLimits.MaxPageBytes);
-        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, expectedRunLongNonUser.Skip(215 - 30).Take(15).ToArray(), sqlRunEarlier.Items);
+        AssertSqliteWindowMatchesLegacy(sqliteConn, sessionId, expectedRunLongNonUser.Skip(215 - 30).Take(15).ToArray(), sqlRunEarlier.Items, rawReasoningById);
 
         var sqlUpper = SessionContentQueryStore.ListSessions(sqliteConn, limit: 50).Items.Single(s => s.SessionId == sessionId).LastCommitPosition;
         var sqlUnflushed = new[]
@@ -396,12 +410,15 @@ public sealed class R1CHistoryQueryParityTests
             ], CancellationToken.None);
         }
 
-        var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, sessionId, CancellationToken.None);
-        var legacyWin = await catalog!.ReadWindowAsync(
+        // 真实 SQLite 上的超预算占位、批量正文隔离与流式代理对切片，以及 v3 SessionHistoryCatalog 窗口超限报告。
+        await using var sqliteWs = await new SqliteContractStorageParticipant().ImportAsync(
+            dir.Root, sessionId, new ContextOptions { ContextWindowTokens = 100_000, ReservedOutputTokens = 1_000 });
+        var catalog = await SessionHistoryCatalog.OpenContentAsync(sqliteWs.Database, sessionId, CancellationToken.None);
+        var catalogWin = await catalog.ReadWindowAsync(
             new HistoryWindowRequest(HistoryWindowDirection.Tail, null, 10, 1024), CancellationToken.None);
-        Assert.That(legacyWin.Items.Count, Is.EqualTo(1));
-        Assert.That(legacyWin.Items[0].Text, Is.EqualTo("small tail"));
-        Assert.That(legacyWin.Overflow.Count, Is.EqualTo(1));
+        Assert.That(catalogWin.Items.Count, Is.EqualTo(1));
+        Assert.That(catalogWin.Items[0].Text, Is.EqualTo("small tail"));
+        Assert.That(catalogWin.Overflow.Count, Is.EqualTo(1));
 
         var journalPath = Path.Combine(dir.Root, sessionId + SessionLogFormat.LogFileSuffix);
         var timeline = TargetContractMappingParticipant.MapFromRawSource(
@@ -447,9 +464,6 @@ public sealed class R1CHistoryQueryParityTests
         Assert.That(Assert.Throws<StorageContractException>(() => timeline.ReadEarlier(gen3Cursor, 5, 65536))!.Category,
                     Is.EqualTo(StorageErrorCategory.StaleOrInvalidCursor));
 
-        // 真实 SQLite 上的超预算占位、批量正文隔离与流式代理对切片。
-        await using var sqliteWs = await new SqliteContractStorageParticipant().ImportAsync(
-            dir.Root, sessionId, new ContextOptions { ContextWindowTokens = 100_000, ReservedOutputTokens = 1_000 });
         await using var sqliteConn = await sqliteWs.OpenAsync();
         var sqlWin = SessionContentQueryStore.SelectTail(
             sqliteConn, null, sessionId, SessionContentWindowScope.Main, 10, 1024);
@@ -510,23 +524,30 @@ public sealed class R1CHistoryQueryParityTests
 
     private static void AssertSqliteWindowMatchesLegacy(
         SqliteConnection sqliteConn, string sessionId,
-        IReadOnlyList<SessionHistoryItem> legacy, IReadOnlyList<SessionContentTimelineEntry> sqlite)
+        IReadOnlyList<SessionHistoryItem> legacy, IReadOnlyList<SessionContentTimelineEntry> sqlite,
+        IReadOnlyDictionary<string, string?> expectedReasoningById)
     {
         Assert.That(sqlite.Count, Is.EqualTo(legacy.Count));
         for (var i = 0; i < legacy.Count; i++)
         {
+            var expectedReasoning = expectedReasoningById[legacy[i].Id];
             Assert.That(sqlite[i].DisplayEntryId, Is.EqualTo(legacy[i].Id), $"Row[{i}] DisplayEntryId mismatch.");
             Assert.That(sqlite[i].Kind, Is.EqualTo(legacy[i].Kind), $"Row[{i}] Kind mismatch.");
             Assert.That(sqlite[i].TurnId, Is.EqualTo(legacy[i].TurnId), $"Row[{i}] TurnId mismatch.");
             Assert.That(sqlite[i].FirstPosition.CommitPosition, Is.EqualTo(legacy[i].Sequence), $"Row[{i}] Sequence mismatch.");
             Assert.That(sqlite[i].BodyText, Is.EqualTo(legacy[i].Text), $"Row[{i}] BodyText mismatch.");
-            // 窗口按元数据给出 HasReasoning 而不物化推理正文；下方通过 ReadReasoningBatch 按需读取并与 legacy.Reasoning 实读比对。
-            Assert.That(sqlite[i].HasReasoning, Is.EqualTo(legacy[i].Reasoning is not null), $"Row[{i}] HasReasoning flag mismatch.");
+            // 窗口按元数据给出 HasReasoning 而不物化推理正文；下方通过 ReadReasoningBatch 按需读取并与原始预期逐字比对。
+            Assert.That(sqlite[i].HasReasoning, Is.EqualTo(expectedReasoning is not null), $"Row[{i}] HasReasoning flag mismatch.");
             Assert.That(sqlite[i].ReasoningText, Is.Null);
             if (legacy[i].Kind == SessionHistoryKind.User)
+            {
+                Assert.That(legacy[i].RunId, Is.Null, $"Schema v3 catalog user row must bind turn_id with NULL run_id (row {i}).");
                 Assert.That(sqlite[i].RunId, Is.Null, $"Schema v3 user timeline rows bind turn_id with NULL run_id (row {i}).");
+            }
             else
+            {
                 Assert.That(sqlite[i].RunId, Is.EqualTo(legacy[i].RunId), $"Row[{i}] RunId mismatch.");
+            }
         }
 
         var ids = sqlite.Select(i => i.DisplayEntryId).ToArray();
@@ -537,26 +558,39 @@ public sealed class R1CHistoryQueryParityTests
         {
             var id = ids[i];
             Assert.That(reasoning.Bodies.ContainsKey(id), Is.True, $"Row[{i}] missing reasoning result entry.");
-            if (legacy[i].Reasoning is { } expectedReasoning)
-                Assert.That(reasoning.Bodies[id], Is.EqualTo(expectedReasoning), $"Row[{i}] loaded reasoning mismatch with legacy.");
-            else
-                Assert.That(reasoning.Bodies[id], Is.Null, $"Row[{i}] expected missing reasoning (null value), got loaded text.");
+            var expectedReasoning = expectedReasoningById[id];
+            Assert.That(reasoning.Bodies[id], Is.EqualTo(expectedReasoning), $"Row[{i}] loaded reasoning mismatch with raw source.");
         }
     }
 
     private static void AssertWindowMatchesLegacy(
-        IReadOnlyList<SessionHistoryItem> legacy, IReadOnlyList<TimelineEntryRecord> target)
+        IReadOnlyList<SessionHistoryItem> legacy, IReadOnlyList<TimelineEntryRecord> target,
+        IReadOnlyDictionary<string, string?> expectedReasoningById,
+        IReadOnlyDictionary<string, string?> expectedRawRunIdById)
     {
         Assert.That(target.Count, Is.EqualTo(legacy.Count));
         for (var i = 0; i < legacy.Count; i++)
         {
-            Assert.That(target[i].DisplayEntryId, Is.EqualTo(legacy[i].Id), $"Row[{i}] DisplayEntryId mismatch.");
+            var id                = legacy[i].Id;
+            var expectedReasoning = expectedReasoningById[id];
+            Assert.That(target[i].DisplayEntryId, Is.EqualTo(id), $"Row[{i}] DisplayEntryId mismatch.");
             Assert.That(target[i].Kind, Is.EqualTo(legacy[i].Kind), $"Row[{i}] Kind mismatch.");
             Assert.That(target[i].TurnId, Is.EqualTo(legacy[i].TurnId), $"Row[{i}] TurnId mismatch.");
-            Assert.That(target[i].RunId, Is.EqualTo(legacy[i].RunId), $"Row[{i}] RunId mismatch.");
+            if (legacy[i].Kind == SessionHistoryKind.User)
+            {
+                Assert.That(legacy[i].RunId, Is.Null, $"Row[{i}] v3 catalog User row must have NULL RunId.");
+                Assert.That(target[i].RunId, Is.EqualTo(expectedRawRunIdById[id]), $"Row[{i}] target User RunId mismatch with raw source.");
+            }
+            else
+            {
+                Assert.That(target[i].RunId, Is.EqualTo(legacy[i].RunId), $"Row[{i}] RunId mismatch.");
+            }
             Assert.That(target[i].FirstPosition.CommitPosition, Is.EqualTo(legacy[i].Sequence), $"Row[{i}] Sequence mismatch.");
             Assert.That(target[i].BodyText, Is.EqualTo(legacy[i].Text), $"Row[{i}] BodyText mismatch.");
-            Assert.That(target[i].ReasoningText, Is.EqualTo(legacy[i].Reasoning), $"Row[{i}] ReasoningText mismatch.");
+            Assert.That(legacy[i].Reasoning, Is.Null, $"Row[{i}] v3 window must not eagerly materialize reasoning.");
+            Assert.That(legacy[i].ContentRow?.HasReasoning ?? false, Is.EqualTo(expectedReasoning is not null),
+                        $"Row[{i}] catalog HasReasoning flag mismatch with raw source.");
+            Assert.That(target[i].ReasoningText, Is.EqualTo(expectedReasoning), $"Row[{i}] ReasoningText mismatch with raw source.");
         }
     }
 }

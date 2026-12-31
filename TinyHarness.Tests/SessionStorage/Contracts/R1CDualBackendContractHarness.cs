@@ -404,7 +404,7 @@ public sealed record ObservedHistoryRow(
 /// <summary>
 ///     <para>
 ///         参与者 1：真实 JSONL 生产观察器。严格经由 <see cref="SessionStoreReader.ReadAsync" />、
-///         <see cref="SessionResume.Restore" /> 与 <see cref="SessionHistoryCatalog.LoadAsync" /> 观察。
+///         <see cref="SessionResume.Restore" /> 与 <see cref="SessionLogScanner.ScanAsync" /> 观察。
 ///     </para>
 ///     <para>
 ///         Participant 1: real legacy JSONL production observer strictly using production Reader, Resume,
@@ -452,33 +452,28 @@ internal sealed class LegacyJsonlReferenceParticipant : IContractStorageParticip
 
         try
         {
-            var catalog = await SessionHistoryCatalog.LoadAsync(storeDirectory, sessionId, cancellationToken)
-                                                     .ConfigureAwait(false);
+            var logPath = Path.Combine(storeDirectory, sessionId + SessionLogFormat.LogFileSuffix);
             pagedItems = [];
-            if (catalog is not null)
+            if (File.Exists(logPath))
             {
-                catalogMeta = catalog.Metadata;
-                catalogEntryCount = catalog.EntryCount;
-                catalogWarning = catalog.Warning;
-                catalogTruncation = catalog.TruncationNotice;
-                pagingWarning = catalog.Warning;
-                var tail = await catalog.ReadWindowAsync(
-                    new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                             SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
-                    cancellationToken).ConfigureAwait(false);
-                catalogTail = tail.Items;
+                var scan = await SessionLogScanner.ScanAsync(
+                    logPath, sessionId, null, null, allowIncompleteTail : true,
+                    (batch, _) =>
+                    {
+                        foreach (var record in batch.Records)
+                        {
+                            if (record.Kind != "history") continue;
+                            var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                                       ?? throw new SessionStoreException("Empty history payload.");
+                            pagedItems.Add(item);
+                        }
 
-                var page = tail;
-                pagedItems.InsertRange(0, page.Items);
-                while (page.HasEarlier && page.DisplayPositions.Count > 0)
-                {
-                    page = await catalog.ReadWindowAsync(
-                        new HistoryWindowRequest(HistoryWindowDirection.Earlier, page.DisplayPositions[0],
-                                                 SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes),
-                        cancellationToken).ConfigureAwait(false);
-                    if (page.Items.Count == 0) break;
-                    pagedItems.InsertRange(0, page.Items);
-                }
+                        return ValueTask.CompletedTask;
+                    }, cancellationToken).ConfigureAwait(false);
+                catalogEntryCount = pagedItems.Count;
+                catalogWarning    = scan.Warning;
+                pagingWarning     = scan.Warning;
+                catalogTail       = pagedItems.TakeLast(SessionHistoryPagingLimits.MaxPageItems).ToArray();
             }
         }
         catch (Exception ex)

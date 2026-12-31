@@ -164,23 +164,15 @@ public sealed class R2DPerformanceBenchmarkTests
             string? expectedFirstTailId, string expectedLastTailId, long expectedTools, long expectedTimelineMainCount,
             bool expectedJsonlHasCatalog, R2DJsonlBuildResult? jsonlInfo)
         {
-            var jColdCat = new List<Dictionary<string, string>>();
             var jColdRead = new List<Dictionary<string, string>>();
             for (var i = 0; i < 5; i++)
             {
-                jColdCat.Add(await RunColdJsonlProbeAsync(ws, jsonlStoreRoot, jsonlSessionId,
-                    expectedJsonlHasCatalog ? "catalog-tail" : "catalog-only"));
                 jColdRead.Add(await RunColdJsonlProbeAsync(ws, jsonlStoreRoot, jsonlSessionId, "reader-full"));
             }
 
-            var jWarmCat = new List<double>();
             var jWarmReader = new List<double>();
-            _ = await SessionHistoryCatalog.LoadAsync(jsonlStoreRoot, jsonlSessionId, CancellationToken.None);
             for (var i = 0; i < 30; i++)
             {
-                var t0 = Stopwatch.GetTimestamp();
-                _ = await SessionHistoryCatalog.LoadAsync(jsonlStoreRoot, jsonlSessionId, CancellationToken.None);
-                jWarmCat.Add(Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
                 var t1 = Stopwatch.GetTimestamp();
                 _ = await SessionStoreReader.ReadAsync(jsonlStoreRoot, jsonlSessionId, CancellationToken.None);
                 jWarmReader.Add(Stopwatch.GetElapsedTime(t1).TotalMilliseconds);
@@ -237,10 +229,7 @@ public sealed class R2DPerformanceBenchmarkTests
                     jsonlInfo?.RunRecords,
                     jsonlInfo?.CumulativeToolEntries,
                     jsonlInfo?.ModelRequestAudits,
-                    coldCatalogMs = StatObj(jColdCat.Select(m => m.GetDouble("catalogMs"))),
-                    coldTailMs = StatObj(jColdCat.Where(m => m.GetDouble("tailMs") > 0).Select(m => m.GetDouble("tailMs"))),
                     coldReaderMs = StatObj(jColdRead.Select(m => m.GetDouble("readMs"))),
-                    warmCatalogMs = StatObj(jWarmCat),
                     warmReaderMs = StatObj(jWarmReader)
                 },
                 SqliteCold = new
@@ -561,28 +550,25 @@ public sealed class R2DPerformanceBenchmarkTests
                                                               realistic, exactBytes, exactBatches);
             Assert.That(j.Manifest.Group, Has.Count.EqualTo(874));
 
-            // A. 旧 JSONL 严格扫描 + Catalog 分页 + Reader 三方对账。
+            // A. 旧 JSONL 严格扫描 + Reader 对账（旧 JSONL Catalog 已随 R6-B 退役）。
+            var jsonlItems = new List<SessionHistoryItem>();
             var scan = await SessionLogScanner.ScanAsync(
                 j.LogPath, j.Manifest.SessionId, null, null, allowIncompleteTail : false,
-                (_, _) => ValueTask.CompletedTask, CancellationToken.None);
+                (batch, _) =>
+                {
+                    foreach (var record in batch.Records)
+                    {
+                        if (record.Kind != "history") continue;
+                        var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                                   ?? throw new TinyHarness.Core.Exceptions.SessionStoreException("Empty history payload.");
+                        jsonlItems.Add(item);
+                    }
+
+                    return ValueTask.CompletedTask;
+                }, CancellationToken.None);
             Assert.That(scan.Warning, Is.Null);
             Assert.That(scan.LastSequence, Is.EqualTo(j.CommitSequence));
             if (exactBatches > 0) Assert.That(j.CommitSequence, Is.EqualTo(exactBatches));
-
-            var catalog = await SessionHistoryCatalog.LoadAsync(j.StoreRoot, j.Manifest.SessionId, CancellationToken.None);
-            Assert.That(catalog, Is.Not.Null);
-            Assert.That(catalog!.EntryCount, Is.EqualTo(874));
-            Assert.That(catalog.Warning, Is.Null);
-
-            var jsonlItems = new List<SessionHistoryItem>();
-            SessionHistoryCursor? cursor = null;
-            while (true)
-            {
-                var page = await catalog.ReadPageAsync(200, cursor, CancellationToken.None);
-                jsonlItems.AddRange(page.Items);
-                if (page.NextCursor is null) break;
-                cursor = page.NextCursor;
-            }
             Assert.That(jsonlItems.Select(i => i.Id).ToArray(), Is.EqualTo(j.Manifest.Group.Select(g => g.JsonlHistoryId).ToArray()));
 
             var restored = await SessionStoreReader.ReadAsync(j.StoreRoot, j.Manifest.SessionId, CancellationToken.None);
@@ -715,7 +701,7 @@ public sealed class R2DPerformanceBenchmarkTests
                     j.RunRecords,
                     j.CumulativeToolEntries,
                     j.ModelRequestAudits,
-                    catalogEntries = catalog.EntryCount
+                    jsonlHistoryEntries = jsonlItems.Count
                 },
                 sqlite = new
                 {

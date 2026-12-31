@@ -117,22 +117,27 @@ public class SessionProjectBindingTests
         JsonSerializer.Serialize(message, SessionLogJsonContext.Default.PersistedMessage);
 
     /// <summary>
-    ///     <para>按游标读取全部历史以逐项比较归属追加前后的内容。</para>
-    ///     <para>Reads all history pages for item-by-item comparison across an ownership append.</para>
+    ///     <para>按批次扫描全部持久化历史以逐项比较归属追加前后的内容。</para>
+    ///     <para>Scans all persisted history records for item-by-item comparison across an ownership append.</para>
     /// </summary>
     private static async Task<List<SessionHistoryItem>> ReadAllHistoryAsync(string directory, string sessionId)
     {
-        var catalog = await SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None);
-        TestAssert.NotNull(catalog);
-        var                   items  = new List<SessionHistoryItem>();
-        SessionHistoryCursor? cursor = null;
-        do
-        {
-            var page = await catalog!.ReadPageAsync(2, cursor, CancellationToken.None);
-            items.AddRange(page.Items);
-            cursor = page.NextCursor;
-        } while (cursor is not null);
+        var path  = Path.Combine(directory, sessionId + SessionLogFormat.LogFileSuffix);
+        var items = new List<SessionHistoryItem>();
+        await SessionLogScanner.ScanAsync(
+            path, sessionId, null, null, allowIncompleteTail : false,
+            (batch, _) =>
+            {
+                foreach (var record in batch.Records)
+                {
+                    if (record.Kind != "history") continue;
+                    var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                               ?? throw new SessionStoreException("Empty history payload.");
+                    items.Add(item);
+                }
 
+                return ValueTask.CompletedTask;
+            }, CancellationToken.None);
         return items;
     }
 
@@ -344,13 +349,6 @@ public class SessionProjectBindingTests
         var error =
             await TestAssert.ThrowsAsync<SessionStoreException>(() => SessionStoreReader.ReadAsync(dir.Root, session.Id,
                                                                     CancellationToken.None));
-        TestAssert.Contains("project assignment", error.Message, StringComparison.Ordinal);
-
-        error = await TestAssert.ThrowsAsync<SessionStoreException>(async () =>
-        {
-            var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, session.Id, CancellationToken.None);
-            await catalog!.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
-        });
         TestAssert.Contains("project assignment", error.Message, StringComparison.Ordinal);
     }
 

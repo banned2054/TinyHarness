@@ -160,12 +160,6 @@ public sealed class DesktopR4AcceptanceMeasurements
         for (var i = -1; i < 30; i++)
         {
             var sw = Stopwatch.StartNew();
-            var catalog = await SessionHistoryCatalog.LoadAsync(store, ShortId, default);
-            var request = new HistoryWindowRequest(HistoryWindowDirection.Tail, null,
-                                                   SessionHistoryPagingLimits.MaxPageItems, SessionHistoryPagingLimits.MaxPageBytes);
-            var jsonTail = await catalog!.ReadWindowAsync(request, default);
-            var jsonFirst = sw.Elapsed.TotalMilliseconds;
-            sw.Restart();
             var list = SessionContentQueryStore.ListSessions(conn, null, 50);
             var tail = SessionContentQueryStore.SelectTail(conn, null, sid, SessionContentWindowScope.Main, 200, 8 * 1024 * 1024);
             var sqlFirst = sw.Elapsed.TotalMilliseconds;
@@ -177,11 +171,6 @@ public sealed class DesktopR4AcceptanceMeasurements
             var snapshot = await reader.ReadSessionSnapshotAsync(sid, default);
             var sqlFull = sw.Elapsed.TotalMilliseconds;
 
-            // JSONL 样本只有累计工具快照，没有独立历史行。
-            Assert.That(catalog.Metadata.SessionId, Is.EqualTo(ShortId));
-            Assert.That(catalog.EntryCount, Is.Zero);
-            Assert.That(jsonTail.Items, Is.Empty);
-            Assert.That(jsonTail.HasEarlier || jsonTail.HasLater, Is.False);
             Assert.That(list.Items.Single().SessionId, Is.EqualTo(sid));
             Assert.That(tail.Items.Select(x => x.DisplayEntryId), Is.EqualTo(expected.TakeLast(200)));
             Assert.That(session!.Id, Is.EqualTo(ShortId));
@@ -193,7 +182,6 @@ public sealed class DesktopR4AcceptanceMeasurements
             Assert.That(snapshot.ToolCalls, Has.Count.EqualTo(500));
             Assert.That(snapshot.TimelineEntryCount, Is.EqualTo(expected.Count));
             if (i < 0) continue;
-            Report("jsonFirst", jsonFirst);
             Report("sqlFirst", sqlFirst);
             Report("jsonFull", jsonFull);
             Report("sqlFull", sqlFull);
