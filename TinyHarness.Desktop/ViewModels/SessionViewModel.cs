@@ -2654,7 +2654,6 @@ public sealed partial class SessionViewModel : ObservableObject
                                 message.RunId, message.IsInProcessGroup ? "process" : "final", message.Content));
         }
         Collect(reply);
-        var mounted   = new HashSet<string>(StringComparer.Ordinal) { reply.Id };
         ProcessGroupItemViewModel? turnGroup = null;
         for (var index = Items.IndexOf(reply) - 1; index >= 0; index--)
         {
@@ -2663,7 +2662,6 @@ public sealed partial class SessionViewModel : ObservableObject
             {
                 if (reply.RunId is not null && answer.RunId != reply.RunId) break;
                 Collect(answer);
-                mounted.Add(answer.Id);
                 continue;
             }
 
@@ -2676,7 +2674,6 @@ public sealed partial class SessionViewModel : ObservableObject
                 {
                     if (cancellationToken.IsCancellationRequested) return null;
                     if (item is not MessageItemViewModel note) continue;
-                    mounted.Add(note.Id);
                     if (note.HasProcessBody && note.Seq <= reply.Seq)
                         Collect(note);
                 }
@@ -2698,9 +2695,8 @@ public sealed partial class SessionViewModel : ObservableObject
                     return generation == _historyGeneration && ReferenceEquals(catalog, _catalog) &&
                            !cancellationToken.IsCancellationRequested ? text : null;
                 }
-                var complete = await catalog.VisitReplySegmentsAsync(owner, through, mounted,
-                    (seq, index, body) => AddSegment(segments, seq, index, body), cancellationToken);
-                if (!complete || generation != _historyGeneration || !ReferenceEquals(catalog, _catalog)) return null;
+                // 无法补读完整历史时保留原剪贴板。
+                return null;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
