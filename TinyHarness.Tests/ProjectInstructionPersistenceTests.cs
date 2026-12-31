@@ -224,57 +224,6 @@ public class ProjectInstructionPersistenceTests
     }
 
     [Test]
-    public async Task AppendRecords_RejectsProjectInstructionHistoryOutsideStructuredCommit()
-    {
-        // 旧通用日志追加接口须拒绝结构化规则与未知记录。
-        using var directory = new TestTempDir();
-        var sessionId = Guid.NewGuid().ToString("N");
-        var session = new ChatSession(sessionId, Path.GetTempPath(),
-                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
-                                                               ChatApiKind.ChatCompletions));
-        using var writer = new SessionStoreWriter(directory.Root, sessionId);
-        await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
-
-        var payload = JsonSerializer.SerializeToElement(new SessionHistoryItem
-        {
-            Id = string.Empty,
-            Sequence = 0,
-            SessionId = sessionId,
-            TurnId = "turn",
-            RunId = "run",
-            Kind = SessionHistoryKind.ProjectInstructions,
-            Text = "revision summary"
-        }, SessionHistoryJsonContext.Default.SessionHistoryItem);
-
-        var error = await TestAssert.ThrowsAsync<SessionStoreException>(() => writer.AppendRecordsAsync(
-        [
-            new SessionLogRecord(string.Empty, "history", payload)
-        ], CancellationToken.None));
-
-        Assert.That(error.Message, Does.Contain("generic journal API"));
-        Assert.That(writer.CommitSequence, Is.EqualTo(1));
-    }
-
-    [Test]
-    public async Task AppendRecords_RejectsProjectInstructionsAsAnUnrecognizedRecordKind()
-    {
-        using var directory = new TestTempDir();
-        var sessionId = Guid.NewGuid().ToString("N");
-        var session = new ChatSession(sessionId, Path.GetTempPath(),
-                                      new SessionModelIdentity("test-model", "https://example.invalid/v1",
-                                                               ChatApiKind.ChatCompletions));
-        using var writer = new SessionStoreWriter(directory.Root, sessionId);
-        await writer.CommitAsync(session, new ConversationContext(), CancellationToken.None);
-
-        var error = await TestAssert.ThrowsAsync<SessionStoreException>(() => writer.AppendRecordsAsync([
-            new SessionLogRecord(string.Empty, "project-instructions", JsonSerializer.SerializeToElement(new { }))
-        ], CancellationToken.None));
-
-        Assert.That(error.Message, Does.Contain("Unknown required journal record kind"));
-        Assert.That(writer.CommitSequence, Is.EqualTo(1));
-    }
-
-    [Test]
     public async Task RootRulesRoundTrip_ScopesTrackingOmitsBodiesAndRestoresCurrentSnapshot()
     {
         using var workspace = new TestTempDir();

@@ -12,12 +12,10 @@ using TinyHarness.Core.Services.Tools;
 namespace TinyHarness.Tests;
 
 /// <summary>
+///     <para>会话列表链路的隔离基准：用测试造数器生成合成旧 store 以复现负载规模。</para>
 ///     <para>
-///         会话列表链路的隔离基准：用真实 writer 与宿主生成合成 store，测量 ListAsync、逐日志严格读取与归属整理轮的基线。
-///     </para>
-///     <para>
-///         Isolated benchmark for the session-list chain: builds a synthetic store with real writers and hosts, and
-///         measures ListAsync, per-log strict reads, and organize rounds as the baseline.
+///         Isolated benchmark for the session-list chain: builds a synthetic legacy store through the test fixture
+///         to reproduce load volumes.
 ///     </para>
 /// </summary>
 /// <remarks>
@@ -61,98 +59,6 @@ public class SessionListBenchmarkTests
                                        $"short={counts.Short} long={counts.Long} toolHeavy={counts.ToolHeavy}");
         Assert.That(Directory.GetFiles(store, "*" + SessionLogFormat.LogFileSuffix).Length,
                     Is.EqualTo(counts.Short       + counts.Long + counts.ToolHeavy));
-    }
-
-    /// <summary>
-    ///     <para>测量当前基线：来源枚举、逐日志严格读取分布、ListAsync 总时长与分配、归属整理整轮。</para>
-    ///     <para>
-    ///         Measures the current baseline: source enumeration, per-log strict-read distribution, ListAsync wall
-    ///         time and allocations, and one full organize round.
-    ///     </para>
-    /// </summary>
-    [Test]
-    [Explicit]
-    public async Task Measure_CurrentListAndOrganize_Baseline()
-    {
-        // 强制重建：上一轮测量的整理会改写日志，冷基线必须从统一未绑定状态开始。
-        var (store, _) = await RebuildFixtureAsync(CancellationToken.None);
-        var report = new Dictionary<string, object>();
-
-        // 来源枚举：只取文件名与长度，对应轻量准备之后的第一步。
-        var enumerate = Stopwatch.StartNew();
-        var logs = Directory.GetFiles(store, "*" + SessionLogFormat.LogFileSuffix)
-                            .Select(path => (Id : Path.GetFileName(path)[..^SessionLogFormat.LogFileSuffix.Length],
-                                             Bytes : new FileInfo(path).Length))
-                            .ToArray();
-        enumerate.Stop();
-        report["enumerate_ms"] = Math.Round(enumerate.Elapsed.TotalMilliseconds, 1);
-        report["log_count"]    = logs.Length;
-        report["total_bytes"]  = logs.Sum(log => log.Bytes);
-
-        // 逐日志严格读取：现有列表链路的主体成本。
-        var allocatedBefore = GC.GetTotalAllocatedBytes(true);
-        var perLog          = new List<double>(logs.Length);
-        var readAll         = Stopwatch.StartNew();
-        foreach (var log in logs)
-        {
-            var stopwatch = Stopwatch.StartNew();
-            await SessionStoreReader.ReadAsync(store, log.Id, CancellationToken.None);
-            stopwatch.Stop();
-            perLog.Add(stopwatch.Elapsed.TotalMilliseconds);
-        }
-
-        readAll.Stop();
-        perLog.Sort();
-        report["readall_ms"]           = Math.Round(readAll.Elapsed.TotalMilliseconds, 1);
-        report["readall_alloc_mb"]     = Math.Round((GC.GetTotalAllocatedBytes(true) - allocatedBefore) / 1048576.0, 1);
-        report["read_p50_ms"]          = Percentile(perLog, 0.50);
-        report["read_p95_ms"]          = Percentile(perLog, 0.95);
-        report["read_max_ms"]          = Math.Round(perLog[^1], 3);
-        // 现链路全部日志读取完成后才产出首行，首条可见时间即 ListAsync 总时长。
-        report["first_row_visible_ms"] = Math.Round(readAll.Elapsed.TotalMilliseconds, 1);
-
-        // ListAsync：Desktop 与 CLI 实际调用的入口。
-        allocatedBefore = GC.GetTotalAllocatedBytes(true);
-        var listAsync = Stopwatch.StartNew();
-        var entries   = await SessionStoreReader.ListAsync(store, CancellationToken.None);
-        listAsync.Stop();
-        report["listasync_ms"]       = Math.Round(listAsync.Elapsed.TotalMilliseconds, 1);
-        report["listasync_alloc_mb"] = Math.Round((GC.GetTotalAllocatedBytes(true) - allocatedBefore) / 1048576.0, 1);
-        report["listasync_entries"]  = entries.Count;
-
-        // 归属整理整轮：100 一批直到没有剩余；夹具全部未绑定，是最差路径。
-        var     organize   = Stopwatch.StartNew();
-        var     rounds     = 0;
-        var     boundTotal = 0;
-        string? cursor     = null;
-        while (true)
-        {
-            var result = await SessionProjectInitializer.InitializeAsync(store, cursor, 100,
-                                                                         cancellationToken :
-                                                                         CancellationToken.None);
-            rounds++;
-            boundTotal += result.Outcomes.Count(outcome => outcome.Status == SessionProjectBindingStatus.Bound);
-            if (!result.HasMore) break;
-            cursor = result.NextCursor;
-        }
-
-        organize.Stop();
-        report["organize_ms"]     = Math.Round(organize.Elapsed.TotalMilliseconds, 1);
-        report["organize_rounds"] = rounds;
-        report["organize_bound"]  = boundTotal;
-
-        var path = Path.Combine(FixtureRoot, "bench-report.json");
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(report), CancellationToken.None);
-        foreach (var (key, value) in report)
-            TestContext.Progress.WriteLine($"{key}={value}");
-        TestContext.Progress.WriteLine($"report={path}");
-    }
-
-    private static double Percentile(IReadOnlyList<double> ordered, double fraction)
-    {
-        if (ordered.Count == 0) return 0;
-        var index = Math.Clamp((int)Math.Ceiling(fraction * ordered.Count) - 1, 0, ordered.Count - 1);
-        return Math.Round(ordered[index], 3);
     }
 
     /// <summary>

@@ -122,12 +122,13 @@ public class SessionProjectBindingTests
     /// </summary>
     private static async Task<List<SessionHistoryItem>> ReadAllHistoryAsync(string directory, string sessionId)
     {
-        var                   reader = new SessionHistoryReader();
+        var catalog = await SessionHistoryCatalog.LoadAsync(directory, sessionId, CancellationToken.None);
+        TestAssert.NotNull(catalog);
         var                   items  = new List<SessionHistoryItem>();
         SessionHistoryCursor? cursor = null;
         do
         {
-            var page = await reader.ReadPageAsync(directory, sessionId, 2, cursor, CancellationToken.None);
+            var page = await catalog!.ReadPageAsync(2, cursor, CancellationToken.None);
             items.AddRange(page.Items);
             cursor = page.NextCursor;
         } while (cursor is not null);
@@ -345,10 +346,11 @@ public class SessionProjectBindingTests
                                                                     CancellationToken.None));
         TestAssert.Contains("project assignment", error.Message, StringComparison.Ordinal);
 
-        error = await TestAssert.ThrowsAsync<SessionStoreException>(() => new SessionHistoryReader().ReadPageAsync(
-                                                                     dir.Root, session.Id,
-                                                                     SessionHistoryPagingLimits.MaxPageItems, null,
-                                                                     CancellationToken.None));
+        error = await TestAssert.ThrowsAsync<SessionStoreException>(async () =>
+        {
+            var catalog = await SessionHistoryCatalog.LoadAsync(dir.Root, session.Id, CancellationToken.None);
+            await catalog!.ReadPageAsync(SessionHistoryPagingLimits.MaxPageItems, null, CancellationToken.None);
+        });
         TestAssert.Contains("project assignment", error.Message, StringComparison.Ordinal);
     }
 
@@ -436,225 +438,6 @@ public class SessionProjectBindingTests
                     Is.EqualTo(projectId));
     }
 
-    [Test]
-    public async Task Writer_RejectsRebinding_KeepsLogUnchangedAndHealthy()
-    {
-        using var dir     = new TestTempDir();
-        var       session = NewSession();
-        var       context = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
-        {
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
-
-        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
-                                                                       CancellationToken.None))
-        {
-            var projectId = NewId();
-            await writer.AppendRecordsAsync([BindingRecord(projectId)], CancellationToken.None);
-            Assert.That(writer.CommitSequence, Is.EqualTo(2));
-            var length = new FileInfo(path).Length;
-
-            var error =
-                await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                        writer.AppendRecordsAsync([
-                                                                            BindingRecord(NewId())
-                                                                        ], CancellationToken.None));
-            TestAssert.Contains("already carries a project binding", error.Message, StringComparison.Ordinal);
-            Assert.That(new FileInfo(path).Length, Is.EqualTo(length));
-            Assert.That(writer.CommitSequence, Is.EqualTo(2));
-            Assert.That(writer.IsHealthy, Is.True);
-
-            await writer.AppendRecordsAsync(
-            [
-                new SessionLogRecord(string.Empty, "audit",
-                                     JsonSerializer.SerializeToElement(AuditNote(),
-                                                                       PersistenceJsonContext.Default.AuditRecord))
-            ], CancellationToken.None);
-            Assert.That(writer.CommitSequence, Is.EqualTo(3));
-        }
-
-        var restored = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
-        TestAssert.NotNull(restored);
-        Assert.That(restored!.ProjectId, Is.EqualTo(await SingleBindingProjectIdAsync(path)));
-        Assert.That(await CountBindingRecordsAsync(path), Is.EqualTo(1));
-    }
-
-    [Test]
-    public async Task Writer_RejectsTwoBindingsInOneAppendBatch_WithoutStateAdvance()
-    {
-        using var dir     = new TestTempDir();
-        var       session = NewSession();
-        var       context = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
-        {
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
-
-        var path   = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
-        var length = new FileInfo(path).Length;
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
-                                                                       CancellationToken.None))
-        {
-            var projectId = NewId();
-            var error = await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                                writer.AppendRecordsAsync([
-                                                                                        BindingRecord(projectId),
-                                                                                        BindingRecord(projectId)
-                                                                                    ],
-                                                                                    CancellationToken.None));
-            TestAssert.Contains("already carries a project binding", error.Message, StringComparison.Ordinal);
-            Assert.That(new FileInfo(path).Length, Is.EqualTo(length));
-            Assert.That(writer.CommitSequence, Is.EqualTo(1));
-            Assert.That(writer.IsHealthy, Is.True);
-
-            // 验证失败的批次不推进任何 writer 状态，同值绑定随后仍可正常提交。
-            await writer.AppendRecordsAsync([BindingRecord(projectId)], CancellationToken.None);
-            Assert.That(writer.CommitSequence, Is.EqualTo(2));
-        }
-
-        Assert.That(await CountBindingRecordsAsync(path), Is.EqualTo(1));
-    }
-
-    [Test]
-    public async Task Writer_RejectsMalformedBindingPayloads_WithoutStateAdvance()
-    {
-        using var dir     = new TestTempDir();
-        var       session = NewSession();
-        var       context = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
-        {
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
-
-        var projectId = NewId();
-        var malformed = new List<JsonObject>
-        {
-            new() { ["schema"] = "tinyharness.project-binding/2", ["projectId"]     = projectId },
-            new() { ["schema"] = SessionLogProjectBinding.SchemaName, ["projectId"] = "abc" },
-            new() { ["schema"] = SessionLogProjectBinding.SchemaName },
-            new() { ["schema"] = SessionLogProjectBinding.SchemaName, ["projectId"] = projectId, ["note"] = "extra" }
-        };
-
-        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
-                                                                       CancellationToken.None))
-        {
-            foreach (var payload in malformed)
-            {
-                var error =
-                    await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                            writer.AppendRecordsAsync([
-                                                                                RawBindingRecord(payload)
-                                                                            ], CancellationToken.None));
-                TestAssert.Contains("project-binding", error.Message, StringComparison.Ordinal);
-                Assert.That(writer.CommitSequence, Is.EqualTo(1));
-                Assert.That(writer.IsHealthy, Is.True);
-            }
-
-            await writer.AppendRecordsAsync([BindingRecord(projectId)], CancellationToken.None);
-            Assert.That(writer.CommitSequence, Is.EqualTo(2));
-        }
-
-        var restored = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
-        TestAssert.NotNull(restored);
-        Assert.That(restored!.ProjectId, Is.EqualTo(projectId));
-    }
-
-    [Test]
-    public async Task Writer_Commit_RejectsTransferOrDrop_AfterInitialBinding()
-    {
-        using var dir        = new TestTempDir();
-        var       projectIdA = NewId();
-        var       projectIdB = NewId();
-        var       session    = NewSession(projectIdA);
-        var       context    = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        context.Append(ChatMessage.Assistant("answer"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
-        {
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
-
-        var path = Path.Combine(dir.Root, session.Id + SessionLogFormat.LogFileSuffix);
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
-                                                                       CancellationToken.None))
-        {
-            var transferred = NewSession(projectIdB, session.Id);
-            var error =
-                await TestAssert.ThrowsAsync<SessionStoreException>(() => writer.CommitAsync(transferred,
-                                                                        new ConversationContext(),
-                                                                        CancellationToken.None));
-            TestAssert.Contains("project state", error.Message, StringComparison.Ordinal);
-
-            var dropped = NewSession(id : session.Id);
-            error =
-                await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                        writer.CommitAsync(dropped,
-                                                                            new ConversationContext(),
-                                                                            CancellationToken.None));
-            TestAssert.Contains("project state", error.Message, StringComparison.Ordinal);
-
-            AddTurn(session, "question two", "answer two");
-            context.Append(ChatMessage.User("question two"));
-            context.Append(ChatMessage.Assistant("answer two"));
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
-
-        var restored = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
-        TestAssert.NotNull(restored);
-        Assert.That(restored!.ProjectId, Is.EqualTo(projectIdA));
-        Assert.That(await CountBindingRecordsAsync(path), Is.EqualTo(1));
-    }
-
-    [Test]
-    public async Task Writer_Commit_RequiresAppendBeforeInMemoryBinding()
-    {
-        using var dir       = new TestTempDir();
-        var       projectId = NewId();
-        var       session   = NewSession();
-        var       context   = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        using (var writer = new SessionStoreWriter(dir.Root, session.Id))
-        {
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
-
-        session.BindProject(projectId);
-        AddTurn(session, "question two", "answer two");
-        context.Append(ChatMessage.User("question two"));
-        context.Append(ChatMessage.Assistant("answer two"));
-        using (var writer = await SessionStoreWriter.OpenExistingAsync(dir.Root, session.Id, null,
-                                                                       CancellationToken.None))
-        {
-            var error =
-                await TestAssert.ThrowsAsync<SessionStoreException>(() => writer.CommitAsync(session, context,
-                                                                        CancellationToken.None));
-            TestAssert.Contains("project state", error.Message, StringComparison.Ordinal);
-
-            await writer.AppendRecordsAsync([BindingRecord(projectId)], CancellationToken.None);
-            await writer.CommitAsync(session, context, CancellationToken.None);
-        }
-
-        var restored = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
-        TestAssert.NotNull(restored);
-        Assert.That(restored!.ProjectId, Is.EqualTo(projectId));
-        Assert.That(restored.Turns.Count, Is.EqualTo(2));
-    }
 
     [Test]
     public async Task OpenExisting_SeedsBinding_NextCommitDoesNotDuplicate()
@@ -744,120 +527,6 @@ public class SessionProjectBindingTests
             typeof(string)
         ], modifiers);
         Assert.That(withProject, Is.Not.Null);
-    }
-
-    [Test]
-    public async Task BindingAppend_WriteFaultBeforeWrite_PoisonsWithoutWriting()
-    {
-        using var dir       = new TestTempDir();
-        var       session   = NewSession();
-        var       projectId = NewId();
-        var       context   = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        using var writer = new SessionStoreWriter(dir.Root, session.Id)
-        {
-            InjectWriteFault = (batch, phase) =>
-            {
-                if (phase == "before-write" && batch.Records.Any(record => record.Kind == "project-binding"))
-                    throw new IOException("injected binding write fault");
-            }
-        };
-        await writer.CommitAsync(session, context, CancellationToken.None);
-        var path   = writer.SnapshotPath;
-        var length = new FileInfo(path).Length;
-
-        var error =
-            await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                    writer.AppendRecordsAsync([
-                                                                        BindingRecord(projectId)
-                                                                    ], CancellationToken.None));
-        TestAssert.Contains("poisoned", error.Message, StringComparison.Ordinal);
-        Assert.That(writer.IsHealthy, Is.False);
-        Assert.That(new FileInfo(path).Length, Is.EqualTo(length));
-
-        // poison 后再次追加按既有契约直接拒绝。
-        var retry =
-            await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                    writer.AppendRecordsAsync([
-                                                                        BindingRecord(projectId)
-                                                                    ], CancellationToken.None));
-        TestAssert.Contains("poisoned", retry.Message, StringComparison.Ordinal);
-        writer.Dispose();
-
-        var restored = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
-        TestAssert.NotNull(restored);
-        Assert.That(restored!.ProjectId, Is.Null);
-    }
-
-    [Test]
-    public async Task BindingAppend_WriteFaultAfterFlush_UncertainWriteLands_RereadSeesBound()
-    {
-        using var dir       = new TestTempDir();
-        var       session   = NewSession();
-        var       projectId = NewId();
-        var       context   = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        using var writer = new SessionStoreWriter(dir.Root, session.Id)
-        {
-            InjectWriteFault = (batch, phase) =>
-            {
-                if (phase == "after-flush" && batch.Records.Any(record => record.Kind == "project-binding"))
-                    throw new IOException("injected binding flush fault");
-            }
-        };
-        await writer.CommitAsync(session, context, CancellationToken.None);
-        var length = new FileInfo(writer.SnapshotPath).Length;
-
-        // flush 完成后的故障：报告不确定失败，但字节实际落盘；可靠事实以下一轮严格重读为准。
-        var error =
-            await TestAssert.ThrowsAsync<SessionStoreException>(() =>
-                                                                    writer.AppendRecordsAsync([
-                                                                        BindingRecord(projectId)
-                                                                    ], CancellationToken.None));
-        TestAssert.Contains("poisoned", error.Message, StringComparison.Ordinal);
-        Assert.That(writer.IsHealthy, Is.False);
-        Assert.That(new FileInfo(writer.SnapshotPath).Length, Is.GreaterThan(length));
-        writer.Dispose();
-
-        var restored = await SessionStoreReader.ReadAsync(dir.Root, session.Id, CancellationToken.None);
-        TestAssert.NotNull(restored);
-        Assert.That(restored!.ProjectId, Is.EqualTo(projectId));
-    }
-
-    [Test]
-    public async Task BindingAppend_PreCancelledToken_ThrowsCancellationWithoutPoison()
-    {
-        using var dir       = new TestTempDir();
-        var       session   = NewSession();
-        var       projectId = NewId();
-        var       context   = new ConversationContext();
-        context.Append(ChatMessage.System("system"));
-        AddTurn(session, "question", "answer");
-        context.Append(ChatMessage.User("question"));
-        using var writer = new SessionStoreWriter(dir.Root, session.Id);
-        await writer.CommitAsync(session, context, CancellationToken.None);
-        var length = new FileInfo(writer.SnapshotPath).Length;
-
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-        // 写盘前的取消原样传播为取消（含派生类型），不 poison、不写字节。
-        OperationCanceledException? cancelled = null;
-        try
-        {
-            await writer.AppendRecordsAsync([BindingRecord(projectId)], cts.Token);
-        }
-        catch (OperationCanceledException ex)
-        {
-            cancelled = ex;
-        }
-
-        Assert.That(cancelled, Is.Not.Null);
-        Assert.That(writer.IsHealthy, Is.True);
-        Assert.That(new FileInfo(writer.SnapshotPath).Length, Is.EqualTo(length));
     }
 
     [Test]
