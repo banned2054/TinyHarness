@@ -147,6 +147,8 @@ internal static class SessionContentErrorClassifier
                     return duringCommit && cat is null or SessionContentErrorCategory.IoFailure
                         ? SessionContentErrorCategory.UncertainCommitOutcome
                         : cat;
+                case InvalidDataException :
+                    return SessionContentErrorCategory.DataCorruption;
                 case PathTooLongException :
                     return SessionContentErrorCategory.PathTooLong;
                 case UnauthorizedAccessException :

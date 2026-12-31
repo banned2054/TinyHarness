@@ -1,4 +1,3 @@
-using System.Text.Json;
 using TinyHarness.Core.Models.Persistence;
 using TinyHarness.Core.Models.Tools;
 
@@ -14,7 +13,8 @@ internal sealed record LegacyCall(
 ///     <para>按声明顺序暂存源批差分，提交成功后才替换已接受状态。</para>
 ///     <para>Stages ordered source deltas and replaces accepted state only after commit.</para>
 /// </summary>
-internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSet<string>>? reservedRealIds = null)
+internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSet<string>>? reservedRealIds = null,
+                                             SessionLegacyCorrelation? correlation = null)
 {
     internal sealed record Pending(
         Dictionary<string, LegacyCall[]> Runs, List<LegacyCall> Changes, List<string> Warnings, string? IntentRun);
@@ -33,7 +33,7 @@ internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSe
             {
                 if (record.Kind == "run")
                 {
-                    var snapshot = record.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogRun);
+                    var snapshot = SessionLegacyCorrelation.Read(batch, record, SessionLogJsonContext.Default.SessionLogRun);
                     if (snapshot?.Run.Id is not { Length: > 0 } runId) continue;
                     foreach (var call in snapshot.Run.ToolCalls ?? [])
                         if (!string.IsNullOrWhiteSpace(call.InvocationId))
@@ -41,7 +41,7 @@ internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSe
                 }
                 else if (record.Kind == "history")
                 {
-                    var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem);
+                    var item = SessionLegacyCorrelation.Read(batch, record, SessionHistoryJsonContext.Default.SessionHistoryItem);
                     if (item is { Kind: SessionHistoryKind.Tool, RunId.Length: > 0 } &&
                         !string.IsNullOrWhiteSpace(item.InvocationId))
                         Add(item.RunId, item.InvocationId);
@@ -67,19 +67,21 @@ internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSe
         _intentRun = pending.IntentRun;
     }
 
-    internal Pending Stage(SessionLogBatch batch)
+    internal Pending Stage(SessionLogBatch source)
     {
+        var batch = correlation?.Project(source) ?? source;
         var runs = new Dictionary<string, LegacyCall[]>(_runs, StringComparer.Ordinal);
         var changes = new List<LegacyCall>();
         var warnings = new List<string>();
         var states = batch.Records.Where(r => r.Kind == "session-state")
-                          .Select(r => r.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogSessionState)!).ToArray();
+                          .Select(r => SessionLegacyCorrelation.Read(batch, r, SessionLogJsonContext.Default.SessionLogSessionState)).ToArray();
         var snapshots = batch.Records.Where(r => r.Kind == "run")
-                             .Select(r => r.Payload.Deserialize(SessionLogJsonContext.Default.SessionLogRun)!).ToArray();
+                             .Select(r => SessionLegacyCorrelation.Read(batch, r, SessionLogJsonContext.Default.SessionLogRun)).ToArray();
         Check(states.Length <= 1 && (states.FirstOrDefault()?.ExecutionIntent != true ||
               snapshots is [{ Run.Status: null }]));
-        // 仅当本批携带未结束 Run 快照且无新 session-state 时才延续去重意图；普通批次一律清零。
-        string? next = snapshots.Length == 0 ? null : states.Length == 0 ? _intentRun : null;
+        // 旧写入器可在同一执行阶段单独追加审计、历史和授权事件。
+        var passive = source.Records.All(r => r.Kind is "audit" or "history" or "permission-grant-event");
+        string? next = states.Length == 0 && (snapshots.Length != 0 || passive) ? _intentRun : null;
         foreach (var snapshot in snapshots)
         {
             var id = snapshot.Run.Id;
@@ -110,6 +112,12 @@ internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSe
                 var storageKey = isSynthetic ? AllocateSyntheticKey(call.CallId, i, realIds) : resolvedId!;
                 var current = new LegacyCall(snapshot.TurnId, id, i, call, LegacyIntent.None,
                                              resolvedId, storageKey, isSynthetic);
+                var transition = correlation?.Transition(id, i);
+                if (call.State == "KnownNotStarted" && transition != null)
+                {
+                    Check(intent != LegacyIntent.None && call.PreparationError == null && call.NotStartedReason == null &&
+                          (call.SideEffects ? transition == "UnknownResult" : transition == "ConfirmedResult"));
+                }
                 if (i < previous.Length)
                 {
                     var old = previous[i];
@@ -128,9 +136,12 @@ internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSe
                             Key                  = old.Key,
                             IsSynthetic          = false
                         };
-                    Check(old.Call.State == "UnknownResult" && call.State != "UnknownResult" &&
+                    var start = old.Call.State == "KnownNotStarted" && transition == "UnknownResult" &&
+                                call.State == "UnknownResult" && intent != LegacyIntent.None && old.History == null;
+                    Check(old.History == null || old.History.State == call.State);
+                    Check((start || old.Call.State == "UnknownResult" && call.State != "UnknownResult") &&
                           old.Call with { State = call.State, NotStartedReason = call.NotStartedReason } == call);
-                    current = current with { Intent = old.Intent, History = old.History };
+                    current = current with { Intent = start ? intent : old.Intent, History = old.History };
                 }
                 else if (call.SideEffects && call.State != "KnownNotStarted")
                 {
@@ -144,11 +155,12 @@ internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSe
             runs[id] = staged;
         }
 
+        // 延迟结算不能把后续快照的意图倒推到原始历史批次。导入和独立对账都按源顺序检查。
+        correlation?.ValidateSourceIntent(source.Sequence, next);
         var indexes = new Dictionary<string, (Dictionary<string, int> Ids, Dictionary<string, int> Calls, HashSet<string> RealIds)>();
         foreach (var record in batch.Records.Where(r => r.Kind == "history"))
         {
-            var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
-                    ?? throw new InvalidDataException("Empty history.");
+            var item = SessionLegacyCorrelation.Read(batch, record, SessionHistoryJsonContext.Default.SessionHistoryItem);
             Check(item.SessionId == batch.SessionId);
             if (item.Kind != SessionHistoryKind.Tool) continue;
             var run = item.RunId ?? throw new InvalidDataException("Missing history run.");
@@ -196,7 +208,9 @@ internal sealed class SessionLegacyRunReducer(IReadOnlyDictionary<string, HashSe
                 }
             }
             else Check(resolved == item.InvocationId);
-            Check((call.State == item.State || call.State == "UnknownResult") &&
+            var completed = call.State == "KnownNotStarted" && item.State == "ConfirmedResult" &&
+                            correlation?.Transition(run, ordinal) == "ConfirmedResult";
+            Check((call.State == item.State || call.State == "UnknownResult" || completed) &&
                   (call.NotStartedReason == null || call.NotStartedReason == item.NotStartedReason) &&
                   (call.PreparationError == null || call.PreparationError == item.PreparationError) &&
                   (call.Approval == null || item.Approval == null || call.Approval == item.Approval) &&

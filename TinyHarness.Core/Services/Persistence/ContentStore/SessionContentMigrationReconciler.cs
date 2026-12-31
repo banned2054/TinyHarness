@@ -107,9 +107,10 @@ internal static class SessionContentMigrationReconciler
             Require(lines.Count == maps.Length);
             VerifyBatchLedger(db, tx, id, lines, maps);
             VerifyUsage(db, tx, id, lines);
-            VerifyToolsAndPatches(db, tx, legacy, snapshot, lines, maps);
-            VerifyTimelineEntries(db, tx, id, lines);
-            VerifyCheckpoints(db, tx, id, lines);
+            var correlation = new SessionLegacyCorrelation(lines);
+            VerifyToolsAndPatches(db, tx, legacy, snapshot, lines, maps, correlation);
+            VerifyTimelineEntries(db, tx, id, lines, correlation);
+            VerifyCheckpoints(db, tx, id, lines, correlation);
             VerifyEligibility(legacy, snapshot, leftRestored, rightRestored);
             await VerifyAttachmentsAsync(root, id, attachments, token).ConfigureAwait(false);
         }
@@ -148,10 +149,10 @@ internal static class SessionContentMigrationReconciler
 
     private static void VerifyToolsAndPatches(
         SqliteConnection db, SqliteTransaction tx, PersistedSession legacy, SessionContentSessionSnapshot snapshot,
-        List<(SessionLogBatch Batch, string Digest)> lines, MigrationMap[] maps)
+        List<(SessionLogBatch Batch, string Digest)> lines, MigrationMap[] maps, SessionLegacyCorrelation correlation)
     {
         var reservedRealIds = SessionLegacyRunReducer.CollectRealInvocationIds(lines);
-        var reducer = new SessionLegacyRunReducer(reservedRealIds);
+        var reducer = new SessionLegacyRunReducer(reservedRealIds, correlation);
         var expected = new Dictionary<(string Run, int Ordinal), (LegacyCall Call, long Sequence)>();
         var acknowledgements = new List<(long Position, long Through, long Utc)>();
         DateTimeOffset? last = null;
@@ -301,7 +302,8 @@ internal static class SessionContentMigrationReconciler
     }
 
     private static void VerifyTimelineEntries(
-        SqliteConnection db, SqliteTransaction tx, string id, List<(SessionLogBatch Batch, string Digest)> lines)
+        SqliteConnection db, SqliteTransaction tx, string id, List<(SessionLogBatch Batch, string Digest)> lines,
+        SessionLegacyCorrelation correlation)
     {
         var actual = new List<(string DisplayId, string Kind, string TurnId, string? RunId, string? Text, string? Reasoning, string? ImageInputId)>();
         using (var cmd = db.CreateCommand())
@@ -343,11 +345,10 @@ internal static class SessionContentMigrationReconciler
 
         foreach (var (batch, _) in lines)
         {
-            var records = batch.Records;
+            var records = correlation.Project(batch).Records;
             var instructions = records.Where(r => r.Kind == "project-instructions")
                                       .Select(r => r.Payload.Deserialize(json.ProjectInstructionRecord)!.CanonicalMessageIndex)
                                       .ToHashSet();
-            var finishingFinals = new HashSet<string>(StringComparer.Ordinal);
             var finishingRunIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var r in records)
             {
@@ -356,7 +357,6 @@ internal static class SessionContentMigrationReconciler
                 if (snap.Run.Status != null && (!startedRuns.TryGetValue(snap.Run.Id, out var prev) || prev.Run.Status == null))
                 {
                     finishingRunIds.Add(snap.Run.Id);
-                    if (snap.Run.FinalMessage != null) finishingFinals.Add(snap.Run.FinalMessage);
                 }
             }
 
@@ -400,7 +400,10 @@ internal static class SessionContentMigrationReconciler
                         var history = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!;
                         if (history.Kind == SessionHistoryKind.Tool) break;
                         var displayId = string.IsNullOrWhiteSpace(history.Id) ? record.Id : history.Id;
-                        AddExpected(displayId, history.Kind, history.TurnId, history.RunId,
+                        if (history.Kind == SessionHistoryKind.User && history.RunId != null)
+                            Require(startedRuns.TryGetValue(history.RunId, out var owner) && owner.TurnId == history.TurnId);
+                        if (correlation.IsTurnHistory(displayId)) break;
+                        AddExpected(displayId, history.Kind, history.TurnId, history.Kind == SessionHistoryKind.User ? null : history.RunId,
                                     history.Text, history.Reasoning, history.ImageInput?.Id.ToString("N"), true);
                         break;
                 }
@@ -409,13 +412,28 @@ internal static class SessionContentMigrationReconciler
 
             void TrackMessage(PersistedMessage m, string key)
             {
+                foreach (var tool in m.ToolCalls ?? [])
+                {
+                    var calls = startedRuns[activeRun!].Run.ToolCalls ?? [];
+                    if (calls.Any(c => c.CallId == tool.Id && c.ToolName == tool.Name)) continue;
+                    var (ordinal, _) = correlation.Resolve(activeRun!, tool.Id, tool.Name);
+                    Require(declaredTools.Add((activeRun!, ordinal)));
+                    AddExpected(key + ":" + ordinal, "tool", currentTurn!, activeRun, null, null, null, false);
+                }
+                // 与转换器一致：同 Run 有序 history 已覆盖的协议消息不再产生展示行，但 protocol_message 仍全保真。
+                if (correlation.IsCovered(key))
+                {
+                    messageCount++;
+                    return;
+                }
                 if (m.Role == "Assistant" && !string.IsNullOrEmpty(m.Content))
                 {
-                    var kind = finishingFinals.Contains(m.Content) ? "final" : "process";
+                    var kind = correlation.IsFinal(key) ? "final" : "process";
                     var reasoning = m.Reasoning is { Count: > 0 }
                         ? string.Concat(m.Reasoning.Where(r => !string.IsNullOrEmpty(r.Text)).Select(r => r.Text))
                         : null;
-                    if (string.IsNullOrEmpty(reasoning)) reasoning = null;
+                    // 与协议写入路径一致：纯空白协议 reasoning parts 保留在 protocol_message_part，但不构成可见思考入口。
+                    if (string.IsNullOrWhiteSpace(reasoning)) reasoning = null;
                     AddExpected(key, kind, currentTurn!, activeRun, m.Content, reasoning, null, true);
                 }
                 else if (m.Role == "User" && currentTurn != null)
@@ -452,14 +470,15 @@ internal static class SessionContentMigrationReconciler
     }
 
     private static void VerifyCheckpoints(
-        SqliteConnection db, SqliteTransaction tx, string id, List<(SessionLogBatch Batch, string Digest)> lines)
+        SqliteConnection db, SqliteTransaction tx, string id, List<(SessionLogBatch Batch, string Digest)> lines,
+        SessionLegacyCorrelation correlation)
     {
         var json = SessionLogJsonContext.Default;
         var messages = new List<(string Id, PersistedMessage Message)>();
         var expected = new List<(string Id, int Start, int End, long? Rev, string Summary, (string MessageId, int Index, int StartOffset, int EndOffset, string Sha)[] Spans)>();
         foreach (var (batch, _) in lines)
         {
-            var records = batch.Records;
+            var records = correlation.Project(batch).Records;
             var instructions = records.Where(r => r.Kind == "project-instructions")
                                       .Select(r => r.Payload.Deserialize(json.ProjectInstructionRecord)!.CanonicalMessageIndex)
                                       .ToHashSet();

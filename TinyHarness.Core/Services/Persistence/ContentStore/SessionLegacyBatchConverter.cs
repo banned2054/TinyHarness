@@ -14,7 +14,10 @@ namespace TinyHarness.Core.Services.Persistence.ContentStore;
 
 internal sealed record LegacyPlan(
     MigrationMap Map, SessionContentBatchRequest[] Requests, SessionLegacyRunReducer.Pending Pending,
-    RecordImportedTimelineEntryFact[] StandaloneTimelineEntries);
+    RecordImportedTimelineEntryFact[] StandaloneTimelineEntries)
+{
+    internal List<(string Run, string Invocation, PersistedToolCall Tool)> LateArguments { get; init; } = [];
+}
 
 /// <summary>
 ///     <para>从完整源行构造确定性分片，保留零事件记录的来源位置。</para>
@@ -24,15 +27,17 @@ internal sealed class SessionLegacyBatchConverter
 {
     private static readonly SessionLogJsonContext Json = SessionLogJsonContext.Default;
     private readonly SessionLegacyRunReducer _reducer;
+    private readonly SessionLegacyCorrelation? _correlation;
     private readonly Dictionary<string, SessionLogRun> _runs = [];
     private readonly Dictionary<string, int> _orders = [];
     private readonly Dictionary<Guid, SessionContentImageInputFact> _images = [];
     private readonly List<(string Id, PersistedMessage Message)> _messages = [];
+    private readonly HashSet<(string Run, string Id)> _prepared = [];
     private readonly HashSet<(string Run, string Id)> _declared = [], _settled = [], _intents = [];
     private readonly HashSet<string> _displayIds = new(StringComparer.Ordinal);
     private readonly HashSet<long> _modelRevisions = [];
-    private readonly Dictionary<string, (string Run, string Key, PersistedToolCallRecord Call)> _open = [];
-    // 预扫描仅保留 O2 身份消歧键，绝不提前读取未来 history、工具结果或参数。
+    private readonly Dictionary<string, (string Run, string Key, string Name)> _open = [];
+    // 仅将关联后的身份带入前序批次，不提前写入后续参数或结算。
     private readonly Dictionary<(string Run, int Ordinal), (string Key, bool IsSynthetic)> _resolvedIds = [];
     private readonly Dictionary<(string Run, string Call), PersistedToolCall> _arguments = [];
     private readonly Dictionary<(string Run, string Call), string> _results = [];
@@ -54,10 +59,11 @@ internal sealed class SessionLegacyBatchConverter
             return;
         }
         var materialized = lines as IList<(SessionLogBatch Batch, string Digest)> ?? lines.ToArray();
-        // 先收集同 Run 跨批全部真实 InvocationId，提前避让合成键碰撞，再仅做 O2 身份消歧（绝不提前泄露终态）。
+        // 先保留同 Run 的真实调用身份，再验证全量演进，避免合成键碰撞。
         var reservedRealIds = SessionLegacyRunReducer.CollectRealInvocationIds(materialized);
-        _reducer = new SessionLegacyRunReducer(reservedRealIds);
-        var validation = new SessionLegacyRunReducer(reservedRealIds);
+        _correlation = new SessionLegacyCorrelation(materialized);
+        _reducer = new SessionLegacyRunReducer(reservedRealIds, _correlation);
+        var validation = new SessionLegacyRunReducer(reservedRealIds, _correlation);
         foreach (var (batch, _) in materialized)
         {
             var pending = validation.Stage(batch);
@@ -97,6 +103,7 @@ internal sealed class SessionLegacyBatchConverter
                         batch.Records is not { Count: > 0 } ||
                         batch.Records.Where((r, i) => r == null || r.Id != SessionLogFormat.RecordId(id, seq, i)).Any())
                         throw new InvalidDataException($"Invalid source batch {id}/{seq}.");
+                    foreach (var record in batch.Records) SessionLegacyCorrelation.ValidateObject(batch, record);
                     result.Add((batch, Convert.ToHexStringLower(SHA256.HashData(bytes))));
                 }
                 catch (JsonException ex)
@@ -121,16 +128,17 @@ internal sealed class SessionLegacyBatchConverter
     internal LegacyPlan ConvertBatch(SessionLogBatch batch, string digest)
     {
         var pending = _reducer.Stage(batch);
+        var lateArguments = new List<(string Run, string Invocation, PersistedToolCall Tool)>();
         var facts = new List<(int Index, SessionContentFact Fact)>();
         var finish = new List<(int Index, SessionLogRun Snapshot)>();
-        var records = batch.Records;
+        var records = (_correlation?.Project(batch) ?? batch).Records;
         var instructions = records.Where(r => r.Kind == "project-instructions")
-                                  .Select(r => r.Payload.Deserialize(Json.ProjectInstructionRecord)!.CanonicalMessageIndex)
+                                  .Select(r => SessionLegacyCorrelation.Read(batch, r, Json.ProjectInstructionRecord).CanonicalMessageIndex)
                                   .ToHashSet();
 
         // 预先统计本批 audit 的 model.request 与 model_usage 频次，仅双向唯一非空证据才归并去重。
         var batchAudits = records.Where(r => r.Kind == "audit")
-                                 .Select(r => (r.Id, Audit: r.Payload.Deserialize(PersistenceJsonContext.Default.AuditRecord)!))
+                                 .Select(r => (r.Id, Audit: SessionLegacyCorrelation.Read(batch, r, PersistenceJsonContext.Default.AuditRecord)))
                                  .ToArray();
         var reqGroups = batchAudits.Where(x => x.Audit.Kind == "model.request" && x.Audit.ModelRequest != null)
                                    .CountBy(x => (x.Audit.RunId, x.Audit.ModelRequest!.InputTokens, x.Audit.ModelRequest.OutputTokens))
@@ -148,10 +156,10 @@ internal sealed class SessionLegacyBatchConverter
         var batchActiveRun = _active;
         foreach (var rec in records)
         {
-            if (rec.Kind == "run") batchActiveRun = rec.Payload.Deserialize(Json.SessionLogRun)!.Run.Id;
+            if (rec.Kind == "run") batchActiveRun = SessionLegacyCorrelation.Read(batch, rec, Json.SessionLogRun).Run.Id;
             else if (rec.Kind == "message" && batchActiveRun != null)
             {
-                var msg = rec.Payload.Deserialize(Json.SessionLogMessage)!.Message;
+                var msg = SessionLegacyCorrelation.Read(batch, rec, Json.SessionLogMessage).Message;
                 foreach (var tool in msg.ToolCalls ?? []) _arguments[(batchActiveRun, tool.Id)] = tool;
             }
         }
@@ -162,7 +170,7 @@ internal sealed class SessionLegacyBatchConverter
         {
             var p = record.Payload;
             var key = record.Id;
-            Require(p.ValueKind == JsonValueKind.Object);
+            SessionLegacyCorrelation.ValidateObject(batch, record);
             switch (record.Kind)
             {
                 case "identity":
@@ -280,7 +288,7 @@ internal sealed class SessionLegacyBatchConverter
                             Append(system, j, records[j].Id);
                             early.Add(j);
                         }
-                    _turn = p.Deserialize(Json.SessionLogTurn)!;
+                    _turn = SessionLegacyCorrelation.Read(batch, record, Json.SessionLogTurn);
                     if (user.r == null || consumed >= 0) throw new InvalidDataException("Unpaired user turn.");
                     var message = user.r.Payload.Deserialize(Json.SessionLogMessage)!.Message;
                     Require(message.Content == _turn.UserInput && message.ImageInputId == _turn.ImageInputId);
@@ -323,10 +331,12 @@ internal sealed class SessionLegacyBatchConverter
                     else if (history.Kind is SessionHistoryKind.User or SessionHistoryKind.Process
                              or SessionHistoryKind.Final or SessionHistoryKind.ProjectInstructions)
                     {
+                        if (history.Kind == SessionHistoryKind.User && history.RunId != null)
+                            Require(_runs.TryGetValue(history.RunId, out var owner) && owner.TurnId == history.TurnId);
                         var displayId = string.IsNullOrWhiteSpace(history.Id) ? key : history.Id;
-                        if (_displayIds.Add(displayId))
+                        if (_displayIds.Add(displayId) && _correlation?.IsTurnHistory(displayId) != true)
                             facts.Add((i, new RecordImportedTimelineEntryFact(
-                                history.TurnId, history.RunId, displayId, history.Kind,
+                                history.TurnId, history.Kind == SessionHistoryKind.User ? null : history.RunId, displayId, history.Kind,
                                 history.Text, history.Reasoning, history.ImageInput?.Id.ToString("N"))));
                     }
                     else
@@ -395,7 +405,24 @@ internal sealed class SessionLegacyBatchConverter
                 run.Budget == null ? null : JsonSerializer.Serialize(run.Budget, Json.RunBudgetSnapshot))));
             _active = null;
         }
-        return Plan(batch, digest, pending, facts, consumed);
+        // 源记录数组与摘要保持原状，延后的事实锚定在使其可验证的快照或用户消息上。
+        if (!ReferenceEquals(records, batch.Records) && records.Count > 0)
+        {
+            var positions = batch.Records.Index().ToDictionary(x => x.Item.Id, x => x.Index);
+            var runPositions = batch.Records.Index().Where(x => x.Item.Kind == "run")
+                                    .ToDictionary(x => x.Item.Payload.Deserialize(Json.SessionLogRun)!.Run.Id, x => x.Index);
+            int SourceIndex(int index)
+            {
+                var record = records[index];
+                if (positions.TryGetValue(record.Id, out var position)) return position;
+                if (record.Kind == "history")
+                    return runPositions[record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)!.RunId!];
+                return positions[records[consumed].Id];
+            }
+            facts = facts.Select(x => (SourceIndex(x.Index), x.Fact)).ToList();
+            if (consumed >= 0) consumed = SourceIndex(consumed);
+        }
+        return Plan(batch, digest, pending, facts, consumed) with { LateArguments = lateArguments };
 
         void ValidateFoldDoesNotSplitToolGroup(int start, int end)
         {
@@ -430,6 +457,9 @@ internal sealed class SessionLegacyBatchConverter
                 _displayIds.Add(eventId);
                 facts.Add((index, new DeclareToolCallFact(turn, run, id, call.CallId, ordinal, 0, call.ToolName,
                     eventId, arguments ?? (allowHistorySettlement ? history?.ArgumentsJson : null), eventId, isSynthetic)));
+            }
+            if (_prepared.Add((run, id)))
+            {
                 if (call.PreparationError != null)
                 {
                     Require(call.State == "KnownNotStarted");
@@ -447,6 +477,7 @@ internal sealed class SessionLegacyBatchConverter
                     call.Capability, _boundary, "Legacy execution intent", eventId + ":intent")));
             }
             if (_settled.Contains((run, id))) return;
+            if (call.State == "KnownNotStarted" && _correlation?.Transition(run, ordinal) != null) return;
             if (call.State == "KnownNotStarted")
             {
                 facts.Add((index, new SettleToolKnownNotStartedFact(turn, run, id,
@@ -490,27 +521,51 @@ internal sealed class SessionLegacyBatchConverter
             foreach (var tool in m.ToolCalls ?? [])
             {
                 _arguments[(_active!, tool.Id)] = tool;
-                var row = pending.Runs[_active!].Single(x => x.Call.CallId == tool.Id && x.Call.ToolName == tool.Name);
-                AddCall(row, index, key + ":" + row.Ordinal, tool.Arguments, allowHistorySettlement: false);
+                if (_active == null || !pending.Runs.TryGetValue(_active, out var calls))
+                    throw new InvalidDataException("Missing protocol run.");
+                var candidates = calls.Where(x => x.Call.CallId == tool.Id && x.Call.ToolName == tool.Name).Take(2).ToArray();
+                if (candidates.Length > 1) throw new InvalidDataException("Ambiguous protocol declaration.");
+                var row = candidates.SingleOrDefault();
+                if (row == null && _correlation != null)
+                {
+                    // 只投影协议声明，准备和结算必须等原始快照与历史到达。
+                    var (ordinal, identity) = _correlation.Resolve(_active!, tool.Id, tool.Name);
+                    var display = key + ":" + ordinal;
+                    Require(_declared.Add((_active!, identity)) && _displayIds.Add(display));
+                    facts.Add((index, new DeclareToolCallFact(_turn!.Id, _active!, identity, tool.Id, ordinal, 0,
+                        tool.Name, display, tool.Arguments, display, false)));
+                    tools.Add(new(identity, tool.Id));
+                    _open.Add(tool.Id, (_active!, identity, tool.Name));
+                    continue;
+                }
+                if (row == null) throw new InvalidDataException("Missing protocol declaration.");
                 var (resolvedKey, _) = _resolvedIds.TryGetValue((row.Run, row.Ordinal), out var resolved)
                     ? resolved
                     : (row.Key, row.IsSynthetic);
+                if (_declared.Contains((row.Run, resolvedKey)) &&
+                    !facts.Any(x => x.Fact is DeclareToolCallFact f && f.RunId == row.Run && f.InvocationId == resolvedKey))
+                    lateArguments.Add((row.Run, resolvedKey, tool));
+                AddCall(row, index, key + ":" + row.Ordinal, tool.Arguments, allowHistorySettlement: false);
                 tools.Add(new(resolvedKey, tool.Id));
-                _open.Add(tool.Id, (row.Run, resolvedKey, row.Call));
+                _open.Add(tool.Id, (row.Run, resolvedKey, row.Call.ToolName));
             }
             string? invocation = null;
             if (m.Role == "Tool")
             {
                 if (!_open.Remove(m.ToolCallId!, out var tool) || tool.Run != _active ||
-                    m.Name != null && m.Name != tool.Call.ToolName)
+                    m.Name != null && m.Name != tool.Name)
                     throw new InvalidDataException("Unpaired tool result.");
                 invocation = tool.Key;
                 _results[(_active!, m.ToolCallId!)] = m.Content;
             }
+            // 已被同 Run 的有序 history 展示行覆盖时，仅保留完整协议消息，不再重复插入 timeline_entry。
+            var covered = _correlation?.IsCovered(key) == true;
             var visible = m.Role == "Assistant" && !string.IsNullOrEmpty(m.Content);
-            var final = finish.Any(x => x.Snapshot.Run.FinalMessage == m.Content);
-            var timeline = visible ? final ? "final" : "process" :
-                m.Role == "User" && instructions.Contains(_messages.Count) && _turn != null ? "project-instructions" : null;
+            var final = _correlation?.IsFinal(key) ?? finish.Any(x => x.Snapshot.Run.FinalMessage == m.Content);
+            var timeline = !covered
+                ? visible ? final ? "final" : "process" :
+                  m.Role == "User" && instructions.Contains(_messages.Count) && _turn != null ? "project-instructions" : null
+                : null;
             if (timeline != null) _displayIds.Add(key);
             facts.Add((index, new AppendProtocolMessageFact(_active, key, _messages.Count, m.Role, m.Content,
                 m.ToolCallId, m.Name, TurnIdForTimeline: _turn?.Id, DisplayEntryId: timeline == null ? null : key,
@@ -519,7 +574,7 @@ internal sealed class SessionLegacyBatchConverter
                 TextItems: m.TextItems?.Select(x => new SessionContentAssistantTextItemPart(x.Text, x.MessageId, x.Phase)).ToArray(),
                 ReasoningParts: m.Reasoning?.Select(x => new SessionContentReasoningPart(x.Text, x.ProtectedData, x.ItemId, x.OpaqueHash)).ToArray(),
                 ImageInputId: m.ImageInputId?.ToString("N"))));
-            if (m.Role == "User" && !instructions.Contains(_messages.Count) && _turn != null)
+            if (m.Role == "User" && !covered && !instructions.Contains(_messages.Count) && _turn != null)
             {
                 _displayIds.Add(key);
                 facts.Add((index, new RecordAmendmentTimelineEntryFact(_turn.Id, key, m.Content, m.ImageInputId?.ToString("N"))));
@@ -590,7 +645,7 @@ internal sealed class SessionLegacyBatchConverter
             part.Add(fact);
             var location = new MigrationLocation(_tail + requests.Count + 1, Enumerable.Range(count, slots).ToArray());
             locations[index].Add(location);
-            if (fact is StartTurnWithUserMessageFact) locations[user].Add(location);
+            if (fact is StartTurnWithUserMessageFact && user != index) locations[user].Add(location);
             count += slots;
         }
         if (count > 0) Flush();
