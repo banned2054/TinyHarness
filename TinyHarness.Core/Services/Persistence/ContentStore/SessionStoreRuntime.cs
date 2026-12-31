@@ -110,6 +110,14 @@ internal static class SessionStoreRuntime
         // 释放全部句柄后关闭重开，强制经 Probe 与 Access 双重确认进入稳定 S7。
         var probe = await SessionContentMigrationProbe.InspectAsync(root, 0, cancellationToken)
                                                       .ConfigureAwait(false);
+        // 并发首开者可能刚接手租约复查目录。仅重试稳定 S7 的单一锁冲突。
+        var deadline = Environment.TickCount64 + 1500;
+        while (probe.Authority.State == MigrationState.S7 && probe.Blocks.Count == 1 &&
+               probe.Blocks.Contains(ProbeBlock.BusyLock) && Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(30, cancellationToken).ConfigureAwait(false);
+            probe = await SessionContentMigrationProbe.InspectAsync(root, 0, cancellationToken).ConfigureAwait(false);
+        }
         if (probe.Authority.State != MigrationState.S7 || !probe.Blocks.IsEmpty || probe.StoreEpoch != 1)
             throw CreateSanitizedException(
                 Error.InconsistentMigrationState,

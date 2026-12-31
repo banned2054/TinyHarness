@@ -159,6 +159,7 @@ public class StoreRuntimeBootstrapTests
 
     [TestCase(false)]
     [TestCase(true)]
+    [Repeat(10)]
     public async Task ConcurrentFirstOpenInitializesOnceOrReopensSameS7Identity(bool precreateEmptyDirectory)
     {
         using var parent = new TestTempDir();
