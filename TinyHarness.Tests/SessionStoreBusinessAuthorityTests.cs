@@ -988,8 +988,21 @@ public class SessionStoreBusinessAuthorityTests
         var restored = await SessionStoreReader.ReadAsync(store.Root, sessionId, CancellationToken.None);
         Assert.That(restored!.Title.Name, Is.EqualTo("Saved name"));
 
-        var summary = await SessionSummaryBuilder.BuildAsync(store.Root, sessionId, CancellationToken.None);
-        Assert.That(summary!.Summary.Title, Is.EqualTo("Saved name"));
+        await TestTempDir.RunStrictAsync(async backup =>
+        {
+            // 旧日志写入器只创建会话锁，迁移预检还要求根租约文件已存在。
+            await (await SessionStoreMigration.AcquireLeaseAsync(store.Root, default)).DisposeAsync();
+            var maintenance = new SessionContentMaintenance(store.Root);
+            var prepared = await maintenance.PrepareAsync(backup.Root, default);
+            Assert.That(prepared.ExitCode, Is.Zero, prepared.ToString());
+            var migrated = await maintenance.MigrateAsync(backup.Root, default);
+            Assert.That(migrated.ExitCode, Is.Zero, migrated.ToString());
+            var runtime = await SessionStoreRuntime.OpenExistingAsync(store.Root, default);
+            await using var connection = await runtime.Database.OpenVerifiedV3ConnectionAsync(default);
+            var summary = SessionContentQueryStore.ListSessions(connection).Items.Single();
+            Assert.That(summary.SessionId, Is.EqualTo(sessionId));
+            Assert.That(summary.Title, Is.EqualTo("Saved name"));
+        });
     }
 
     /// <summary>
