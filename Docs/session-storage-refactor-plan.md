@@ -1,10 +1,10 @@
 # 会话存储重构计划：SQLite 主存储与完整时间线
 
-2026-12-28 · **R0**（[基线](Design/session-storage-baseline.md)）、**R1**（[契约](Design/session-storage-contract.md)）与 **R2-A～R2-C** 已通过独立 Review；**R2-D 验收通过**，接受多 Run 写入成本，两项总耗时改作历史对照，不再安排专项优化（详见 [契约 §9](Design/session-storage-contract.md#r2-d-decisions)）。**[R3-A～R3-D](#r3-plan) 已完成隔离实施与验收**。[R4-A～R4-D](Design/session-storage-contract.md#r4-decisions) 已隔离收口，综合验收部分完成。补校验复测中 JSONL 短会话首屏仍超线，Windows 真机待测，取消 JSONL M6。[R5 迁移与运维](#r5-plan)已完成隔离演练与复核修复，[R6 SQLite 替换与旧代码退役](#r6-plan)尚未实施。生产默认仍用 JSONL（`schema_version = 2`），冻结 v3 DDL、`SessionContentMigrationProbe` 与 G1 阻断不变。真实用户迁移、生产切换、生产废止 `session-index.db` 与发布均须分别授权。阶段编号 R0～R6 与 S1～S5、M1～M6 分开。
+2027-01-01 · **R0**（[基线](Design/session-storage-baseline.md)）、**R1**（[契约](Design/session-storage-contract.md)）与 **R2-A～R2-C** 已通过独立 Review；**R2-D 验收通过**，接受多 Run 写入成本，两项总耗时改作历史对照，不再安排专项优化（详见 [契约 §9](Design/session-storage-contract.md#r2-d-decisions)）。**[R3-A～R3-D](#r3-plan) 已完成隔离实施与验收**。[R4-A～R4-D](Design/session-storage-contract.md#r4-decisions) 已隔离收口，综合验收部分完成。补校验复测中 JSONL 短会话首屏仍超线，Windows 真机待测，取消 JSONL M6。[R5 迁移与运维](#r5-plan)已完成隔离演练与复核修复，[R6 SQLite 替换与旧代码退役](#r6-plan)中 R6-A／B 已实施，R6-C 已完成代码审计与离线回归，真机及专项验收待补。冻结 v3 DDL、`SessionContentMigrationProbe` 与 G1 阻断不变。后续真实用户迁移、生产切换、生产废止 `session-index.db` 与发布均须分别授权。阶段编号 R0～R6 与 S1～S5、M1～M6 分开。
 
 **目标体验**　打开长会话直接看到最新回复或中断位置。展开一次长任务后，从第一条到最后一条都能连续浏览。滚动、折叠、切换会话只影响当前加载的内容。重开后，模型能从最后一个完整协议边界继续，工具是否可能已经执行过仍有可靠证据。
 
-**建议决策**　以每个会话存储目录一份 `session-store.db` 为首选，复用现有业务库。用增量执行事件替换 Run 累计快照，协议和展示共享可复用正文。先验证存储布局、并发和恢复，再决定是否切换。保留旧 JSONL 读取与显式迁移路径。完整浏览可以先在旧后端落地。
+**存储决策**　每个会话目录复用业务库 `session-store.db`，用增量执行事件替换 Run 累计快照，协议和展示共享可复用正文。旧 JSONL 仅用于显式迁移、对账和恢复核验。
 
 - [真实样本与问题边界](#baseline) · [存储模型](#model) · [派发和恢复](#recovery) · [压缩与续聊](#context)
 - [与 Desktop 计划衔接](#timeline) · [并发与故障](#concurrency) · [迁移与回退](#migration) · [实施顺序](#stages) · [验收](#acceptance)
@@ -181,7 +181,7 @@
 - **R0（已完成，通过独立 Review）**：基线事实、59.28 MiB 长 Run 与性能阈值草案见 [R0 事实与基线](Design/session-storage-baseline.md)。
 - **R1（已完成，通过独立 Review）**：身份、顺序与提交幂等、五维工具状态机与事务 A/B、SQLite Schema v3、正文共享与附件、查询游标与 `RowVersion`、版本备份与旧客户端保护、22 种旧记录转换及双后端共用契约测试入口均已冻结，统一归档于 [会话存储统一契约](Design/session-storage-contract.md)。
 - <a id="r2-c-review"></a><a id="r2-d-report"></a>**R2（隔离库验证：R2-A～R2-C 通过独立 Review；R2-D 验收通过）**：按 R2-A（Schema v3 升级与正文/附件）、R2-B（增量写入、事务 A/B 与故障注入）、R2-C（共用契约、键集分页 `EXPLAIN` 与双协议对账）、R2-D（跨进程公平门禁、并发/WAL/延迟归因、NativeAOT 离线冒烟与单库/`session-index.db` 决策）在隔离临时库完成闭环，未动生产入口与数据。零退避 40 次压力对照失败保留。完整实测与决策统一归档于 [契约 §8](Design/session-storage-contract.md#8-共用契约测试入口与验证边界) 与 [§9](Design/session-storage-contract.md#r2-d-decisions)。
-- <a id="r3-plan"></a>**R3（R3-A～R3-D 已完成隔离验收，通过独立 Review）**：Core 增量写入、工具事务 A/B 与故障恢复、双协议严格续聊、压缩、图片附件和用量统计已在隔离库贯通。CLI 与 Desktop Runtime 最终相关回归 179/179 通过，双进程测试使用 Debug 探针。CLI 与 IndexProbe 均通过 win-x64 NativeAOT 发布及原生离线冒烟。生产默认仍走 JSONL。
+- <a id="r3-plan"></a>**R3（R3-A～R3-D 已完成隔离验收，通过独立 Review）**：Core 增量写入、工具事务 A/B 与故障恢复、双协议严格续聊、压缩、图片附件和用量统计已在隔离库贯通。CLI 与 Desktop Runtime 最终相关回归 179/179 通过，双进程测试使用 Debug 探针。CLI 与 IndexProbe 均通过 win-x64 NativeAOT 发布及原生离线冒烟。R3 阶段生产默认仍走 JSONL。
 - **[R4 Desktop 读取与 M5](#r4-plan)（隔离收口，部分验收）**：长 Run 双向遍历已对账，真机待测，R4 当时暂缓 M6。
 - **[R5 迁移与运维](#r5-plan)（隔离演练已完成）**：两类旧来源已贯通导入、切换、恢复与回退。真实进程终止、断电与旧二进制并发误写待验，留 [R6](#r6-plan) 验证。
 
@@ -195,7 +195,7 @@
 | R3 Core 完整路径（[R3-A～R3-D](#r3-plan) 已完成隔离验收） | 隔离数据上完成增量接入、事务 A/B 与特殊工具/MCP 预读、协议/压缩/附件/用量严格恢复及 CLI/Desktop 贯通 | 四阶段按序通过独立 Review；双协议、全切点故障注入与 NativeAOT 通过，无整组复制热点，旧 JSONL 兼容 |
 | R4 Desktop 读取与 M5（隔离收口，部分验收） | 双后端窗口、实时衔接与变高布局，见[契约 §10](Design/session-storage-contract.md#r4-decisions) | 保留 §9 完整性、锚点、资源与性能要求。短首屏超线、真机及分段测量待补，R4 当时暂缓 M6 |
 | [R5 迁移与运维](#r5-plan)（隔离演练已完成） | 两类来源预检、备份、续作、对账、切换、删除与回退，见[契约 §11](Design/session-storage-contract.md#r5-decisions) | 隔离副本验证唯一权威及拒绝路径，真实环境缺口转 R6 |
-| [R6 SQLite 替换与旧代码退役](#r6-plan)（尚未实施） | 两端只用 v3，旧格式一次性迁移，移除旧生产实现 | 正常运行不依赖 JSONL 或独立列表索引，迁移和恢复可验证，完成代码规模审计 |
+| [R6 SQLite 替换与旧代码退役](#r6-plan)（A／B 已实施，C 部分验收） | 两端只用 v3，旧格式一次性迁移，移除旧生产实现 | 正常运行不依赖 JSONL 或独立列表索引，迁移和恢复可验证，完成代码规模审计 |
 
 <a id="r4-plan"></a>
 ### 8.2 R4 Desktop 读取与 M5（隔离收口，部分验收）
@@ -215,20 +215,20 @@ JSONL 目录构建占冷开约 88.8%，R4 当时暂缓 M6，R6 决定取消。�
 - **R5-C**　22 类旧日志按 Run 归约，分批幂等续作。独立旧源全量对账覆盖双协议下一请求与全部终态，零模型、零工具调用。
 - **R5-D**　S3→S4→S5→S7 与 C1～C5 已演练。S4 强制全量对账，S5 归档，S8 只读报警与保全。覆盖墓碑防复活、S3／S4 撤销、S2 联合恢复与 S7 授权回退。
 
-普通宿主 R5 211/211，既有回归 247/248（1 项特权用例跳过）。仅验证模拟中断与真实句柄保护，真实进程终止、断电、历史旧二进制并发误写、非 Windows 宿主和用户迁移未测。详见[契约 §11](Design/session-storage-contract.md#r5-decisions)。
+R5 阶段普通宿主 211/211，既有回归 247/248（1 项特权用例跳过）。仅验证模拟中断与真实句柄保护，真实进程终止、断电、历史旧二进制并发误写、非 Windows 宿主和用户迁移未测。详见[契约 §11](Design/session-storage-contract.md#r5-decisions)。
 
 <a id="r6-plan"></a>
-### 8.4 R6 SQLite 替换与旧代码退役（尚未实施）
+### 8.4 R6 SQLite 替换与旧代码退役（A／B 已实施，C 部分验收）
 
-R6 在三个阶段内完成替换和清理。目标版本只使用 SQLite v3 存储会话，不提供后端选择、双写或故障回落。JSONL 只用于一次性迁移与恢复核验。当前生产仍用 JSONL，开发和验收使用独立目录，真实数据操作与发布另行授权。
+当前源码的 CLI 和 Desktop 正常会话仅使用 SQLite v3，不提供后端选择、双写或故障回落。针对真实旧库 54 个会话迁移暴露的问题，已修复缺全局锁、空待删除目录、延迟快照、跨批配对及重复展示。该个案不代表其他目录已迁移。保留 G1 阻断（`schema_version = 3` 与 `tinyharness.session-store-migration/2`）。
 
-#### R6-A SQLite 接管 Core、CLI 与 Desktop
+#### R6-A SQLite 接管 Core、CLI 与 Desktop（已实施）
 
 - 两端共用 Core 打开流程。确认全新空目录后创建 v3，已切换目录按权威状态打开。发现旧数据时停止日常读写并提示迁移，禁止自动覆盖、创建空库掩盖旧会话或启动旧写者。未知版本、状态冲突或打开失败时拒写。
 - 将会话创建、增量提交、工具事务与恢复、双协议续聊、压缩、图片和用量接到 v3。列表使用键集分页，历史按窗口读取，删除遵守墓碑约束。保留同会话执行锁。
 - **退出条件**　用实际 CLI 和 Desktop 入口在独立目录交替创建、重开、续聊和删除，验证上下文、附件、工具副作用和列表一致。验证正常路径不读写 JSONL 或 `session-index.db`，旧目录在未批准迁移时保持原样。
 
-#### R6-B 一次性迁移与旧存储退役
+#### R6-B 一次性迁移与旧存储退役（已实施）
 
 - 将 [R5](#r5-plan) 的预检、备份、导入、续作、对账和切换接入用户可操作的维护入口。两端统一展示当前权威、阻断原因和可执行的恢复动作。导入期间停写，不调用模型或执行工具。
 - S1／S2 分别验证备份可还原后才开始迁移。S4 全量对账通过后方可归档并完成切换。重开 S7 仅写 v3，S8 只读保全，S9 拒绝。保留旧文件和 G1 阻断。
@@ -237,6 +237,38 @@ R6 在三个阶段内完成替换和清理。目标版本只使用 SQLite v3 存
 - **退出条件**　在两类隔离副本通过正式入口完成迁移、中断续作、重开续聊、删除防复活和回退。逐会话核对正文、附件、下一请求和终态，确认无重复导入、无双写。 验证旧版本只能在独立恢复目录使用已核验的旧备份，不能写入已迁移的权威库。
 
 #### R6-C 清理重复实现并完成验收
+
+##### 代码退出与回归结果
+
+从 CLI、Desktop 与 Desktop.Runtime 正式入口静态核对，创建、打开、续聊、列表、历史、删除、项目、压缩与多模态均走 v3。已移除 JSONL 写入器、`SessionLogRunRecorder`、`SessionHistoryReader`、`SessionSummaryBuilder`、`SessionListProjection`、`SessionIndexStore`、`SessionIndexUpdater`、`SessionIndexReconciler` 和 `SessionIndexException`。退役代码不删除用户文件。
+
+保留 `SessionStoreReader`、`SessionLogScanner` 与格式契约供校验和独立对账，`SessionLegacy*`、迁移探针与源文件保护供 S1／S2 预检、导入、归档及 S8 保全。旧组织数据、归属与删除逻辑用于联合恢复和墓碑防复活。备份、试还原与回退模块仍需验证旧格式。公开写入契约与测试用 `LegacyJsonlFixture` 保留。
+
+**阶段行数**　首个 R0 测试提交 `2891212` 的父提交 `dbc9e4a182a5d2eeee3365130a2b3a743ebf478c` 至 `0610a87`，按 `git diff --numstat --no-renames` 逐文件互斥统计。
+
+| 范围 | 文件 | 新增 | 删除 | 净增 |
+| --- | ---: | ---: | ---: | ---: |
+| 生产（Core 其余部分、CLI、Desktop、Desktop.Runtime） | 112 | 30,047 | 7,620 | 22,427 |
+| 迁移与保护 | 32 | 8,001 | 1,259 | 6,742 |
+| 测试与探针 | 219 | 63,141 | 11,892 | 51,249 |
+| 文档 | 6 | 1,523 | 23 | 1,500 |
+| 合计 | 369 | 102,712 | 20,794 | 81,918 |
+
+先归两套测试、IndexProbe 与 RuntimeTempSlotTestHost，再归文档及迁移保护（路径含 Migration、Backup、Cutover、Maintenance、Probe、Restore、Rollback、SessionLegacy、SessionLogStore、SessionLogScanner 或 SessionLogFormatContracts）。含 AXAML 和项目文件，不含未跟踪文件、构建产物及本次修复，区间内无锁文件或生成代码变更。净增主要来自回归与探针、增量持久化、严格恢复、分页及迁移保护。R6 完成时更新终点。
+
+**修复后全量验收（2027-01-01）**　SDK 11.0.101，普通非管理员 Windows 宿主，Debug 无筛选串行执行。按原始 TRX 的逐项结果统计，Core 4,602 项中 4,573 通过、0 失败、29 未执行，Desktop 1,056 项中 1,033 通过、0 失败、23 未执行。单轮共 **5,658 项，5,606 通过、0 失败、52 未执行**，无 Inconclusive。与修复前普通宿主按 ID 对照，原失败取消分支及新增两项均通过，其余用例结果不变。原始 TRX、逐项 CSV 和日志暂存于 `.tmp/a35full9/`，保留至验收。
+
+**修复前对照**　SDK 11.0.101，Batch 3/5 工作区 Debug 全量 TRX 共 5,656 项。受限环境 Core 4,410 通过、160 失败、30 未执行，Desktop 1,027 通过、6 失败、23 未执行。普通非管理员 Windows 宿主 Core 4,570 通过、1 失败、29 未执行，Desktop 1,033 通过、0 失败、23 未执行。按测试 ID 核对，受限环境的 166 项失败在普通宿主均通过。普通宿主合计 **5,603 通过、1 失败、52 未执行**，含修复图片输入投影后的 R1C 30/30 和 R6 Maintenance 88/88。
+
+唯一失败为 `PersistentCommandRuleDispatchRegressionTests` 的最终启动窗口取消分支。最初 5 次单独复测均未复现。后续重复运行捕获到工作区守卫及 Shell 启动前取消直接进入通用取消处理，规则已保存但未调用结果记录器，故缺失注入的持久化告警。原全量 TRX 无法区分具体取消点。修复后仅凭本次派发的启动前取消证据记录已保存规则和未启动命令，状态不明时保留未知结果。原时序取消用例连续 100 次通过，随后测试改用派发令牌同步并增加两项边界用例。最终定向受限环境 220 通过、4 项本地 HttpListener 失败，普通宿主 **224/224** 通过。
+
+修复后双端 win-x64 Release NativeAOT 重新发布，trim／AOT 警告 0。普通宿主隔离离线 smoke 均退出 0，原生 SQLite 迁移、读写和恢复通过，未发现 `.session.jsonl` 或 `session-index.db*`。修复前全量及修复后定向证据分别暂存于 `.tmp/a35c91/` 和 `.tmp/a35diag7/`，保留至验收。
+
+52 项未执行均不计通过，包括符号链接权限 6、Windows ACL 显式授权 1、仅 Linux／macOS 2、真实沙箱及配套 Runner／真机前提 17、显式基准与探针 26。Windows 真机 GPU、跨屏 DPI、触控板滚动与帧呈现、真实断电、非 Windows 实机、历史 G0／G1 二进制并发误写及同机 Release 写放大正式矩阵均未测。真实强杀仅覆盖下述 S3 导入窗口，其余切点待验。
+
+S3 边车恢复 Fix1 后，普通非管理员 Windows 宿主 Debug 复测 R5 249/249、R6 MaintenanceTests 84/84。Fix2 在 Windows 沙箱复测 R6 MaintenanceTests 88/88（含 43 项 WAL 定向测试），无跳过。两种交接写入被拒绝后，主库与 WAL 哈希均与竞争写者关闭时一致。真实强杀与回退结果见下文操作说明。
+
+##### 剩余验收与复核要求
 
 - 逐项核对生产调用方，删除仅服务双后端的配置与适配层，合并重复抽象。将仍有验证价值的隔离探针、故障注入和造数逻辑移入测试或探针项目。旧测试按覆盖的行为迁移，保留格式兼容、数据完整性、旧写者保护、回退和故障回归。
 - **代码退出条件**　从 CLI 和 Desktop 入口核对依赖，正常会话路径仅有 v3。列出已删除实现、保留的旧格式依赖及原因。以 R0 开始前和 R6 完成时的提交为界，分别统计生产、迁移、测试与探针、文档的增删行数和净变化，注明统计范围、生成文件排除规则及净增长原因。
@@ -258,6 +290,25 @@ R6 在三个阶段内完成替换和清理。目标版本只使用 SQLite v3 存
 **退出条件**　每个组合标明宿主、二进制版本、预期与实测、证据及支持范围。缺证据的必需路径阻断对应范围准入。
 
 ##### 操作说明与回退复演
+
+**Windows Debug 隔离复演**　真实 CLI 子进程处理 256 批次长会话和图片会话。S1／S2 从预检到 S7 重开、列表和历史核对分别用时 4.027／4.095 秒，含授权回退及复核共 6.989／7.248 秒。两组预检、准备、迁移、预览和确认均退出 0，恢复副本的旧日志与附件哈希匹配，原库仍为 S7 且数据库哈希未变。另测 S2 已删除会话的旧日志仍在备份时，确认回退被拒绝（退出 2），未复活。模拟旧写者漂移后 S8 拒写（退出 8），`preserve` 退出 0，原目录内容未变。
+
+**恢复副本**　独立恢复目录不携带运行锁文件，`status` 可返回 2／`MissingLock`，权威仍分别为 S1／S2。先核对恢复清单、组织库和墓碑，勿把该结果当作新版可写准入或自行伪造锁文件。
+
+**S3 强杀续作**　首次复演在导入中强杀后，`status` 与 `resume` 均因 WAL／SHM 返回 9／S9／`DatabaseSidecar`。只读 `status` 返回 S3／`ImportWalRecoveryPending` 时，使用原备份目录执行 `resume`。维护入口核验独占租约、内外 Importing 状态、来源指纹、组织绑定及备份。取得 SQLite 排他写锁后再比对主库与 WAL 的 SHA-256、WAL 结构、代次、进度、组织摘要和墓碑。检查点开始前响应取消，开始后先由 SQLite 完成检查点和关闭。交接期间主库或 WAL 哈希变化时拒绝执行检查点。此处不保证所有异常路径下 SHM 字节不变，禁止手工删除边车。旧代尾段仅剩孤帧时，缺少同代后继校验链，拒绝自动恢复。
+
+**实测范围**　Windows Debug CLI 合成 S1／S2 各含 1,600 批次长会话与图片会话。初版修复后在导入中执行 `Process.Kill(entireProcessTree: true)`，包含 WAL 已提交、SHM 尚未更新的现场。两组续作到 S7 用时 6.916／7.412 秒，S2 保留 1 条墓碑。与同源对照逐行比较，session 2、commit_batch 7、timeline_entry 1,601、protocol_message 5、session_attachment 1 及 protocol_message_part 均无差异。
+
+**Fix1 复演**　S2 导入开始 1.442 秒后强杀，WAL 为 4,202,432 字节。只读预检前后文件清单、修改时间与哈希不变，旧源与试还原副本一致。续作用时 7.634 秒，对照迁移用时 7.367 秒，均到达 S7 并通过对账。上述六表逐行差异为零，两组各保留 1 条墓碑。
+
+**验证边界**　自动化用例检查已发布帧的页号和哈希槽、回填边界、复用 WAL 的盐与校验链、第二连接写入及取消。SQLite 负责重建临时索引。截断至零字节后再次中断使用故障注入，未在该切点真实强杀。上述样本未覆盖所有写者交错、旧代尾帧损坏组合或断电撕裂。
+
+CLI 以下子命令均接在 `tinyharness session store` 后，维护操作带 `--directory <存储绝对路径>`。Desktop 在维护引导中核对预检摘要，选择“备份并迁移”或“继续迁移”，完成后重新检查可写状态。
+
+1. 停止旧写者，执行 `status`，核对权威、空间、版本、锁与墓碑。S1／S2 用 `prepare --backup-dir <新目录>`，保留旧文件，S2 同时备份组织库。核验清单、身份与隔离试还原，失败即停止。
+2. 复用同一 `--backup-dir` 执行 `migrate --yes`，中断后先查状态，S3～S5 用 `resume`。S4 全量对账通过后才能切换，S5 完成归档，重开确认 S7、会话数量、附件及续聊。缺备份证据或对账不符时停写，保留原件与脱敏诊断。
+3. S8 只读，停旧写者并用 `preserve --backup-dir <新目录>` 保全漂移现场。S9 拒绝操作，核查冲突，不手改标记或清库。
+4. S3／S4 可用 `abort --backup-dir <原备份> --restore-dir <独立空目录>` 撤销。S5 仅续作。S7 单独授权后先用 `rollback --backup-dir <原备份>` 保全新库并预览增量损失，确认后追加 `--confirm-rollback --preview-hash <预览哈希> --restore-dir <独立空目录>`。核对 S2 联合恢复、代次与墓碑后，旧程序只打开恢复副本。常规业务库 `backup`、`verify`、`restore` 不能替代迁移回退。
 
 - **预检与备份**　按[§7](#migration)停旧写者，检查空间、身份、锁、墓碑和标记。列出 S1 预保全与 S2 配套备份路径、清单校验、隔离试还原及原件保留规则。
 - **切换与排障**　逐步列出导入、续作、全量对账、归档、标记与重开检查。按 17 类错误和 C1～C5 给出停止条件、脱敏诊断、可重试点和禁止动作，覆盖 S8 只读保全及 S9 拒绝。
