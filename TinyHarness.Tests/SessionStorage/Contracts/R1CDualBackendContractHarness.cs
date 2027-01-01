@@ -456,20 +456,48 @@ internal sealed class LegacyJsonlReferenceParticipant : IContractStorageParticip
             pagedItems = [];
             if (File.Exists(logPath))
             {
+                var projection = new SessionUserHistoryProjection();
+                var batches = new List<SessionLogBatch>();
                 var scan = await SessionLogScanner.ScanAsync(
                     logPath, sessionId, null, null, allowIncompleteTail : true,
                     (batch, _) =>
                     {
-                        foreach (var record in batch.Records)
+                        projection.FindImageSources(batch);
+                        // 扫描回调返回后 JsonDocument 即释放，保留投影所需的载荷和原始批内位置。
+                        var records = batch.Records.Select(record => record with
                         {
-                            if (record.Kind != "history") continue;
-                            var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
-                                       ?? throw new SessionStoreException("Empty history payload.");
-                            pagedItems.Add(item);
-                        }
-
+                            Payload = record.Kind is "user-input" or "turn" or "run" or "run-amendment" or "history" or "audit"
+                                ? record.Payload.Clone()
+                                : default
+                        }).ToArray();
+                        batches.Add(batch with { Records = records });
                         return ValueTask.CompletedTask;
                     }, cancellationToken).ConfigureAwait(false);
+
+                // 图片补充和正式历史可能晚于输入来源，先跨批绑定，再按原始位置展示一次。
+                if (projection.HasImages)
+                    foreach (var batch in batches)
+                        projection.Track(batch);
+
+                foreach (var batch in batches)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    for (var index = 0; index < batch.Records.Count; index++)
+                    {
+                        if (projection.HasInput(batch.Sequence, index))
+                        {
+                            pagedItems.Add(projection.ProjectInput(batch, index).WithImageInputDisplayId());
+                            continue;
+                        }
+
+                        var record = batch.Records[index];
+                        if (record.Kind != "history" || projection.ReplacesHistory(batch.Sequence, index)) continue;
+                        var item = record.Payload.Deserialize(SessionHistoryJsonContext.Default.SessionHistoryItem)
+                                   ?? throw new SessionStoreException("Empty history payload.");
+                        pagedItems.Add(item.WithImageInputDisplayId());
+                    }
+                }
+
                 catalogEntryCount = pagedItems.Count;
                 catalogWarning    = scan.Warning;
                 pagingWarning     = scan.Warning;
