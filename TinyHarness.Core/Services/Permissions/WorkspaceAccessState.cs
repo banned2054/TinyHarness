@@ -56,7 +56,7 @@ public sealed class WorkspaceAccessState(WorkspaceDirectoryIdentity identity)
             if (preparation.McpImageApproval is not null && cancellationToken.IsCancellationRequested)
                 return Task.FromResult(ImageDispatchRefused("The run was cancelled before the image request was sent."));
 
-            cancellationToken.ThrowIfCancellationRequested();
+            HostProcessDispatchLock.ThrowIfCancelledBeforeStart(cancellationToken);
             GuardedPlan plan;
             try
             {

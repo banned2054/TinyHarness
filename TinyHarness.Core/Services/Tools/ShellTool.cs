@@ -402,7 +402,7 @@ public sealed class ShellTool : ITool
             preparation.Coverage?.EnsureCoveredDirectory(Path.GetDirectoryName(plan.Executable)!);
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
+        HostProcessDispatchLock.ThrowIfCancelledBeforeStart(cancellationToken);
         Directory.CreateDirectory(_artifactRoot);
         var                    runId         = $"{DateTimeOffset.UtcNow:yyyyMMddTHHmmssfff}-{Guid.NewGuid():N}";
         var                    stdoutPath    = Path.Combine(_artifactRoot, runId + ".stdout.txt");

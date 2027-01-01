@@ -124,7 +124,7 @@ public sealed class HostProcessBackend : IProcessExecutionBackend
 
             startInfo = BuildStartInfo(execution, binding);
             // 同步复核与参数准备期间可能收到取消，必须在真正启动前再检查调用方的令牌。
-            cancellationToken.ThrowIfCancellationRequested();
+            HostProcessDispatchLock.ThrowIfCancelledBeforeStart(cancellationToken);
             processExecution = ProcessExecution.Start(startInfo, execution.RawCmdCommand);
         }
         catch (ProcessExecutionStartException)

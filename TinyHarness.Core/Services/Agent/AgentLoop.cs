@@ -2223,6 +2223,16 @@ public sealed partial class AgentLoop
                             block.CommittedResult ??= RuleSavedWithoutLaunch(commit, block.Message, saveAuditWarning);
                             throw;
                         }
+                        catch (OperationCanceledException ex) when (
+                            cancellationToken.IsCancellationRequested && ruleScope.WasCancelledBeforeStart(ex))
+                        {
+                            // 规则已生效，仅本次派发的启动前检查点能证明命令未启动。
+                            const string reason = "The run was cancelled before this call started.";
+                            throw new FinalDispatchBlockedException(reason, cancelled: true, innerException: ex)
+                            {
+                                CommittedResult = RuleSavedWithoutLaunch(commit, reason, saveAuditWarning)
+                            };
+                        }
                         return result.ProcessLaunchFailed
                             ? RuleSavedWithoutLaunch(commit, result.Content, saveAuditWarning, result)
                             : WithRuleSaveAuditWarning(result, saveAuditWarning);

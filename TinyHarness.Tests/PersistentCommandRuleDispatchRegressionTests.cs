@@ -982,7 +982,6 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
         var   sawPostCommit    = false;
         var boundary = new DispatchInstructionBoundary(async token =>
         {
-            _ = token;
             if (!File.Exists(configPath) || sawPostCommit) return Unchanged;
 
             sawPostCommit = true;
@@ -990,7 +989,8 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
             pendingAmendment = EnqueueAmendmentAsync(control, run, CancellationToken.None, async () =>
             {
                 gateAcquired.TrySetResult();
-                await releaseGate.Task.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                // 等派发令牌观察到取消再释放锁，避免外层令牌先释放锁而工具已进入执行。
+                await releaseGate.Task.WaitAsync(token).ConfigureAwait(false);
             });
             await gateAcquired.Task.WaitAsync(TimeSpan.FromSeconds(5));
             _ = Task.Run(async () =>
@@ -1084,14 +1084,13 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
         var   sawPostCommit    = false;
         var boundary = new DispatchInstructionBoundary(async token =>
         {
-            _ = token;
             if (!File.Exists(configPath) || sawPostCommit) return Unchanged;
 
             sawPostCommit = true;
             pendingAmendment = EnqueueAmendmentAsync(control, run, CancellationToken.None, async () =>
             {
                 gateAcquired.TrySetResult();
-                await releaseGate.Task.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                await releaseGate.Task.WaitAsync(token).ConfigureAwait(false);
             });
             await gateAcquired.Task.WaitAsync(TimeSpan.FromSeconds(5));
             _ = Task.Run(async () =>
@@ -1149,6 +1148,47 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
                         : "could not be reliably recorded"));
         var loaded = await rules.LoadAsync(CancellationToken.None);
         Assert.That(loaded.Entries.Single().Status, Is.EqualTo(PersistentCommandRuleStatus.Active));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ApproveAndSave_OnlyVerifiedPreStartCancellationReportsCommandNotStarted(bool beforeStart)
+    {
+        using var root = new TestTempDir();
+        using var cancellation = new CancellationTokenSource();
+        var (workspace, _, rules) = CreateRuleWorkspace(root);
+        var executable = root.WriteFile(Path.Combine("workspace", "probe.exe"), "target");
+        var reachedBackend = false;
+        var backend = new RecordingBackend(beforeExecution: token =>
+        {
+            reachedBackend = true;
+            cancellation.Cancel();
+            if (beforeStart) HostProcessDispatchLock.ThrowIfCancelledBeforeStart(token);
+            token.ThrowIfCancellationRequested();
+        });
+        var recorder = new RuleSaveRecorder((_, _) => { }, _ => throw new IOException("injected rule result fault"));
+        var loop = CreateLoop(ScriptTool("shell", HostDirectArguments(executable)), CreateGuardedShell(workspace, backend),
+                              CreateEngine(workspace, rules),
+                              new Approver(_ => ApprovalResolution.GrantedAndSaveRule(PersistentCommandRuleMatchKind.Exact)),
+                              recorder: recorder);
+
+        var result = await loop.RunTurnAsync("system", "approve and save", cancellation.Token);
+
+        Assert.That(reachedBackend, Is.True);
+        Assert.That(result.Status, Is.EqualTo(AgentStatus.Cancelled));
+        Assert.That(result.ToolCalls!.Single().State, Is.EqualTo(ToolCallExecutionState.UnknownResult));
+        Assert.That((await rules.LoadAsync(CancellationToken.None)).Entries.Single().Status,
+                    Is.EqualTo(PersistentCommandRuleStatus.Active));
+        if (beforeStart)
+        {
+            Assert.That(recorder.Result?.Content, Does.Contain("was saved").And.Contain("command was not started"));
+            Assert.That(result.PersistenceWarning, Does.Contain("injected rule result fault"));
+        }
+        else
+        {
+            Assert.That(recorder.Result, Is.Null);
+            Assert.That(result.Error, Does.Not.Contain("command was not started"));
+        }
     }
 
     [TestCase("audit cancellation")]
@@ -1336,7 +1376,8 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
         }
     }
 
-    private sealed class RecordingBackend(Action? onExecute = null, int exitCode = 0) : IProcessExecutionBackend
+    private sealed class RecordingBackend(Action? onExecute = null, int exitCode = 0,
+                                          Action<CancellationToken>? beforeExecution = null) : IProcessExecutionBackend
     {
         public PreparedProcessExecution? Execution { get; private set; }
         public HostProcessLaunchBinding? Binding { get; private set; }
@@ -1345,6 +1386,7 @@ public sealed class PersistentCommandRuleDispatchRegressionTests
             PreparedProcessExecution execution, IProcessOutputCapture stdoutCapture,
             IProcessOutputCapture stderrCapture, CancellationToken cancellationToken)
         {
+            beforeExecution?.Invoke(cancellationToken);
             Execution = execution;
             Binding   = HostProcessDispatchLock.CurrentBinding;
             onExecute?.Invoke();

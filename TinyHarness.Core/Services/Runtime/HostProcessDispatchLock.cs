@@ -32,8 +32,23 @@ internal static class HostProcessDispatchLock
 
     internal static void ReleaseAfterStart() => Current.Value?.ReleaseOnce();
 
+    /// <summary>
+    ///     <para>仅在确认进程尚未启动的检查点调用，将取消异常绑定到本次派发。</para>
+    ///     <para>Call only before process start to associate the cancellation exception with this dispatch.</para>
+    /// </summary>
+    internal static void ThrowIfCancelledBeforeStart(CancellationToken token)
+    {
+        if (!token.IsCancellationRequested) return;
+        var cancellation = new OperationCanceledException(token);
+        if (Current.Value is { } slot) slot.BeforeStartCancellation = cancellation;
+        throw cancellation;
+    }
+
     internal sealed class Scope(LockSlot slot, LockSlot? previous) : IDisposable
     {
+        internal bool WasCancelledBeforeStart(OperationCanceledException exception) =>
+            ReferenceEquals(slot.BeforeStartCancellation, exception);
+
         public void Dispose()
         {
             slot.ReleaseOnce();
@@ -46,6 +61,7 @@ internal static class HostProcessDispatchLock
         private IDisposable? _handle = handle;
 
         public HostProcessLaunchBinding? Binding { get; } = binding;
+        internal OperationCanceledException? BeforeStartCancellation { get; set; }
 
         public void ReleaseOnce() => Interlocked.Exchange(ref _handle, null)?.Dispose();
     }
