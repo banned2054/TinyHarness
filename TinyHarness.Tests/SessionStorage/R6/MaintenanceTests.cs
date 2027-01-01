@@ -1,4 +1,7 @@
+using Microsoft.Data.Sqlite;
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json;
 using TinyHarness.Core.Services.Persistence;
 using TinyHarness.Core.Services.Persistence.ContentStore;
@@ -9,6 +12,369 @@ namespace TinyHarness.Tests.SessionStorage.R6;
 [Platform("Win")]
 public class MaintenanceTests
 {
+    [TestCase("S1")]
+    [TestCase("S2")]
+    [TestCase("late-index")]
+    [TestCase("reused")]
+    [TestCase("reused-salt")]
+    [TestCase("reused-combined")]
+    [TestCase("shm-forged")]
+    [TestCase("shm-past-end")]
+    [TestCase("handoff-main")]
+    [TestCase("shm-page")]
+    [TestCase("shm-hash")]
+    [TestCase("shm-short")]
+    [TestCase("shm-backfill")]
+    [TestCase("writer")]
+    [TestCase("handoff-write")]
+    [TestCase("cancel-sql")]
+    [TestCase("cancel-checkpoint")]
+    [TestCase("truncated")]
+    [TestCase("truncated-no-shm")]
+    [TestCase("truncated-bad-shm")]
+    [TestCase("missing-receipt")]
+    [TestCase("wrong-store")]
+    [TestCase("missing-source")]
+    [TestCase("wrong-source")]
+    [TestCase("missing-binding")]
+    [TestCase("wrong-trial")]
+    [TestCase("drift")]
+    [TestCase("busy")]
+    [TestCase("missing-marker")]
+    [TestCase("missing-origin")]
+    [TestCase("wrong-identity")]
+    [TestCase("unknown-sidecar")]
+    [TestCase("missing-wal")]
+    [TestCase("wrong-database")]
+    [TestCase("S9")]
+    [TestCase("S7")]
+    [TestCase("S8")]
+    [TestCase("journal")]
+    [TestCase("wal-header")]
+    [TestCase("wal-page")]
+    [TestCase("wal-truncated")]
+    [TestCase("shm-header")]
+    [TestCase("shm-missing")]
+    public async Task InterruptedImportWalRequiresVerifiedEvidenceAndReadOnlyInspection(string scenario)
+    {
+        using var store = new TestTempDir();
+        using var backup = new TestTempDir();
+        var log = MigrationImportTests.Seed(store.Root, scenario is "S2" or "wrong-source");
+        var db = Path.Combine(store.Root, "session-store.db");
+        var marker = Path.Combine(store.Root, "session-content-authority.json");
+        var content = Path.Combine(store.Root, "content-v2");
+        var receipt = Path.Combine(content, ".maintenance.v1");
+        var source = Path.Combine(content, ".import-source.v1");
+        var wal = db + "-wal";
+        var shm = db + "-shm";
+        var completed = scenario is "S7" or "S8";
+        var captured = new Dictionary<string, byte[]>();
+        var service = new SessionContentMaintenance(store.Root, phase =>
+        {
+            if (phase != "after" || completed && captured.Count != 0) return;
+            var first = captured.Count == 0;
+            // 在提交后复制真实边车，关闭连接后重建该时刻的现场。
+            Capture(first ? [db, wal, shm] : [db, wal]);
+            if (scenario == "late-index" && first) return;
+            if (!completed) throw new IOException("Interrupted import");
+        });
+        Assert.That((await service.PrepareAsync(backup.Root, default)).ExitCode, Is.Zero);
+        var stopped = await service.MigrateAsync(backup.Root, default);
+        Assert.That(stopped.State, Is.EqualTo(completed ? MigrationState.S7 : MigrationState.S3), stopped.ToString());
+        Assert.That(captured.Count, Is.EqualTo(3));
+        if (completed) captured.Remove(db);
+        var reuse = scenario.StartsWith("reused", StringComparison.Ordinal) || scenario == "shm-forged";
+        if (reuse || scenario is "wrong-database" or "shm-short")
+        {
+            if (scenario == "wrong-database")
+                MigrationImportTests.Sql(store.Root, "UPDATE store_meta SET value='Switching' WHERE key='content_cutover_state'");
+            using var connection = SessionContentStoreEpoch.Open(db, SqliteOpenMode.ReadWrite, live: true);
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA wal_autocheckpoint=0; PRAGMA user_version=1";
+            command.ExecuteNonQuery();
+            if (scenario == "shm-short")
+            {
+                command.CommandText = "INSERT INTO store_meta(key,value) VALUES('test_padding',hex(zeroblob(9000000)))";
+                command.ExecuteNonQuery();
+            }
+            if (reuse)
+            {
+                if (scenario == "reused")
+                {
+                    command.CommandText = "PRAGMA user_version=4; PRAGMA user_version=5; PRAGMA user_version=6; PRAGMA user_version=7";
+                    command.ExecuteNonQuery();
+                }
+                command.CommandText = "PRAGMA wal_checkpoint(RESTART)";
+                Assert.That(command.ExecuteScalar(), Is.EqualTo(0));
+                command.CommandText = "PRAGMA user_version=2";
+                command.ExecuteNonQuery();
+                Capture(shm);
+                command.CommandText = "PRAGMA user_version=3";
+                command.ExecuteNonQuery();
+                Capture(db, wal);
+                Assert.That(BinaryPrimitives.ReadUInt32BigEndian(captured[wal].AsSpan(12)), Is.Positive);
+            }
+            else Capture(db, wal, shm);
+        }
+        if (reuse || scenario == "late-index")
+        {
+            var indexed = BinaryPrimitives.ReadUInt32LittleEndian(captured[shm].AsSpan(16));
+            var frameSize = 24 + (int)BinaryPrimitives.ReadUInt32BigEndian(captured[wal].AsSpan(8));
+            Assert.That((captured[wal].Length - 32) / frameSize, Is.GreaterThan(indexed));
+            if (scenario == "reused-salt") captured[wal][32 + (int)indexed * frameSize + 11] ^= 1;
+            var bytes = captured[wal];
+            var last = 32 + (int)indexed * frameSize;
+            if (scenario == "reused")
+            {
+                Assert.That(bytes.Length, Is.GreaterThanOrEqualTo(last + 3 * frameSize));
+                Assert.That(bytes.AsSpan(last + 8, 8).SequenceEqual(bytes.AsSpan(16, 8)), Is.True);
+                Assert.That(bytes.AsSpan(last + frameSize + 8, 8).SequenceEqual(bytes.AsSpan(16, 8)), Is.False);
+            }
+            if (scenario == "reused-combined")
+            {
+                Assert.That(bytes.Length, Is.EqualTo(last + frameSize));
+                Assert.That(BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(last + 4)), Is.Positive);
+                BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(last + 8),
+                    unchecked(BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(16)) - 1));
+                bytes[last + 12] ^= 1;
+                bytes[last + 16] ^= 1;
+            }
+        }
+        if (scenario is "shm-forged" or "shm-past-end")
+        {
+            var index = captured[shm];
+            var count = (int)BinaryPrimitives.ReadUInt32LittleEndian(index.AsSpan(16));
+            var size = 24 + (int)BinaryPrimitives.ReadUInt32BigEndian(captured[wal].AsSpan(8));
+            var frames = (captured[wal].Length - 32) / size;
+            Assert.That(frames, Is.EqualTo(scenario == "shm-forged" ? count + 1 : count));
+            // user_version 改写第 1 页。伪造正确探测位置的下一帧，但页号不匹配。
+            var slot = 16384 + 383 * 2;
+            while (BinaryPrimitives.ReadUInt16LittleEndian(index.AsSpan(slot)) != 0) slot += 2;
+            if (scenario == "shm-forged")
+            {
+                Assert.That(BinaryPrimitives.ReadUInt32BigEndian(captured[wal].AsSpan(32 + count * size)), Is.EqualTo(1));
+                BinaryPrimitives.WriteUInt32LittleEndian(index.AsSpan(136 + count * 4), 2);
+            }
+            BinaryPrimitives.WriteUInt16LittleEndian(index.AsSpan(slot), (ushort)(count + (scenario == "shm-forged" ? 1 : 10)));
+        }
+        foreach (var (path, bytes) in captured) await File.WriteAllBytesAsync(path, bytes);
+
+        switch (scenario)
+        {
+            case "missing-receipt": File.Delete(receipt); break;
+            case "wrong-store": ReplaceValue(receipt, store.Root, store.Root + "-other"); break;
+            case "missing-source": File.Delete(source); break;
+            case "wrong-source": ReplaceValue(source, MarkerTests.Store, new string('d', 32)); break;
+            case "missing-binding": File.Delete(Path.Combine(content, ".organized.v1")); break;
+            case "wrong-trial": File.AppendAllText(Path.Combine(backup.Root, "trial", Path.GetFileName(log)), " "); break;
+            case "drift" or "S8": File.AppendAllText(log, " "); break;
+            case "missing-marker": File.Delete(marker); break;
+            case "missing-origin": File.Delete(Path.Combine(content, ".origin-source.v1")); break;
+            case "wrong-identity":
+                using (var json = JsonDocument.Parse(File.ReadAllText(marker)))
+                    ReplaceValue(marker, json.RootElement.GetProperty("storeIdentity").GetString()!, new string('e', 32));
+                break;
+            case "unknown-sidecar": File.WriteAllText(db + "-unknown", "invalid"); break;
+            case "missing-wal": File.Delete(wal); break;
+            case "S9": File.WriteAllText(marker, "{}"); break;
+            case "journal": File.WriteAllText(db + "-journal", "invalid"); break;
+            case "wal-header": Flip(wal, 0); break;
+            case "wal-page": Flip(wal, 100); break;
+            case "wal-truncated": File.WriteAllBytes(wal, captured[wal][..32]); break;
+            case "shm-header": Flip(shm, 12); break;
+            case "shm-page": Flip(shm, 136); break;
+            case "shm-hash":
+                var offset = Array.FindIndex(captured[shm], 16384, 16384, b => b != 0);
+                Assert.That(offset, Is.Positive);
+                Flip(shm, offset);
+                break;
+            case "shm-backfill": Flip(shm, 99); break;
+            case "shm-short":
+                Assert.That(BinaryPrimitives.ReadUInt32LittleEndian(captured[shm].AsSpan(16)), Is.GreaterThan(4062));
+                File.WriteAllBytes(shm, captured[shm][..32768]);
+                break;
+            case "shm-missing": File.Delete(shm); break;
+        }
+
+        service = new SessionContentMaintenance(store.Root);
+        var before = SnapshotFiles(store.Root);
+        var saved = SnapshotFiles(backup.Root);
+        var allowed = scenario is "S1" or "S2" or "late-index" or "reused" or "writer" or "handoff-write" or "handoff-main" or "cancel-sql" or
+            "cancel-checkpoint" or "truncated" or "truncated-no-shm" or "truncated-bad-shm";
+        using (var busy = scenario == "busy"
+                   ? File.Open(Path.Combine(store.Root, SessionStoreMigration.LeaseFileName), FileMode.Open, FileAccess.Read, FileShare.None)
+                   : null)
+        {
+            var result = await service.InspectAsync(default);
+            Assert.That(result.State, Is.EqualTo(allowed ? MigrationState.S3 : MigrationState.S9), result.ToString());
+            Assert.That(result.Actions, Is.EqualTo(allowed ? new[] { "status", "resume" } : new[] { "status" }));
+            if (!allowed) Assert.That((await service.ResumeAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+            else
+            {
+                Assert.That(result.Reason, Is.EqualTo("ImportWalRecoveryPending"));
+                Assert.That(result.ExitCode, Is.Zero);
+                Assert.That((await service.ResumeAsync(backup.Root + "-other", default)).ExitCode, Is.Not.Zero);
+            }
+        }
+        Assert.That(SnapshotFiles(store.Root), Is.EqualTo(before));
+        Assert.That(SnapshotFiles(backup.Root), Is.EqualTo(saved));
+        if (!allowed) return;
+
+        if (scenario is "handoff-write" or "handoff-main")
+        {
+            if (scenario == "handoff-main")
+            {
+                var interrupt = new SessionContentMaintenance(store.Root, phase =>
+                {
+                    if (phase == "wal-truncated") throw new IOException("checkpoint interrupted");
+                });
+                Assert.That((await interrupt.ResumeAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+                Assert.That(new FileInfo(wal).Length, Is.Zero);
+            }
+            static string Hash(string file) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)));
+            var original = Hash(db);
+            (string Main, string Wal) written = default;
+            var changed = false;
+            var locked = false;
+            var checkpoint = false;
+            var race = new SessionContentMaintenance(store.Root, phase =>
+            {
+                if (phase == "wal-exclusive") locked = true;
+                if (phase == "wal-before-checkpoint") checkpoint = true;
+                if (phase != "wal-opening") return;
+                using (var other = SessionContentStoreEpoch.Open(db, SqliteOpenMode.ReadWrite, live: true))
+                {
+                    // 排除竞争连接自动检查点的影响，只观察恢复端是否截断 WAL。
+                    const int noCheckpointOnClose = 1006;
+                    Assert.That(SQLitePCL.raw.sqlite3_db_config(other.Handle!, noCheckpointOnClose, 1, out var state), Is.Zero);
+                    Assert.That(state, Is.EqualTo(1));
+                    using var command = other.CreateCommand();
+                    if (scenario == "handoff-main")
+                    {
+                        command.CommandText = "UPDATE session SET title='changed'";
+                        Assert.That(command.ExecuteNonQuery(), Is.Positive);
+                        command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+                        Assert.That(command.ExecuteScalar(), Is.EqualTo(0));
+                    }
+                    else
+                    {
+                        command.CommandText = "PRAGMA user_version=99";
+                        command.ExecuteNonQuery();
+                    }
+                }
+                written = (Hash(db), Hash(wal));
+                changed = true;
+            });
+            var rejected = await race.ResumeAsync(backup.Root, default);
+            Assert.That(changed && locked && !checkpoint, Is.True, rejected.ToString());
+            Assert.That(rejected.ExitCode, Is.Not.Zero);
+            Assert.That((Hash(db), Hash(wal)), Is.EqualTo(written));
+            if (scenario == "handoff-main")
+            {
+                Assert.That(written.Main, Is.Not.EqualTo(original));
+                Assert.That(new FileInfo(wal).Length, Is.Zero);
+            }
+            else Assert.That(new FileInfo(wal).Length, Is.Positive);
+            return;
+        }
+
+        var blocked = new List<int>();
+        if (scenario == "writer")
+            service = new SessionContentMaintenance(store.Root, phase =>
+            {
+                if (phase is not ("wal-verified" or "wal-exclusive" or "wal-before-checkpoint")) return;
+                try
+                {
+                    using var other = SessionContentStoreEpoch.Open(db, SqliteOpenMode.ReadWrite, live: true);
+                    other.DefaultTimeout = 1;
+                    using var write = other.BeginTransaction(deferred: false);
+                    using var update = other.CreateCommand();
+                    update.Transaction = write;
+                    update.CommandText = "UPDATE store_meta SET value='99' WHERE key='store_epoch'";
+                    Assert.That(update.ExecuteNonQuery(), Is.EqualTo(1));
+                    blocked.Add(0);
+                }
+                catch (SqliteException ex)
+                {
+                    blocked.Add(ex.SqliteErrorCode);
+                }
+            });
+        if (scenario is "cancel-sql" or "cancel-checkpoint")
+        {
+            using var cancellation = new CancellationTokenSource();
+            var interrupt = scenario == "cancel-sql" ? "wal-sql-progress" : "wal-before-checkpoint";
+            var cancel = new SessionContentMaintenance(store.Root, phase =>
+            {
+                if (phase == interrupt) cancellation.Cancel();
+            });
+            var error = await Assert.ThrowsAsync<OperationCanceledException>(() => cancel.ResumeAsync(backup.Root, cancellation.Token));
+            Assert.That(error!.CancellationToken, Is.EqualTo(cancellation.Token));
+            if (scenario == "cancel-sql") Assert.That(error.InnerException, Is.TypeOf<SqliteException>());
+            Assert.That(new FileInfo(wal).Length, Is.Positive);
+        }
+        if (scenario.StartsWith("truncated", StringComparison.Ordinal))
+        {
+            var interrupt = new SessionContentMaintenance(store.Root, phase =>
+            {
+                if (phase == "wal-truncated") throw new IOException("checkpoint interrupted");
+            });
+            Assert.That((await interrupt.ResumeAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+            Assert.That(new FileInfo(wal).Length, Is.Zero);
+            if (scenario == "truncated-no-shm") File.Delete(shm);
+            if (scenario == "truncated-bad-shm") File.WriteAllBytes(shm, new byte[32768]);
+            var checkpoint = SnapshotFiles(store.Root);
+            var inspected = await service.InspectAsync(default);
+            Assert.That(SnapshotFiles(store.Root), Is.EqualTo(checkpoint));
+            if (scenario == "truncated-bad-shm")
+            {
+                Assert.That(inspected.ExitCode, Is.EqualTo(9));
+                Assert.That((await service.ResumeAsync(backup.Root, default)).ExitCode, Is.EqualTo(9));
+                Assert.That(SnapshotFiles(store.Root), Is.EqualTo(checkpoint));
+                return;
+            }
+            Assert.That(inspected.State, Is.EqualTo(MigrationState.S3), inspected.ToString());
+        }
+
+        var resumed = await service.ResumeAsync(backup.Root, default);
+        if (scenario == "writer")
+        {
+            Assert.That(blocked, Has.Count.EqualTo(3));
+            Assert.That(blocked[0], Is.AnyOf(5, 8, 14));
+            Assert.That(blocked.Skip(1), Is.All.EqualTo(5));
+        }
+        Assert.That(resumed.State, Is.EqualTo(MigrationState.S7), resumed.ToString());
+        Assert.That(resumed.Reconciled, Is.True);
+        Assert.That(File.Exists(wal) || File.Exists(shm), Is.False);
+        Assert.That((await service.ResumeAsync(backup.Root, default)).ExitCode, Is.Not.Zero);
+        Assert.That((await service.InspectAsync(default)).State, Is.EqualTo(MigrationState.S7));
+        Assert.That(MigrationImportTests.Sql(store.Root, "SELECT COUNT(*) FROM commit_batch"), Is.EqualTo(3));
+
+        void Capture(params string[] paths)
+        {
+            foreach (var path in paths)
+            {
+                using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                captured[path] = new byte[input.Length];
+                input.ReadExactly(captured[path]);
+            }
+        }
+
+        void Flip(string path, int offset)
+        {
+            var bytes = captured[path];
+            bytes[offset] ^= 1;
+            File.WriteAllBytes(path, bytes);
+        }
+
+        static void ReplaceValue(string path, string oldValue, string newValue)
+        {
+            var json = File.ReadAllText(path);
+            var changed = json.Replace(JsonSerializer.Serialize(oldValue), JsonSerializer.Serialize(newValue), StringComparison.Ordinal);
+            Assert.That(changed, Is.Not.EqualTo(json));
+            File.WriteAllText(path, changed);
+        }
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public async Task CliPreparesOldStoreWithoutGlobalLock(bool organized)

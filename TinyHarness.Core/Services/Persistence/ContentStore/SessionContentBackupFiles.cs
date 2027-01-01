@@ -652,7 +652,8 @@ internal static partial class SessionContentBackupFiles
 
         internal bool HoldsLock(string lockName) => _heldLocks.Contains(lockName);
 
-        internal Lease(string root, CancellationToken token, bool allowMissingLegacyLocksForReadOnlyS8 = false)
+        internal Lease(string root, CancellationToken token, bool allowMissingLegacyLocksForReadOnlyS8 = false,
+                       SessionMigrationReadHandles? recoverySidecars = null)
         {
             try
             {
@@ -674,9 +675,12 @@ internal static partial class SessionContentBackupFiles
                         }
                 }
                 foreach (var name in locks) Lock(name);
-                foreach (var name in new[] { Database, Database + "-wal", Database + "-shm" })
-                    if (names.Contains(name)) pins.PinLive(Resolve(root, name));
-                Require(names.Contains(Database + "-wal") == names.Contains(Database + "-shm"));
+                if (names.Contains(Database)) pins.PinLive(Resolve(root, Database));
+                foreach (var name in new[] { Database + "-wal", Database + "-shm" })
+                    if (names.Contains(name)) (recoverySidecars ?? pins).PinLive(Resolve(root, name));
+                Require(names.Contains(Database + "-wal") == names.Contains(Database + "-shm") ||
+                        recoverySidecars != null && names.Contains(Database + "-wal") &&
+                        new FileInfo(Resolve(root, Database + "-wal")).Length == 0);
                 Require(names.Contains(Database) || !names.Contains(Database + "-wal"));
             }
             catch

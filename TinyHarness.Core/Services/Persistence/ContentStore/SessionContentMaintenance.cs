@@ -82,7 +82,7 @@ internal sealed partial class MaintenanceJson : JsonSerializerContext;
 ///     <para>只调度离线存储操作，各阶段自行持有租约。</para>
 ///     <para>Dispatches offline operations with a separate lease per phase.</para>
 /// </summary>
-internal sealed class SessionContentMaintenance(string directory, Action<string>? cut = null, string? sidebar = null)
+internal sealed partial class SessionContentMaintenance(string directory, Action<string>? cut = null, string? sidebar = null)
 {
     private const string BaselineKey = "maintenance_baseline_sha256";
 
@@ -227,12 +227,28 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
         using var pins = new EvidencePins();
         try
         {
-            if (status.State == S9 && action is "status" or "resume" && File.Exists(Resolve(content, ".origin-source.v1")) &&
+            if (status.State == S9 && status.Reason == nameof(ProbeBlock.DatabaseSidecar) &&
+                action is "status" or "resume" && File.Exists(Resolve(_root, ContentFile)))
+            {
+                var result = await InspectImportWalAsync(action == "resume" ? Root(backup!) : null, token);
+                if (action == "status") return result;
+                status = await StatusAsync(token);
+                Require(status.State == S3 && status.Error == null && status.Actions.Contains("resume"));
+            }
+            else if (status.State == S9 && action is "status" or "resume" &&
+                !File.Exists(Resolve(_root, ContentFile)) &&
+                !File.Exists(Resolve(_root, SessionContentMigrationImporter.SourceEvidenceRelativePath)) &&
+                File.Exists(Resolve(content, ".origin-source.v1")) &&
                 File.Exists(Resolve(content, FileName)) && File.Exists(Resolve(_root, Database)))
             {
                 using var directory = SessionMigrationReadHandles.PinForPublish(content);
                 var entry = await ReadAsync(content, token);
                 using var lease = new Lease(_root, token);
+                var path = Resolve(_root, Database);
+                using var main = SessionMigrationReadHandles.Read(path);
+                using var wal = File.Exists(path + "-wal") ? SessionMigrationReadHandles.Read(path + "-wal") : null;
+                using var shm = wal == null ? null : SessionMigrationReadHandles.Read(path + "-shm");
+                if (wal != null) await ValidateWalAsync(wal, shm!, token);
                 await CheckPlacementAsync(_root, entry, token);
                 status = status with { Actions = ["status", "resume"], Reason = "OrganizationCompletionPending", Evidence = entry };
                 if (action == "status") return status;
@@ -386,6 +402,10 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
             }
             return (await StatusAsync(token)) with { Evidence = evidence, Reconciled = true };
         }
+        catch (SqliteException ex) when (ex.SqliteErrorCode == 9 && token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("SQLite maintenance interrupted.", ex, token);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             var diagnostic = ex is MigrationFailure failure ? failure.Diagnostic :
@@ -409,13 +429,14 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
     ///     <para>Checks actual backups, trial restore, source and organization on every advance.</para>
     /// </summary>
     private async Task<MaintenanceEvidence> VerifyAsync(
-        MigrationState state, string backup, MaintenanceEvidence? expected, CancellationToken token)
+        MigrationState state, string backup, MaintenanceEvidence? expected, CancellationToken token,
+        ImportWalObservation? wal = null)
     {
         var legacy = Resolve(backup, "legacy");
         var organization = Resolve(backup, "organization");
         var trial = Resolve(backup, "trial");
         var manifest = await SessionLegacyPreservation.VerifyAsync(legacy, token);
-        var source = await SessionContentMigrationProbe.InspectAsync(_root, 0, token);
+        var source = wal?.Report ?? await SessionContentMigrationProbe.InspectAsync(_root, 0, token);
         Require(source.Authority.State == state && (source.Blocks.IsEmpty || state == S9 && source.Blocks.SetEquals([ProbeBlock.InvalidEvidence])) &&
                 (state is S5 or S7 || manifest.SourceFingerprint == source.SourceFingerprint));
         var origin = expected?.Origin ?? state.ToString();
@@ -457,12 +478,12 @@ internal sealed class SessionContentMaintenance(string directory, Action<string>
             if (state is S2 or S3 or S4)
             {
                 Require(source.Deleted.SetEquals(restored.Deleted));
-                using var lease = new Lease(_root, token);
-                Require(digest == OrganizationDigest(_root, source, Names(_root).Contains(Database + "-wal")),
+                using var lease = wal == null ? new Lease(_root, token) : null;
+                Require(digest == (wal?.Digest ?? OrganizationDigest(_root, source, Names(_root).Contains(Database + "-wal"))),
                         SessionContentErrorCategory.IdentityOrOwnershipConflict);
             }
         }
-        if (origin == "S1" && state is S2 or S3 or S4 or S5)
+        if (wal == null && origin == "S1" && state is S2 or S3 or S4 or S5)
             await BindOrganizationAsync(_root, expected!, token);
         var result = new MaintenanceEvidence(_root, backup, origin, manifest.SourceFingerprint, hash, orgHash,
                                              org?.StoreIdentity, org?.OrganizationMigrationId, restored.StoreEpoch, digest, trial);
